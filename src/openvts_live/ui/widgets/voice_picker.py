@@ -150,7 +150,7 @@ class _VoicePreviewWorker(QThread):
             if not self._headless and not engine.is_real_model_ready():
                 self.finished_preview.emit(
                     False,
-                    "低档语音引擎（OpenVoice V2 + MeloTTS）尚未安装，请先到设置页一键安装。",
+                    "「说话声音」组件尚未安装，请先到「设置 → 声音与弹幕」安装。",
                 )
                 return
 
@@ -575,9 +575,12 @@ class VoiceMixerDialog(QDialog):
         self.ratio_bar = _RatioBarWidget(ratio_card)
         ratio_layout.addWidget(self.ratio_bar)
         self.blend_tip_label = QLabel(
-            "低档 OpenVoice V2 + MeloTTS：支持最多 12 轨真实声纹混合与中/英/日三语输出。"
+            "支持最多 12 轨声音混合与中/英/日三语输出。"
             "合规提示：请仅使用本人或已获明确授权的录音。",
             ratio_card,
+        )
+        self.blend_tip_label.setToolTip(
+            "底层引擎：低档 OpenVoice V2 + MeloTTS（支持最多 12 轨真实声纹混合）"
         )
         self.blend_tip_label.setWordWrap(True)
         self.blend_tip_label.setStyleSheet(MUTED_TEXT_STYLE)

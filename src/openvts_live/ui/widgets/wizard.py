@@ -1,4 +1,4 @@
-"""4-step guided CharacterPreset creation wizard reusing single-source library widgets."""
+"""5-step guided CharacterPreset creation wizard reusing single-source library widgets."""
 
 from __future__ import annotations
 
@@ -231,7 +231,9 @@ class PresetWizardWidget(QWidget):
         mem_layout.addWidget(mem_title)
 
         limit_row = QHBoxLayout()
-        limit_row.addWidget(QLabel("自动整理阈值", mem_card))
+        limit_lbl = QLabel("记忆自动整理时机", mem_card)
+        limit_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆（例如 32K 约 3 万字）")
+        limit_row.addWidget(limit_lbl)
         self._short_term_kb_group = QButtonGroup(self)
         self.short_term_kb_buttons: dict[int, PushButton] = {}
         for size_kb in SHORT_TERM_SIZE_OPTIONS_KB:
@@ -239,6 +241,7 @@ class PresetWizardWidget(QWidget):
             btn.setCheckable(True)
             btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
             btn.setChecked(size_kb == DEFAULT_SHORT_TERM_MAX_KB)
+            btn.setToolTip(f"每攒满约 {size_kb}KB 对话文字自动整理一次")
             btn.clicked.connect(lambda checked=False, s=size_kb: self.set_short_term_max_kb(s))
             self._short_term_kb_group.addButton(btn, size_kb)
             self.short_term_kb_buttons[size_kb] = btn
@@ -247,13 +250,18 @@ class PresetWizardWidget(QWidget):
         mem_layout.addLayout(limit_row)
 
         model_row = QHBoxLayout()
-        model_row.addWidget(QLabel("整理模型", mem_card))
+        model_row.addWidget(QLabel("用于整理记忆的 AI", mem_card))
         self.consol_model_combo = QComboBox(mem_card)
         self.consol_model_combo.setEditable(False)
         model_row.addWidget(self.consol_model_combo, 1)
         mem_layout.addLayout(model_row)
 
-        hint_lbl = QLabel("攒够对应文字量后自动整理进长期记忆，外部 MCP 工具始终可用。", mem_card)
+        hint_lbl = QLabel(
+            "聊满对应文字量后会自动整理进长期记忆。此处选了具体模型时优先用它；"
+            "选「跟随全局」则使用「设置 → 大模型」里配置的模型。",
+            mem_card,
+        )
+        hint_lbl.setWordWrap(True)
         hint_lbl.setStyleSheet(MUTED_TEXT_STYLE)
         mem_layout.addWidget(hint_lbl)
 
@@ -605,7 +613,7 @@ class PresetWizardWidget(QWidget):
         if vault is None:
             vault_name = "未选择"
         elif isinstance(vault, dict):
-            vault_name = f"{vault.get('name', '未命名')}.db（导入待保存）"
+            vault_name = f"{vault.get('name', '未命名')}（导入待保存）"
         else:
             vault_name = vault.filename
         voice_name = voice.name if voice else self._selected_voice_id
@@ -620,7 +628,7 @@ class PresetWizardWidget(QWidget):
         self.summary_label.setText(
             f"人设：{persona_name}\n"
             f"长期记忆库：{vault_name}\n"
-            f"自动整理阈值：{self.selected_short_term_max_kb()}K（整理模型：{consol_model}）\n"
+            f"记忆自动整理：{self.selected_short_term_max_kb()}K（整理用 AI：{consol_model}）\n"
             f"声线：{voice_name}\n"
             f"音调微调：{pitch_text}"
         )

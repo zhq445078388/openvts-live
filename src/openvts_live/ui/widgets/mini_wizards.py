@@ -1163,13 +1163,10 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         name_row = QHBoxLayout()
         name_row.setSpacing(6)
         self.name_edit = QLineEdit(card)
-        self.name_edit.setPlaceholderText("例如：star_memory、night_radio")
+        self.name_edit.setPlaceholderText("例如：小星直播记忆、深夜电台")
+        self.name_edit.setToolTip("自动保存为独立记忆库文件（.db）")
         self.name_edit.setMinimumHeight(34)
         name_row.addWidget(self.name_edit, 1)
-
-        suffix = QLabel(".db", card)
-        suffix.setStyleSheet("color: #6b7280; font-size: 13px; font-weight: 600;")
-        name_row.addWidget(suffix)
         layout.addLayout(name_row)
 
         # Inline duplicate-name warning banner slot right below name_edit
@@ -1235,7 +1232,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         self.preview_card = AssetCardWidget(
             asset_id="preview_vault",
             category="vault",
-            title="未命名.db",
+            title="未命名",
             subtitle="",
             badges=(),
             status_badge="新建",
@@ -1288,7 +1285,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
     def refresh_preview(self) -> None:
         payload = self.get_payload()
         raw_name = payload["name"] or "未命名"
-        display_name = raw_name if raw_name.endswith(".db") else f"{raw_name}.db"
+        display_name = raw_name[:-3] if raw_name.lower().endswith(".db") else raw_name
         desc = payload["description"] or "独立长期记忆库，可按需挂载到多个预设。"
         lines = [line.strip() for line in payload["initial_content"].splitlines() if line.strip()]
         badges = [f"初始 {len(lines)} 条" if lines else "空白记忆库", "独立存储"]

@@ -797,8 +797,12 @@ def test_p2_5_settings_tab3_hint_points_to_vts_tab(tmp_path: Path) -> None:
     assert app is not None
     repo = AssetRepository(base_dir=tmp_path)
     dlg = SettingsDialog(repo)
+    tab2 = dlg.tabs.widget(2)
+    assert tab2 is not None
+    assert dlg.audio_device_combo in tab2.findChildren(type(dlg.audio_device_combo))
+    assert dlg.mic_device_combo in tab2.findChildren(type(dlg.mic_device_combo))
     texts = [label.text() for label in dlg.findChildren(QLabel)]
-    assert any("「VTS 与 MCP」页签" in text for text in texts)
+    assert not any("「VTS 与 MCP」页签" in text for text in texts)
     assert not any("可在本页上方调整" in text for text in texts)
     dlg.close()
 

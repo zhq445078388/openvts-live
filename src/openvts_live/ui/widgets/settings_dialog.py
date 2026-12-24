@@ -13,7 +13,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QProgressBar,
     QScrollArea,
     QSpinBox,
@@ -55,6 +57,11 @@ from openvts_live.tts.postprocess import DEFAULT_POSTPROCESS_OPTIONS, STAGE_ORDE
 from openvts_live.ui.theme import CHECKABLE_BUTTON_STYLE, MUTED_TEXT_STYLE, make_card
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
 from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.preflight_panel import (
+    llm_connection_signature,
+    record_llm_probe_result,
+    shorten_error_reason,
+)
 from openvts_live.ui.widgets.voice_pack_panel import (
     MISSING_BADGE_STYLE,
     READY_BADGE_STYLE,
@@ -95,17 +102,36 @@ _TTS_LANGUAGE_LABELS: tuple[tuple[str, str], ...] = (
     ("JP", "日语（JP）"),
 )
 
-_POSTPROCESS_LABELS: tuple[tuple[str, str], ...] = (
-    ("trim_silence", "静音裁剪"),
-    ("dc_offset", "直流偏置校正"),
-    ("fade", "淡入淡出"),
-    ("normalize", "响度归一化 (-20 dBFS)"),
-    ("limiter", "峰值限幅 (-1 dBFS)"),
+_POSTPROCESS_LABELS: tuple[tuple[str, str, str], ...] = (
+    ("trim_silence", "自动去掉首尾空白", "静音裁剪"),
+    ("dc_offset", "消除底噪偏移", "直流偏置校正"),
+    ("fade", "首尾柔和淡入淡出", "淡入淡出"),
+    ("normalize", "自动均衡音量", "响度归一化（-20 dBFS）"),
+    ("limiter", "防止爆音", "峰值限幅（-1 dBFS）"),
 )
+
+TAB_LLM = "llm"
+TAB_VTS = "vts"
+TAB_VOICE = "voice"
+_TAB_NAME_TO_INDEX: dict[str, int] = {
+    TAB_LLM: 0,
+    "大模型": 0,
+    "大模型接入": 0,
+    TAB_VTS: 1,
+    "vtube studio": 1,
+    "vts": 1,
+    TAB_VOICE: 2,
+    "danmaku": 2,
+    "audio": 2,
+    "声音与弹幕": 2,
+    "声音": 2,
+    "弹幕": 2,
+}
 
 # Retain unparented QThread workers until finished to avoid Qt abort on early close.
 _ACTIVE_PING_WORKERS: set[_PingWorker] = set()
 _ACTIVE_VOICELAB_WORKERS: set[_VoiceLabInstallWorker] = set()
+_ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
 
 
 def _resolve_bootstrap_voicelab_script() -> Path | None:
@@ -202,7 +228,7 @@ class _VoiceLabInstallWorker(QThread):
                 msg = "已取消安装。"
                 ok = False
             elif code == 0 and status.get("ready"):
-                msg = "低档语音引擎（OpenVoice V2 + MeloTTS）已就绪！"
+                msg = "内置语音引擎已就绪！"
                 ok = True
             else:
                 msg = f"安装失败：{last_error or f'退出码 {code}'}"
@@ -274,14 +300,35 @@ class _PingWorker(QThread):
             self.completed.emit(result)
 
 
+class _AudioDevicesWorker(QThread):
+    """Enumerate audio output/input devices off the GUI thread."""
+
+    completed = Signal(object, object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+    def run(self) -> None:
+        try:
+            outputs: list[Any] = list(list_output_devices())
+        except Exception:
+            outputs = []
+        try:
+            inputs: list[Any] = list(list_input_devices())
+        except Exception:
+            inputs = []
+        self.completed.emit(outputs, inputs)
+
+
 def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
     """Cooperatively cancel and wait for in-flight SettingsDialog QThread workers."""
     import time as _time
 
     from PySide6.QtWidgets import QApplication
 
+    pools = (_ACTIVE_PING_WORKERS, _ACTIVE_VOICELAB_WORKERS, _ACTIVE_AUDIO_WORKERS)
     workers: list[QThread] = []
-    for pool in (_ACTIVE_PING_WORKERS, _ACTIVE_VOICELAB_WORKERS):
+    for pool in pools:
         for w in list(pool):
             try:
                 if w.isRunning():
@@ -302,7 +349,7 @@ def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
     if app is not None:
         app.processEvents()
     remaining = 0
-    for pool in (_ACTIVE_PING_WORKERS, _ACTIVE_VOICELAB_WORKERS):
+    for pool in pools:
         for w in list(pool):
             try:
                 if w.isRunning():
@@ -315,10 +362,11 @@ def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
 
 
 class SettingsDialog(QDialog):
-    """Three-tab dialog: 大模型接入 / VTS 与 MCP / 弹幕与语音."""
+    """Three-tab dialog: 大模型 / VTube Studio / 声音与弹幕."""
 
     config_saved = Signal(object)
     voice_pack_changed = Signal(bool)
+    llm_probe_changed = Signal(bool, str, str)
 
     def __init__(
         self,
@@ -328,6 +376,8 @@ class SettingsDialog(QDialog):
         initial_config: AppConfig | None = None,
         ping_handler: Callable[..., PingResult] | None = None,
         vts_controller: Any | None = None,
+        initial_tab: str | int | None = None,
+        initial_focus: str | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
@@ -339,14 +389,102 @@ class SettingsDialog(QDialog):
         self._ping_handler = ping_handler
         self._vts_controller = vts_controller
         self._ping_worker: _PingWorker | None = None
+        self._save_after_ping = False
+        self._pending_ping: dict[str, Any] | None = None
         self._voicelab_worker: _VoiceLabInstallWorker | None = None
+        self._audio_worker: _AudioDevicesWorker | None = None
+        self._output_devices: list[Any] | None = None
+        self._input_devices: list[Any] | None = None
         self._postprocess_checks: dict[str, QCheckBox] = {}
         self._danmaku_position: str = "top_right"
         self._danmaku_pos_buttons: dict[str, PushButton] = {}
+        self._initial_llm_sig = ""
+        self._highlight_timer: QTimer | None = None
+        self._highlighted_cards: list[tuple[QWidget, str]] = []
+        self._last_focus_target: str | None = None
         self.setWindowTitle("连接与设置")
-        self.resize(720, 760)
+        self.resize(740, 780)
         self._build_ui()
         self._load_values(self._config)
+        self._initial_llm_sig = self._current_llm_signature()
+        if initial_tab is not None or initial_focus is not None:
+            self.open_tab(initial_tab if initial_tab is not None else TAB_LLM, focus=initial_focus)
+        self._start_audio_devices_worker()
+
+    def open_tab(self, tab: str | int, *, focus: str | None = None) -> None:
+        """Switch to a settings tab by index/name (supports ``voice:tts``) and highlight target."""
+        resolved_focus = focus
+        target_tab = tab
+        if isinstance(tab, str) and ":" in tab:
+            raw_tab, raw_focus = tab.split(":", 1)
+            target_tab = raw_tab.strip()
+            if resolved_focus is None and raw_focus.strip():
+                resolved_focus = raw_focus.strip().lower()
+        if isinstance(target_tab, int):
+            idx = max(0, min(self.tabs.count() - 1, target_tab))
+        else:
+            key = str(target_tab or "").strip().lower()
+            idx = _TAB_NAME_TO_INDEX.get(
+                key,
+                _TAB_NAME_TO_INDEX.get(str(target_tab or "").strip(), 0),
+            )
+        self.tabs.setCurrentIndex(idx)
+        if resolved_focus and idx == 2:
+            self._focus_voice_section(str(resolved_focus).strip().lower())
+        else:
+            self._clear_section_highlight()
+
+    def _clear_section_highlight(self) -> None:
+        if self._highlight_timer is not None:
+            with contextlib.suppress(RuntimeError):
+                self._highlight_timer.stop()
+                self._highlight_timer.deleteLater()
+            self._highlight_timer = None
+        for card, orig_style in self._highlighted_cards:
+            with contextlib.suppress(RuntimeError):
+                card.setStyleSheet(orig_style)
+        self._highlighted_cards.clear()
+
+    def _focus_voice_section(self, target: str) -> None:
+        self._clear_section_highlight()
+        self._last_focus_target = target
+        cards: list[QWidget] = []
+        scroll_target: QWidget | None = None
+        if target == "tts":
+            cards = [self.tts_card]
+            scroll_target = self.tts_card
+        elif target == "stt":
+            cards = [self.audio_card]
+            scroll_target = self.audio_card
+        elif target == "danmaku":
+            cards = [self.dm_card]
+            scroll_target = self.dm_card
+        elif target in ("both", "voice", "all"):
+            cards = [self.audio_card, self.tts_card]
+            scroll_target = self.audio_card
+        if not cards:
+            return
+        highlight_style = (
+            "QFrame#SurfaceCard { background-color: #f0f9ff; "
+            "border: 2px solid #0067c0; border-radius: 10px; }"
+        )
+        for card in cards:
+            self._highlighted_cards.append((card, card.styleSheet()))
+            card.setStyleSheet(highlight_style)
+
+        def _do_scroll() -> None:
+            if scroll_target is not None:
+                with contextlib.suppress(RuntimeError):
+                    self.voice_scroll.ensureWidgetVisible(scroll_target, 0, 16)
+
+        _do_scroll()
+        QTimer.singleShot(0, _do_scroll)
+
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._clear_section_highlight)
+        self._highlight_timer = timer
+        timer.start(1500)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -356,9 +494,9 @@ class SettingsDialog(QDialog):
         self.tabs = QTabWidget(self)
         root.addWidget(self.tabs, 1)
 
-        self.tabs.addTab(self._build_llm_tab(), "大模型接入")
-        self.tabs.addTab(self._build_vts_mcp_tab(), "VTS 与 MCP")
-        self.tabs.addTab(self._build_danmaku_voice_tab(), "弹幕与语音")
+        self.tabs.addTab(self._build_llm_tab(), "大模型")
+        self.tabs.addTab(self._build_vts_mcp_tab(), "VTube Studio")
+        self.tabs.addTab(self._build_danmaku_voice_tab(), "声音与弹幕")
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -438,8 +576,13 @@ class SettingsDialog(QDialog):
         effort_form.addRow("记忆整理思考强度", self.consol_effort_combo)
 
         self.reuse_chat_checkbox = QCheckBox("所有任务默认复用对话模型", effort_card)
+        self.stream_replies_cb = QCheckBox("边想边说（更快开口）", effort_card)
+        self.stream_replies_cb.setToolTip(
+            "开启后 AI 写出一句就先说一句；关闭后会等整段回复写完才开始说话。"
+        )
         effort_layout.addLayout(effort_form)
         effort_layout.addWidget(self.reuse_chat_checkbox)
+        effort_layout.addWidget(self.stream_replies_cb)
         layout.addWidget(effort_card)
 
         self.agent_guide_card = AgentGuideCard(self.repo, page, compact=True)
@@ -466,29 +609,48 @@ class SettingsDialog(QDialog):
         self.vts_port_spin.setRange(1, 65535)
         self.vts_plugin_edit = QLineEdit(vts_card)
         self.vts_profile_combo = QComboBox(vts_card)
-        self.vts_profile_combo.addItem("模拟 iOS（默认）", "ios")
-        self.vts_profile_combo.addItem("模拟 VBridger", "vbridger")
+        self.vts_profile_combo.addItem("标准模式（iOS，推荐）", "ios")
+        self.vts_profile_combo.addItem("扩展口型模式（VBridger）", "vbridger")
         self.vts_profile_hint = QLabel(
-            "默认模拟 iOS 面捕；若模型绑定了 VBridger 口型参数，"
-            "可切换为模拟 VBridger，不会修改原模型配置。",
+            "默认按标准面捕模式驱动表情；如果模型自带扩展口型参数，"
+            "可切换到扩展口型模式，不会修改原模型。",
             vts_card,
         )
         self.vts_profile_hint.setWordWrap(True)
         self.vts_profile_hint.setStyleSheet(MUTED_TEXT_STYLE)
         self.vts_reconnect_cb = QCheckBox("断开后自动重连", vts_card)
-        vts_form.addRow("VTS 地址", self.vts_host_edit)
-        vts_form.addRow("VTS 端口", self.vts_port_spin)
+        vts_form.addRow("连接地址", self.vts_host_edit)
+        vts_form.addRow("端口", self.vts_port_spin)
         vts_form.addRow("插件名称", self.vts_plugin_edit)
-        vts_form.addRow("面捕模拟模式", self.vts_profile_combo)
+        vts_form.addRow("面捕兼容模式", self.vts_profile_combo)
         vts_layout.addLayout(vts_form)
         vts_layout.addWidget(self.vts_profile_hint)
         vts_layout.addWidget(self.vts_reconnect_cb)
         layout.addWidget(vts_card)
 
+        # Collapsed-by-default Advanced section for external AI assistant access (MCP)
+        adv_bar = QHBoxLayout()
+        self.mcp_adv_toggle_btn = PushButton("高级：外部 AI 助手接入 >", page)
+        self.mcp_adv_toggle_btn.setCheckable(True)
+        self.mcp_adv_toggle_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
+        self.mcp_adv_toggle_btn.toggled.connect(self._on_toggle_mcp_advanced)
+        adv_bar.addWidget(self.mcp_adv_toggle_btn)
+        adv_bar.addStretch(1)
+        layout.addLayout(adv_bar)
+
         mcp_card, mcp_layout = make_card(page)
+        self.mcp_advanced_card = mcp_card
+        mcp_desc = QLabel(
+            "允许你常用的外部 AI 助手（如 Claude Desktop / Cursor）连接本软件协助管理。",
+            mcp_card,
+        )
+        mcp_desc.setWordWrap(True)
+        mcp_desc.setStyleSheet(MUTED_TEXT_STYLE)
+        mcp_layout.addWidget(mcp_desc)
         mcp_form = QFormLayout()
         mcp_form.setSpacing(8)
-        self.mcp_enabled_cb = QCheckBox("启用外部 MCP 接入", mcp_card)
+        self.mcp_enabled_cb = QCheckBox("允许外部 AI 助手接入", mcp_card)
+        self.mcp_enabled_cb.setToolTip("启用外部 MCP 接口")
         self.mcp_transport_combo = QComboBox(mcp_card)
         for mode in ("stdio", "sse", "streamable-http"):
             self.mcp_transport_combo.addItem(mode, mode)
@@ -496,13 +658,120 @@ class SettingsDialog(QDialog):
         self.mcp_port_spin = QSpinBox(mcp_card)
         self.mcp_port_spin.setRange(1, 65535)
         mcp_layout.addWidget(self.mcp_enabled_cb)
-        mcp_form.addRow("传输方式", self.mcp_transport_combo)
+        mcp_form.addRow("连接方式", self.mcp_transport_combo)
         mcp_form.addRow("监听地址", self.mcp_host_edit)
         mcp_form.addRow("监听端口", self.mcp_port_spin)
         mcp_layout.addLayout(mcp_form)
+        mcp_card.setVisible(False)
         layout.addWidget(mcp_card)
 
+        layout.addStretch(1)
+        return page
+
+    def _on_toggle_mcp_advanced(self, expanded: bool) -> None:
+        self.mcp_advanced_card.setVisible(expanded)
+        self.mcp_adv_toggle_btn.setText(
+            "高级：外部 AI 助手接入 v" if expanded else "高级：外部 AI 助手接入 >"
+        )
+
+    def _populate_audio_devices(self, selected_device: str = "") -> None:
+        combo = self.audio_device_combo
+        current = selected_device or str(combo.currentData() or "")
+        combo.blockSignals(True)
+        combo.clear()
+        if self._output_devices is None:
+            combo.addItem("正在查找设备…", "")
+            if current:
+                combo.addItem(current, current)
+        else:
+            combo.addItem("跟随系统默认", "")
+            seen: set[str] = {""}
+            for dev in self._output_devices:
+                label = f"{dev.name}（虚拟声卡）" if dev.is_virtual_cable else dev.name
+                combo.addItem(label, dev.name)
+                seen.add(dev.name)
+            if current and current not in seen:
+                combo.addItem(current, current)
+        idx = combo.findData(current)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _populate_input_devices(self, selected_device: str = "") -> None:
+        combo = self.mic_device_combo
+        current = selected_device or str(combo.currentData() or "")
+        combo.blockSignals(True)
+        combo.clear()
+        if self._input_devices is None:
+            combo.addItem("正在查找设备…", "")
+            if current:
+                combo.addItem(current, current)
+        else:
+            combo.addItem("默认", "")
+            seen: set[str] = {""}
+            for dev in self._input_devices:
+                name = str(dev.get("name", "")).strip()
+                if not name or name in seen:
+                    continue
+                label = f"{name}（系统默认）" if dev.get("is_default") else name
+                combo.addItem(label, name)
+                seen.add(name)
+            if current and current not in seen:
+                combo.addItem(current, current)
+        idx = combo.findData(current)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+
+    def _start_audio_devices_worker(self) -> None:
+        worker = _AudioDevicesWorker(parent=None)
+        _ACTIVE_AUDIO_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_AUDIO_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.completed.connect(self._on_audio_devices_loaded)
+        self._audio_worker = worker
+        worker.start()
+
+    def _stop_audio_devices_worker(self) -> None:
+        """Detach the audio-device worker without blocking the UI thread on close."""
+        worker = self._audio_worker
+        self._audio_worker = None
+        if worker is None:
+            return
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.completed.disconnect(self._on_audio_devices_loaded)
+        try:
+            if worker.isRunning():
+                # Unparented and tracked in _ACTIVE_AUDIO_WORKERS; it finishes on its
+                # own (the bounded wait happens only in OpenVTSMainWindow.closeEvent).
+                _ACTIVE_AUDIO_WORKERS.add(worker)
+        except RuntimeError:
+            _ACTIVE_AUDIO_WORKERS.discard(worker)
+
+    def _on_audio_devices_loaded(self, outputs: object, inputs: object) -> None:
+        self._audio_worker = None
+        self._output_devices = list(outputs) if isinstance(outputs, list) else []
+        self._input_devices = list(inputs) if isinstance(inputs, list) else []
+        self._populate_audio_devices()
+        self._populate_input_devices()
+
+    def _build_danmaku_voice_tab(self) -> QWidget:
+        scroll = QScrollArea(self.tabs)
+        self.voice_scroll = scroll
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+
+        page = QWidget(scroll)
+        layout = QVBoxLayout(page)
+        layout.setSpacing(12)
+
+        # Place voice install & audio devices FIRST so opening 「声音与弹幕」 shows them right away
         audio_card, audio_layout = make_card(page)
+        self.audio_card = audio_card
+        audio_title = QLabel("声音设备与听音识别", audio_card)
+        audio_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        audio_layout.addWidget(audio_title)
         audio_form = QFormLayout()
         audio_form.setSpacing(8)
         self.audio_device_combo = QComboBox(audio_card)
@@ -514,6 +783,14 @@ class SettingsDialog(QDialog):
         self.echo_cooldown_spin.setSingleStep(50)
         self.echo_cooldown_spin.setSuffix(" 毫秒")
         self.echo_cooldown_spin.setValue(350)
+        self.ack_filler_delay_spin = QSpinBox(audio_card)
+        self.ack_filler_delay_spin.setRange(0, 10000)
+        self.ack_filler_delay_spin.setSingleStep(100)
+        self.ack_filler_delay_spin.setSuffix(" 毫秒（0 为关闭）")
+        self.ack_filler_delay_spin.setValue(700)
+        self.ack_filler_delay_spin.setToolTip(
+            "你对着麦克风说完后，超过这个时间 AI 还没开口就先轻轻应一声（如“嗯？”）；设为 0 关闭。"
+        )
         self.barge_in_checkbox = QCheckBox("允许主播说话时打断播放", audio_card)
         self.subtitle_port_spin = QSpinBox(audio_card)
         self.subtitle_port_spin.setRange(1024, 65535)
@@ -521,59 +798,133 @@ class SettingsDialog(QDialog):
         audio_form.addRow("语音输出设备", self.audio_device_combo)
         audio_form.addRow("麦克风输入设备", self.mic_device_combo)
         audio_form.addRow("回声冷却时间", self.echo_cooldown_spin)
+        audio_form.addRow("主播说完后先应一声", self.ack_filler_delay_spin)
         audio_form.addRow("OBS 字幕端口", self.subtitle_port_spin)
         audio_layout.addLayout(audio_form)
         audio_layout.addWidget(self.barge_in_checkbox)
-        self.voice_pack_panel = VoicePackPanel(self.repo, audio_card, show_badges=True)
+        self.voice_pack_panel = VoicePackPanel(
+            self.repo,
+            audio_card,
+            show_badges=True,
+            hide_voice_badge=True,
+        )
         self.voice_pack_panel.download_finished.connect(self.voice_pack_changed.emit)
         audio_layout.addWidget(self.voice_pack_panel)
         layout.addWidget(audio_card)
-        layout.addStretch(1)
-        return page
 
-    def _populate_audio_devices(self, selected_device: str = "") -> None:
-        self.audio_device_combo.clear()
-        self.audio_device_combo.addItem("跟随系统默认", "")
-        seen: set[str] = {""}
-        try:
-            devices = list_output_devices()
-        except Exception:
-            devices = []
-        for dev in devices:
-            label = f"{dev.name}（虚拟声卡）" if dev.is_virtual_cable else dev.name
-            self.audio_device_combo.addItem(label, dev.name)
-            seen.add(dev.name)
-        if selected_device and selected_device not in seen:
-            self.audio_device_combo.addItem(selected_device, selected_device)
+        # Unified 3-tier Voice Engine card (single install entry in-app)
+        tts_card, tts_layout = make_card(page)
+        self.tts_card = tts_card
+        tts_title = QLabel("说话声音（语音引擎）", tts_card)
+        tts_title.setToolTip("默认使用内置 OpenVoice V2 + MeloTTS 合成语音")
+        tts_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        tts_layout.addWidget(tts_title)
 
-    def _populate_input_devices(self, selected_device: str = "") -> None:
-        self.mic_device_combo.clear()
-        self.mic_device_combo.addItem("默认", "")
-        seen: set[str] = {""}
-        try:
-            devices = list_input_devices()
-        except Exception:
-            devices = []
-        for dev in devices:
-            name = str(dev.get("name", "")).strip()
-            if not name or name in seen:
-                continue
-            label = f"{name}（系统默认）" if dev.get("is_default") else name
-            self.mic_device_combo.addItem(label, name)
-            seen.add(name)
-        if selected_device and selected_device not in seen:
-            self.mic_device_combo.addItem(selected_device, selected_device)
+        tts_form = QFormLayout()
+        tts_form.setSpacing(8)
 
-    def _build_danmaku_voice_tab(self) -> QWidget:
-        scroll = QScrollArea(self.tabs)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.tts_tier_combo = QComboBox(tts_card)
+        tier_model = self.tts_tier_combo.model()
+        for idx, tier_key in enumerate(TTS_TIER_ORDER):
+            caps = TTS_CAPABILITIES[tier_key]
+            if tier_key == "low":
+                self.tts_tier_combo.addItem(f"{caps.label_zh}（默认）", tier_key)
+            else:
+                self.tts_tier_combo.addItem(f"{caps.label_zh}（即将推出）", tier_key)
+                if isinstance(tier_model, QStandardItemModel):
+                    item = tier_model.item(idx)
+                    if item is not None:
+                        item.setEnabled(False)
+        tts_form.addRow("语音档位", self.tts_tier_combo)
 
-        page = QWidget(scroll)
-        layout = QVBoxLayout(page)
-        layout.setSpacing(12)
+        self.tts_tier_notice_label = QLabel("", tts_card)
+        self.tts_tier_notice_label.setWordWrap(True)
+        self.tts_tier_notice_label.setStyleSheet("color: #b45309; font-size: 12px;")
+        self.tts_tier_notice_label.setVisible(False)
+        tts_form.addRow("", self.tts_tier_notice_label)
+
+        self.tts_language_combo = QComboBox(tts_card)
+        for lang_code, label in _TTS_LANGUAGE_LABELS:
+            self.tts_language_combo.addItem(label, lang_code)
+        tts_form.addRow("输出语言", self.tts_language_combo)
+
+        self.tts_speed_mult_spin = QDoubleSpinBox(tts_card)
+        self.tts_speed_mult_spin.setRange(0.50, 2.00)
+        self.tts_speed_mult_spin.setSingleStep(0.05)
+        self.tts_speed_mult_spin.setDecimals(2)
+        self.tts_speed_mult_spin.setValue(1.00)
+        tts_form.addRow("默认语速", self.tts_speed_mult_spin)
+
+        speed_hint = QLabel(
+            "1.0 为正常语速，调大说得更快、调小说得更慢。",
+            tts_card,
+        )
+        speed_hint.setWordWrap(True)
+        speed_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        tts_form.addRow("", speed_hint)
+        tts_layout.addLayout(tts_form)
+
+        pp_title = QLabel("声音润色（自动优化，推荐保持开启）", tts_card)
+        pp_title.setStyleSheet("font-weight: 600; font-size: 12px; color: #374151;")
+        tts_layout.addWidget(pp_title)
+        pp_grid = QGridLayout()
+        pp_grid.setSpacing(6)
+        for idx, (key, label, tooltip) in enumerate(_POSTPROCESS_LABELS):
+            cb = QCheckBox(label, tts_card)
+            cb.setToolTip(tooltip)
+            cb.setChecked(True)
+            self._postprocess_checks[key] = cb
+            pp_grid.addWidget(cb, idx // 3, idx % 3)
+        tts_layout.addLayout(pp_grid)
+
+        vl_row = QHBoxLayout()
+        vl_row.setSpacing(8)
+        self.voicelab_status_badge = QLabel("说话声音：尚未安装", tts_card)
+        self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+        vl_row.addWidget(self.voicelab_status_badge)
+        vl_row.addStretch(1)
+
+        self.voicelab_install_btn = PrimaryPushButton(
+            "安装说话声音",
+            tts_card,
+        )
+        self.voicelab_install_btn.setToolTip("安装后 AI 才能开口发出声音。")
+        self.voicelab_install_btn.clicked.connect(self._on_voicelab_install_clicked)
+        vl_row.addWidget(self.voicelab_install_btn)
+
+        self.voicelab_cancel_btn = PushButton("取消安装", tts_card)
+        self.voicelab_cancel_btn.clicked.connect(self._on_voicelab_cancel_clicked)
+        self.voicelab_cancel_btn.setVisible(False)
+        vl_row.addWidget(self.voicelab_cancel_btn)
+        tts_layout.addLayout(vl_row)
+
+        self.voicelab_progress_label = QLabel("", tts_card)
+        self.voicelab_progress_label.setWordWrap(True)
+        self.voicelab_progress_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.voicelab_progress_label.setVisible(False)
+        tts_layout.addWidget(self.voicelab_progress_label)
+
+        self.voicelab_progress_bar = QProgressBar(tts_card)
+        self.voicelab_progress_bar.setRange(0, 100)
+        self.voicelab_progress_bar.setValue(0)
+        self.voicelab_progress_bar.setTextVisible(False)
+        self.voicelab_progress_bar.setFixedHeight(8)
+        self.voicelab_progress_bar.setVisible(False)
+        tts_layout.addWidget(self.voicelab_progress_bar)
+
+        vl_license = QLabel(
+            "说明：内置免费语音引擎（OpenVoice V2 权重）仅限个人非商用；"
+            "首次使用需联网下载，不占安装包体积。",
+            tts_card,
+        )
+        vl_license.setToolTip("预训练权重来源：myshell-ai/OpenVoiceV2（CC BY-NC 4.0，仅限非商用）")
+        vl_license.setWordWrap(True)
+        vl_license.setStyleSheet(MUTED_TEXT_STYLE)
+        tts_layout.addWidget(vl_license)
+        layout.addWidget(tts_card)
 
         dm_card, dm_layout = make_card(page)
+        self.dm_card = dm_card
         dm_title = QLabel("弹幕接入（B站 / 抖音）", dm_card)
         dm_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
         dm_layout.addWidget(dm_title)
@@ -620,17 +971,22 @@ class SettingsDialog(QDialog):
         dm_form.addRow("抖音", self.douyin_enabled_cb)
 
         self.douyin_mode_combo = QComboBox(dm_card)
-        self.douyin_mode_combo.addItem("本地转发服务（WS）", "relay_ws")
-        self.douyin_mode_combo.addItem("浏览器只读桥接（CDP）", "cdp_bridge")
+        self.douyin_mode_combo.addItem("本地转发服务", "relay_ws")
+        self.douyin_mode_combo.addItem("从已打开的浏览器只读抓取", "cdp_bridge")
+        self.douyin_mode_combo.setToolTip(
+            "relay_ws 为本地转发服务；cdp_bridge 为浏览器只读模式（CDP）"
+        )
         dm_form.addRow("抖音接入方式", self.douyin_mode_combo)
 
         self.douyin_ws_url_edit = QLineEdit(dm_card)
-        self.douyin_ws_url_edit.setPlaceholderText("ws://127.0.0.1:9527")
+        self.douyin_ws_url_edit.setPlaceholderText("默认本地地址（通常无需修改）")
+        self.douyin_ws_url_edit.setToolTip("默认 ws://127.0.0.1:9527")
         dm_form.addRow("抖音转发地址", self.douyin_ws_url_edit)
 
         self.douyin_cdp_url_edit = QLineEdit(dm_card)
-        self.douyin_cdp_url_edit.setPlaceholderText("http://127.0.0.1:9222")
-        dm_form.addRow("浏览器调试地址", self.douyin_cdp_url_edit)
+        self.douyin_cdp_url_edit.setPlaceholderText("默认本地地址（通常无需修改）")
+        self.douyin_cdp_url_edit.setToolTip("默认 http://127.0.0.1:9222")
+        dm_form.addRow("浏览器连接地址", self.douyin_cdp_url_edit)
 
         self.dm_blocked_words_edit = QLineEdit(dm_card)
         self.dm_blocked_words_edit.setPlaceholderText("多个屏蔽词用逗号分隔，例如：广告, 加微")
@@ -679,100 +1035,6 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(dm_card)
 
-        # Unified 3-tier Voice Engine card (OpenVoice V2 + MeloTTS low tier)
-        tts_card, tts_layout = make_card(page)
-        tts_title = QLabel("语音引擎与档位", tts_card)
-        tts_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
-        tts_layout.addWidget(tts_title)
-
-        tts_form = QFormLayout()
-        tts_form.setSpacing(8)
-
-        self.tts_tier_combo = QComboBox(tts_card)
-        for tier_key in TTS_TIER_ORDER:
-            caps = TTS_CAPABILITIES[tier_key]
-            suffix = "（默认）" if tier_key == "low" else ""
-            self.tts_tier_combo.addItem(f"{caps.label_zh}{suffix}", tier_key)
-        tts_form.addRow("语音档位", self.tts_tier_combo)
-
-        self.tts_language_combo = QComboBox(tts_card)
-        for lang_code, label in _TTS_LANGUAGE_LABELS:
-            self.tts_language_combo.addItem(label, lang_code)
-        tts_form.addRow("输出语言", self.tts_language_combo)
-
-        self.tts_speed_mult_spin = QDoubleSpinBox(tts_card)
-        self.tts_speed_mult_spin.setRange(0.50, 2.00)
-        self.tts_speed_mult_spin.setSingleStep(0.05)
-        self.tts_speed_mult_spin.setDecimals(2)
-        self.tts_speed_mult_spin.setValue(1.00)
-        tts_form.addRow("默认语速倍率", self.tts_speed_mult_spin)
-
-        speed_hint = QLabel(
-            "底层乘数：模型传 1.0 → 实际按此倍率合成。"
-            "中档 / 高档将在后续版本接入（当前回退低档）。",
-            tts_card,
-        )
-        speed_hint.setWordWrap(True)
-        speed_hint.setStyleSheet(MUTED_TEXT_STYLE)
-        tts_form.addRow("", speed_hint)
-        tts_layout.addLayout(tts_form)
-
-        pp_title = QLabel("输出后处理（纯 NumPy 5 阶段）", tts_card)
-        pp_title.setStyleSheet("font-weight: 600; font-size: 12px; color: #374151;")
-        tts_layout.addWidget(pp_title)
-        pp_grid = QGridLayout()
-        pp_grid.setSpacing(6)
-        for idx, (key, label) in enumerate(_POSTPROCESS_LABELS):
-            cb = QCheckBox(label, tts_card)
-            cb.setChecked(True)
-            self._postprocess_checks[key] = cb
-            pp_grid.addWidget(cb, idx // 3, idx % 3)
-        tts_layout.addLayout(pp_grid)
-
-        vl_row = QHBoxLayout()
-        vl_row.setSpacing(8)
-        self.voicelab_status_badge = QLabel("低档语音引擎：尚未安装", tts_card)
-        self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-        vl_row.addWidget(self.voicelab_status_badge)
-        vl_row.addStretch(1)
-
-        self.voicelab_install_btn = PrimaryPushButton(
-            "一键安装 / 检查 OpenVoice V2",
-            tts_card,
-        )
-        self.voicelab_install_btn.clicked.connect(self._on_voicelab_install_clicked)
-        vl_row.addWidget(self.voicelab_install_btn)
-
-        self.voicelab_cancel_btn = PushButton("取消安装", tts_card)
-        self.voicelab_cancel_btn.clicked.connect(self._on_voicelab_cancel_clicked)
-        self.voicelab_cancel_btn.setVisible(False)
-        vl_row.addWidget(self.voicelab_cancel_btn)
-        tts_layout.addLayout(vl_row)
-
-        self.voicelab_progress_label = QLabel("", tts_card)
-        self.voicelab_progress_label.setWordWrap(True)
-        self.voicelab_progress_label.setStyleSheet(MUTED_TEXT_STYLE)
-        self.voicelab_progress_label.setVisible(False)
-        tts_layout.addWidget(self.voicelab_progress_label)
-
-        self.voicelab_progress_bar = QProgressBar(tts_card)
-        self.voicelab_progress_bar.setRange(0, 100)
-        self.voicelab_progress_bar.setValue(0)
-        self.voicelab_progress_bar.setTextVisible(False)
-        self.voicelab_progress_bar.setFixedHeight(8)
-        self.voicelab_progress_bar.setVisible(False)
-        tts_layout.addWidget(self.voicelab_progress_bar)
-
-        vl_license = QLabel(
-            "许可说明：OpenVoice V2 预训练权重（myshell-ai/OpenVoiceV2）仅限非商用；"
-            "运行在当前统一的 Python 3.11.9 环境中，不随 Lite 安装包捆绑。",
-            tts_card,
-        )
-        vl_license.setWordWrap(True)
-        vl_license.setStyleSheet(MUTED_TEXT_STYLE)
-        tts_layout.addWidget(vl_license)
-        layout.addWidget(tts_card)
-
         card, card_layout = make_card(page)
         form = QFormLayout()
         form.setSpacing(10)
@@ -785,15 +1047,7 @@ class SettingsDialog(QDialog):
         for lvl in ("INFO", "DEBUG", "WARNING", "ERROR"):
             self.log_level_combo.addItem(lvl, lvl)
         form.addRow("日志级别", self.log_level_combo)
-
-        hint = QLabel(
-            "语音输出设备、麦克风与 OBS 字幕端口请到「VTS 与 MCP」页签调整。",
-            card,
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet(MUTED_TEXT_STYLE)
         card_layout.addLayout(form)
-        card_layout.addWidget(hint)
         layout.addWidget(card)
         layout.addStretch(1)
 
@@ -820,6 +1074,7 @@ class SettingsDialog(QDialog):
         self._set_combo_data(self.role_effort_combo, cfg.llm.role_and_ingest.thinking_effort.value)
         self._set_combo_data(self.consol_effort_combo, cfg.llm.consolidation.thinking_effort.value)
         self.reuse_chat_checkbox.setChecked(cfg.llm.reuse_chat_model)
+        self.stream_replies_cb.setChecked(bool(getattr(cfg.llm, "stream_replies", True)))
 
         self.vts_host_edit.setText(cfg.vts.host)
         self.vts_port_spin.setValue(cfg.vts.port)
@@ -837,6 +1092,9 @@ class SettingsDialog(QDialog):
         self._populate_input_devices(cfg.audio.input_device)
         self._set_combo_data(self.mic_device_combo, cfg.audio.input_device)
         self.echo_cooldown_spin.setValue(max(0, min(5000, int(cfg.audio.echo_cooldown_ms))))
+        self.ack_filler_delay_spin.setValue(
+            max(0, min(10000, int(getattr(cfg.audio, "ack_filler_delay_ms", 700))))
+        )
         self.barge_in_checkbox.setChecked(bool(cfg.audio.barge_in_enabled))
         self.subtitle_port_spin.setValue(max(1024, min(65535, int(cfg.audio.subtitle_port))))
 
@@ -861,7 +1119,17 @@ class SettingsDialog(QDialog):
         self.dm_idle_heartbeat_spin.setValue(max(0.0, min(600.0, float(dm.idle_heartbeat_seconds))))
         self._set_danmaku_position_ui(str(getattr(dm, "danmaku_position", "top_right")))
 
-        self._set_combo_data(self.tts_tier_combo, str(getattr(cfg.audio, "tts_tier", "low")))
+        raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
+        if raw_tier in ("medium", "high"):
+            self._set_combo_data(self.tts_tier_combo, "low")
+            self.tts_tier_notice_label.setText(
+                "原配置选择了暂未开放的档位，已自动切回标准档（保存后生效）。"
+            )
+            self.tts_tier_notice_label.setVisible(True)
+        else:
+            self._set_combo_data(self.tts_tier_combo, "low")
+            self.tts_tier_notice_label.clear()
+            self.tts_tier_notice_label.setVisible(False)
         self._set_combo_data(
             self.tts_language_combo, str(getattr(cfg.audio, "tts_language", "ZH"))
         )
@@ -904,22 +1172,21 @@ class SettingsDialog(QDialog):
             status = {"ready": False}
         ready = bool(status.get("ready"))
         if ready:
-            self.voicelab_status_badge.setText("低档语音引擎：已就绪")
+            self.voicelab_status_badge.setText("说话声音：已就绪")
             self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
             self.voicelab_install_btn.setText("重新检查 / 修复")
         else:
-            self.voicelab_status_badge.setText("低档语音引擎：尚未安装")
+            self.voicelab_status_badge.setText("说话声音：尚未安装")
             self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-            self.voicelab_install_btn.setText("一键安装 / 检查 OpenVoice V2")
+            self.voicelab_install_btn.setText("安装说话声音")
         return status
 
     def _on_voicelab_install_clicked(self) -> None:
         confirmed = ask_confirm(
             self,
-            "安装 OpenVoice V2 + MeloTTS 低档语音引擎",
-            "即将在当前统一的 Python 3.11.9 环境中安装 OpenVoice V2 + MeloTTS "
-            "（含 UniDic 词典、NLTK 数据与 OpenVoice V2 中/英/日权重，总下载量较大）。\n\n"
-            "许可声明：OpenVoice V2 预训练权重（myshell-ai/OpenVoiceV2）仅限非商用。\n"
+            "安装内置语音引擎",
+            "即将下载并安装内置语音引擎（含多语种词典与声音权重，文件较大，请保持联网）。\n\n"
+            "许可声明：内置语音权重（OpenVoice V2）仅限个人非商用。\n"
             "如需商业直播或商用分发，请取消。\n\n"
             "确定要开始安装或检查吗？",
             confirm_text="同意并安装",
@@ -937,7 +1204,7 @@ class SettingsDialog(QDialog):
         self.voicelab_cancel_btn.setEnabled(True)
         self.voicelab_progress_bar.setValue(0)
         self.voicelab_progress_bar.setVisible(True)
-        self.voicelab_progress_label.setText("正在启动统一 Python 3.11.9 安装脚本…")
+        self.voicelab_progress_label.setText("正在启动安装程序…")
         self.voicelab_progress_label.setVisible(True)
         from openvts_live.storage.runtime_paths import resolve_console_python_exe
 
@@ -980,12 +1247,12 @@ class SettingsDialog(QDialog):
         status = self._refresh_voicelab_status()
         if data.get("success") or status.get("ready"):
             self.voicelab_progress_label.setText(
-                "OpenVoice V2 + MeloTTS 已就绪，保存设置后立即生效。"
+                "语音引擎已就绪，保存设置后立即生效。"
             )
             self.voice_pack_changed.emit(True)
             InfoBar.success(
                 title="安装完成",
-                content="低档语音引擎（OpenVoice V2 + MeloTTS）已就绪。",
+                content="内置语音引擎已就绪。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1054,34 +1321,63 @@ class SettingsDialog(QDialog):
         else:
             self.normalized_hint.setText(f"实际请求地址：{normalized}")
 
-    def _on_test_connection(self) -> None:
+    def _current_llm_signature(self) -> str:
+        return llm_connection_signature(
+            provider_id=str(self.provider_combo.currentData()),
+            protocol=self._current_protocol(),
+            base_url=self.base_url_edit.text().strip(),
+            api_key=self.api_key_edit.text().strip(),
+            model=self.chat_model_combo.currentText().strip(),
+        )
+
+    def _capture_ping_identity(self) -> dict[str, Any]:
+        """Snapshot the LLM fields being pinged so results are attributed correctly."""
+        protocol = self._current_protocol()
+        provider_id = str(self.provider_combo.currentData())
         raw_url = self.base_url_edit.text().strip()
         api_key = self.api_key_edit.text().strip()
-        protocol = self._current_protocol()
         model = self.chat_model_combo.currentText().strip()
-        provider_id = str(self.provider_combo.currentData())
+        return {
+            "signature": llm_connection_signature(
+                provider_id=provider_id,
+                protocol=protocol,
+                base_url=raw_url,
+                api_key=api_key,
+                model=model,
+            ),
+            "provider_id": provider_id,
+            "protocol": protocol,
+            "base_url": raw_url,
+            "api_key": api_key,
+            "model": model,
+        }
+
+    def _on_test_connection(self) -> None:
+        self._stop_ping_worker()
+        self._save_after_ping = False
+        identity = self._capture_ping_identity()
+        self._pending_ping = identity
 
         if self._ping_handler is not None:
             result = self._ping_handler(
-                base_url=raw_url,
-                api_key=api_key,
-                protocol=protocol,
-                model=model,
-                provider_id=provider_id,
+                base_url=identity["base_url"],
+                api_key=identity["api_key"],
+                protocol=identity["protocol"],
+                model=identity["model"],
+                provider_id=identity["provider_id"],
             )
             self._apply_ping_result(result)
             return
 
-        self._stop_ping_worker()
-        self.test_btn.setEnabled(False)
+        self._set_ping_busy(True, saving=False)
         self.ping_status_label.setText("正在测试连接...")
         self.ping_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         worker = _PingWorker(
-            base_url=raw_url,
-            api_key=api_key,
-            protocol=protocol,
-            model=model,
-            provider_id=provider_id,
+            base_url=identity["base_url"],
+            api_key=identity["api_key"],
+            protocol=identity["protocol"],
+            model=identity["model"],
+            provider_id=identity["provider_id"],
             parent=None,
         )
         _ACTIVE_PING_WORKERS.add(worker)
@@ -1091,7 +1387,27 @@ class SettingsDialog(QDialog):
         self._ping_worker = worker
         worker.start()
 
+    def _set_ping_busy(self, busy: bool, *, saving: bool = False) -> None:
+        self.save_btn.setEnabled(not busy)
+        self.test_btn.setEnabled(not busy)
+        self.save_btn.setText("正在测试连接…" if (busy and saving) else "保存设置")
+        enabled = not busy
+        for widget in (
+            self.provider_combo,
+            self.protocol_combo,
+            self.base_url_edit,
+            self.api_key_edit,
+            self.chat_model_combo,
+        ):
+            widget.setEnabled(enabled)
+
+    def _set_save_testing_busy(self, busy: bool) -> None:
+        self._set_ping_busy(busy, saving=True)
+
     def _stop_ping_worker(self) -> None:
+        self._save_after_ping = False
+        self._pending_ping = None
+        self._set_save_testing_busy(False)
         worker = self._ping_worker
         self._ping_worker = None
         if worker is None:
@@ -1106,8 +1422,10 @@ class SettingsDialog(QDialog):
                 _ACTIVE_PING_WORKERS.add(worker)
 
     def done(self, result: int) -> None:
+        self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
+        self._stop_audio_devices_worker()
         self.voice_pack_panel.shutdown_worker()
         if result != int(QDialog.DialogCode.Accepted) and self._vts_controller is not None:
             clear_fn = getattr(self._vts_controller, "clear_attention_gaze", None)
@@ -1116,8 +1434,10 @@ class SettingsDialog(QDialog):
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
+        self._stop_audio_devices_worker()
         self.voice_pack_panel.shutdown_worker()
         if self._vts_controller is not None:
             clear_fn = getattr(self._vts_controller, "clear_attention_gaze", None)
@@ -1126,17 +1446,37 @@ class SettingsDialog(QDialog):
         super().closeEvent(event)
 
     def _apply_ping_result(self, result: PingResult) -> None:
-        self.test_btn.setEnabled(True)
-        if result.ok:
+        save_after = self._save_after_ping
+        self._save_after_ping = False
+        self._ping_worker = None
+        pinged = self._pending_ping or self._capture_ping_identity()
+        self._pending_ping = None
+        self._set_save_testing_busy(False)
+
+        changed_mid_ping = self._current_llm_signature() != pinged["signature"]
+
+        if changed_mid_ping:
+            # The fields changed while the test was running: never attribute this result
+            # to the new values and never write the old ping's normalized URL back.
+            notice = (
+                "配置在测试期间已更改，请重新保存。"
+                if save_after
+                else "配置在测试期间已更改，请重新测试。"
+            )
+            self.ping_status_label.setText(notice)
+            self.ping_status_label.setStyleSheet(
+                "color: #b45309; font-size: 12px; font-weight: 600;"
+            )
+        elif result.ok:
             current = self.base_url_edit.text().strip()
             candidate = result.normalized_url or ""
             if "[REDACTED]" in candidate:
                 # Never write redacted secrets back into the editable URL field;
-                # normalize the user's real URL locally instead.
+                # normalize the pinged real URL locally instead.
                 candidate, _ = normalize_endpoint_url(
-                    current,
-                    self._current_protocol(),
-                    str(self.provider_combo.currentData()),
+                    pinged["base_url"],
+                    pinged["protocol"],
+                    pinged["provider_id"],
                 )
             if candidate and candidate != current:
                 self.base_url_edit.setText(candidate)
@@ -1147,6 +1487,43 @@ class SettingsDialog(QDialog):
         else:
             self.ping_status_label.setText(result.message)
             self.ping_status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
+
+        record_llm_probe_result(
+            self.repo,
+            provider_id=pinged["provider_id"],
+            protocol=pinged["protocol"],
+            base_url=pinged["base_url"],
+            api_key=pinged["api_key"],
+            model=pinged["model"],
+            ok=bool(result.ok),
+            message=result.message,
+        )
+        self.llm_probe_changed.emit(bool(result.ok), result.message, pinged["signature"])
+
+        if save_after:
+            if changed_mid_ping:
+                self.open_tab(TAB_LLM)
+                return
+            if result.ok or self._confirm_save_despite_ping_failure(result.message):
+                self._commit_save()
+            else:
+                self.open_tab(TAB_LLM)
+
+    def _confirm_save_despite_ping_failure(self, message: str) -> bool:
+        reason = shorten_error_reason(message, max_len=80)
+        box = QMessageBox(self)
+        box.setWindowTitle("大模型连接测试未通过")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(
+            f"保存前测试没能连上大模型：{reason}\n\n"
+            "建议返回修改地址或密钥；如果是离线环境，也可以选择「仍然保存」。"
+        )
+        back_btn = box.addButton("返回修改", QMessageBox.ButtonRole.RejectRole)
+        force_btn = box.addButton("仍然保存", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(back_btn)
+        box.setEscapeButton(back_btn)
+        box.exec()
+        return box.clickedButton() is force_btn
 
     def build_config(self) -> AppConfig:
         cfg = self.repo.load_config()
@@ -1172,6 +1549,7 @@ class SettingsDialog(QDialog):
             str(self.consol_effort_combo.currentData())
         )
         cfg.llm.reuse_chat_model = self.reuse_chat_checkbox.isChecked()
+        cfg.llm.stream_replies = self.stream_replies_cb.isChecked()
         if cfg.llm.reuse_chat_model:
             cfg.llm.role_and_ingest.model = chat_model
             cfg.llm.consolidation.model = chat_model
@@ -1190,9 +1568,11 @@ class SettingsDialog(QDialog):
         cfg.audio.output_device = str(self.audio_device_combo.currentData() or "")
         cfg.audio.input_device = str(self.mic_device_combo.currentData() or "")
         cfg.audio.echo_cooldown_ms = self.echo_cooldown_spin.value()
+        cfg.audio.ack_filler_delay_ms = int(self.ack_filler_delay_spin.value())
         cfg.audio.barge_in_enabled = self.barge_in_checkbox.isChecked()
         cfg.audio.subtitle_port = self.subtitle_port_spin.value()
-        cfg.audio.tts_tier = str(self.tts_tier_combo.currentData() or "low")  # type: ignore[assignment]
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        cfg.audio.tts_tier = selected_tier if selected_tier == "low" else "low"  # type: ignore[assignment]
         cfg.audio.tts_language = str(self.tts_language_combo.currentData() or "ZH")  # type: ignore[assignment]
         cfg.audio.tts_speed_multiplier = round(float(self.tts_speed_mult_spin.value()), 2)
         cfg.audio.tts_postprocess = {
@@ -1228,9 +1608,10 @@ class SettingsDialog(QDialog):
         cfg.log_level = str(self.log_level_combo.currentData())
         return cfg
 
-    def _on_save(self) -> None:
+    def _commit_save(self) -> None:
         cfg = self.build_config()
         self.repo.save_config(cfg)
+        self._initial_llm_sig = self._current_llm_signature()
         self.config_saved.emit(cfg)
         InfoBar.success(
             title="已保存",
@@ -1240,5 +1621,53 @@ class SettingsDialog(QDialog):
         )
         self.accept()
 
+    def _on_save(self) -> None:
+        if self._save_after_ping:
+            return
+        if self._current_llm_signature() == self._initial_llm_sig:
+            self._commit_save()
+            return
 
-__all__ = ["SettingsDialog", "drain_active_settings_workers"]
+        self._stop_ping_worker()
+        identity = self._capture_ping_identity()
+        self._pending_ping = identity
+        self._save_after_ping = True
+
+        if self._ping_handler is not None:
+            self._set_save_testing_busy(True)
+            result = self._ping_handler(
+                base_url=identity["base_url"],
+                api_key=identity["api_key"],
+                protocol=identity["protocol"],
+                model=identity["model"],
+                provider_id=identity["provider_id"],
+            )
+            self._apply_ping_result(result)
+            return
+
+        self._set_save_testing_busy(True)
+        self.ping_status_label.setText("保存前正在测试大模型连接…")
+        self.ping_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        worker = _PingWorker(
+            base_url=identity["base_url"],
+            api_key=identity["api_key"],
+            protocol=identity["protocol"],
+            model=identity["model"],
+            provider_id=identity["provider_id"],
+            parent=None,
+        )
+        _ACTIVE_PING_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_PING_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.completed.connect(self._apply_ping_result)
+        self._ping_worker = worker
+        worker.start()
+
+
+__all__ = [
+    "TAB_LLM",
+    "TAB_VOICE",
+    "TAB_VTS",
+    "SettingsDialog",
+    "drain_active_settings_workers",
+]

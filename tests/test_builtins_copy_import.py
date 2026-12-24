@@ -1155,9 +1155,10 @@ def test_copy_asset_dialog_validation_checkboxes_and_deep_copy_wiring(
                 for index in range(page.gallery.header_actions_layout.count())
             ]
             if page is win.home_page:
-                assert len(header_widgets) == 2
+                assert len(header_widgets) == 3
                 assert isinstance(header_widgets[0], QLabel)
-                assert header_widgets[1] is page.search_input
+                assert header_widgets[1] is page.preflight_btn
+                assert header_widgets[2] is page.search_input
             else:
                 assert len(header_widgets) == 1
                 assert header_widgets[0] is page.search_input

@@ -265,6 +265,21 @@ class PersonaWizardDialog(PersonaMiniWizardDialog):
                 if editor_persona is not None
                 else EmotionDurationsConfig()
             ),
+            catchphrases=list(editor_persona.catchphrases) if editor_persona is not None else [],
+            example_dialogues=(
+                [item.model_copy(deep=True) for item in editor_persona.example_dialogues]
+                if editor_persona is not None
+                else []
+            ),
+            scene_styles=dict(editor_persona.scene_styles) if editor_persona is not None else {},
+            max_sentence_chars=(
+                editor_persona.max_sentence_chars if editor_persona is not None else None
+            ),
+            topic_pool=list(editor_persona.topic_pool) if editor_persona is not None else [],
+            ack_fillers=list(editor_persona.ack_fillers) if editor_persona is not None else [],
+            error_fallback_lines=(
+                list(editor_persona.error_fallback_lines) if editor_persona is not None else []
+            ),
         )
 
     def accept(self) -> None:
@@ -1477,7 +1492,9 @@ class PresetEditDialog(QDialog):
         self._on_pitch_changed(self.pitch_slider.value())
 
         short_row = QHBoxLayout()
-        short_row.addWidget(QLabel("自动整理阈值", card))
+        short_lbl = QLabel("记忆自动整理时机", card)
+        short_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆（例如 32K 约 3 万字）")
+        short_row.addWidget(short_lbl)
         self._short_term_kb_group = QButtonGroup(self)
         self.short_term_kb_buttons: dict[int, PushButton] = {}
         for size_kb in SHORT_TERM_SIZE_OPTIONS_KB:
@@ -1485,6 +1502,7 @@ class PresetEditDialog(QDialog):
             btn.setCheckable(True)
             btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
             btn.setChecked(size_kb == preset.short_term_max_kb)
+            btn.setToolTip(f"每攒满约 {size_kb}KB 对话文字自动整理一次")
             btn.clicked.connect(lambda checked=False, s=size_kb: self.set_short_term_max_kb(s))
             self._short_term_kb_group.addButton(btn, size_kb)
             self.short_term_kb_buttons[size_kb] = btn
@@ -1493,14 +1511,19 @@ class PresetEditDialog(QDialog):
         layout.addLayout(short_row)
 
         model_row = QHBoxLayout()
-        model_row.addWidget(QLabel("整理模型", card))
+        model_row.addWidget(QLabel("用于整理记忆的 AI", card))
         self.consol_model_combo = QComboBox(card)
         self.consol_model_combo.setEditable(False)
         model_row.addWidget(self.consol_model_combo, 1)
         layout.addLayout(model_row)
         self._refresh_consol_models(selected=preset.consolidation_model_override)
 
-        hint_lbl = QLabel("攒够对应文字量后自动整理进长期记忆，外部 MCP 工具始终可用。", card)
+        hint_lbl = QLabel(
+            "聊满对应文字量后会自动整理进长期记忆。此处选了具体模型时优先用它；"
+            "选「跟随全局」则使用「设置 → 大模型」里配置的模型。",
+            card,
+        )
+        hint_lbl.setWordWrap(True)
         hint_lbl.setStyleSheet(MUTED_TEXT_STYLE)
         layout.addWidget(hint_lbl)
         root.addWidget(card)

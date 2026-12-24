@@ -269,9 +269,11 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
             for index in range(page.gallery.header_actions_layout.count())
         ]
         if page is win.home_page:
-            assert len(header_widgets) == 2
+            assert len(header_widgets) == 3
             assert isinstance(header_widgets[0], QLabel)
-            assert isinstance(header_widgets[1], QLineEdit)
+            assert isinstance(header_widgets[1], QAbstractButton)
+            assert header_widgets[1].text() == "开播前检查"
+            assert isinstance(header_widgets[2], QLineEdit)
         else:
             assert len(header_widgets) == 1
             assert isinstance(header_widgets[0], QLineEdit)
@@ -407,9 +409,9 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
 
     settings = SettingsDialog(repo)
     assert [settings.tabs.tabText(i) for i in range(settings.tabs.count())] == [
-        "大模型接入",
-        "VTS 与 MCP",
-        "弹幕与语音",
+        "大模型",
+        "VTube Studio",
+        "声音与弹幕",
     ]
     assert settings.provider_combo.count() == len(LATEST_2026_PROVIDER_PRESETS)
     assert settings.chat_effort_combo.currentData() == ThinkingEffort.LOW.value
@@ -417,8 +419,8 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
     assert settings.consol_effort_combo.currentData() == ThinkingEffort.MEDIUM.value
     assert settings.vts_profile_combo.currentData() == "ios"
     assert settings.vts_profile_combo.count() == 2
-    assert settings.vts_profile_combo.itemText(0) == "模拟 iOS（默认）"
-    assert settings.vts_profile_combo.itemText(1) == "模拟 VBridger"
+    assert settings.vts_profile_combo.itemText(0) == "标准模式（iOS，推荐）"
+    assert settings.vts_profile_combo.itemText(1) == "扩展口型模式（VBridger）"
     settings.vts_profile_combo.setCurrentIndex(1)
     saved_cfg = settings.build_config()
     assert saved_cfg.vts.tracking_profile == "vbridger"

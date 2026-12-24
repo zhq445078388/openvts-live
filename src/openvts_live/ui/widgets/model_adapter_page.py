@@ -96,14 +96,25 @@ class ModelAdapterPage(QWidget):
         title.setStyleSheet(TITLE_TEXT_STYLE)
         header.addWidget(title)
 
-        self.vts_status_label = QLabel("请连接 VTube Studio 并加载模型后点击嗅探", self)
+        self.vts_status_label = QLabel(
+            "请先打开 VTube Studio 并加载模型，再点「读取当前模型」",
+            self,
+        )
         self.vts_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         header.addWidget(self.vts_status_label, 1)
 
-        self.sniff_model_btn = PrimaryPushButton("嗅探当前模型", self)
+        self.sniff_model_btn = PrimaryPushButton("读取当前模型", self)
         self.sniff_model_btn.clicked.connect(self._on_sniff_model_clicked)
         header.addWidget(self.sniff_model_btn)
         root.addLayout(header)
+
+        override_note = QLabel(
+            "这里按模型单独设置，会覆盖人设里的同名设置（比如睁眼大小、张嘴幅度、表情持续时间）。",
+            self,
+        )
+        override_note.setWordWrap(True)
+        override_note.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(override_note)
 
         # Profile selector bar
         selector_row = QHBoxLayout()
@@ -148,9 +159,9 @@ class ModelAdapterPage(QWidget):
 
         self.tracking_combo = QComboBox(tune_card)
         self.tracking_combo.addItem("跟随全局", None)
-        self.tracking_combo.addItem("ios（标准面捕）", "ios")
-        self.tracking_combo.addItem("vbridger（扩展面捕）", "vbridger")
-        id_form.addRow("追踪模式覆盖", self.tracking_combo)
+        self.tracking_combo.addItem("标准模式（iOS）", "ios")
+        self.tracking_combo.addItem("扩展口型模式（VBridger）", "vbridger")
+        id_form.addRow("面捕兼容模式（仅此模型）", self.tracking_combo)
         tune_layout.addLayout(id_form)
 
         # Face params override
@@ -307,7 +318,7 @@ class ModelAdapterPage(QWidget):
         model_name = self.model_name_edit.text().strip()
         model_id = self.model_id_edit.text().strip()
         if not model_name:
-            raise ValueError("请先填写或嗅探 VTS 模型名称。")
+            raise ValueError("请先填写或读取 VTS 模型名称。")
         profile_id = self._current_profile_id or model_profile_id_for(model_name, model_id)
         tracking_data = self.tracking_combo.currentData()
         tracking_profile: VTSTrackingProfile | None = (
@@ -370,7 +381,7 @@ class ModelAdapterPage(QWidget):
             )
         self._apply_profile_to_ui(profile)
         self.vts_status_label.setText(
-            f"已嗅探模型：{profile.model_name}（{len(profile.expressions)} 项表情/热键）"
+            f"已读取模型：{profile.model_name}（{len(profile.expressions)} 项表情/热键）"
         )
         return profile
 
@@ -379,7 +390,7 @@ class ModelAdapterPage(QWidget):
             try:
                 model_id, model_name, expressions, hotkeys = self._sniff_model_fn()
             except Exception as exc:
-                self.vts_status_label.setText(f"嗅探失败：{exc}")
+                self.vts_status_label.setText(f"读取失败：{exc}")
                 return
             self.apply_sniffed_model(
                 model_id=model_id,
@@ -391,23 +402,23 @@ class ModelAdapterPage(QWidget):
 
         ctrl = self._vts_controller
         if ctrl is None:
-            self.vts_status_label.setText("请先连接 VTube Studio 并加载模型后再嗅探。")
+            self.vts_status_label.setText("请先打开 VTube Studio 并加载模型后再读取。")
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            self.vts_status_label.setText("请先连接 VTube Studio 并加载模型后再嗅探。")
+            self.vts_status_label.setText("请先打开 VTube Studio 并加载模型后再读取。")
             return
         if self._sniff_task is not None and not self._sniff_task.done():
             return
         self.sniff_model_btn.setEnabled(False)
-        self.vts_status_label.setText("正在嗅探当前 VTS 模型…")
+        self.vts_status_label.setText("正在读取当前 VTS 模型…")
 
         async def _do_sniff() -> None:
             try:
                 snapshot = await ctrl.get_state()
                 if not snapshot.connected or not snapshot.model_loaded:
-                    self.vts_status_label.setText("请先连接 VTube Studio 并加载模型后再嗅探。")
+                    self.vts_status_label.setText("请先打开 VTube Studio 并加载模型后再读取。")
                     return
                 m_name = (snapshot.model_name or snapshot.model_id or "").strip()
                 if not m_name:
@@ -421,7 +432,7 @@ class ModelAdapterPage(QWidget):
                 )
             except Exception as exc:
                 logger.warning("Model adapter sniff failed: %s", exc)
-                self.vts_status_label.setText("请先连接 VTube Studio 并加载模型后再嗅探。")
+                self.vts_status_label.setText("请先打开 VTube Studio 并加载模型后再读取。")
             finally:
                 QTimer.singleShot(0, lambda: self.sniff_model_btn.setEnabled(True))
 

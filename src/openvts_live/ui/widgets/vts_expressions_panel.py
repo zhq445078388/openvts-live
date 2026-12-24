@@ -100,11 +100,11 @@ class PresetExpressionsWidget(QWidget):
         header.addWidget(title)
         header.addStretch(1)
 
-        self.summary_label = QLabel("已嗅探 0 项 · 已启用 0 项", card)
+        self.summary_label = QLabel("已读取 0 项 · 已启用 0 项", card)
         self.summary_label.setStyleSheet(MUTED_TEXT_STYLE)
         header.addWidget(self.summary_label)
 
-        self.sniff_btn = PushButton("嗅探 VTS 表情", card)
+        self.sniff_btn = PushButton("读取 VTS 表情", card)
         self.sniff_btn.clicked.connect(self._on_sniff_clicked)
         header.addWidget(self.sniff_btn)
         layout.addLayout(header)
@@ -134,7 +134,7 @@ class PresetExpressionsWidget(QWidget):
         self._list_layout.setContentsMargins(0, 0, 4, 0)
         self._list_layout.setSpacing(6)
         self.empty_label = QLabel(
-            "暂未配置模型表情。连接 VTube Studio 并加载模型后，点击「嗅探 VTS 表情」。",
+            "暂未配置模型表情。连接 VTube Studio 并加载模型后，点击「读取 VTS 表情」。",
             self._list_host,
         )
         self.empty_label.setWordWrap(True)
@@ -167,7 +167,7 @@ class PresetExpressionsWidget(QWidget):
         enabled = sum(
             1 for r in self._rows if r.checkbox.isChecked() and r.desc_edit.text().strip()
         )
-        self.summary_label.setText(f"已嗅探 {total} 项 · 已启用 {enabled} 项")
+        self.summary_label.setText(f"已读取 {total} 项 · 已启用 {enabled} 项")
         self.empty_label.setVisible(total == 0)
 
     def _add_row(self, binding: PresetExpressionBinding) -> None:
@@ -307,46 +307,46 @@ class PresetExpressionsWidget(QWidget):
             try:
                 expressions, hotkeys = self._sniff_fn()
             except Exception as exc:
-                self._set_status(f"嗅探失败：{exc}", error=True)
+                self._set_status(f"读取失败：{exc}", error=True)
                 return
             merged = self.apply_sniffed_bindings(expressions, hotkeys)
             if merged:
-                self._set_status(f"嗅探完成，共 {len(merged)} 项。")
+                self._set_status(f"读取完成，共 {len(merged)} 项。")
             else:
                 self._set_status("当前模型未返回任何表情或热键。", error=True)
             return
 
         ctrl = self._vts_controller
         if ctrl is None:
-            self._set_status("请先连接 VTube Studio 并加载模型后再嗅探。", error=True)
+            self._set_status("请先打开 VTube Studio 并加载模型后再读取。", error=True)
             return
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             # No running Qt/asyncio loop (e.g. standalone/offscreen test).
-            self._set_status("请先连接 VTube Studio 并加载模型后再嗅探。", error=True)
+            self._set_status("请先打开 VTube Studio 并加载模型后再读取。", error=True)
             return
 
         if self._sniff_task is not None and not self._sniff_task.done():
             return
         self.sniff_btn.setEnabled(False)
-        self._set_status("正在嗅探当前 VTS 模型表情…")
+        self._set_status("正在读取当前 VTS 模型表情…")
 
         async def _do_sniff() -> None:
             try:
                 snapshot = await ctrl.get_state()
                 if not snapshot.connected or not snapshot.model_loaded:
-                    self._set_status("请先连接 VTube Studio 并加载模型后再嗅探。", error=True)
+                    self._set_status("请先打开 VTube Studio 并加载模型后再读取。", error=True)
                     return
                 merged = self.apply_sniffed_bindings(snapshot.expressions, snapshot.hotkeys)
                 if merged:
-                    self._set_status(f"嗅探完成，共 {len(merged)} 项。")
+                    self._set_status(f"读取完成，共 {len(merged)} 项。")
                 else:
                     self._set_status("当前模型未返回任何表情或热键。", error=True)
             except Exception as exc:
                 logger.warning("VTS expression sniff failed: %s", exc)
-                self._set_status("请先连接 VTube Studio 并加载模型后再嗅探。", error=True)
+                self._set_status("请先打开 VTube Studio 并加载模型后再读取。", error=True)
             finally:
                 QTimer.singleShot(0, lambda: self.sniff_btn.setEnabled(True))
 
