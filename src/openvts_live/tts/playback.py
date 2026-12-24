@@ -22,6 +22,13 @@ try:
     import sounddevice as _sd
 except ImportError:  # pragma: no cover - optional audio dependency
     _sd = None  # type: ignore[assignment]
+except Exception as _sd_exc:  # pragma: no cover - host audio unavailable
+    # sounddevice initialises PortAudio at import time and raises OSError
+    # ("PortAudio library not found") or PortAudioError (no audio server, e.g.
+    # headless Linux / broken driver). Degrade to "no audio devices" instead of
+    # crashing every module that transitively imports this one.
+    logging.getLogger(__name__).warning("Audio backend unavailable: %s", _sd_exc)
+    _sd = None  # type: ignore[assignment]
 
 _VIRTUAL_CABLE_KEYWORDS: tuple[str, ...] = ("cable", "vb-audio", "voicemeeter", "virtual")
 
