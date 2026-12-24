@@ -1,0 +1,560 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+  OpenVTS-Live unified single-Python 3.11.9 installer for OpenVoice V2 + MeloTTS.
+.DESCRIPTION
+  Installs the pinned OpenVoice V2 + MeloTTS CPU stack directly into the
+  existing OpenVTS-Live Python 3.11.9 interpreter (NO second Python runtime),
+  downloads pinned OpenVoice / MeloTTS source archives without requiring git,
+  fetches unidic + NLTK data + OpenVoice V2 checkpoints with mainland China
+  mirror fallback, and writes an atomic .voicelab_ready.json stamp.
+
+  LICENSE NOTICE: OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may
+  carry non-commercial restrictions. Review upstream terms before commercial
+  use or redistribution.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$TargetDir = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$PythonExe = '',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('auto', 'cn', 'global')]
+    [string]$MirrorMode = 'auto',
+
+    [switch]$CheckOnly
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+try {
+    [Console]::OutputEncoding = $Utf8NoBom
+} catch { }
+
+$OpenVoiceCommit = '74a1d147b17a8c3092dd5430504bd83ef6c7eb23'
+$MeloTTSCommit = '209145371cff8fc3bd60d7be902ea69cbdb7965a'
+
+# Resolve default paths relative to script location (packaged vs repo layout).
+$RepoOrAppRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ParentName = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
+$IsPackagedLayout = ((Split-Path -Leaf $PSScriptRoot) -eq 'app' -and $ParentName -eq 'runtime')
+if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+    if ($IsPackagedLayout) {
+        $InstallRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        $TargetDir = Join-Path $InstallRoot 'data\tts_runtime'
+    } else {
+        $WorkspaceParent = Split-Path -Parent $RepoOrAppRoot
+        if ((Test-Path -LiteralPath (Join-Path $WorkspaceParent 'workspace') -PathType Container) -and (Test-Path -LiteralPath (Join-Path $WorkspaceParent 'AGENTS.md') -PathType Leaf)) {
+            $TargetDir = Join-Path $WorkspaceParent 'workspace\data\tts_runtime'
+        } else {
+            $TargetDir = Join-Path $RepoOrAppRoot 'data\tts_runtime'
+        }
+    }
+}
+$TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+
+function ConvertTo-ConsolePythonPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $leaf = (Split-Path -Leaf $full).ToLowerInvariant()
+    if ($leaf -eq 'pythonw.exe' -or $leaf -eq 'pythonw') {
+        $dir = Split-Path -Parent $full
+        $siblingName = if ($leaf -eq 'pythonw.exe') { 'python.exe' } else { 'python' }
+        $sibling = Join-Path $dir $siblingName
+        if (Test-Path -LiteralPath $sibling -PathType Leaf) {
+            return [System.IO.Path]::GetFullPath($sibling)
+        }
+    }
+    return $full
+}
+
+function Resolve-TargetPython {
+    param([string]$Explicit)
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
+        if (-not (Test-Path -LiteralPath $Explicit -PathType Leaf)) {
+            throw "Specified PythonExe not found: $Explicit"
+        }
+        return ConvertTo-ConsolePythonPath -Path $Explicit
+    }
+    $candidates = @()
+    if ($IsPackagedLayout) {
+        $installRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        $candidates += (Join-Path $installRoot 'runtime\python\python.exe')
+    } else {
+        $workspaceParent = Split-Path -Parent $RepoOrAppRoot
+        $candidates += (Join-Path $workspaceParent 'workspace\python_embeded\python.exe')
+        $candidates += (Join-Path $RepoOrAppRoot 'python_embeded\python.exe')
+    }
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            return ConvertTo-ConsolePythonPath -Path $cand
+        }
+    }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { return ConvertTo-ConsolePythonPath -Path $cmd.Source }
+    throw 'Could not locate OpenVTS-Live Python 3.11 interpreter. Pass -PythonExe explicitly.'
+}
+
+function Get-Sha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+function Test-UrlReachable {
+    param([string]$Url, [int]$TimeoutSec = 6)
+    try {
+        $resp = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $code = [int]$resp.StatusCode
+        return ($code -ge 200 -and $code -lt 400)
+    } catch {
+        return $false
+    }
+}
+
+function Get-OrderedCandidates {
+    param([string[]]$Official, [string[]]$China, [string]$Mode)
+    if ($Mode -eq 'cn') { return @($China + $Official) }
+    if ($Mode -eq 'global') { return @($Official + $China) }
+    if ($Official.Count -gt 0 -and (Test-UrlReachable -Url $Official[0])) {
+        return @($Official + $China)
+    }
+    return @($China + $Official)
+}
+
+function Test-CheckpointFileValid {
+    param(
+        [string]$Path,
+        [int]$MinBytes = 100,
+        [switch]$RequireTorchMagic
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $len = (Get-Item -LiteralPath $Path).Length
+    if ($len -lt $MinBytes) { return $false }
+    if ($RequireTorchMagic) {
+        try {
+            $fs = [System.IO.File]::OpenRead($Path)
+            try {
+                $buf = New-Object byte[] 4
+                $read = $fs.Read($buf, 0, 4)
+                if ($read -lt 2) { return $false }
+                # PyTorch zip archive magic: PK\x03\x04
+                $isZip = ($read -ge 4 -and $buf[0] -eq 0x50 -and $buf[1] -eq 0x4B -and $buf[2] -eq 0x03 -and $buf[3] -eq 0x04)
+                # Legacy PyTorch pickle magic: \x80[\x02-\x05]
+                $isPickle = ($buf[0] -eq 0x80 -and $buf[1] -ge 0x02 -and $buf[1] -le 0x05)
+                if (-not ($isZip -or $isPickle)) { return $false }
+            } finally {
+                $fs.Dispose()
+            }
+        } catch {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Invoke-DownloadWithFallback {
+    param(
+        [string[]]$Urls,
+        [string]$Destination,
+        [string]$Label,
+        [int]$MinBytes = 100,
+        [int]$TimeoutSec = 300,
+        [switch]$RequireTorchMagic
+    )
+    $parent = Split-Path -Parent $Destination
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    foreach ($url in $Urls) {
+        if ([string]::IsNullOrWhiteSpace($url)) { continue }
+        Write-Host "[STAGE] Downloading $Label from $url"
+        $tmpDest = $Destination + '.part'
+        try {
+            if (Test-Path -LiteralPath $tmpDest) {
+                Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+            }
+            Invoke-WebRequest -Uri $url -OutFile $tmpDest -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+            if (Test-CheckpointFileValid -Path $tmpDest -MinBytes $MinBytes -RequireTorchMagic:$RequireTorchMagic) {
+                if (Test-Path -LiteralPath $Destination) {
+                    Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+                }
+                Move-Item -LiteralPath $tmpDest -Destination $Destination -Force
+                return $true
+            }
+            Write-Host "[STAGE] Downloaded $Label invalid or too small, trying next mirror..."
+        } catch {
+            Write-Host ("[STAGE] Mirror failed for {0}: {1}" -f $Label, $_.Exception.Message)
+        } finally {
+            if (Test-Path -LiteralPath $tmpDest) {
+                Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $false
+}
+
+function Get-CheckpointsStatus {
+    param([string]$CkptRoot)
+    $cfgOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'converter\config.json') -MinBytes 100
+    $convOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'converter\checkpoint.pth') -MinBytes 1000000 -RequireTorchMagic
+    $zhOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'base_speakers\ses\zh.pth') -MinBytes 1024 -RequireTorchMagic
+    $jpOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'base_speakers\ses\jp.pth') -MinBytes 1024 -RequireTorchMagic
+    $enDefaultOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'base_speakers\ses\en-default.pth') -MinBytes 1024 -RequireTorchMagic
+    $enNewestOk = Test-CheckpointFileValid -Path (Join-Path $CkptRoot 'base_speakers\ses\en-newest.pth') -MinBytes 1024 -RequireTorchMagic
+    $enOk = ($enDefaultOk -or $enNewestOk)
+    $ready = ($cfgOk -and $convOk -and ($zhOk -or $jpOk -or $enOk))
+    return [ordered]@{
+        checkpoints_ready = $ready
+        zh_ready = $zhOk
+        jp_ready = $jpOk
+        en_ready = $enOk
+        languages_ready = [ordered]@{
+            ZH = $zhOk
+            JP = $jpOk
+            EN = $enOk
+        }
+    }
+}
+
+function Test-CheckpointsReady {
+    param([string]$CkptRoot)
+    return [bool](Get-CheckpointsStatus -CkptRoot $CkptRoot).checkpoints_ready
+}
+
+$StampPath = Join-Path $TargetDir '.voicelab_ready.json'
+$CkptDir = Join-Path $TargetDir 'checkpoints'
+$HfCacheDir = Join-Path $TargetDir 'hf_cache'
+$NltkDataDir = Join-Path $TargetDir 'nltk_data'
+$SrcCacheDir = Join-Path $TargetDir 'sources'
+
+if ($CheckOnly) {
+    $pyFound = ''
+    $pyVersion = ''
+    $depsReady = $false
+    try {
+        $pyFound = Resolve-TargetPython -Explicit $PythonExe
+        $pyVerRaw = & $pyFound -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $null -ne $pyVerRaw) {
+            $pyVersion = ([string]($pyVerRaw | Out-String)).Trim()
+        }
+        & $pyFound -c "import torch, openvoice, melo, librosa, transformers, numpy" *> $null
+        $depsReady = ($LASTEXITCODE -eq 0)
+    } catch { }
+    $ckptInfo = Get-CheckpointsStatus -CkptRoot $CkptDir
+    $ckptsReady = [bool]$ckptInfo.checkpoints_ready
+    $stampReady = $false
+    if (Test-Path -LiteralPath $StampPath -PathType Leaf) {
+        try {
+            $parsed = Get-Content -LiteralPath $StampPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $stampReady = [bool]$parsed.ready
+        } catch { }
+    }
+    $status = [ordered]@{
+        ready = ($depsReady -and $ckptsReady)
+        stamp_ready = $stampReady
+        deps_ready = $depsReady
+        checkpoints_ready = $ckptsReady
+        zh_ready = [bool]$ckptInfo.zh_ready
+        jp_ready = [bool]$ckptInfo.jp_ready
+        en_ready = [bool]$ckptInfo.en_ready
+        languages_ready = $ckptInfo.languages_ready
+        python_exe = $pyFound
+        python_version = $pyVersion
+        target_dir = $TargetDir
+        checkpoints_dir = $CkptDir
+        hf_home = $HfCacheDir
+        nltk_data = $NltkDataDir
+    }
+    Write-Output ($status | ConvertTo-Json -Depth 4 -Compress)
+    exit 0
+}
+
+$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-voicelab-' + [Guid]::NewGuid().ToString('N'))
+
+try {
+    $ResolvedPy = Resolve-TargetPython -Explicit $PythonExe
+    New-Item -ItemType Directory -Force -Path $TargetDir, $CkptDir, $HfCacheDir, $NltkDataDir, $SrcCacheDir, $TempDir | Out-Null
+
+    $env:HF_HOME = $HfCacheDir
+    $env:NLTK_DATA = $NltkDataDir
+    $env:HF_HUB_DISABLE_XET = '1'
+    $env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
+
+    # Probe HuggingFace reachability before forcing HF_ENDPOINT so proxies where
+    # hf-mirror.com fails still use official huggingface.co smoothly.
+    $selectedHfEndpoint = ''
+    if ($MirrorMode -eq 'cn') {
+        if (Test-UrlReachable -Url 'https://hf-mirror.com') {
+            $env:HF_ENDPOINT = 'https://hf-mirror.com'
+            $selectedHfEndpoint = 'https://hf-mirror.com'
+            Write-Host '[STAGE] Using HF mirror: https://hf-mirror.com'
+        }
+    } elseif ($MirrorMode -eq 'global') {
+        Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+        $selectedHfEndpoint = ''
+        Write-Host '[STAGE] Using official HuggingFace endpoint.'
+    } else {
+        if (Test-UrlReachable -Url 'https://huggingface.co') {
+            Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+            $selectedHfEndpoint = ''
+            Write-Host '[STAGE] Official huggingface.co reachable; keeping default HF_ENDPOINT.'
+        } elseif (Test-UrlReachable -Url 'https://hf-mirror.com') {
+            $env:HF_ENDPOINT = 'https://hf-mirror.com'
+            $selectedHfEndpoint = 'https://hf-mirror.com'
+            Write-Host '[STAGE] huggingface.co unreachable; switching HF_ENDPOINT to https://hf-mirror.com'
+        }
+    }
+
+    Write-Host '[PROGRESS] 5% Checking unified Python 3.11 interpreter...'
+    $pyVerRaw = & $ResolvedPy -c "import sys; print('%d.%d.%d' % sys.version_info[:3])"
+    $pyVerCode = $LASTEXITCODE
+    $pyVer = if ($null -ne $pyVerRaw) { ([string]($pyVerRaw | Out-String)).Trim() } else { '' }
+    if ($pyVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($pyVer)) {
+        throw "Failed to query Python version from $ResolvedPy (exit $pyVerCode)."
+    }
+    if (-not $pyVer.StartsWith('3.11.')) {
+        throw "OpenVTS-Live unified runtime requires Python 3.11.x, got $pyVer ($ResolvedPy)."
+    }
+    Write-Host "[STAGE] Using unified Python $pyVer at $ResolvedPy"
+
+    $pipOfficial = @('https://pypi.org/simple')
+    $pipChina = @(
+        'https://pypi.tuna.tsinghua.edu.cn/simple',
+        'https://mirrors.aliyun.com/pypi/simple/',
+        'https://pypi.mirrors.ustc.edu.cn/simple/'
+    )
+    $pipIndexes = @(Get-OrderedCandidates -Official $pipOfficial -China $pipChina -Mode $MirrorMode)
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_PIP_INDEX)) {
+        $pipIndexes = @($env:OPENVTS_PIP_INDEX.Trim()) + $pipIndexes
+    }
+
+    function Invoke-PipInstall {
+        param([string[]]$Packages, [string]$Label, [string[]]$ExtraArgs = @())
+        $lastCode = 1
+        foreach ($idx in $pipIndexes) {
+            Write-Host "[STAGE] Installing $Label via $idx"
+            $argsList = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
+            & $ResolvedPy @argsList
+            $lastCode = $LASTEXITCODE
+            if ($lastCode -eq 0) { return }
+            Write-Host "[STAGE] Mirror $idx failed for $Label (exit $lastCode), trying next..."
+        }
+        throw "Failed to install $Label (exit $lastCode)."
+    }
+
+    Write-Host '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
+    Invoke-PipInstall -Packages @('setuptools==80.9.0', 'wheel') -Label 'build helpers'
+
+    Write-Host '[PROGRESS] 25% Installing CPU PyTorch 2.3.1...'
+    & $ResolvedPy -c "import torch, torchaudio; assert torch.__version__.startswith('2.3.1')" *> $null
+    if ($LASTEXITCODE -ne 0) {
+        $torchOk = $false
+        $torchIndexes = @(
+            'https://download.pytorch.org/whl/cpu',
+            'https://pypi.tuna.tsinghua.edu.cn/simple',
+            'https://pypi.org/simple'
+        )
+        if ($MirrorMode -eq 'cn') {
+            $torchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
+        }
+        foreach ($tidx in $torchIndexes) {
+            Write-Host "[STAGE] Installing torch==2.3.1 torchaudio==2.3.1 via $tidx"
+            & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $tidx 'torch==2.3.1' 'torchaudio==2.3.1'
+            if ($LASTEXITCODE -eq 0) {
+                $torchOk = $true
+                break
+            }
+        }
+        if (-not $torchOk) {
+            throw 'Failed to install torch==2.3.1 and torchaudio==2.3.1.'
+        }
+    } else {
+        Write-Host '[STAGE] PyTorch 2.3.1 already installed, skipping.'
+    }
+
+    Write-Host '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins)...'
+    $deps = @(
+        'numpy==1.26.4',
+        'scipy==1.11.4',
+        'transformers==4.27.4',
+        'tokenizers==0.13.3',
+        'huggingface-hub==0.24.7',
+        'librosa==0.10.2.post1',
+        'soundfile>=0.12',
+        'wavmark==0.0.3',
+        'pydub==0.25.1',
+        'inflect==7.0.0',
+        'unidecode==1.3.7',
+        'eng_to_ipa==0.0.2',
+        'pypinyin==0.50.0',
+        'cn2an==0.5.22',
+        'jieba==0.42.1',
+        'langid==1.1.6',
+        'txtsplit',
+        'cached_path',
+        'num2words==0.5.12',
+        'unidic_lite==1.0.8',
+        'unidic==1.1.0',
+        'mecab-python3==1.0.9',
+        'pykakasi==2.2.1',
+        'fugashi==1.3.0',
+        'g2p_en==2.1.0',
+        'anyascii==0.3.2',
+        'jamo==0.4.1',
+        'gruut[de,es,fr]==2.2.3',
+        'g2pkk>=0.1.1',
+        'tqdm',
+        'loguru==0.7.2'
+    )
+    Invoke-PipInstall -Packages $deps -Label 'OpenVoice+MeloTTS deps'
+
+    function Install-GitHubArchive {
+        param(
+            [string]$Repo,
+            [string]$Commit,
+            [string]$ModuleCheck,
+            [string]$DirName
+        )
+        & $ResolvedPy -c "import $ModuleCheck" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[STAGE] $DirName ($ModuleCheck) already importable, skipping."
+            return
+        }
+        $officialZip = "https://codeload.github.com/$Repo/zip/$Commit"
+        $chinaZips = @("https://gh-proxy.com/$officialZip")
+        if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_GITHUB_MIRROR)) {
+            $prefix = $env:OPENVTS_GITHUB_MIRROR.Trim()
+            if (-not $prefix.EndsWith('/')) { $prefix += '/' }
+            $chinaZips = @($prefix + $officialZip) + $chinaZips
+        }
+        $urls = @(Get-OrderedCandidates -Official @($officialZip) -China $chinaZips -Mode $MirrorMode)
+        $zipPath = Join-Path $TempDir "$DirName-$Commit.zip"
+        if (-not (Invoke-DownloadWithFallback -Urls $urls -Destination $zipPath -Label "$DirName archive" -MinBytes 10000 -TimeoutSec 300)) {
+            throw "Failed to download $DirName source archive ($Commit)."
+        }
+        $extractRoot = Join-Path $SrcCacheDir $DirName
+        if (Test-Path -LiteralPath $extractRoot) {
+            Remove-Item -LiteralPath $extractRoot -Recurse -Force
+        }
+        $stageDir = Join-Path $TempDir "extract-$DirName"
+        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stageDir)
+        $inner = Get-ChildItem -LiteralPath $stageDir -Directory | Select-Object -First 1
+        if (-not $inner) {
+            throw "Extracted $DirName archive is empty."
+        }
+        Move-Item -LiteralPath $inner.FullName -Destination $extractRoot -Force
+        Write-Host "[STAGE] Installing $DirName (--no-deps --no-build-isolation) from $extractRoot"
+        & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --no-deps --no-build-isolation -e $extractRoot
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install $DirName from source."
+        }
+    }
+
+    Write-Host '[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...'
+    Install-GitHubArchive -Repo 'myshell-ai/OpenVoice' -Commit $OpenVoiceCommit -ModuleCheck 'openvoice' -DirName 'OpenVoice'
+    Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS'
+
+    Write-Host '[PROGRESS] 75% Checking UniDic dictionary...'
+    & $ResolvedPy -c "import unidic, pathlib; p = pathlib.Path(unidic.DICDIR); assert (p / 'sys.dic').is_file()" *> $null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '[STAGE] Downloading UniDic dictionary (~526 MB)...'
+        & $ResolvedPy -m unidic download
+        if ($LASTEXITCODE -ne 0) {
+            throw 'UniDic dictionary download failed.'
+        }
+    } else {
+        Write-Host '[STAGE] UniDic dictionary already present, skipping.'
+    }
+
+    Write-Host '[PROGRESS] 82% Downloading NLTK resources...'
+    & $ResolvedPy -m nltk.downloader -d $NltkDataDir cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng
+    if ($LASTEXITCODE -ne 0) {
+        throw 'NLTK data download failed.'
+    }
+
+    Write-Host '[PROGRESS] 88% Downloading OpenVoice V2 checkpoints...'
+    $ckptFiles = @(
+        @{ Rel = 'converter\config.json'; Hf = 'converter/config.json'; MinBytes = 100; TorchMagic = $false },
+        @{ Rel = 'converter\checkpoint.pth'; Hf = 'converter/checkpoint.pth'; MinBytes = 1000000; TorchMagic = $true },
+        @{ Rel = 'base_speakers\ses\zh.pth'; Hf = 'base_speakers/ses/zh.pth'; MinBytes = 1024; TorchMagic = $true },
+        @{ Rel = 'base_speakers\ses\jp.pth'; Hf = 'base_speakers/ses/jp.pth'; MinBytes = 1024; TorchMagic = $true },
+        @{ Rel = 'base_speakers\ses\en-default.pth'; Hf = 'base_speakers/ses/en-default.pth'; MinBytes = 1024; TorchMagic = $true },
+        @{ Rel = 'base_speakers\ses\en-newest.pth'; Hf = 'base_speakers/ses/en-newest.pth'; MinBytes = 1024; TorchMagic = $true }
+    )
+    foreach ($item in $ckptFiles) {
+        $dest = Join-Path $CkptDir $item.Rel
+        $requireMagic = [bool]$item.TorchMagic
+        if (Test-CheckpointFileValid -Path $dest -MinBytes $item.MinBytes -RequireTorchMagic:$requireMagic) {
+            Write-Host "[STAGE] Checkpoint $($item.Hf) already present, skipping."
+            continue
+        }
+        $officialUrl = "https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/main/$($item.Hf)"
+        $chinaUrl = "https://hf-mirror.com/myshell-ai/OpenVoiceV2/resolve/main/$($item.Hf)"
+        $urls = @(Get-OrderedCandidates -Official @($officialUrl) -China @($chinaUrl) -Mode $MirrorMode)
+        if (-not (Invoke-DownloadWithFallback -Urls $urls -Destination $dest -Label $item.Hf -MinBytes $item.MinBytes -TimeoutSec 600 -RequireTorchMagic:$requireMagic)) {
+            throw "Failed to download OpenVoice V2 checkpoint: $($item.Hf)"
+        }
+    }
+
+    Write-Host '[PROGRESS] 96% Verifying imports and writing ready stamp...'
+    & $ResolvedPy -c "import torch, numpy, librosa, transformers, openvoice, melo; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Unified Python OpenVoice V2 + MeloTTS import self-check failed.'
+    }
+
+    $convSha = Get-Sha256Hex -Path (Join-Path $CkptDir 'converter\checkpoint.pth')
+    $stamp = [ordered]@{
+        ready = $true
+        architecture = 'unified-python-3.11-in-process'
+        python_exe = $ResolvedPy
+        python_version = $pyVer
+        openvoice_commit = $OpenVoiceCommit
+        melotts_commit = $MeloTTSCommit
+        converter_sha256 = $convSha
+        checkpoints_dir = $CkptDir
+        hf_home = $HfCacheDir
+        hf_endpoint = $selectedHfEndpoint
+        nltk_data = $NltkDataDir
+        license_notice = 'OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may carry non-commercial restrictions.'
+        installed_at_utc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+    $stampTmp = $StampPath + '.tmp'
+    [System.IO.File]::WriteAllText($stampTmp, ($stamp | ConvertTo-Json -Depth 4), $Utf8NoBom)
+    Move-Item -LiteralPath $stampTmp -Destination $StampPath -Force
+
+    Write-Host '[PROGRESS] 100% Ready.'
+    Write-Host "[READY] OpenVoice V2 + MeloTTS installed into unified Python $pyVer ($TargetDir)"
+    exit 0
+} catch {
+    $msg = $_.Exception.Message
+    Write-Host "[ERROR] $msg"
+    exit 1
+} finally {
+    if (Test-Path -LiteralPath $TempDir) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

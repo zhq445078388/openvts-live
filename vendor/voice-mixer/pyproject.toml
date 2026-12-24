@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voicelab"
+version = "0.1.0"
+description = "Headless core subset of OpenVoice V2 + MeloTTS voice mixing library."
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+include = ["voicelab*"]

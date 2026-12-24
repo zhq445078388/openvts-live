@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Portable end-user runtime (Python 3.11.9 embeddable + installed dependencies)
+python_embeded/
+
+# Build & packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+wheelhouse/
+
+# Test, lint & type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime data, secrets & logs
+data/
+.env
+.env.*
+!.env.example
+*.token
+*.log
+
+# OS & editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

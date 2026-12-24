@@ -1,0 +1,2926 @@
+"""Portable one-click launcher, single-instance guard and runtime auto-maintainer.
+
+This module is intentionally stdlib-only until runtime dependencies are ensured so it can
+run under the bundled ``python_embeded`` interpreter before any packages are installed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import contextlib
+import ctypes
+import hashlib
+import importlib
+import importlib.util
+import io
+import ipaddress
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def _detect_layout() -> tuple[Path, bool]:
+    """Resolve the app root for both the source repo and the packaged 4-item layout."""
+    resolved_self = Path(__file__).resolve()
+    env_root = os.environ.get("OPENVTS_APP_ROOT")
+    if env_root and str(env_root).strip():
+        root = Path(str(env_root).strip()).expanduser().resolve()
+    elif resolved_self.parent.name == "app" and resolved_self.parent.parent.name == "runtime":
+        root = resolved_self.parents[2]
+    else:
+        root = resolved_self.parent.parent
+    packaged = (
+        resolved_self.parent.name == "app" and resolved_self.parent.parent.name == "runtime"
+    ) or (
+        bool(env_root and str(env_root).strip())
+        and (root / "runtime" / "app" / "launch_app.py").resolve() == resolved_self
+    )
+    return root, packaged
+
+
+def _detect_workspace_dir(repo_root: Path) -> Path | None:
+    """Return the sibling workspace/ root when running inside the workspace-wrapper layout."""
+    parent = repo_root.parent
+    if (parent / "workspace").is_dir() and (parent / "AGENTS.md").is_file():
+        return parent / "workspace"
+    return None
+
+
+ROOT, IS_PACKAGED = _detect_layout()
+WORKSPACE_DIR = None if IS_PACKAGED else _detect_workspace_dir(ROOT)
+SRC_DIR = ROOT / "src"
+APP_DIR = ROOT / "runtime" / "app" if IS_PACKAGED else ROOT
+if IS_PACKAGED:
+    PORTABLE_DIR = ROOT / "runtime" / "python"
+elif WORKSPACE_DIR is not None:
+    PORTABLE_DIR = WORKSPACE_DIR / "python_embeded"
+else:
+    PORTABLE_DIR = ROOT / "python_embeded"
+ENV_STAMP_PATH = PORTABLE_DIR / ".env_stamp.json"
+PTH_FILENAME = "python311._pth"
+
+
+def _default_src_rel() -> str:
+    if IS_PACKAGED:
+        return ""
+    try:
+        return os.path.relpath(SRC_DIR, PORTABLE_DIR)
+    except ValueError:
+        return r"..\src"
+
+
+DEFAULT_SRC_REL = _default_src_rel()
+DEFAULT_DATA_DIR = (
+    WORKSPACE_DIR / "data"
+    if (WORKSPACE_DIR is not None and not IS_PACKAGED)
+    else ROOT / "data"
+)
+PYPROJECT_PATH = APP_DIR / "pyproject.toml"
+RELEASE_MANIFEST_PATH = (
+    ROOT / "runtime" / "app" / "release_manifest.json"
+    if IS_PACKAGED
+    else ROOT / "release_manifest.json"
+)
+LAUNCHER_PREFS_REL = Path("runtime") / "launcher_prefs.json"
+SPLASH_HIDE_EVENT_ENV = "OPENVTS_HIDE_SPLASH_EVENT"
+MODEL_BUNDLE_IDS: tuple[str, ...] = ("sensevoice", "silero_vad")
+INSTANCE_LOCK_REL = Path("runtime") / "instance.json"
+INSTANCE_MARKER = "openvts-live"
+LOG_DISPLAY_PATH = r"data\logs\launch.log"
+
+RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku")
+EDITABLE_SPEC = ".[" + ",".join(RUNTIME_EXTRAS) + "]"
+REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
+    "openvts_live",
+    "PySide6",
+    "qfluentwidgets",
+    "qasync",
+    "pydantic",
+    "yaml",
+    "httpx",
+    "websockets",
+    "mcp",
+    "numpy",
+    "sounddevice",
+    "sherpa_onnx",
+    "soundfile",
+    "aiohttp",
+)
+
+CN_PYPI_MIRRORS: tuple[str, ...] = (
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://pypi.mirrors.ustc.edu.cn/simple/",
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
+)
+OFFICIAL_PYPI_INDEX = "https://pypi.org/simple"
+
+CN_GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh-proxy.com/",
+)
+GITHUB_HOSTS = {
+    "github.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "gist.githubusercontent.com",
+}
+
+POPUP_TITLE_RUNNING = "OpenVTS-Live 正在运行"
+POPUP_TITLE_ERROR = "OpenVTS-Live 启动失败"
+MB_YESNO = 0x00000004
+MB_ICONWARNING = 0x00000030
+MB_DEFBUTTON2 = 0x00000100
+MB_SETFOREGROUND = 0x00010000
+MB_OK = 0x00000000
+MB_ICONERROR = 0x00000010
+IDYES = 6
+
+class LaunchError(RuntimeError):
+    """Raised for expected, user-facing startup failures."""
+
+
+# ---------------------------------------------------------------------------
+# Small cross-platform helpers
+# ---------------------------------------------------------------------------
+
+
+def safe_print(message: str = "", *, stream: str = "stdout", end: str = "\n") -> None:
+    """Write to stdout/stderr without crashing when launched under pythonw."""
+    target = getattr(sys, stream, None)
+    if target is None:
+        return
+    try:
+        target.write(message + end)
+        target.flush()
+    except UnicodeEncodeError:
+        with contextlib.suppress(Exception):
+            enc = getattr(target, "encoding", None) or "utf-8"
+            buf = getattr(target, "buffer", None)
+            if buf is not None:
+                buf.write((message + end).encode(enc, errors="replace"))
+                buf.flush()
+    except Exception:
+        with contextlib.suppress(Exception):
+            enc = getattr(target, "encoding", None) or "utf-8"
+            buf = getattr(target, "buffer", None)
+            if buf is not None:
+                buf.write((message + end).encode(enc, errors="replace"))
+                buf.flush()
+
+
+def ensure_src_on_path() -> None:
+    """Make ``src/openvts_live`` importable even before an editable install exists."""
+    if SRC_DIR.is_dir():
+        src = str(SRC_DIR)
+        if src not in sys.path:
+            sys.path.insert(0, src)
+
+
+def is_windowless() -> bool:
+    """Return True when running without an attached console (pythonw.exe)."""
+    if sys.stdout is None or sys.stderr is None:
+        return True
+    exe_name = Path(sys.executable).name.lower()
+    return exe_name in {"pythonw.exe", "pythonw"}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _is_portable_interpreter() -> bool:
+    try:
+        exe = Path(sys.executable).resolve()
+        portable = PORTABLE_DIR.resolve()
+    except OSError:
+        return False
+    return exe.parent == portable or portable in exe.parents
+
+
+def _subprocess_extra_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _dedupe(items: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Process inspection / single-instance lock
+# ---------------------------------------------------------------------------
+
+
+def _normalize_exe(value: Any) -> str:
+    if not value:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(str(value)))
+    except (TypeError, ValueError):
+        return str(value).lower()
+
+
+def _win32_query_process(pid: int) -> dict[str, Any] | None:
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        open_process.restype = wintypes.HANDLE
+        query_image = kernel32.QueryFullProcessImageNameW
+        query_image.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        query_image.restype = wintypes.BOOL
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_exit_code.restype = wintypes.BOOL
+        get_times = kernel32.GetProcessTimes
+        get_times.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        get_times.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        process_query_limited = 0x1000
+        still_active = 259
+        handle = open_process(process_query_limited, False, int(pid))
+        if not handle:
+            last_error = ctypes.get_last_error()
+            alive = last_error == 5  # ERROR_ACCESS_DENIED: process exists.
+            return {"pid": int(pid), "alive": alive, "exe": "", "create_time": None}
+        try:
+            exit_code = wintypes.DWORD()
+            if not get_exit_code(handle, ctypes.byref(exit_code)):
+                return {"pid": int(pid), "alive": False, "exe": "", "create_time": None}
+            if exit_code.value != still_active:
+                return {"pid": int(pid), "alive": False, "exe": "", "create_time": None}
+            create_time: float | None = None
+            creation = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if get_times(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            ):
+                filetime = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                create_time = filetime / 10_000_000.0 - 11644473600.0
+            size = wintypes.DWORD(32768)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            exe = ""
+            if query_image(handle, 0, buffer, ctypes.byref(size)):
+                exe = buffer.value
+            return {
+                "pid": int(pid),
+                "alive": True,
+                "exe": exe,
+                "create_time": create_time,
+            }
+        finally:
+            close_handle(handle)
+    except Exception:
+        return None
+
+
+def _query_process_cim(pid: int) -> dict[str, Any] | None:
+    if os.name != "nt":
+        return None
+    script = (
+        f"$p = Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\" | "
+        "Select-Object -First 1; "
+        "if ($null -ne $p) { "
+        "$ct = $null; try { $ct = [double]([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds() } "
+        "catch { }; "
+        "[pscustomobject]@{ pid = [int]$p.ProcessId; exe = [string]$p.ExecutablePath; "
+        "cmdline = [string]$p.CommandLine; create_time = $ct } | ConvertTo-Json -Compress }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **_subprocess_extra_kwargs(),
+        )
+    except Exception:
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        raw = json.loads(result.stdout.strip())
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    try:
+        proc_pid = int(raw.get("pid"))
+    except (TypeError, ValueError):
+        return None
+    create_time = raw.get("create_time")
+    try:
+        create_time = float(create_time) if create_time is not None else None
+    except (TypeError, ValueError):
+        create_time = None
+    return {
+        "pid": proc_pid,
+        "alive": True,
+        "exe": str(raw.get("exe") or ""),
+        "cmdline": str(raw.get("cmdline") or ""),
+        "create_time": create_time,
+    }
+
+
+def _posix_process_create_time(pid: int) -> float | None:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rest = stat_text[stat_text.rfind(")") + 2 :].split()
+        start_ticks = int(rest[19])
+        clock_ticks = float(os.sysconf("SC_CLK_TCK"))
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1]) + start_ticks / clock_ticks
+    except Exception:
+        return None
+    return None
+
+
+def _posix_process_info(pid: int) -> dict[str, Any]:
+    alive = is_process_alive(pid)
+    exe = ""
+    cmdline = ""
+    create_time: float | None = None
+    if alive:
+        with contextlib.suppress(OSError):
+            exe = os.readlink(f"/proc/{pid}/exe")
+        with contextlib.suppress(OSError):
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            cmdline = raw.replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+        create_time = _posix_process_create_time(pid)
+    return {
+        "pid": int(pid),
+        "alive": alive,
+        "exe": exe,
+        "cmdline": cmdline,
+        "create_time": create_time,
+    }
+
+
+def get_process_info(pid: int) -> dict[str, Any] | None:
+    """Return process metadata (alive, exe, create_time, optional cmdline) or None."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if os.name != "nt":
+        return _posix_process_info(pid)
+    info = _win32_query_process(pid)
+    if info is not None and not info.get("alive"):
+        return info
+    if info is not None and info.get("exe") and info.get("create_time") is not None:
+        return info
+    cim = _query_process_cim(pid)
+    if cim is not None:
+        return cim
+    return info or {"pid": pid, "alive": False, "exe": "", "create_time": None}
+
+
+def is_process_alive(pid: int) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        info = get_process_info(pid)
+        return bool(info and info.get("alive"))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def current_process_create_time() -> float | None:
+    info = get_process_info(os.getpid())
+    if info and info.get("create_time") is not None:
+        return float(info["create_time"])
+    if os.name != "nt":
+        return _posix_process_create_time(os.getpid())
+    return None
+
+
+def make_instance_record(
+    *,
+    pid: int | None = None,
+    exe: str | None = None,
+    create_time: float | None = None,
+) -> dict[str, Any]:
+    actual_pid = os.getpid() if pid is None else int(pid)
+    info = get_process_info(actual_pid) or {}
+    if create_time is None:
+        create_time = info.get("create_time")
+        if create_time is None and actual_pid == os.getpid():
+            create_time = current_process_create_time()
+    if exe is None:
+        exe = info.get("exe") or sys.executable
+    return {
+        "pid": actual_pid,
+        "create_time": create_time,
+        "exe": str(exe),
+        "marker": INSTANCE_MARKER,
+        "started_at": _utc_now_iso(),
+    }
+
+
+def read_instance_record(lock_path: str | Path) -> dict[str, Any] | None:
+    try:
+        raw = Path(lock_path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_instance_record(lock_path: str | Path, record: dict[str, Any]) -> None:
+    _atomic_write_json(Path(lock_path), record)
+
+
+def cleanup_instance_lock(lock_path: str | Path, *, owner_pid: int | None = None) -> bool:
+    """Delete instance.json only when it still belongs to ``owner_pid`` (default: us)."""
+    owner = os.getpid() if owner_pid is None else int(owner_pid)
+    path = Path(lock_path)
+    record = read_instance_record(path)
+    if record is None or record.get("marker") != INSTANCE_MARKER:
+        return False
+    try:
+        record_pid = int(record.get("pid"))
+    except (TypeError, ValueError):
+        return False
+    if record_pid != owner:
+        return False
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def is_openvts_instance(record: dict[str, Any] | None) -> bool:
+    """Verify a lockfile record still refers to our live OpenVTS-Live process."""
+    if not isinstance(record, dict) or record.get("marker") != INSTANCE_MARKER:
+        return False
+    try:
+        pid = int(record.get("pid"))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    live = get_process_info(pid)
+    if not live or not live.get("alive"):
+        return False
+
+    rec_exe = _normalize_exe(record.get("exe"))
+    live_exe = _normalize_exe(live.get("exe"))
+    if not rec_exe:
+        return False
+    if live_exe:
+        if rec_exe != live_exe:
+            return False
+    elif os.name == "nt":
+        # Windows provides the image path (QueryFullProcessImageNameW / CIM); fail closed if absent.
+        return False
+
+    rec_ct = record.get("create_time")
+    live_ct = live.get("create_time")
+    ct_available = False
+    if rec_ct is not None and live_ct is not None:
+        try:
+            if abs(float(rec_ct) - float(live_ct)) > 2.0:
+                return False
+            ct_available = True
+        except (TypeError, ValueError):
+            return False
+
+    cmdline = str(live.get("cmdline") or "").lower()
+    cmdline_matches = bool(cmdline) and (
+        "launch_app.py" in cmdline or "openvts" in cmdline
+    )
+    if cmdline and not cmdline_matches:
+        return False
+    return ct_available or cmdline_matches
+
+
+def format_restart_prompt(pid: int) -> str:
+    return (
+        f"检测到 OpenVTS-Live 已经在运行（进程 PID：{pid}）。\n\n"
+        "如果继续启动，将先关闭之前的程序再重新打开。\n\n"
+        "是否关闭旧程序并重新启动？"
+    )
+
+
+def _win32_message_box(body: str, title: str, flags: int) -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        message_box = user32.MessageBoxW
+        message_box.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        message_box.restype = ctypes.c_int
+        return int(message_box(None, body, title, flags))
+    except Exception:
+        return None
+
+
+def _console_restart_prompt(pid: int) -> bool:
+    prompt = (
+        f"检测到 OpenVTS-Live 已经在运行（进程 PID：{pid}）。\n"
+        "是否关闭旧程序并重新启动？ [y/N]: "
+    )
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in {"y", "yes"}
+
+
+def ask_restart_confirmation(
+    pid: int,
+    *,
+    interactive: str = "console",
+    prompt_fn: Callable[[int], bool] | None = None,
+    popup_fn: Callable[[int], bool] | None = None,
+) -> bool:
+    """Ask whether to close the running instance; defaults safely to No."""
+    mode = interactive if interactive in {"gui", "console", "none"} else "console"
+    if mode == "none":
+        return False
+    if mode == "gui":
+        signal_hide_splash()
+        if popup_fn is not None:
+            return bool(popup_fn(pid))
+        flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND
+        result = _win32_message_box(format_restart_prompt(pid), POPUP_TITLE_RUNNING, flags)
+        if result is None:
+            return _console_restart_prompt(pid)
+        return result == IDYES
+    if prompt_fn is not None:
+        return bool(prompt_fn(pid))
+    return _console_restart_prompt(pid)
+
+
+def _request_tree_terminate(pid: int, *, force: bool) -> None:
+    if os.name == "nt":
+        command = ["taskkill", "/PID", str(pid), "/T"]
+        if force:
+            command.append("/F")
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                **_subprocess_extra_kwargs(),
+            )
+        return
+    with contextlib.suppress(Exception):
+        os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+
+
+def _identity_matches_expected(pid: int, expected_record: dict[str, Any] | None) -> bool:
+    if expected_record is None:
+        return is_process_alive(pid)
+    try:
+        if int(expected_record.get("pid")) != int(pid):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return is_openvts_instance(expected_record)
+
+
+def terminate_instance(
+    pid: int,
+    *,
+    timeout: float = 3.0,
+    expected_record: dict[str, Any] | None = None,
+) -> bool:
+    """Gracefully terminate the old instance tree, falling back to /F after re-verification."""
+    if not _identity_matches_expected(pid, expected_record):
+        return True
+    _request_tree_terminate(pid, force=False)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        if not is_process_alive(pid):
+            return True
+        if expected_record is not None and not _identity_matches_expected(pid, expected_record):
+            return True
+        time.sleep(0.1)
+    if not is_process_alive(pid):
+        return True
+    if not _identity_matches_expected(pid, expected_record):
+        return True
+    _request_tree_terminate(pid, force=True)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not is_process_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not is_process_alive(pid)
+
+
+_INSTANCE_ACQUIRE_THREAD_LOCK = threading.Lock()
+
+
+def _acquire_win32_mutex(lock_path: Path) -> int | None:
+    """Wait on a path-scoped Win32 named mutex; None means use the file-lock fallback."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_mutex = kernel32.CreateMutexW
+        create_mutex.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        create_mutex.restype = wintypes.HANDLE
+        wait = kernel32.WaitForSingleObject
+        wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        wait.restype = wintypes.DWORD
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+
+        digest = hashlib.sha1(str(lock_path.resolve()).encode("utf-8")).hexdigest()
+        handle = create_mutex(None, False, f"Local\\OpenVTSLiveLauncher_{digest}")
+        if not handle:
+            return None
+        result = wait(handle, 15000)
+        if result in (0x00000000, 0x00000080):
+            return int(handle)
+        close_handle(handle)
+        if result == 0x00000102:
+            raise LaunchError("另一个 OpenVTS-Live 启动流程正在进行中，请稍后重试。")
+        return None
+    except LaunchError:
+        raise
+    except Exception:
+        return None
+
+
+def _release_win32_mutex(handle: int) -> None:
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        release = kernel32.ReleaseMutex
+        release.argtypes = [wintypes.HANDLE]
+        release.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        release(handle)
+        close_handle(handle)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _file_lock_guard(lock_path: Path) -> Iterator[None]:
+    guard_path = lock_path.with_name(lock_path.name + ".guard")
+    guard_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = guard_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+@contextlib.contextmanager
+def _instance_guard(lock_path: Path) -> Iterator[None]:
+    """Serialize the check-and-acquire critical section across threads and processes."""
+    with _INSTANCE_ACQUIRE_THREAD_LOCK:
+        if os.name == "nt":
+            mutex_handle = _acquire_win32_mutex(lock_path)
+            if mutex_handle is not None:
+                try:
+                    yield
+                finally:
+                    _release_win32_mutex(mutex_handle)
+                return
+        with _file_lock_guard(lock_path):
+            yield
+
+
+def acquire_instance_lock(
+    lock_path: str | Path,
+    *,
+    replace_existing: bool = False,
+    abort_if_running: bool = False,
+    interactive: str = "none",
+    prompt_fn: Callable[[int], bool] | None = None,
+    popup_fn: Callable[[int], bool] | None = None,
+    kill_fn: Callable[[int], bool] | None = None,
+    emit: Callable[[str], None] | None = None,
+) -> tuple[bool, str, int | None]:
+    """Inspect an existing lockfile and acquire a fresh lock for this process.
+
+    Returns ``(should_continue, status, existing_pid)`` where status is one of
+    ``acquired``, ``replaced``, ``aborted`` or ``declined``.
+    """
+    path = Path(lock_path)
+    say = emit or (lambda message: safe_print(message))
+    with _instance_guard(path):
+        existing = read_instance_record(path)
+        replaced_pid: int | None = None
+
+        if existing is not None and is_openvts_instance(existing):
+            pid = int(existing["pid"])
+            if abort_if_running:
+                say(f"OpenVTS-Live 已在运行（PID：{pid}），已跳过启动。")
+                return False, "aborted", pid
+            if not replace_existing:
+                confirmed = ask_restart_confirmation(
+                    pid,
+                    interactive=interactive,
+                    prompt_fn=prompt_fn,
+                    popup_fn=popup_fn,
+                )
+                if not confirmed:
+                    say("已保留正在运行的 OpenVTS-Live 实例，本次启动已取消。")
+                    return False, "declined", pid
+            if is_openvts_instance(existing):
+                if kill_fn is None:
+                    killed = terminate_instance(pid, expected_record=existing)
+                else:
+                    killed = bool(kill_fn(pid))
+                if not killed:
+                    raise LaunchError(
+                        f"无法关闭正在运行的旧程序（PID：{pid}），请手动关闭后重试。"
+                    )
+                old_record = read_instance_record(path)
+                if old_record is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        if int(old_record.get("pid")) == pid:
+                            with contextlib.suppress(OSError):
+                                path.unlink()
+                replaced_pid = pid
+
+        write_instance_record(path, make_instance_record())
+        return True, ("replaced" if replaced_pid is not None else "acquired"), replaced_pid
+
+
+# ---------------------------------------------------------------------------
+# Mirror selection / auto-maintenance helpers
+# ---------------------------------------------------------------------------
+
+
+def _normalize_mirror_mode(mode: str | None) -> str:
+    value = (mode or os.environ.get("OPENVTS_MIRROR_MODE") or "auto").strip().lower()
+    return value if value in {"auto", "cn", "global"} else "auto"
+
+
+def probe_url(url: str, timeout: float = 5.0) -> bool:
+    """Quick HTTPS reachability probe. TLS certificate verification stays enabled."""
+    try:
+        request = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"User-Agent": "OpenVTS-Live-Launcher/0.1"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", 200))
+            return 200 <= status < 400
+    except Exception:
+        return False
+
+
+def select_pypi_mirrors(
+    mode: str | None = None,
+    explicit_index: str | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Return an ordered PyPI index fallback chain based on mode / explicit override."""
+    override = explicit_index if explicit_index is not None else os.environ.get("OPENVTS_PIP_INDEX")
+    if override and str(override).strip():
+        return [_require_https_url(str(override), label="OPENVTS_PIP_INDEX")]
+    normalized = _normalize_mirror_mode(mode)
+    cn_mirrors = list(CN_PYPI_MIRRORS)
+    official = [OFFICIAL_PYPI_INDEX]
+    if normalized == "cn":
+        return _dedupe(cn_mirrors + official)
+    if normalized == "global":
+        return _dedupe(official + cn_mirrors)
+    if probe_fn is not None:
+        try:
+            official_ok = bool(probe_fn(OFFICIAL_PYPI_INDEX))
+        except Exception:
+            official_ok = False
+        ordered = (official + cn_mirrors) if official_ok else (cn_mirrors + official)
+        return _dedupe(ordered)
+    return _dedupe(official + cn_mirrors)
+
+
+_MIRROR_UNSAFE_RE = re.compile(r"[=\s\x00-\x1f\x7f]")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|sig|signature|"
+    r"sessdata|password)=)[^&#\s]+"
+)
+
+
+def _redact_url_for_error(value: str) -> str:
+    text = str(value or "")
+    text = re.sub(r"(?i)(https?://)[^/?#@\s]+@", r"\1***@", text)
+    return _SECRET_QUERY_RE.sub(r"\1***", text)
+
+
+def _is_blocked_host_literal(host: str) -> bool:
+    normalized = str(host or "").lower().strip("[]").rstrip(".")
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        return True
+    try:
+        literal = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    return not literal.is_global
+
+
+def _require_https_url(value: str, *, label: str) -> str:
+    text = str(value).strip()
+    if not text:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{label} 必须是有效的 https:// 地址（不能包含空白或控制字符）。")
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme.lower() != "https" or not parts.netloc or not parts.hostname:
+        raise ValueError(f"{label} 必须使用 https:// 地址：{_redact_url_for_error(text)}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"{label} 不能包含用户名或密码。")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"{label} 的端口无效：{_redact_url_for_error(text)}") from exc
+    if _is_blocked_host_literal(parts.hostname):
+        raise ValueError(f"{label} 不能指向本机或内网地址。")
+    return text
+
+
+def _normalize_mirror_prefix(prefix: str) -> str:
+    value = str(prefix).strip()
+    if not value:
+        return ""
+    if "://" not in value:
+        value = "https://" + value
+    if _MIRROR_UNSAFE_RE.search(value):
+        raise ValueError("GitHub 镜像地址不能包含 '='、空白或控制字符。")
+    parts = urllib.parse.urlsplit(value)
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise ValueError(f"GitHub 镜像地址必须使用 https://：{_redact_url_for_error(value)}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("GitHub 镜像地址不能包含用户名或密码。")
+    if _is_blocked_host_literal(parts.hostname or ""):
+        raise ValueError("GitHub 镜像地址不能指向本机或内网地址。")
+    if not value.endswith("/"):
+        value += "/"
+    return value
+
+
+def _strip_url_userinfo(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is None and parsed.password is None:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host
+    with contextlib.suppress(ValueError):
+        if parsed.port is not None:
+            netloc = f"{netloc}:{parsed.port}"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+def _github_mirror_prefixes(explicit_mirror: str | None = None) -> list[str]:
+    explicit = (
+        explicit_mirror
+        if explicit_mirror is not None
+        else os.environ.get("OPENVTS_GITHUB_MIRROR")
+    )
+    if explicit and str(explicit).strip():
+        normalized = _normalize_mirror_prefix(str(explicit))
+        return [normalized] if normalized else []
+    return [_normalize_mirror_prefix(prefix) for prefix in CN_GITHUB_MIRROR_PREFIXES]
+
+
+def rewrite_github_url_candidates(
+    url: str,
+    mode: str | None = None,
+    explicit_mirror: str | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Return ordered HTTPS candidates for a GitHub URL (official + CN mirror prefixes)."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or host not in GITHUB_HOSTS:
+        return [url]
+    clean_url = _strip_url_userinfo(url)
+    normalized = _normalize_mirror_mode(mode)
+    explicit = (
+        explicit_mirror
+        if explicit_mirror is not None
+        else os.environ.get("OPENVTS_GITHUB_MIRROR")
+    )
+    prefixes = _github_mirror_prefixes(explicit_mirror)
+    mirrored = [prefix + clean_url for prefix in prefixes]
+    if explicit and str(explicit).strip():
+        return _dedupe(mirrored + [clean_url])
+    if normalized == "cn":
+        return _dedupe(mirrored + [clean_url])
+    if normalized == "global":
+        return _dedupe([clean_url] + mirrored)
+    if probe_fn is not None:
+        try:
+            official_ok = bool(probe_fn(clean_url))
+        except Exception:
+            official_ok = False
+        ordered = ([clean_url] + mirrored) if official_ok else (mirrored + [clean_url])
+        return _dedupe(ordered)
+    return _dedupe([clean_url] + mirrored)
+
+
+def build_git_mirror_args(
+    mode: str | None = None,
+    explicit_mirror: str | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+) -> list[str]:
+    """Build per-command ``git -c url.<mirror>.insteadOf=...`` args (never edits global config)."""
+    normalized = _normalize_mirror_mode(mode)
+    explicit = (
+        explicit_mirror
+        if explicit_mirror is not None
+        else os.environ.get("OPENVTS_GITHUB_MIRROR")
+    )
+    prefix = ""
+    if explicit and str(explicit).strip():
+        prefix = _normalize_mirror_prefix(str(explicit))
+    elif normalized == "global":
+        return []
+    elif normalized == "cn":
+        prefix = _normalize_mirror_prefix(CN_GITHUB_MIRROR_PREFIXES[0])
+    else:
+        if probe_fn is not None:
+            try:
+                if probe_fn("https://github.com/"):
+                    return []
+            except Exception:
+                pass
+        prefix = _normalize_mirror_prefix(CN_GITHUB_MIRROR_PREFIXES[0])
+    if not prefix:
+        return []
+    base = f"{prefix}https://github.com/"
+    return ["-c", f"url.{base}.insteadOf=https://github.com/"]
+
+
+def ensure_embed_pth(pth_path: str | Path, src_rel: str = DEFAULT_SRC_REL) -> bool:
+    """Deterministically configure ``python311._pth``; returns True when content changed."""
+    path = Path(pth_path)
+    required = ["python311.zip", ".", r"Lib\site-packages"]
+    if src_rel:
+        required.append(src_rel)
+    required.append("import site")
+    desired = "\r\n".join(required) + "\r\n"
+    current: str | None = None
+    with contextlib.suppress(OSError):
+        current = path.read_text(encoding="utf-8")
+    if current is not None:
+        existing_lines = [line.strip() for line in current.splitlines() if line.strip()]
+        if existing_lines == required:
+            return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(desired, encoding="utf-8", newline="")
+    return True
+
+
+def normalize_extras(extras: str | Iterable[str] | None = None) -> list[str]:
+    if extras is None:
+        return list(RUNTIME_EXTRAS)
+    if isinstance(extras, str):
+        items = [part.strip() for part in extras.split(",")]
+    else:
+        items = [str(part).strip() for part in extras]
+    result: list[str] = []
+    for item in items:
+        if item and item not in result:
+            result.append(item)
+    return result
+
+
+def _refresh_site_packages_paths() -> None:
+    """Process newly installed .pth files (e.g. pywin32) without restarting Python."""
+    import site
+
+    site_packages = PORTABLE_DIR / "Lib" / "site-packages"
+    if site_packages.is_dir():
+        with contextlib.suppress(Exception):
+            site.addsitedir(str(site_packages))
+
+
+def missing_required_modules(modules: Iterable[str] = REQUIRED_RUNTIME_MODULES) -> list[str]:
+    ensure_src_on_path()
+    _refresh_site_packages_paths()
+    importlib.invalidate_caches()
+    missing: list[str] = []
+    for name in modules:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, AttributeError, ValueError, ModuleNotFoundError):
+            spec = None
+        if spec is None:
+            missing.append(name)
+    return missing
+
+
+def verify_required_imports(modules: Iterable[str] = REQUIRED_RUNTIME_MODULES) -> list[str]:
+    ensure_src_on_path()
+    _refresh_site_packages_paths()
+    importlib.invalidate_caches()
+    failed: list[str] = []
+    for name in modules:
+        sink_out = io.StringIO()
+        sink_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
+                importlib.import_module(name)
+        except Exception:
+            failed.append(name)
+    return failed
+
+
+def compute_env_stamp(
+    pyproject_path: str | Path,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    *,
+    python_version: str | None = None,
+) -> dict[str, Any]:
+    path = Path(pyproject_path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "schema": 1,
+        "pyproject_sha256": digest,
+        "python_version": python_version or platform.python_version(),
+        "extras": normalize_extras(extras),
+    }
+
+
+def save_env_stamp(
+    stamp_path: str | Path,
+    pyproject_path: str | Path,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    *,
+    python_version: str | None = None,
+) -> dict[str, Any]:
+    payload = compute_env_stamp(pyproject_path, extras, python_version=python_version)
+    payload["updated_at"] = _utc_now_iso()
+    _atomic_write_json(Path(stamp_path), payload)
+    return payload
+
+
+def is_env_maintenance_needed(
+    stamp_path: str | Path,
+    pyproject_path: str | Path,
+    required_modules: Iterable[str] = REQUIRED_RUNTIME_MODULES,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    *,
+    python_version: str | None = None,
+    module_checker: Callable[[Iterable[str]], list[str]] | None = None,
+) -> bool:
+    """Return True when the runtime stamp is missing, drifted or imports are broken."""
+    try:
+        current = compute_env_stamp(pyproject_path, extras, python_version=python_version)
+    except OSError:
+        return True
+    try:
+        raw = Path(stamp_path).read_text(encoding="utf-8")
+        stamp = json.loads(raw)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(stamp, dict):
+        return True
+    if stamp.get("pyproject_sha256") != current["pyproject_sha256"]:
+        return True
+    if str(stamp.get("python_version")) != str(current["python_version"]):
+        return True
+    if sorted(normalize_extras(stamp.get("extras"))) != sorted(current["extras"]):
+        return True
+    checker = module_checker or missing_required_modules
+    return bool(checker(required_modules))
+
+
+def build_pip_install_command(
+    index_url: str,
+    *,
+    python_executable: str | Path | None = None,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    pyproject_path: str | Path | None = None,
+) -> list[str]:
+    extras_list = normalize_extras(extras)
+    if "dev" in extras_list:
+        raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
+    python = str(python_executable or sys.executable)
+    if IS_PACKAGED:
+        requirements = load_dependency_specs(pyproject_path or PYPROJECT_PATH, extras_list)
+        if not requirements:
+            raise ValueError("无法从打包配置中读取运行依赖清单。")
+        return [
+            python,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--index-url",
+            str(index_url),
+            *requirements,
+        ]
+    spec = ".[" + ",".join(extras_list) + "]"
+    return [
+        python,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--index-url",
+        str(index_url),
+        "-e",
+        spec,
+    ]
+
+
+def build_maintain_commands(
+    index_urls: Iterable[str],
+    *,
+    python_executable: str | Path | None = None,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    pyproject_path: str | Path | None = None,
+) -> list[list[str]]:
+    return [
+        build_pip_install_command(
+            url,
+            python_executable=python_executable,
+            extras=extras,
+            pyproject_path=pyproject_path,
+        )
+        for url in index_urls
+    ]
+
+
+def run_pip_install_with_fallback(
+    *,
+    python_executable: str | Path | None = None,
+    extras: str | Iterable[str] = RUNTIME_EXTRAS,
+    mirror_mode: str | None = None,
+    explicit_index: str | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    emit: Callable[[str], None] | None = None,
+    timeout: float = 1800.0,
+    stamp_path: str | Path | None = None,
+    pyproject_path: str | Path | None = None,
+    required_modules: Iterable[str] | None = None,
+    verify_fn: Callable[[], list[str]] | None = None,
+    python_version: str | None = None,
+) -> tuple[bool, str]:
+    """Install runtime extras through the mirror fallback chain and write the env stamp."""
+    extras_list = normalize_extras(extras)
+    if "dev" in extras_list:
+        raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
+    say = emit or (lambda message: safe_print(message))
+    effective_mode = _normalize_mirror_mode(mirror_mode)
+    effective_override = (
+        explicit_index if explicit_index is not None else os.environ.get("OPENVTS_PIP_INDEX")
+    )
+    pyproject_file = Path(pyproject_path) if pyproject_path is not None else PYPROJECT_PATH
+    indexes = select_pypi_mirrors(
+        effective_mode,
+        explicit_index=effective_override,
+        probe_fn=probe_fn or probe_url,
+    )
+    errors: list[str] = []
+    selected_index = indexes[-1]
+    succeeded = False
+    for position, index in enumerate(indexes, start=1):
+        command = build_pip_install_command(
+            index,
+            python_executable=python_executable,
+            extras=extras_list,
+            pyproject_path=pyproject_file,
+        )
+        say(f"正在准备运行依赖（下载源 {position}/{len(indexes)}：{index}）...")
+        try:
+            result = run_fn(
+                command,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                **_subprocess_extra_kwargs(),
+            )
+        except Exception as exc:
+            errors.append(f"{index}: {exc}")
+            say("该下载源不可用，正在尝试备用镜像...")
+            continue
+        if int(getattr(result, "returncode", 1)) == 0:
+            selected_index = index
+            succeeded = True
+            break
+        stderr_text = str(getattr(result, "stderr", "") or getattr(result, "stdout", "") or "")
+        tail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else ""
+        errors.append(f"{index}: exit={getattr(result, 'returncode', '?')} {tail}".strip())
+        say("当前镜像下载失败，正在尝试下一个镜像...")
+    if not succeeded:
+        summary = " | ".join(errors[-3:]) if errors else "未知网络错误"
+        return False, f"运行依赖安装失败：{summary}"
+
+    module_list = (
+        tuple(required_modules)
+        if required_modules is not None
+        else REQUIRED_RUNTIME_MODULES
+    )
+    missing = (
+        list(verify_fn())
+        if verify_fn is not None
+        else verify_required_imports(module_list)
+    )
+    if missing:
+        return False, f"依赖安装后仍无法导入：{', '.join(missing)}"
+
+    stamp_file = Path(stamp_path) if stamp_path is not None else ENV_STAMP_PATH
+    save_env_stamp(stamp_file, pyproject_file, extras_list, python_version=python_version)
+    return True, f"运行依赖已就绪（下载源：{selected_index}）"
+
+
+def find_bundled_openvts_wheel(app_dir: str | Path | None = None) -> Path | None:
+    """Locate the staged openvts_live wheel bundled in runtime/app (packaged layout)."""
+    directory = Path(app_dir) if app_dir is not None else APP_DIR
+    if not directory.is_dir():
+        return None
+    wheels = sorted(directory.glob("openvts_live-*.whl"))
+    if not wheels:
+        return None
+    expected = current_app_version()
+    for wheel in wheels:
+        if f"-{expected}-" in wheel.name:
+            return wheel
+    return wheels[-1]
+
+
+def _installed_openvts_version() -> str | None:
+    try:
+        import importlib.metadata
+
+        return importlib.metadata.version("openvts-live")
+    except Exception:
+        return None
+
+
+def _openvts_importable() -> bool:
+    try:
+        import openvts_live
+
+        module_file = getattr(openvts_live, "__file__", None)
+        if not module_file or not Path(module_file).is_file():
+            return False
+        if not hasattr(openvts_live, "__version__"):
+            return False
+        if IS_PACKAGED:
+            site_root = (PORTABLE_DIR / "Lib" / "site-packages").resolve()
+            try:
+                resolved = Path(module_file).resolve()
+            except OSError:
+                return False
+            if site_root not in resolved.parents:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+WHEEL_STAMP_FILENAME = ".openvts_wheel_sha256"
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _purge_openvts_modules() -> None:
+    """Clear import caches and loaded openvts_live modules after wheel replacement."""
+    importlib.invalidate_caches()
+    for mod_name in list(sys.modules):
+        if mod_name == "openvts_live" or mod_name.startswith("openvts_live."):
+            sys.modules.pop(mod_name, None)
+
+
+def _prefer_bundled_openvts_wheel() -> Path | None:
+    """Place the packaged bundled wheel ahead of stale site-packages on sys.path."""
+    if not IS_PACKAGED:
+        return None
+    wheel = find_bundled_openvts_wheel()
+    if wheel is None or not wheel.is_file():
+        return None
+    wheel_str = str(wheel.resolve())
+    wheel_norm = os.path.normcase(os.path.normpath(wheel_str))
+    loaded = sys.modules.get("openvts_live")
+    loaded_file = str(getattr(loaded, "__file__", "") or "") if loaded is not None else ""
+    loaded_norm = os.path.normcase(os.path.normpath(loaded_file)) if loaded_file else ""
+    already_from_wheel = bool(loaded_norm) and loaded_norm.startswith(wheel_norm)
+    if not sys.path or os.path.normcase(os.path.normpath(sys.path[0])) != wheel_norm:
+        sys.path[:] = [
+            entry
+            for entry in sys.path
+            if os.path.normcase(os.path.normpath(entry)) != wheel_norm
+        ]
+        sys.path.insert(0, wheel_str)
+    if not already_from_wheel:
+        _purge_openvts_modules()
+    return wheel
+
+
+def ensure_packaged_openvts_package(
+    *, emit: Callable[[str], None] | None = None
+) -> bool:
+    """Reinstall the bundled openvts_live wheel when missing, outdated, broken, or replaced."""
+    if not IS_PACKAGED:
+        return True
+    say = emit or (lambda message: safe_print(message))
+    wheel = find_bundled_openvts_wheel()
+    if wheel is None:
+        say("未找到内置应用组件安装包（openvts_live-*.whl），无法安全启动，请重新安装。")
+        return False
+    expected_version = current_app_version()
+    stamp_path = PORTABLE_DIR / WHEEL_STAMP_FILENAME
+    current_wheel_sha = ""
+    with contextlib.suppress(OSError):
+        current_wheel_sha = _file_sha256(wheel)
+    recorded_wheel_sha = ""
+    with contextlib.suppress(OSError):
+        if stamp_path.is_file():
+            recorded_wheel_sha = stamp_path.read_text(encoding="utf-8").strip()
+
+    installed_version = _installed_openvts_version()
+    version_ok = installed_version == expected_version
+    sha_ok = (
+        bool(recorded_wheel_sha)
+        and bool(current_wheel_sha)
+        and recorded_wheel_sha == current_wheel_sha
+    )
+    if version_ok and sha_ok and _openvts_importable():
+        return True
+    say(f"正在恢复应用组件（{wheel.name}）...")
+    command = [
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--no-index",
+        "--no-deps",
+        "--force-reinstall",
+        str(wheel),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            **_subprocess_extra_kwargs(),
+        )
+    except Exception as exc:
+        say(f"应用组件恢复失败：{redact_sensitive_text(str(exc))}")
+        return False
+    if int(getattr(result, "returncode", 1)) != 0:
+        tail = str(getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
+        lines = tail.splitlines()
+        detail = lines[-1] if lines else f"exit={getattr(result, 'returncode', '?')}"
+        say(f"应用组件恢复失败：{detail}")
+        return False
+    _purge_openvts_modules()
+    verified_version = _installed_openvts_version()
+    if verified_version != expected_version or not _openvts_importable():
+        say(
+            f"应用组件恢复后校验失败（期望版本 {expected_version}，"
+            f"当前版本 {verified_version or '未安装'}），请重新安装。"
+        )
+        return False
+    if current_wheel_sha:
+        with contextlib.suppress(OSError):
+            stamp_path.write_text(current_wheel_sha, encoding="utf-8")
+    say(f"应用组件已恢复（{expected_version}）。")
+    return True
+
+
+def maintain_runtime(*, emit: Callable[[str], None] | None = None) -> int:
+    say = emit or (lambda message: safe_print(message))
+    pth_path = PORTABLE_DIR / PTH_FILENAME
+    if pth_path.exists():
+        with contextlib.suppress(OSError):
+            ensure_embed_pth(pth_path, DEFAULT_SRC_REL)
+    if IS_PACKAGED and not ensure_packaged_openvts_package(emit=say):
+        return 1
+    say("正在检查并自动维护运行依赖（首次准备可能需要几分钟，请保持联网）...")
+    ok, detail = run_pip_install_with_fallback(emit=say)
+    if ok:
+        say(detail)
+        return 0
+    with contextlib.suppress(Exception):
+        log_launch_failure(detail, data_dir=DEFAULT_DATA_DIR, context="maintain")
+    say(f"运行依赖准备失败：{detail}")
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Launcher preferences, model manager, updater and splash signaling
+# ---------------------------------------------------------------------------
+
+
+def signal_named_event(event_name: str | None) -> bool:
+    """Signal a Windows named event (used to dismiss the native splash screen)."""
+    if os.name != "nt" or not event_name or not str(event_name).strip():
+        return False
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_event = kernel32.OpenEventW
+        open_event.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        open_event.restype = wintypes.HANDLE
+        create_event = kernel32.CreateEventW
+        create_event.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        create_event.restype = wintypes.HANDLE
+        set_event = kernel32.SetEvent
+        set_event.argtypes = [wintypes.HANDLE]
+        set_event.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [wintypes.HANDLE]
+        close_handle.restype = wintypes.BOOL
+        name = str(event_name).strip()
+        handle = open_event(0x0002, False, name)
+        if not handle:
+            handle = create_event(None, True, False, name)
+        if not handle:
+            return False
+        try:
+            return bool(set_event(handle))
+        finally:
+            close_handle(handle)
+    except Exception:
+        return False
+
+
+def signal_hide_splash() -> bool:
+    """Hide the native splash screen before showing any Win32 dialog."""
+    return signal_named_event(os.environ.get(SPLASH_HIDE_EVENT_ENV))
+
+
+def launcher_prefs_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / LAUNCHER_PREFS_REL
+
+
+def load_launcher_prefs(data_dir: str | Path) -> dict[str, Any]:
+    prefs: dict[str, Any] = {"schema": 1, "mirror_mode": "auto", "skip_model_prompt": False}
+    try:
+        raw = json.loads(launcher_prefs_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return prefs
+    if isinstance(raw, dict):
+        mode = str(raw.get("mirror_mode") or "").strip().lower()
+        if mode in {"auto", "cn", "global"}:
+            prefs["mirror_mode"] = mode
+        prefs["skip_model_prompt"] = bool(raw.get("skip_model_prompt", False))
+    return prefs
+
+
+def save_launcher_prefs(
+    data_dir: str | Path,
+    updates: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prefs = load_launcher_prefs(data_dir)
+    for key, value in (updates or {}).items():
+        if key == "mirror_mode":
+            mode = str(value or "").strip().lower()
+            prefs["mirror_mode"] = mode if mode in {"auto", "cn", "global"} else "auto"
+        elif key == "skip_model_prompt":
+            prefs["skip_model_prompt"] = bool(value)
+        elif key in prefs:
+            prefs[key] = value
+    _atomic_write_json(launcher_prefs_path(data_dir), prefs)
+    return prefs
+
+
+def resolve_effective_mirror_mode(cli_mode: str | None, data_dir: str | Path) -> str:
+    """Resolve mirror mode (CLI > env > launcher_prefs.json) and persist CLI overrides."""
+    if cli_mode is not None and str(cli_mode).strip():
+        mode = str(cli_mode).strip().lower()
+        mode = mode if mode in {"auto", "cn", "global"} else "auto"
+        os.environ["OPENVTS_MIRROR_MODE"] = mode
+        with contextlib.suppress(OSError):
+            save_launcher_prefs(data_dir, {"mirror_mode": mode})
+        return mode
+    env_mode = os.environ.get("OPENVTS_MIRROR_MODE")
+    if env_mode and env_mode.strip():
+        return _normalize_mirror_mode(env_mode)
+    prefs = load_launcher_prefs(data_dir)
+    mode = _normalize_mirror_mode(prefs.get("mirror_mode"))
+    os.environ["OPENVTS_MIRROR_MODE"] = mode
+    return mode
+
+
+def parse_pref_updates(pairs: Sequence[str]) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    for pair in pairs:
+        if "=" not in str(pair):
+            raise ValueError("偏好设置格式应为 KEY=VALUE。")
+        key, raw_value = str(pair).split("=", 1)
+        key = key.strip()
+        value = raw_value.strip()
+        if not key:
+            raise ValueError("偏好设置缺少键名。")
+        if key == "mirror_mode":
+            mode = value.lower()
+            if mode not in {"auto", "cn", "global"}:
+                raise ValueError("镜像模式只能是 auto、cn 或 global。")
+            updates[key] = mode
+        elif key == "skip_model_prompt":
+            updates[key] = value.lower() in {"1", "true", "yes", "on"}
+        else:
+            updates[key] = value
+    return updates
+
+
+def _read_project_version(pyproject_path: str | Path) -> str:
+    try:
+        raw = Path(pyproject_path).read_text(encoding="utf-8")
+    except OSError:
+        return "0.0.0"
+    with contextlib.suppress(Exception):
+        import tomllib
+
+        data = tomllib.loads(raw)
+        project = data.get("project")
+        if isinstance(project, dict):
+            version = project.get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+    match = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', raw)
+    return match.group(1) if match else "0.0.0"
+
+
+def current_app_version() -> str:
+    """Return the packaged release version or the pyproject version in source mode."""
+    for manifest in (RELEASE_MANIFEST_PATH, ROOT / "runtime" / "app" / "release_manifest.json"):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and str(data.get("version") or "").strip():
+            return str(data["version"]).strip()
+    return _read_project_version(PYPROJECT_PATH)
+
+
+def load_dependency_specs(
+    pyproject_path: str | Path,
+    extras: str | Iterable[str] | None = None,
+) -> list[str]:
+    """Read project + optional dependency specs from pyproject.toml (for packaged repair)."""
+    path = Path(pyproject_path)
+    try:
+        import tomllib
+
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return []
+    extras_list = normalize_extras(extras)
+    specs: list[str] = [str(item) for item in project.get("dependencies", []) or []]
+    optional = project.get("optional-dependencies")
+    if isinstance(optional, dict):
+        for extra in extras_list:
+            specs.extend(str(item) for item in optional.get(extra, []) or [])
+    return _dedupe(specs)
+
+
+def _load_storage_module(module_name: str) -> Any:
+    """Import openvts_live.storage.<name>, preferring bundled wheel in packaged layout."""
+    if IS_PACKAGED:
+        _prefer_bundled_openvts_wheel()
+    elif SRC_DIR.is_dir():
+        src = str(SRC_DIR)
+        if src not in sys.path:
+            sys.path.insert(0, src)
+    try:
+        return importlib.import_module(f"openvts_live.storage.{module_name}")
+    except Exception:
+        if IS_PACKAGED and APP_DIR.is_dir():
+            import types
+            import zipfile
+
+            member = f"openvts_live/storage/{module_name}.py"
+            preferred = find_bundled_openvts_wheel()
+            wheels = (
+                [preferred]
+                if preferred is not None and preferred.is_file()
+                else sorted(APP_DIR.glob("openvts_live-*.whl"), reverse=True)
+            )
+            for wheel in wheels:
+                try:
+                    with zipfile.ZipFile(wheel) as zf:
+                        if member not in zf.namelist():
+                            continue
+                        source = zf.read(member).decode("utf-8")
+                except (OSError, zipfile.BadZipFile, KeyError, UnicodeDecodeError):
+                    continue
+                mod_name = f"_openvts_{module_name}"
+                module = types.ModuleType(mod_name)
+                module.__file__ = f"{wheel}!/{member}"
+                sys.modules[mod_name] = module
+                try:
+                    exec(compile(source, module.__file__, "exec"), module.__dict__)
+                except Exception:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                return module
+
+        candidates = [
+            SRC_DIR / "openvts_live" / "storage" / f"{module_name}.py",
+            PORTABLE_DIR
+            / "Lib"
+            / "site-packages"
+            / "openvts_live"
+            / "storage"
+            / f"{module_name}.py",
+        ]
+        for path in candidates:
+            if not path.is_file():
+                continue
+            spec = importlib.util.spec_from_file_location(f"_openvts_{module_name}", path)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            return module
+        raise
+
+
+def resolve_model_dirs(data_dir: str | Path) -> tuple[Path, Path]:
+    """Resolve the TTS / STT model folders from config.yaml or the default data layout."""
+    data_path = Path(data_dir)
+    default_tts = data_path / "tts_runtime"
+    default_stt = data_path / "models" / "stt"
+    values: dict[str, str] = {}
+    config_path = data_path / "config.yaml"
+    if config_path.is_file():
+        with contextlib.suppress(OSError):
+            raw = config_path.read_text(encoding="utf-8", errors="replace")
+            for key in ("tts_runtime_dir", "tts_models_dir", "stt_models_dir"):
+                match = re.search(rf"(?m)^\s*{key}\s*:\s*(.+?)\s*$", raw)
+                if match:
+                    values[key] = _extract_yaml_scalar(match.group(1))
+
+    def _resolve(value: str, fallback: Path, default_rel: Path) -> Path:
+        if not value:
+            return fallback
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = (ROOT / path).resolve()
+        with contextlib.suppress(OSError):
+            is_repo_default = path in {
+                (ROOT / "data" / default_rel).resolve(),
+                (DEFAULT_DATA_DIR / default_rel).resolve(),
+            }
+            is_custom_data = data_path.resolve() != DEFAULT_DATA_DIR.resolve()
+            if is_repo_default and is_custom_data:
+                return fallback
+        return path
+
+    return (
+        _resolve(values.get("tts_runtime_dir", ""), default_tts, Path("tts_runtime")),
+        _resolve(values.get("stt_models_dir", ""), default_stt, Path("models") / "stt"),
+    )
+
+
+TTS_TIER_MODES: tuple[str, ...] = ("low", "medium", "high")
+
+
+def load_tts_engine_mode(data_dir: str | Path) -> str:
+    """Read ``audio.tts_tier`` from config.yaml safely (stdlib fallback, default low)."""
+    config_path = Path(data_dir) / "config.yaml"
+    if not config_path.is_file():
+        return "low"
+    with contextlib.suppress(Exception):
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+        in_audio = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent == 0:
+                in_audio = stripped.startswith("audio:")
+                continue
+            if in_audio:
+                match = re.match(r"^\s+tts_tier\s*:\s*(.+?)\s*$", line)
+                if match:
+                    val = _extract_yaml_scalar(match.group(1)).strip().lower()
+                    if val in TTS_TIER_MODES:
+                        return val
+    return "low"
+
+
+def set_tts_engine_mode(data_dir: str | Path, mode: str) -> dict[str, Any]:
+    """Update ``audio.tts_tier`` cleanly via AssetRepository without losing other settings."""
+    normalized = str(mode or "").strip().lower()
+    if normalized not in TTS_TIER_MODES:
+        raise ValueError(f"不支持的语音档位：{mode!r}（可选：{', '.join(TTS_TIER_MODES)}）")
+    if IS_PACKAGED:
+        _prefer_bundled_openvts_wheel()
+    else:
+        ensure_src_on_path()
+    data_path = Path(data_dir)
+    from openvts_live.storage.repository import AssetRepository
+
+    repo = AssetRepository(data_path)
+    config = repo.load_config()
+    previous = str(getattr(config.audio, "tts_tier", "low") or "low")
+    config.audio.tts_tier = normalized  # type: ignore[assignment]
+    saved_path = repo.save_config(config)
+    return {
+        "status": "ok",
+        "tts_tier": normalized,
+        "tts_engine": normalized,
+        "previous_tts_tier": previous,
+        "config_path": str(saved_path),
+    }
+
+
+def build_zipvoice_status(data_dir: str | Path) -> dict[str, Any]:
+    """Build read-only status for the low-tier OpenVoice V2 + MeloTTS runtime."""
+    tts_runtime_dir, _ = resolve_model_dirs(data_dir)
+    tts_tier = load_tts_engine_mode(data_dir)
+    try:
+        downloader = _load_storage_module("model_downloader")
+        status = dict(downloader.voicelab_runtime_status(tts_runtime_dir))
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "ready": False,
+            "runtime_dir": str(tts_runtime_dir),
+            "summary_zh": "低档语音引擎状态暂不可用",
+            "license_notice": (
+                "OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may carry "
+                "non-commercial restrictions."
+            ),
+            "download_bytes": 0,
+            "zipvoice_download_mb": 0,
+            "tts_tier": tts_tier,
+            "tts_engine": tts_tier,
+            "error": redact_sensitive_text(str(exc), data_dir=data_dir),
+        }
+    status["status"] = "ok"
+    status["download_bytes"] = 0
+    status["zipvoice_download_mb"] = 0
+    status["tts_tier"] = tts_tier
+    status["tts_engine"] = tts_tier
+    return status
+
+
+def build_hardware_probe(data_dir: str | Path) -> dict[str, Any]:
+    """Probe 64-bit GPU VRAM, CPU cores, RAM, tier recommendation, and runtime status."""
+    hw_mod = _load_storage_module("hardware")
+    report = dict(hw_mod.probe_hardware())
+    zv_status = build_zipvoice_status(data_dir)
+    report["zipvoice_status"] = zv_status
+    report["tts_tier"] = zv_status.get("tts_tier", "low")
+    report["tts_engine"] = zv_status.get("tts_engine", "low")
+    report["zipvoice_download_mb"] = 0
+    report["data_dir"] = str(Path(data_dir))
+    return report
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    for item in path.rglob("*"):
+        if not item.is_file():
+            continue
+        if ".downloads" in item.parts:
+            continue
+        with contextlib.suppress(OSError):
+            total += item.stat().st_size
+    return total
+
+
+def normalize_model_bundle_selection(raw: str | None) -> tuple[list[str], str]:
+    """Map --bundles values to (bundle ids, model_downloader only selector)."""
+    if not raw or not str(raw).strip():
+        return list(MODEL_BUNDLE_IDS), "all"
+    items = [part.strip().lower() for part in str(raw).split(",") if part.strip()]
+    allowed = set(MODEL_BUNDLE_IDS) | {"all", "both", "stt"}
+    invalid = [item for item in items if item not in allowed]
+    if invalid:
+        raise ValueError(f"不支持的语音模型：{', '.join(invalid)}")
+    if "all" in items or "both" in items:
+        return list(MODEL_BUNDLE_IDS), "all"
+    if "stt" in items:
+        return ["sensevoice", "silero_vad"], "stt"
+    selected = [bundle_id for bundle_id in MODEL_BUNDLE_IDS if bundle_id in items]
+    if not selected:
+        return list(MODEL_BUNDLE_IDS), "all"
+    if set(selected) <= {"sensevoice", "silero_vad"}:
+        return selected, "stt"
+    return selected, "all"
+
+
+def _mirror_mode_label(mode: str | None) -> str:
+    normalized = _normalize_mirror_mode(mode)
+    return {"auto": "自动选择最快源", "cn": "国内镜像优先", "global": "官方直连优先"}.get(
+        normalized, normalized
+    )
+
+
+def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) -> dict[str, Any]:
+    """Build the read-only voice model status report."""
+    downloader = _load_storage_module("model_downloader")
+    tts_dir, stt_dir = resolve_model_dirs(data_dir)
+    readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir)
+    ready_map = {
+        "sensevoice": bool(readiness.get("stt_ready")),
+        "silero_vad": bool(readiness.get("vad_ready")),
+    }
+    bundles: list[dict[str, Any]] = []
+    missing_download_bytes = 0
+    for bundle_id in MODEL_BUNDLE_IDS:
+        bundle = downloader.BUNDLES_BY_ID.get(bundle_id)
+        if bundle is None:
+            continue
+        ready = ready_map.get(bundle_id, False)
+        size = int(bundle.archive_size or 0)
+        if not ready:
+            missing_download_bytes += size
+        bundles.append(
+            {
+                "id": bundle_id,
+                "label_zh": bundle.label_zh,
+                "kind": bundle.kind,
+                "target": bundle.target,
+                "ready": ready,
+                "status_zh": "已就绪" if ready else "未下载",
+                "download_bytes": size,
+            }
+        )
+    tts_bytes = _dir_size_bytes(tts_dir)
+    stt_bytes = _dir_size_bytes(stt_dir)
+    if mirror_mode is not None and str(mirror_mode).strip():
+        resolved_mode = _normalize_mirror_mode(mirror_mode)
+    else:
+        pref_mode = load_launcher_prefs(data_dir).get("mirror_mode")
+        resolved_mode = _normalize_mirror_mode(os.environ.get("OPENVTS_MIRROR_MODE") or pref_mode)
+    return {
+        "status": "ok",
+        "mirror_mode": resolved_mode,
+        "mirror_label": _mirror_mode_label(resolved_mode),
+        "data_dir": str(Path(data_dir)),
+        "tts_dir": str(tts_dir),
+        "stt_dir": str(stt_dir),
+        "tts_ready": bool(readiness.get("tts_ready")),
+        "stt_ready": bool(readiness.get("stt_ready")),
+        "vad_ready": bool(readiness.get("vad_ready")),
+        "all_ready": bool(readiness.get("all_ready")),
+        "missing_bundles": list(readiness.get("missing_bundles") or []),
+        "summary_zh": readiness.get("summary_zh", ""),
+        "tts_status_zh": readiness.get("tts_status_zh", "未下载"),
+        "stt_status_zh": readiness.get("stt_status_zh", "未下载"),
+        "bundles": bundles,
+        "tts_installed_bytes": tts_bytes,
+        "stt_installed_bytes": stt_bytes,
+        "installed_bytes": tts_bytes + stt_bytes,
+        "missing_download_bytes": missing_download_bytes,
+        "python": sys.executable,
+        "python_version": platform.python_version(),
+        "layout": "packaged" if IS_PACKAGED else "source",
+    }
+
+
+def _run_download_models(
+    data_dir: Path,
+    *,
+    bundles_raw: str | None = None,
+    json_progress: bool = False,
+    mirror_mode: str | None = None,
+) -> int:
+    try:
+        _selected, only = normalize_model_bundle_selection(bundles_raw)
+    except ValueError as exc:
+        if json_progress:
+            _print_json_line({"type": "error", "message": str(exc)})
+        else:
+            safe_print(str(exc), stream="stderr")
+        return 2
+    resolved_mode = _normalize_mirror_mode(mirror_mode or os.environ.get("OPENVTS_MIRROR_MODE"))
+    tts_dir, stt_dir = resolve_model_dirs(data_dir)
+    last_line = {"text": ""}
+
+    def _emit_human(message: str) -> None:
+        if not message or message == last_line["text"]:
+            return
+        last_line["text"] = message
+        safe_print(message)
+
+    def _progress(bundle_id: str, label_zh: str, done: int, total: int, stage: str) -> None:
+        if json_progress:
+            percent = round(min(100.0, done * 100.0 / total), 2) if total > 0 else 0.0
+            _print_json_line(
+                {
+                    "type": "progress",
+                    "bundle": bundle_id,
+                    "label": label_zh,
+                    "stage": stage,
+                    "done": int(done),
+                    "total": int(total),
+                    "percent": percent,
+                    "mirror_mode": resolved_mode,
+                }
+            )
+            return
+        if stage == "downloading":
+            if total > 0:
+                pct = int(min(100, max(0, done * 100 // total)))
+                _emit_human(
+                    f"正在下载{label_zh}… {pct}% ({done / 1048576:.0f} / {total / 1048576:.0f} MB)"
+                )
+            else:
+                _emit_human(f"正在下载{label_zh}… 已下载 {done / 1048576:.0f} MB")
+        elif stage == "extracting":
+            _emit_human(f"正在解压{label_zh}…")
+        elif stage == "verifying":
+            _emit_human(f"正在检查{label_zh}…")
+        elif stage == "installing":
+            _emit_human(f"正在启用{label_zh}…")
+        elif stage == "done":
+            _emit_human(f"{label_zh}已就绪")
+
+    started = {
+        "type": "status",
+        "stage": "starting",
+        "message": f"正在准备下载语音模型（{_mirror_mode_label(resolved_mode)}）...",
+        "mirror_mode": resolved_mode,
+    }
+    if json_progress:
+        _print_json_line(started)
+    else:
+        safe_print(started["message"])
+    try:
+        downloader = _load_storage_module("model_downloader")
+        report = downloader.download_missing_voice_models(
+            tts_dir=tts_dir,
+            stt_dir=stt_dir,
+            only=only,
+            mirror_mode=resolved_mode,
+            progress_callback=_progress,
+        )
+    except Exception as exc:
+        message = redact_sensitive_text(str(exc), data_dir=data_dir)
+        if json_progress:
+            _print_json_line({"type": "error", "message": message})
+        else:
+            safe_print(f"语音模型下载失败：{message}", stream="stderr")
+        return 1
+    if json_progress:
+        _print_json_line(
+            {
+                "type": "done",
+                "success": bool(report.get("success")),
+                "cancelled": bool(report.get("cancelled")),
+                "downloaded": list(report.get("downloaded") or []),
+                "skipped": list(report.get("skipped") or []),
+                "failed": list(report.get("failed") or []),
+                "readiness": report.get("readiness") or {},
+                "message": report.get("message_zh", ""),
+                "mirror_mode": resolved_mode,
+            }
+        )
+    else:
+        safe_print(str(report.get("message_zh") or ""))
+        readiness = report.get("readiness") or {}
+        safe_print(
+            f"说话声音：{readiness.get('tts_status_zh', '未下载')}；"
+            f"听音识别：{readiness.get('stt_status_zh', '未下载')}"
+        )
+    return 0 if report.get("success") else 1
+
+
+def _run_check_update(data_dir: Path, *, update_url: str | None = None) -> int:
+    try:
+        updater = _load_storage_module("updater")
+    except Exception as exc:
+        message = redact_sensitive_text(str(exc), data_dir=data_dir)
+        _print_json_line(
+            {
+                "status": "error",
+                "update_available": False,
+                "current_version": current_app_version(),
+                "latest_version": None,
+                "message": f"更新组件不可用：{message}",
+            }
+        )
+        return 1
+    current = current_app_version()
+    mode = os.environ.get("OPENVTS_MIRROR_MODE") or "auto"
+    try:
+        report = updater.check_for_update(current, mode=mode, update_url=update_url)
+    except Exception as exc:
+        report = {
+            "status": "error",
+            "update_available": False,
+            "current_version": current,
+            "latest_version": None,
+            "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+        }
+    report.setdefault("current_version", current)
+    report["app_version"] = current
+    report["layout"] = "packaged" if IS_PACKAGED else "source"
+    _print_json_line(report)
+    return (
+        0
+        if report.get("status")
+        in {"up_to_date", "update_available", "offline", "unavailable", "rate_limited"}
+        else 1
+    )
+
+
+def _run_download_update(
+    data_dir: Path,
+    *,
+    update_url: str | None = None,
+    json_progress: bool = False,
+    dest_dir: str | None = None,
+) -> int:
+    def _emit(payload: dict[str, Any]) -> None:
+        if json_progress:
+            _print_json_line(payload)
+        else:
+            message = payload.get("message") or payload.get("path") or ""
+            if message:
+                safe_print(str(message))
+
+    try:
+        updater = _load_storage_module("updater")
+    except Exception as exc:
+        _emit({"type": "error", "message": f"更新组件不可用：{redact_sensitive_text(str(exc))}"})
+        return 1
+    current = current_app_version()
+    mode = os.environ.get("OPENVTS_MIRROR_MODE") or "auto"
+    _emit({"type": "status", "stage": "checking", "message": "正在检查最新版本..."})
+    info = updater.check_for_update(current, mode=mode, update_url=update_url)
+    asset = info.get("asset")
+    if not info.get("update_available") or not isinstance(asset, dict):
+        message = str(info.get("message") or "当前没有可用更新。")
+        _emit(
+            {
+                "type": "done",
+                "success": False,
+                "status": info.get("status"),
+                "version": info.get("latest_version"),
+                "message": message,
+            }
+        )
+        return 0 if info.get("status") in {"up_to_date", "unavailable"} else 1
+
+    out_dir = Path(dest_dir).expanduser() if dest_dir else (data_dir / "runtime" / "updates")
+    if not out_dir.is_absolute():
+        out_dir = (ROOT / out_dir).resolve()
+    last_percent = [-1]
+
+    def _on_progress(done: int, total: int) -> None:
+        percent = round(min(100.0, done * 100.0 / total), 2) if total > 0 else 0.0
+        if json_progress:
+            _print_json_line(
+                {
+                    "type": "progress",
+                    "stage": "downloading",
+                    "done": int(done),
+                    "total": int(total),
+                    "percent": percent,
+                    "version": info.get("latest_version"),
+                    "filename": asset.get("name"),
+                }
+            )
+            return
+        if int(percent) != last_percent[0]:
+            last_percent[0] = int(percent)
+            if total > 0:
+                safe_print(
+                    f"正在下载更新 {info.get('latest_version')}… {int(percent)}% "
+                    f"({done / 1048576:.1f} / {total / 1048576:.1f} MB)"
+                )
+            else:
+                safe_print(f"正在下载更新… {done / 1048576:.1f} MB")
+
+    try:
+        result = updater.download_update(asset, out_dir, mode=mode, progress_callback=_on_progress)
+    except Exception as exc:
+        message = redact_sensitive_text(str(exc), data_dir=data_dir)
+        _emit({"type": "error", "message": message})
+        return 1
+    _emit(
+        {
+            "type": "done",
+            "success": True,
+            "status": "downloaded",
+            "path": result["path"],
+            "filename": result["filename"],
+            "bytes": result["bytes"],
+            "sha256": result["sha256"],
+            "version": info.get("latest_version"),
+            "verified_sha256": bool(result.get("verified_sha256")),
+            "message": f"更新包已下载：{result['filename']}",
+        }
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Secret redaction, logging and popups
+# ---------------------------------------------------------------------------
+
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(api[_-]?key|apikey|(?:^|_)key(?:$|_)|token|secret|password|passwd|cookie|auth|credential)"
+)
+_REDACT_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"(?i)(https?://)[^:/@\s]+:[^@\s]+@", r"\1***@"),
+    (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/\-=]{6,}", r"\1***"),
+    (r"sk-[A-Za-z0-9_\-]{6,}", "***"),
+    (
+        r"(?i)((?:api[_-]?key|apikey|token|secret|password|passwd|authorization|cookie)"
+        r"\s*[:=]\s*)([\"'])(.*?)\2",
+        r"\1\2***\2",
+    ),
+    (
+        r"(?i)((?:api[_-]?key|apikey|token|secret|password|passwd|authorization|cookie)"
+        r"\s*[:=]\s*)([^\s\"',;}{]+)",
+        r"\1***",
+    ),
+    (
+        r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|sig|signature|"
+        r"sessdata|password)=)([^&\s]+)",
+        r"\1***",
+    ),
+)
+_NON_SECRET_VALUES = {"true", "false", "none", "null", "~", "yes", "no", "[]", "{}"}
+
+
+def _collect_env_secrets() -> set[str]:
+    secrets: set[str] = set()
+    for key, value in os.environ.items():
+        if not value or len(value) < 4 or value.strip().lower() in _NON_SECRET_VALUES:
+            continue
+        if _SENSITIVE_KEY_RE.search(key):
+            secrets.add(value)
+    return secrets
+
+
+def _collect_config_secrets(config_path: Path | None) -> set[str]:
+    secrets: set[str] = set()
+    if config_path is None or not config_path.is_file():
+        return secrets
+    try:
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return secrets
+    for line in raw.splitlines():
+        match = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*:\s*(.+?)\s*$", line)
+        if not match or not _SENSITIVE_KEY_RE.search(match.group(1)):
+            continue
+        value = _extract_yaml_scalar(match.group(2))
+        if len(value) >= 4 and value.lower() not in _NON_SECRET_VALUES:
+            secrets.add(value)
+    return secrets
+
+
+def _extract_yaml_scalar(raw_value: str) -> str:
+    value = raw_value.strip()
+    if not value or value.startswith("#"):
+        return ""
+    if value[0] in {"'", '"'}:
+        quote = value[0]
+        end = value.find(quote, 1)
+        return value[1:end] if end != -1 else value[1:]
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def redact_sensitive_text(text: str, *, data_dir: str | Path | None = None) -> str:
+    """Redact env/config secrets and common token patterns from logs and dialogs."""
+    if not text:
+        return text
+    base_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+    secrets = _collect_env_secrets() | _collect_config_secrets(base_dir / "config.yaml")
+    redacted = str(text)
+    for secret in sorted(secrets, key=len, reverse=True):
+        redacted = redacted.replace(secret, "***")
+    for pattern, replacement in _REDACT_PATTERNS:
+        redacted = re.sub(pattern, replacement, redacted)
+    return redacted
+
+
+def log_launch_failure(
+    message: str,
+    *,
+    data_dir: str | Path | None = None,
+    exc_info: str | None = None,
+    context: str = "startup error",
+) -> Path:
+    """Append a redacted failure entry to ``<data_dir>/logs/launch.log`` (never root)."""
+    base_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+    logs_dir = base_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / "launch.log"
+    safe_message = redact_sensitive_text(message, data_dir=base_dir)
+    safe_trace = redact_sensitive_text(exc_info, data_dir=base_dir) if exc_info else ""
+    timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    entry = f"[{timestamp}] {context}: {safe_message}"
+    if safe_trace:
+        entry += "\n" + safe_trace.rstrip()
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(entry + "\n")
+    return log_path
+
+
+def format_error_body(cause: str, log_display: str = LOG_DISPLAY_PATH) -> str:
+    clean = " ".join(str(cause).split()) or "未知错误"
+    if len(clean) > 240:
+        clean = clean[:237] + "..."
+    return f"软件未能正常启动，请查看日志：{log_display}\n\n原因：{clean}"
+
+
+def show_error_popup(body: str, title: str = POPUP_TITLE_ERROR) -> None:
+    signal_hide_splash()
+    if os.name == "nt":
+        result = _win32_message_box(body, title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND)
+        if result is not None:
+            return
+    safe_print(f"{title}: {body}", stream="stderr")
+
+
+def _handle_failure(
+    exc: BaseException,
+    *,
+    data_dir: Path,
+    windowless: bool,
+    show_popup: bool = True,
+) -> int:
+    trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    cause = redact_sensitive_text(str(exc) or exc.__class__.__name__, data_dir=data_dir)
+    with contextlib.suppress(Exception):
+        log_launch_failure(cause, data_dir=data_dir, exc_info=trace)
+    if show_popup and windowless:
+        show_error_popup(format_error_body(cause))
+    else:
+        safe_print(f"OpenVTS-Live 启动失败：{cause}", stream="stderr")
+        safe_print(f"日志：{data_dir / 'logs' / 'launch.log'}", stream="stderr")
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Data initialization, check mode and GUI launch
+# ---------------------------------------------------------------------------
+
+
+DATA_SUBDIRS: tuple[str, ...] = (
+    "logs",
+    "runtime",
+    "short_term",
+    "vaults",
+    "voices",
+    "personas",
+    "voicepacks",
+    "models",
+    "tts_runtime",
+    "models/stt",
+)
+
+
+def resolve_data_dir(raw: str | None = None) -> Path:
+    if not raw:
+        return DEFAULT_DATA_DIR
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = (ROOT / path).resolve()
+    return path
+
+
+def ensure_data_layout(
+    data_dir: str | Path,
+    *,
+    provider: str = "deepseek",
+    vts_profile: str = "ios",
+) -> dict[str, Any]:
+    """Ensure data subdirectories and a default config.yaml without overwriting existing ones."""
+    data_path = Path(data_dir)
+    cfg_path = data_path / "config.yaml"
+    for rel in DATA_SUBDIRS:
+        (data_path / rel).mkdir(parents=True, exist_ok=True)
+    created_config = False
+    if not cfg_path.exists():
+        ensure_src_on_path()
+        try:
+            from openvts_live.cli import run_init
+        except Exception as exc:  # pragma: no cover - depends on installed runtime
+            raise LaunchError(f"无法加载初始化模块：{exc}") from exc
+        # Always pass the resolved data path; never use the relative "data" shorthand here,
+        # because main() runs os.chdir(ROOT) and workspace-wrapper mode keeps data outside ROOT.
+        init_arg: str | Path = str(data_path)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = run_init(
+                data_dir=init_arg,
+                provider=provider,
+                vts_profile=vts_profile,
+                force=False,
+            )
+        if rc != 0:
+            raise LaunchError(f"初始化本地配置失败（退出码 {rc}）：{cfg_path}")
+        created_config = True
+    return {
+        "data_dir": str(data_path),
+        "config_path": str(cfg_path),
+        "created_config": created_config,
+    }
+
+
+def _print_json_line(payload: dict[str, Any]) -> None:
+    target = sys.stdout
+    if target is None:
+        return
+    try:
+        target.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        target.flush()
+    except UnicodeEncodeError:
+        target.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        target.flush()
+
+
+def _runtime_ready() -> bool:
+    try:
+        return not is_env_maintenance_needed(
+            ENV_STAMP_PATH,
+            PYPROJECT_PATH,
+            REQUIRED_RUNTIME_MODULES,
+            RUNTIME_EXTRAS,
+        )
+    except Exception:
+        return False
+
+
+def _run_check_mode(data_dir: Path) -> int:
+    ensure_src_on_path()
+    config_path = data_dir / "config.yaml"
+    try:
+        needed = is_env_maintenance_needed(
+            ENV_STAMP_PATH,
+            PYPROJECT_PATH,
+            REQUIRED_RUNTIME_MODULES,
+            RUNTIME_EXTRAS,
+        )
+        missing = missing_required_modules(REQUIRED_RUNTIME_MODULES)
+    except Exception as exc:
+        payload = {
+            "status": "error",
+            "ready": False,
+            "error": redact_sensitive_text(str(exc), data_dir=data_dir),
+            "config_exists": config_path.is_file(),
+            "layout": "packaged" if IS_PACKAGED else "source",
+        }
+        _print_json_line(payload)
+        return 1
+
+    ready = (not needed) and (not missing)
+    payload: dict[str, Any] = {
+        "status": "ok" if ready else "not_ready",
+        "ready": ready,
+        "maintenance_needed": needed,
+        "missing_modules": missing,
+        "python": sys.executable,
+        "python_version": platform.python_version(),
+        "portable_python": _is_portable_interpreter(),
+        "data_dir": str(data_dir),
+        "config_path": str(config_path),
+        "config_exists": config_path.is_file(),
+        "app_root": str(ROOT),
+        "layout": "packaged" if IS_PACKAGED else "source",
+        "app_version": current_app_version(),
+    }
+    _print_json_line(payload)
+    return 0 if ready else 1
+
+
+def launch_gui(
+    data_dir: Path,
+    *,
+    connect_vts: bool = True,
+    vts_profile: str | None = None,
+    smoke_exit_ms: int | None = None,
+) -> int:
+    """Launch the Fluent desktop GUI; ``smoke_exit_ms`` is a test-only auto-close hook."""
+    if smoke_exit_ms and smoke_exit_ms > 0:
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([sys.argv[0] if sys.argv else "OpenVTS-Live"])
+        QTimer.singleShot(int(smoke_exit_ms), app.quit)
+    from openvts_live.ui import launch_desktop_app
+
+    return int(
+        launch_desktop_app(
+            data_dir=data_dir,
+            connect_vts=connect_vts,
+            vts_profile=vts_profile,
+        )
+    )
+
+
+def _run_shutdown_instance(data_dir: Path) -> int:
+    """Terminate the verified OpenVTS-Live instance recorded in this data directory.
+
+    Used by the Windows installer/uninstaller before replacing or removing files. Only a
+    process matching the lock record's PID, executable path, creation time and cmdline is
+    ever terminated (see is_openvts_instance / terminate_instance).
+    """
+    lock_path = data_dir / INSTANCE_LOCK_REL
+    record = read_instance_record(lock_path)
+    if record is None:
+        _print_json_line({"status": "ok", "terminated": False, "reason": "not_running"})
+        return 0
+    if not is_openvts_instance(record):
+        _print_json_line({"status": "ok", "terminated": False, "reason": "stale_or_mismatch"})
+        return 0
+    try:
+        pid = int(record.get("pid"))
+    except (TypeError, ValueError):
+        _print_json_line({"status": "ok", "terminated": False, "reason": "invalid_record"})
+        return 0
+    terminated = terminate_instance(pid, expected_record=record)
+    if terminated:
+        cleanup_instance_lock(lock_path, owner_pid=pid)
+        _print_json_line({"status": "ok", "terminated": True, "pid": pid})
+        return 0
+    _print_json_line({"status": "error", "terminated": False, "pid": pid})
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="launch_app.py",
+        description="OpenVTS-Live portable launcher and runtime auto-maintainer",
+    )
+    parser.add_argument(
+        "--probe-ready",
+        action="store_true",
+        help="Exit 0 silently when the portable runtime is ready, otherwise exit 1",
+    )
+    parser.add_argument(
+        "--maintain",
+        action="store_true",
+        help="Install/repair runtime dependencies using the mirror fallback chain",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Print a read-only JSON readiness status without opening the UI",
+    )
+    parser.add_argument(
+        "--model-status",
+        action="store_true",
+        help="Print a read-only JSON report of installed voice models",
+    )
+    parser.add_argument(
+        "--hardware-probe",
+        action="store_true",
+        help="Print a read-only JSON report of 64-bit GPU VRAM, CPU, RAM, and voice-tier hint",
+    )
+    parser.add_argument(
+        "--zipvoice-status",
+        action="store_true",
+        help="Print a read-only JSON report of the OpenVoice V2 + MeloTTS low-tier runtime",
+    )
+    parser.add_argument(
+        "--set-tts-engine",
+        choices=("low", "medium", "high"),
+        default=None,
+        help="Persist audio.tts_tier in config.yaml (low, medium, or high)",
+    )
+    parser.add_argument(
+        "--download-models",
+        action="store_true",
+        help="Download missing voice models with automatic mirror switching",
+    )
+    parser.add_argument(
+        "--bundles",
+        default=None,
+        help="Comma-separated STT/VAD model bundles: sensevoice,silero_vad",
+    )
+    parser.add_argument(
+        "--json-progress",
+        action="store_true",
+        help="Emit JSONL progress events to stdout",
+    )
+    parser.add_argument(
+        "--check-update",
+        action="store_true",
+        help="Print a read-only JSON report about the latest application release",
+    )
+    parser.add_argument(
+        "--download-update",
+        action="store_true",
+        help="Download the latest update package with mirror fallback and SHA-256 verification",
+    )
+    parser.add_argument(
+        "--update-url",
+        default=None,
+        help="Override the update metadata URL (https only)",
+    )
+    parser.add_argument(
+        "--download-dest",
+        default=None,
+        help="Destination directory for downloaded update packages",
+    )
+    parser.add_argument(
+        "--mirror-mode",
+        choices=("auto", "cn", "global"),
+        default=None,
+        help="Download mirror mode: auto / cn / global",
+    )
+    parser.add_argument(
+        "--set-prefs",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help="Persist launcher preferences (mirror_mode, skip_model_prompt)",
+    )
+    parser.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="Skip the voice model prompt (consumed by the native launcher)",
+    )
+    parser.add_argument(
+        "--no-vts",
+        action="store_true",
+        help="Launch without connecting to VTube Studio",
+    )
+    parser.add_argument(
+        "--console",
+        action="store_true",
+        help="Stay attached to the console and use the [y/N] restart prompt",
+    )
+    parser.add_argument(
+        "--no-install",
+        action="store_true",
+        help="Do not run automatic dependency maintenance",
+    )
+    parser.add_argument(
+        "--replace-existing",
+        action="store_true",
+        help="Close an already running instance without prompting",
+    )
+    parser.add_argument(
+        "--abort-if-running",
+        action="store_true",
+        help="Exit 0 immediately when another instance is already running",
+    )
+    parser.add_argument(
+        "--shutdown-instance",
+        action="store_true",
+        help="Terminate the verified OpenVTS-Live instance recorded in data/runtime/instance.json",
+    )
+    parser.add_argument("--data-dir", default=None, help="Local data directory (default: ./data)")
+    parser.add_argument(
+        "--vts-profile",
+        choices=("ios", "vbridger"),
+        default=None,
+        help="Override VTS tracking profile",
+    )
+    parser.add_argument("--smoke-exit-ms", type=int, default=0, help=argparse.SUPPRESS)
+    return parser
+
+
+def _maintain_hint_command() -> str:
+    if IS_PACKAGED:
+        return r"runtime\python\python.exe runtime\app\launch_app.py --maintain"
+    if WORKSPACE_DIR is not None:
+        return (
+            f"{WORKSPACE_DIR.name}\\python_embeded\\python.exe "
+            f"{ROOT.name}\\scripts\\launch_app.py --maintain"
+        )
+    return r"python_embeded\python.exe scripts\launch_app.py --maintain"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
+    ensure_src_on_path()
+    os.chdir(ROOT)
+    data_dir = resolve_data_dir(args.data_dir)
+    windowless = is_windowless()
+    mirror_mode = resolve_effective_mirror_mode(args.mirror_mode, data_dir)
+
+    if args.set_prefs:
+        try:
+            updates = parse_pref_updates(args.set_prefs)
+            prefs = save_launcher_prefs(data_dir, updates)
+        except (ValueError, OSError) as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 2
+        if "mirror_mode" in updates:
+            os.environ["OPENVTS_MIRROR_MODE"] = str(prefs.get("mirror_mode") or "auto")
+        _print_json_line(
+            {"status": "ok", "prefs": prefs, "path": str(launcher_prefs_path(data_dir))}
+        )
+        return 0
+
+    if args.shutdown_instance:
+        return _run_shutdown_instance(data_dir)
+
+    if args.hardware_probe:
+        _prefer_bundled_openvts_wheel()
+        try:
+            report = build_hardware_probe(data_dir)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.zipvoice_status:
+        _prefer_bundled_openvts_wheel()
+        try:
+            report = build_zipvoice_status(data_dir)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.set_tts_engine:
+        _prefer_bundled_openvts_wheel()
+        try:
+            report = set_tts_engine_mode(data_dir, args.set_tts_engine)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.model_status:
+        try:
+            report = build_model_status(data_dir, mirror_mode=mirror_mode)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.check_update:
+        return _run_check_update(data_dir, update_url=args.update_url)
+
+    if args.download_update:
+        return _run_download_update(
+            data_dir,
+            update_url=args.update_url,
+            json_progress=bool(args.json_progress),
+            dest_dir=args.download_dest,
+        )
+
+    if args.download_models:
+        return _run_download_models(
+            data_dir,
+            bundles_raw=args.bundles,
+            json_progress=bool(args.json_progress),
+            mirror_mode=mirror_mode,
+        )
+
+    if args.probe_ready:
+        return 0 if _runtime_ready() else 1
+
+    if args.maintain:
+        if not _is_portable_interpreter():
+            safe_print(f"请使用便携版 Python 运行维护：{_maintain_hint_command()}", stream="stderr")
+            return 2
+        try:
+            return maintain_runtime()
+        except Exception as exc:
+            return _handle_failure(
+                exc,
+                data_dir=data_dir,
+                windowless=windowless,
+                show_popup=False,
+            )
+
+    if args.check:
+        return _run_check_mode(data_dir)
+
+    lock_path = data_dir / INSTANCE_LOCK_REL
+    try:
+        interactive = "gui" if windowless else "console"
+        should_continue, _status, _existing_pid = acquire_instance_lock(
+            lock_path,
+            replace_existing=bool(args.replace_existing),
+            abort_if_running=bool(args.abort_if_running),
+            interactive=interactive,
+            emit=lambda message: safe_print(message),
+        )
+        if not should_continue:
+            return 0
+        atexit.register(cleanup_instance_lock, lock_path)
+        try:
+            if (
+                IS_PACKAGED
+                and _is_portable_interpreter()
+                and not ensure_packaged_openvts_package(
+                    emit=lambda message: safe_print(message),
+                )
+            ):
+                raise LaunchError(
+                    "应用组件更新或恢复失败，请尝试运行「修复运行环境」或重新安装。"
+                )
+            if is_env_maintenance_needed(
+                ENV_STAMP_PATH,
+                PYPROJECT_PATH,
+                REQUIRED_RUNTIME_MODULES,
+                RUNTIME_EXTRAS,
+            ):
+                if args.no_install:
+                    raise LaunchError("运行环境尚未就绪，且已指定 --no-install（已跳过自动维护）。")
+                if not _is_portable_interpreter():
+                    raise LaunchError(
+                        "自动维护仅允许在便携版 Python 中运行。请使用："
+                        f"{_maintain_hint_command()}"
+                    )
+                safe_print(
+                    "检测到运行环境尚未就绪，正在自动维护（首次准备可能需要几分钟，请保持联网）..."
+                )
+                ok, detail = run_pip_install_with_fallback(
+                    emit=lambda message: safe_print(message),
+                )
+                if not ok:
+                    raise LaunchError(detail)
+                safe_print("运行环境已就绪。")
+            ensure_data_layout(data_dir)
+            return launch_gui(
+                data_dir,
+                connect_vts=not args.no_vts,
+                vts_profile=args.vts_profile,
+                smoke_exit_ms=args.smoke_exit_ms or None,
+            )
+        finally:
+            cleanup_instance_lock(lock_path)
+            atexit.unregister(cleanup_instance_lock)
+    except Exception as exc:
+        return _handle_failure(
+            exc,
+            data_dir=data_dir,
+            windowless=windowless,
+            show_popup=True,
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

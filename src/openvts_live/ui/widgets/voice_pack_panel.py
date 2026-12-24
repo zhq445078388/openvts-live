@@ -1,0 +1,423 @@
+"""One-click voice pack download banner/row shared by the running view and settings."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import PrimaryPushButton, PushButton
+
+from openvts_live.logging_setup import get_logger
+from openvts_live.storage.model_downloader import (
+    download_missing_voice_models,
+    get_voice_model_readiness,
+)
+from openvts_live.storage.repository import AssetRepository
+
+logger = get_logger("ui.voice_pack_panel")
+
+READY_BADGE_STYLE = (
+    "background-color: #ecfdf5; color: #059669; font-size: 12px; "
+    "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
+)
+MISSING_BADGE_STYLE = (
+    "background-color: #fef3c7; color: #b45309; font-size: 12px; "
+    "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
+)
+BANNER_TEXT = "还没有下载语音包，暂无法播放真人语音；点右边即可自动下载并启用。"
+FRIENDLY_FAILURE_TEXT = "语音包下载失败，请检查网络连接后重试。"
+
+# Retain unparented QThread workers until finished to avoid Qt abort on early close.
+_ACTIVE_MODEL_WORKERS: set[_ModelDownloadWorker] = set()
+
+
+def drain_active_model_workers(*, wait_ms: int = 3000) -> int:
+    """Cooperatively cancel and drain in-flight voice pack download workers."""
+    workers: list[_ModelDownloadWorker] = []
+    for worker in list(_ACTIVE_MODEL_WORKERS):
+        try:
+            if worker.isRunning():
+                workers.append(worker)
+        except RuntimeError:
+            _ACTIVE_MODEL_WORKERS.discard(worker)
+    for worker in workers:
+        with contextlib.suppress(RuntimeError):
+            worker.request_cancel()
+    deadline = time.monotonic() + max(0, int(wait_ms)) / 1000.0
+    for worker in workers:
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        if worker.isRunning():
+            with contextlib.suppress(RuntimeError):
+                worker.wait(remaining_ms)
+    app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
+    remaining = 0
+    for worker in list(_ACTIVE_MODEL_WORKERS):
+        try:
+            if worker.isRunning():
+                remaining += 1
+            else:
+                _ACTIVE_MODEL_WORKERS.discard(worker)
+        except RuntimeError:
+            _ACTIVE_MODEL_WORKERS.discard(worker)
+    if remaining:
+        logger.warning(
+            "Voice pack download worker shutdown timed out with %d thread(s).", remaining
+        )
+    return remaining
+
+
+class _ModelDownloadWorker(QThread):
+    """Unparented background worker running the voice pack downloader."""
+
+    progress = Signal(str, str, int, int, str)
+    completed = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        tts_dir: str,
+        stt_dir: str,
+        cancel_event: threading.Event,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._tts_dir = tts_dir
+        self._stt_dir = stt_dir
+        self._cancel_event = cancel_event
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            report = download_missing_voice_models(
+                tts_dir=self._tts_dir,
+                stt_dir=self._stt_dir,
+                only="all",
+                cancel_event=self._cancel_event,
+                progress_callback=self._on_progress,
+            )
+        except Exception as exc:
+            logger.warning("Voice pack download worker failed: %s", exc)
+            report = {
+                "success": False,
+                "cancelled": self._cancel_event.is_set(),
+                "downloaded": [],
+                "skipped": [],
+                "failed": [],
+                "errors": {},
+                "readiness": get_voice_model_readiness(self._tts_dir, self._stt_dir),
+                "message_zh": "语音包下载失败，请检查网络连接后重试。",
+            }
+        self.completed.emit(report)
+
+    def _on_progress(
+        self,
+        bundle_id: str,
+        label_zh: str,
+        done: int,
+        total: int,
+        stage: str,
+    ) -> None:
+        self.progress.emit(bundle_id, label_zh, done, total, stage)
+
+
+class VoicePackPanel(QWidget):
+    """Compact banner/row that checks voice pack readiness and downloads with one click."""
+
+    download_finished = Signal(bool)
+
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        show_badges: bool = False,
+    ) -> None:
+        super().__init__(parent)
+        self.repo = repo
+        self._show_badges = bool(show_badges)
+        self._worker: _ModelDownloadWorker | None = None
+        self._downloading = False
+        self._readiness: dict[str, Any] = {}
+        self._build_ui()
+        self.refresh_state()
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+        self._root_layout = root
+
+        self.banner_label = QLabel(BANNER_TEXT, self)
+        self.banner_label.setWordWrap(True)
+        self.banner_label.setStyleSheet("color: #b45309; font-size: 12px;")
+        root.addWidget(self.banner_label, 1)
+
+        self.badges_widget = QWidget(self)
+        self.badges_widget.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        badges_layout = QHBoxLayout(self.badges_widget)
+        badges_layout.setContentsMargins(0, 0, 0, 0)
+        badges_layout.setSpacing(8)
+        self.voice_badge = QLabel("语音引擎：尚未安装", self.badges_widget)
+        self.hearing_badge = QLabel("听音识别：未下载", self.badges_widget)
+        self.voice_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.hearing_badge.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.voice_badge.setStyleSheet(MISSING_BADGE_STYLE)
+        self.hearing_badge.setStyleSheet(MISSING_BADGE_STYLE)
+        badges_layout.addWidget(self.voice_badge)
+        badges_layout.addWidget(self.hearing_badge)
+        self.badges_widget.setVisible(False)
+        root.addWidget(self.badges_widget, 0)
+
+        self.progress_box = QWidget(self)
+        progress_layout = QVBoxLayout(self.progress_box)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(4)
+        self.progress_label = QLabel("", self.progress_box)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setStyleSheet("color: #374151; font-size: 12px;")
+        self.progress_bar = QProgressBar(self.progress_box)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(8)
+        self.progress_bar.setMinimumWidth(140)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress_bar)
+        self.progress_box.setVisible(False)
+        root.addWidget(self.progress_box, 1)
+
+        # Spacer keeps badges/buttons compact (left-aligned chips) when no
+        # flexible banner/progress content is showing.
+        self._spacer = QWidget(self)
+        self._spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        root.addWidget(self._spacer, 1)
+
+        self.action_btn = PrimaryPushButton("一键下载语音包", self)
+        self.action_btn.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.action_btn.clicked.connect(self._on_download_clicked)
+        root.addWidget(self.action_btn, 0)
+
+        self.cancel_btn = PushButton("取消", self)
+        self.cancel_btn.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+        )
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
+        self.cancel_btn.setVisible(False)
+        root.addWidget(self.cancel_btn, 0)
+
+    def _update_spacer(self) -> None:
+        flexible_visible = (not self.banner_label.isHidden()) or (
+            not self.progress_box.isHidden()
+        )
+        self._spacer.setVisible(not flexible_visible)
+
+    def _model_dirs(self) -> tuple[Path, Path]:
+        cfg = self.repo.load_config()
+        return Path(cfg.audio.tts_runtime_dir), Path(cfg.audio.stt_models_dir)
+
+    def _apply_readiness(self, readiness: dict[str, Any]) -> None:
+        self._readiness = readiness
+        tts_ready = bool(readiness.get("tts_ready"))
+        stt_fallback = bool(readiness.get("stt_ready") and readiness.get("vad_ready"))
+        stt_ready = bool(readiness.get("stt_all_ready", stt_fallback))
+        all_ready = bool(readiness.get("all_ready", stt_ready and tts_ready))
+        self.voice_badge.setText(f"语音引擎：{readiness.get('tts_status_zh', '尚未安装')}")
+        self.hearing_badge.setText(f"听音识别：{readiness.get('stt_status_zh', '未下载')}")
+        self.voice_badge.setStyleSheet(READY_BADGE_STYLE if tts_ready else MISSING_BADGE_STYLE)
+        self.hearing_badge.setStyleSheet(READY_BADGE_STYLE if stt_ready else MISSING_BADGE_STYLE)
+
+        if self._show_badges:
+            self.badges_widget.setVisible(True)
+            self.banner_label.setVisible(False)
+            self.action_btn.setVisible(not stt_ready)
+            if not stt_ready:
+                self.action_btn.setText("一键下载语音包")
+            self.setVisible(True)
+            self._update_spacer()
+            return
+
+        self.badges_widget.setVisible(False)
+        if all_ready:
+            self.banner_label.setVisible(False)
+            self.action_btn.setVisible(False)
+            self.setVisible(False)
+        elif stt_ready and not tts_ready:
+            self.banner_label.setText(
+                "听音识别已就绪；低档语音引擎尚未安装，请在「设置 → 声音」中一键安装。"
+            )
+            self.banner_label.setVisible(True)
+            self.action_btn.setVisible(False)
+            self.setVisible(True)
+        else:
+            self.banner_label.setText(BANNER_TEXT)
+            self.banner_label.setVisible(True)
+            self.action_btn.setText("一键下载语音包")
+            self.action_btn.setVisible(True)
+            self.setVisible(True)
+        self._update_spacer()
+
+    def readiness(self) -> dict[str, Any]:
+        """Return the most recently computed readiness snapshot."""
+        return dict(self._readiness)
+
+    def refresh_state(self) -> None:
+        """Re-check local model files and update visibility/status badges."""
+        if self._downloading:
+            return
+        tts_dir, stt_dir = self._model_dirs()
+        self._apply_readiness(get_voice_model_readiness(tts_dir, stt_dir))
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.refresh_state()
+
+    def _on_download_clicked(self) -> None:
+        if self._downloading:
+            return
+        tts_dir, stt_dir = self._model_dirs()
+        cancel_event = threading.Event()
+        self._downloading = True
+        self.action_btn.setVisible(False)
+        self.cancel_btn.setVisible(True)
+        self.cancel_btn.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+        self.progress_label.setText("正在准备下载语音包…")
+        self.progress_label.setVisible(True)
+        self.progress_box.setVisible(True)
+        if not self._show_badges:
+            self.banner_label.setText(BANNER_TEXT)
+            self.banner_label.setVisible(True)
+        self._update_spacer()
+
+        worker = _ModelDownloadWorker(
+            tts_dir=str(tts_dir),
+            stt_dir=str(stt_dir),
+            cancel_event=cancel_event,
+            parent=None,
+        )
+        _ACTIVE_MODEL_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_MODEL_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.progress.connect(self._on_progress)
+        worker.completed.connect(self._on_completed)
+        self._worker = worker
+        worker.start()
+
+    def _on_cancel_clicked(self) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        self.cancel_btn.setEnabled(False)
+        self.progress_label.setText("正在取消下载…")
+        worker.request_cancel()
+
+    def _on_progress(
+        self,
+        bundle_id: str,
+        label_zh: str,
+        done: int,
+        total: int,
+        stage: str,
+    ) -> None:
+        del bundle_id
+        if stage == "downloading":
+            if total > 0:
+                pct = int(min(100, max(0, done * 100 // total)))
+                self.progress_bar.setValue(pct)
+                self.progress_label.setText(
+                    f"正在下载{label_zh}… {pct}% "
+                    f"({done / 1048576:.0f} / {total / 1048576:.0f} MB)"
+                )
+            else:
+                self.progress_label.setText(f"正在下载{label_zh}…")
+        elif stage == "extracting":
+            self.progress_label.setText(f"正在解压{label_zh}…")
+        elif stage == "verifying":
+            self.progress_label.setText(f"正在检查{label_zh}…")
+        elif stage == "installing":
+            self.progress_label.setText(f"正在启用{label_zh}…")
+        elif stage == "done":
+            self.progress_bar.setValue(100)
+            self.progress_label.setText(f"{label_zh}已就绪")
+
+    def _on_completed(self, report: object) -> None:
+        data = report if isinstance(report, dict) else {}
+        self._downloading = False
+        self._worker = None
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.setEnabled(True)
+        self.progress_box.setVisible(False)
+        readiness = data.get("readiness") or {}
+        if not readiness:
+            tts_dir, stt_dir = self._model_dirs()
+            readiness = get_voice_model_readiness(tts_dir, stt_dir)
+        self._apply_readiness(readiness)
+        if data.get("success"):
+            self.progress_bar.setVisible(False)
+            self.download_finished.emit(True)
+            return
+        # Keep raw technical error details in logs/CLI JSON only; end users see
+        # friendly plain-Chinese copy.
+        message = (
+            "已取消下载。" if data.get("cancelled") else FRIENDLY_FAILURE_TEXT
+        )
+        self.progress_label.setText(message)
+        self.progress_label.setVisible(True)
+        self.progress_bar.setVisible(False)
+        self.progress_box.setVisible(True)
+        self._update_spacer()
+        self.download_finished.emit(False)
+
+    def shutdown_worker(self, *, wait_ms: int = 1500) -> None:
+        """Cooperatively cancel any running download (used when a dialog closes)."""
+        worker = self._worker
+        if worker is None:
+            return
+        self._downloading = False
+        self._worker = None
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.progress.disconnect(self._on_progress)
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.completed.disconnect(self._on_completed)
+        with contextlib.suppress(RuntimeError):
+            worker.request_cancel()
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                worker.wait(max(0, int(wait_ms)))
+
+
+__all__ = [
+    "FRIENDLY_FAILURE_TEXT",
+    "VoicePackPanel",
+    "drain_active_model_workers",
+]
+

@@ -1,0 +1,266 @@
+# OpenVTS-Live
+
+**English** | [简体中文](README_ZH.md)
+
+A **100% pure-CPU, local-first AI VTuber runtime** licensed under **GNU AGPL-3.0-or-later** ([LICENSE](LICENSE)). No CUDA, ROCm, or Vulkan GPU setup required.
+
+OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice synthesis, local SQLite memory, pure-CPU speech recognition, live danmaku scheduling, VTube Studio motion control, and Model Context Protocol (MCP) tools into one cohesive desktop and headless runtime.
+
+## Key Features
+
+- **100% Pure-CPU Local-First Core**: Runs TTS, VAD, STT, lip-sync, memory, and 60Hz Live2D parameter mixing purely on CPU using ONNX (`sherpa-onnx`), SQLite, and standard async Python.
+- **Original Multi-Track Voice Blending**: Powered by **OpenVoice V2 + MeloTTS** (low tier default, unified Python 3.11.9 in-process; 7 built-in presets covering ZH / EN / JP) plus multi-file reference blending, pure-NumPy 5-stage post-processing, and formant-preserving pitch shifting per character preset. Medium/high tiers are reserved for future releases. Designed for creating original virtual voices rather than unauthorized cloning.
+ - **Auditionable Slurred Speech Styles & Explicit Action Durations**: Three pure-CPU speech styles — `normal`, `tongue_out` (softened sibilants with a subtle airy lisp while keeping vowels bright), and `cheek_puff` (steep low-pass with warm 260-550 Hz cavity resonance and softened attacks) — auto-match held `tongue_out`/`silly_face`/`cheek_puff` poses and can be auditioned in the voice editor and running view. `vts_perform_action` uses each action's recommended single-shot duration when `duration` is omitted, holds indefinitely with `duration=0`, and plays for N seconds when `duration>0`.
+- **VTube Studio Dual Tracking Profile & 12 Actions**: Non-destructive switching between standard **`ios`** tracking (default) and **`vbridger`** ARKit custom parameters (including `CheekPuff` and `TongueOut`) without modifying existing `.vtube.json` files. 12 procedural actions — body/head gestures plus expressive `tongue_out`, `pout`, `cheek_puff`, `silly_face`, and `wink` — drive real ARKit/VB channels in `vbridger` mode and automatically filter to graceful standard Live2D fallbacks in `ios` mode. Verified live against VTube Studio `1.35.10`.
+- **Per-Model VTS Adapter & Expression Allowlist**: Dedicated **Model Adapter** page stores per-model overrides (tracking profile, idle eye openness / mouth amplitude, emotion durations) and sniffed `.exp3.json` / hotkey expression bindings independently of preset/persona creation. Auto-matches 31 common expressions (preserving edits and guarding negations), requires descriptions before enabling, enforces strict allowlists with `persistent`/`toggle`/`oneshot` state reporting, and hot-switches with a notice when the loaded VTS model changes mid-stream.
+- **Direct Multi-Protocol LLM Integration**: Calls provider APIs directly with zero third-party client relay, supporting `openai_chat`, `openai_responses`, `anthropic_messages`, and `gemini_native` protocols (with configurable presets such as DeepSeek, Alibaba DashScope/Qwen, OpenAI, and more).
+- **3-Layer Local Memory & Streaming Lore RAG**: Zero-ops single-file SQLite (WAL mode) combining short-term session history with pure-local fast substring/context search (zero LLM tokens), async idempotent consolidation into long-term vaults across 7 strict dimensions (fact, preference, event, relationship, topic, gag, promise), and streaming Lore RAG (`FTS5` + CJK fallback + optional `sqlite-vec`).
+- **Pure-CPU Audio Input & Anti-Self-Listening**: `Silero VAD` (with `Energy VAD` fallback) + `SenseVoice` STT guarded by `EchoGate` (default `350 ms` tail cooldown after TTS playback, optional barge-in with `600 ms` hangover).
+- **Multi-Platform Danmaku & Priority Scheduler**: Supports **Bilibili** (official Open Live & Web WS) and **Douyin** (local Relay WS & passive CDP observation), backed by a deterministic priority scheduler (`P0_MIC` > `P1_PAID` > `P2_DANMAKU` > `P3_IDLE`) with deduplication, per-user cooldown, blocked words, and prompt-length batching for high-traffic streams (50+ msg/s).
+- **MCP Server (`stdio` & Streamable HTTP)**: Exposes **38 tools** and the `vts://state` resource for VTS control, TTS speech, memory search/consolidation, secret-safe LLM config management, presets, personas, the 7-voice MeloTTS catalog and custom blends, long-term vaults/lore, and explicit `vault_id` idempotent commits. Server instructions and every tool/parameter contract come from one shared `tool_docs.py` source; secrets are redacted and `vault_create` never overwrites a duplicate normalized name.
+- **Open-Source Agent Skill (`skills/openvts-live/SKILL.md`)**: A portable playbook for Claude Code / Codex / Cursor / Cindy / OpenClaw covering VOD/notes-to-preset, API setup, voice blending, memory cleaning, and portable file formats. The desktop app mounts a reusable `AgentGuideCard` with one-click copies of the Skill path, MCP command, and four ready-to-send prompts, while persona editing stays manual-form-first.
+- **Fluent Desktop UI & Local Web Debug Console**: Native `PySide6-Fluent-Widgets` desktop interface (`openvts-live ui`), plus a lightweight offline-capable Web Debug Console (`openvts-live web`) and transparent OBS subtitle overlays.
+
+## Quick Start for Users (Windows)
+
+> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.3.1.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
+
+1. **Install or unzip**: Run `OpenVTS-Live-Setup-<version>.exe` (per-user install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, no administrator prompt) or extract `OpenVTS-Live-<version>-win64-portable.zip`. The release folder contains strictly 4 root items: `OpenVTS-Live.exe`, `data\`, `skills\`, `runtime\`.
+2. **Launch**: Double-click `OpenVTS-Live.exe`. The release ships a self-contained portable Python 3.11.9 runtime under `runtime\python\` — no system Python, no `venv`, and no manual model or dependency setup are required. When official download endpoints are slow or blocked (for models/updates), the launcher automatically probes and falls back to mainland China mirrors (control with `OPENVTS_MIRROR_MODE=cn|auto|global`, default `auto`).
+3. **Opening it again while already running**: A confirmation dialog warns that continuing will close the old instance and restart (default button is **No**), so an active livestream is never closed by accident. Choosing No keeps the existing instance and exits.
+4. **Subsequent launches**: No black console window appears; the desktop UI opens directly.
+5. **If startup fails**: Check `data\logs\launch.log` (API keys, tokens and other secrets are redacted automatically).
+6. Once the app opens, fill in your LLM API key in the left panel / wizard to start creating a VTuber preset. Persona editing is manual-first, and the right-hand prompt card lets you hand setup to your preferred AI assistant. If VTube Studio is not running yet, you can still explore the local UI preview.
+7. **Speech & mic recognition (voice pack)**: STT/VAD (`SenseVoice` + `Silero VAD`) downloads automatically with one click (「一键下载语音包」 or `openvts-live download-models`). The low-tier TTS engine (`OpenVoice V2 + MeloTTS`, unified Python 3.11.9) installs on demand from Settings or the Launcher (non-commercial pretrained weights confirmation required).
+
+> **Python version note**: The portable package uses **Python 3.11.9**. Verified installed metadata shows `mcp 2.4.0`, `numpy 2.4.6`, and `websockets 17.4` all require Python >= 3.11, and the codebase uses `enum.StrEnum` (Python 3.11+), so Python 3.10 is not supported without a separate backport.
+>
+> **Upgrades & uninstall**: Re-running the NSIS installer refreshes `OpenVTS-Live.exe`, `skills\` and `runtime\` while keeping your personal `data\` intact. Uninstalling keeps `data\` by default; pass `/S /DELETEUSERDATA` for a silent uninstall that also removes personal data.
+
+### What's in the release folder?
+
+The installed / portable `OpenVTS-Live` folder keeps strictly 4 root items:
+
+| File / Folder | Purpose |
+| --- | --- |
+| `OpenVTS-Live.exe` | **Daily entrypoint**: native launcher and environment manager (also supports `--manage`, `--check`, `--maintain`, `--model-status`) |
+| `runtime\` | Self-contained Python 3.11.9 runtime, installed dependencies (`openvts_live` wheel), launcher scripts, manifest, icon and license |
+| `skills\` | Portable external Agent Skill (`skills\openvts-live\SKILL.md` and references) |
+| `data\` | **Your personal data**: config, API keys, personas, voices, memory vaults, logs (never uploaded; preserved across upgrades) |
+
+For the open-source source repository itself, `src/`, `tests/`, `scripts/`, `packaging/`, `skills/`, `docs/` contain code, tests, launcher/release scripts, and developer documentation — end users do not need to open these.
+
+## Configuration & Privacy
+
+All runtime configuration, API keys, VTS auth tokens, SQLite vaults, and downloaded models live locally under `data/` (excluded from Git via [.gitignore](.gitignore)). Network services bind to `127.0.0.1` by default. Startup errors and maintenance results are written to `data\logs\launch.log` with sensitive values redacted. Review [SECURITY.md](SECURITY.md) before connecting external APIs or exposing any local port.
+
+## Developer / CLI Usage
+
+> The sections below are for developers, automation scripts, and headless deployments. Ordinary users only need to run `OpenVTS-Live.exe`.
+
+### Architecture
+
+```mermaid
+flowchart LR
+    subgraph Inputs["Inputs"]
+        Mic["Microphone (Silero VAD + SenseVoice STT)"]
+        Bili["Bilibili (Open Live / Web WS)"]
+        Dy["Douyin (Relay WS / Passive CDP)"]
+        MCPClient["External MCP Client (stdio / HTTP)"]
+    end
+
+    subgraph Core["OpenVTS-Live Core (Pure CPU)"]
+        Echo["EchoGate (Anti-Echo)"]
+        Sched["Priority Scheduler (P0-P3)"]
+        Agent["Live Agent (Multi-Protocol LLM API)"]
+        Mem["3-Layer SQLite Memory + Lore RAG"]
+        TTS["OpenVoice V2 + MeloTTS (low tier, in-process)"]
+        Mixer["60Hz Motion Mixer (ios / vbridger)"]
+        Web["Web Debug Console + Subtitle WS"]
+    end
+
+    subgraph Outputs["Outputs"]
+        VTS["VTube Studio (127.0.0.1:8001)"]
+        AudioOut["VB-Cable / Audio Output"]
+        OBS["OBS Browser Source (Subtitles)"]
+    end
+
+    Mic --> Echo --> Sched
+    Bili --> Sched
+    Dy --> Sched
+    Sched --> Agent
+    Mem <--> Agent
+    Agent --> TTS
+    Agent --> Mixer
+    MCPClient <--> Mixer
+    MCPClient <--> TTS
+    MCPClient <--> Mem
+    TTS --> AudioOut
+    TTS --> Echo
+    TTS --> Mixer
+    TTS --> Web
+    Web --> OBS
+    Mixer --> VTS
+```
+
+### 5-Minute Quick Start (Development)
+
+#### Requirements
+
+- Python **3.11+** (tested on 3.11 and 3.12)
+- [`uv`](https://docs.astral.sh/uv/) (recommended) or standard `pip`
+- Optional: [VTube Studio](https://denchisoft.com/) with Public API enabled (`127.0.0.1:8001`), [VB-Cable](https://vb-audio.com/Cable/) for virtual audio routing, and OBS Studio
+
+#### 1. Install
+
+```bash
+uv venv
+uv pip install -e ".[desktop,audio,danmaku,dev]"
+```
+
+Available optional extras in [pyproject.toml](pyproject.toml):
+
+| Extra | Packages | Purpose |
+| --- | --- | --- |
+| `desktop` | `PySide6`, `PySide6-Fluent-Widgets`, `qasync` | Native Fluent desktop UI |
+| `audio` | `numpy`, `sounddevice`, `sherpa-onnx`, `soundfile` | Pure-CPU TTS, VAD/STT, voice blending, playback |
+| `danmaku` | `aiohttp` | Optional async HTTP support for danmaku integrations |
+| `dev` | `pytest`, `pytest-asyncio`, `ruff` | Testing and linting |
+
+#### 2. Initialize Local Data Directory & Check Environment
+
+```bash
+# Create ./data subdirectories and default config.yaml
+openvts-live init
+
+# Optionally choose a provider preset or VTS tracking profile
+openvts-live init --data-dir ./data --provider deepseek --vts-profile ios
+
+# Diagnose Python, packages, audio devices, model readiness, and VTS port
+openvts-live doctor
+
+# Headless / CI check without probing VTube Studio
+openvts-live doctor --skip-vts
+
+# Download and enable the built-in voice pack (speech + mic recognition; supports --only tts|stt and --mirror auto|cn|global)
+openvts-live download-models
+```
+
+#### 3. Run OpenVTS-Live
+
+```bash
+# Launch the Fluent desktop UI (same as running `openvts-live` with no arguments)
+openvts-live ui
+
+# Launch desktop UI in local preview mode without connecting to VTube Studio
+openvts-live ui --no-vts
+
+# Start the local Web Debug Console (http://127.0.0.1:8766/)
+# and OBS transparent subtitle route (http://127.0.0.1:8766/obs-subtitle)
+openvts-live web
+
+# Or test the Web Debug Console without VTube Studio installed
+openvts-live web --mock-vts
+
+# Run the MCP server over stdio (default, safe logging to stderr only)
+openvts-live mcp
+
+# Run the MCP server over Streamable HTTP (endpoint: http://127.0.0.1:8767/mcp)
+# Note: default MCP port and subtitle WS port are both 8765, so specify a distinct --port
+# (or pass --no-subtitles) when running HTTP transport.
+openvts-live mcp --transport http --port 8767
+```
+
+The native launcher also exposes troubleshooting/automation flags:
+
+```powershell
+# Read-only check of runtime readiness and data/config.yaml existence (JSON output)
+& .\OpenVTS-Live.exe --check
+
+# Open the environment manager (updates / dependencies / voice models / mirrors)
+& .\OpenVTS-Live.exe --manage
+
+# Force runtime dependency check/repair (automatic CN mirror fallback)
+& .\OpenVTS-Live.exe --maintain
+
+# Attached console mode (uses the [y/N] restart prompt)
+& .\OpenVTS-Live.exe --console --no-vts
+
+# Automation: exit immediately if running / automatically replace the old instance
+& .\OpenVTS-Live.exe --abort-if-running
+& .\OpenVTS-Live.exe --replace-existing
+```
+
+#### 4. Export Standalone OBS Subtitles (Optional)
+
+If you prefer loading a local HTML file directly in OBS Browser Source instead of `http://127.0.0.1:8766/obs-subtitle`:
+
+```bash
+openvts-live subtitle-html --output subtitle.html --host 127.0.0.1 --port 8765
+```
+
+For full streaming setup (VTube Studio transparent capture, Spout2, VB-Cable routing, EchoGate tuning, and OBS troubleshooting), see [docs/obs-vbcable-guide.md](docs/obs-vbcable-guide.md).
+
+### MCP Tools & Resource
+
+When running `openvts-live mcp`, the server exposes:
+
+- **Resource**: `vts://state` — live snapshot of the VTube Studio connection and avatar state
+- **VTS Tools**: `vts_get_state`, `vts_set_emotion`, `vts_perform_action` (12 actions incl. `tongue_out`, `pout`, `cheek_puff`, `silly_face`, `wink`), `vts_set_parameters`, `vts_list_parameters`, `vts_trigger_hotkey`, `vts_move_model`
+- **TTS Tools**: `tts_speak`, `tts_stop`, `tts_get_status`
+- **Memory Tools**: `memory_get_pending_short_term`, `memory_commit_long_term` (optional `vault_id` + idempotent retries), `memory_search`, `memory_search_short_term`, `memory_get_viewer_context`
+- **Config & Asset Tools**: `config_get_llm`, `config_update_llm`, `config_test_llm`; `preset_*` (5); `persona_list`, `persona_create`, `persona_get_draft`, `persona_update_fields`; `voice_*` (6, including the 7-voice MeloTTS catalog); `vault_*` (4) and `lore_add_document`
+- **External Agent Skill**: Full workflows and schemas live in `skills/openvts-live/SKILL.md`, `references/workflows.md`, and `references/formats.md`; connect with `openvts-live mcp --data-dir "<data_dir>"`.
+- **Contracts & Instructions**: Server `instructions` cover all tool groups, the `ios`/`vbridger` dual-profile rule, call flows, and return/error semantics; every parameter carries a schema description sourced from `src/openvts_live/mcp_server/tool_docs.py`.
+
+### Project Structure
+
+```text
+src/openvts_live/
+├── cli.py              # CLI entrypoint (ui, init, web, mcp, subtitle-html, doctor, download-models)
+├── logging_setup.py    # Structured stderr-only logging (safe for MCP stdio)
+├── danmaku/            # Bilibili (Open Live/Web), Douyin (Relay WS/CDP), priority scheduler
+├── llm/                # Multi-protocol direct LLM client, live agent, sniffer
+├── mcp_server/         # MCP server (38 tools), backend protocols, admin providers
+├── memory/             # SQLite short-term, long-term vaults, streaming Lore RAG, consolidator
+├── models/             # Pydantic config, asset, event, and VTS data models
+├── runtime/            # LiveSessionOrchestrator tying input, LLM, TTS, VTS, and memory
+├── storage/            # MeloTTS 7-voice catalog, local asset repository, packaged path resolver, and STT/VAD model downloader (model_downloader.py)
+├── stt/                # Mic capture, Silero/Energy VAD, SenseVoice ASR, EchoGate
+├── tts/                # OpenVoice V2 + MeloTTS engine, 3-tier capabilities, pure-NumPy postprocess, pitch shift, lip-sync, subtitles
+├── ui/                 # PySide6-Fluent desktop app and reusable widgets
+├── vts/                # VTS WebSocket client, 60Hz MotionMixer, ios/vbridger profiles, mock server
+└── web/                # Local Web Debug Console and OBS subtitle HTTP route
+skills/openvts-live/    # Portable external Agent Skill (SKILL.md + references/)
+```
+
+### Building a Windows Release (Maintainers)
+
+Requirements: Windows 10/11, Python 3.11+, the built-in .NET Framework 4.x `csc.exe`, and local **NSIS 3.13** (`C:\Program Files (x86)\NSIS\makensis.exe`). `makensis.exe` is discovered via `--makensis`, `PATH`, `NSIS_HOME` / `OPENVTS_MAKENSIS_PATH`, standard install directories, and the HKLM NSIS registry key.
+
+```powershell
+# Build release artifacts (portable 4-item folder + zip + NSIS installer + manifest + checksums)
+python scripts\build_windows_release.py
+```
+
+The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). It produces:
+
+- `OpenVTS-Live/` — strictly 4 root items: `OpenVTS-Live.exe`, empty `data/`, `skills/`, `runtime/`
+- `OpenVTS-Live-0.3.1-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.3.1.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, upgrade locks existing install dir and keeps `data/`, uninstall keeps `data/` by default and supports `/S` + `/DELETEUSERDATA`)
+- `release_manifest.json` and `SHA256SUMS.txt`
+
+Useful flags: `--output-dir`, `--build-dir`, `--python-source`, `--makensis <path>`, `--skip-installer`, `--skip-zip`, `--skip-smoke`, `--skip-gui-smoke`, `--no-trim`. The build finishes with eight smoke checks: `root_4_items`, `probe_ready`, `check`, `model_status`, `gui_smoke`, `layout_manage`, `layout_prompt`, `data_clean`.
+
+> **Workspace-wrapper note**: When developing inside a workspace-wrapper checkout, local runtime and data folders live under the sibling `workspace/` (`workspace/python_embeded`, `workspace/data`, `workspace/.venv`, `workspace/.cache`), while `openvts-live/` stays a clean pure-OSS Git repository.
+
+### Contributing & Documentation
+
+- [OBS + VB-Cable + VTube Studio Streaming Guide (中文)](docs/obs-vbcable-guide.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Security & Platform Ethics Policy](SECURITY.md)
+- [Technical Proposal (中文)](docs/technical-proposal.md)
+
+## License
+
+OpenVTS-Live is free software released under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full text.
