@@ -310,6 +310,143 @@ def _calm_gaze_plateau(
     return start_val + (end_val - start_val) * smooth
 
 
+class _ValueNoise1D:
+    """Deterministic C2-smooth 1D value noise over a seeded power-of-two lattice."""
+
+    __slots__ = ("_mask", "_table")
+
+    def __init__(self, rng: random.Random, size: int = 256) -> None:
+        if size <= 0 or (size & (size - 1)) != 0:
+            raise ValueError("size must be a positive power of two.")
+        self._mask = size - 1
+        self._table: tuple[float, ...] = tuple(rng.uniform(-1.0, 1.0) for _ in range(size))
+
+    def sample(self, x: float) -> float:
+        i = math.floor(x)
+        f = x - i
+        u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+        mask = self._mask
+        table = self._table
+        a = table[i & mask]
+        b = table[(i + 1) & mask]
+        return a + (b - a) * u
+
+    def fbm(self, x: float) -> float:
+        """Two-octave band-limited value noise bounded within ``[-1.0, 1.0]``."""
+        return 0.72 * self.sample(x) + 0.28 * self.sample(x * 2.13 + 37.7)
+
+
+_FIDGET_NAMES: tuple[str, ...] = ("head_tilt", "look_away", "deep_breath", "brow_flick")
+_FIDGET_FADE_DURATION: float = 0.48
+# Upper bound for a single tick's integrated time step. Existing mixer callers/tests
+# advance up to 10 s in one tick; clamping protects the clock from extreme finite dt
+# values (e.g. 1.7e308 or repeated 1e308) that would otherwise overflow `_time`.
+_MAX_TICK_STEP: float = 10.0
+_SPEECH_MOTION_PARAMS: tuple[str, ...] = (
+    "FaceAngleY",
+    "FaceAngleZ",
+    "BodyAngleY",
+    "BodyAngleZ",
+    "FacePositionY",
+)
+
+
+def _clamp_speech_head_offsets(
+    nod: float,
+    tilt: float,
+    body_y: float,
+    body_z: float,
+    scale: float,
+) -> tuple[float, float, float, float, float]:
+    """Scale spring offsets by ``scale`` and clamp to safe per-axis limits."""
+    return (
+        max(-4.5, min(2.5, nod * scale)),
+        max(-3.2, min(3.2, tilt * scale)),
+        max(-2.0, min(1.2, body_y * scale)),
+        max(-1.8, min(1.8, body_z * scale)),
+        max(-0.28, min(0.16, 0.06 * nod * scale)),
+    )
+
+
+def _fidget_duration_range(name: str) -> tuple[float, float]:
+    if name == "head_tilt":
+        return (2.6, 3.8)
+    if name == "look_away":
+        return (1.8, 3.0)
+    if name == "deep_breath":
+        return (2.8, 4.0)
+    return (1.6, 2.3)
+
+
+def _evaluate_fidget(
+    name: str,
+    elapsed: float,
+    duration: float,
+    sign: float,
+    weight: float = 1.0,
+) -> dict[str, float]:
+    """Evaluate a subtle, interruptible idle micro-behaviour on ``[0, duration)``."""
+    if duration <= 0.0 or elapsed < 0.0 or elapsed >= duration or weight <= 0.0:
+        return {}
+    u = elapsed / duration
+    if name == "deep_breath":
+        inhale = math.sin(math.pi * (u**0.85)) * weight
+        return {
+            "FacePositionY": 0.34 * inhale,
+            "FaceAngleY": 1.7 * inhale,
+            "BodyAngleY": 1.15 * inhale,
+            "EyeOpenLeft": 0.04 * inhale,
+            "EyeOpenRight": 0.04 * inhale,
+        }
+    if u < 0.25:
+        k = u / 0.25
+        env = k * k * (3.0 - 2.0 * k)
+    elif u <= 0.62:
+        env = 1.0
+    else:
+        k = (1.0 - u) / 0.38
+        env = k * k * (3.0 - 2.0 * k)
+    env *= weight
+    if name == "head_tilt":
+        return {
+            "FaceAngleZ": 5.5 * sign * env,
+            "BodyAngleZ": 2.2 * sign * env,
+            "Brows": 0.05 * env,
+        }
+    if name == "look_away":
+        return {
+            "EyeLeftX": 0.24 * sign * env,
+            "EyeRightX": 0.24 * sign * env,
+            "EyeLeftY": 0.06 * env,
+            "EyeRightY": 0.06 * env,
+            "FaceAngleX": 3.8 * sign * env,
+            "BodyAngleX": 1.4 * sign * env,
+        }
+    if name == "brow_flick":
+        return {
+            "Brows": 0.12 * env,
+            "FaceAngleZ": 2.2 * sign * env,
+            "EyeOpenLeft": 0.03 * env,
+            "EyeOpenRight": 0.03 * env,
+        }
+    return {}
+
+
+def _step_spring(
+    pos: float,
+    vel: float,
+    target: float,
+    omega: float,
+    zeta: float,
+    dt: float,
+) -> tuple[float, float]:
+    """Advance a damped harmonic oscillator via semi-implicit Euler."""
+    acc = (omega * omega) * (target - pos) - (2.0 * zeta * omega) * vel
+    vel += acc * dt
+    pos += vel * dt
+    return pos, vel
+
+
 class MotionMixer:
     """Four-layer procedural Live2D animation mixer designed for 30–60Hz ticks.
 
@@ -319,6 +456,11 @@ class MotionMixer:
       - **L2 Gestures**: additive transient procedural actions that retire on completion.
       - **L3 Lip-Sync & Raw Overrides**: fast-attack / slow-release ``MouthOpen``
         lip-sync (preserving ``MouthSmile``) plus timed parameter tweens.
+
+    Setting ``organic_idle=False`` restores legacy fixed-sine breathing/sway,
+    plateau gaze, uniform blinks, and baseline RNG parity (with idle fidgets
+    disabled). ``speech_head_motion`` is an independent knob (pass ``0.0`` to
+    disable speech-coupled head/body motion as well).
     """
 
     def __init__(
@@ -333,19 +475,55 @@ class MotionMixer:
         emotion_transition_speed: float = 6.0,
         lipsync_attack_speed: float = 28.0,
         lipsync_release_speed: float = 10.0,
+        organic_idle: bool = True,
+        double_blink_probability: float = 0.125,
+        gaze_blink_probability: float = 0.30,
+        speech_head_motion: float = 1.0,
+        fidget_enabled: bool = True,
+        fidget_min_interval: float = 20.0,
+        fidget_max_interval: float = 60.0,
     ) -> None:
-        if fps <= 0.0:
+        if not math.isfinite(fps) or fps <= 0.0:
             raise ValueError("fps must be positive.")
-        if blink_min_interval <= 0.0 or blink_max_interval < blink_min_interval:
+        if (
+            not math.isfinite(blink_min_interval)
+            or not math.isfinite(blink_max_interval)
+            or blink_min_interval <= 0.0
+            or blink_max_interval < blink_min_interval
+        ):
             raise ValueError("Invalid blink interval bounds.")
-        if blink_duration <= 0.0:
+        if not math.isfinite(blink_duration) or blink_duration <= 0.0:
             raise ValueError("blink_duration must be positive.")
+        if not math.isfinite(double_blink_probability) or not (
+            0.0 <= double_blink_probability <= 1.0
+        ):
+            raise ValueError("double_blink_probability must be in [0, 1].")
+        if not math.isfinite(gaze_blink_probability) or not (
+            0.0 <= gaze_blink_probability <= 1.0
+        ):
+            raise ValueError("gaze_blink_probability must be in [0, 1].")
+        if not math.isfinite(speech_head_motion) or not (0.0 <= speech_head_motion <= 3.0):
+            raise ValueError("speech_head_motion must be finite and in [0, 3].")
+        if (
+            not math.isfinite(fidget_min_interval)
+            or not math.isfinite(fidget_max_interval)
+            or fidget_min_interval <= 0.0
+            or fidget_max_interval < fidget_min_interval
+        ):
+            raise ValueError("Invalid fidget interval bounds.")
 
         self.fps = float(fps)
         self.idle_enabled = bool(idle_enabled)
+        self.organic_idle = bool(organic_idle)
+        self.fidget_enabled = bool(fidget_enabled)
         self._blink_min_interval = float(blink_min_interval)
         self._blink_max_interval = float(blink_max_interval)
         self._blink_duration = float(blink_duration)
+        self._double_blink_probability = float(double_blink_probability)
+        self._gaze_blink_probability = float(gaze_blink_probability)
+        self._speech_head_motion = float(speech_head_motion)
+        self._fidget_min_interval = float(fidget_min_interval)
+        self._fidget_max_interval = float(fidget_max_interval)
         self._emotion_transition_speed = float(emotion_transition_speed)
         self._lipsync_attack_speed = float(lipsync_attack_speed)
         self._lipsync_release_speed = float(lipsync_release_speed)
@@ -354,12 +532,74 @@ class MotionMixer:
         self._time = 0.0
         self._last_now: float | None = None
 
-        # L0 blink state
-        self._next_blink_time = self._rng.uniform(
-            self._blink_min_interval,
-            self._blink_max_interval,
-        )
+        # L0 organic value-noise channels (only draw RNG when organic_idle=True
+        # so organic_idle=False preserves baseline seed parity).
+        if self.organic_idle:
+            self._noise_breath_phase: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_breath_amp: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_face_y: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_body_y: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_sway_z: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_body_x: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_body_z: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+            self._noise_face_x: _ValueNoise1D | None = _ValueNoise1D(self._rng, size=256)
+        else:
+            self._noise_breath_phase = None
+            self._noise_breath_amp = None
+            self._noise_face_y = None
+            self._noise_body_y = None
+            self._noise_sway_z = None
+            self._noise_body_x = None
+            self._noise_body_z = None
+            self._noise_face_x = None
+
+        # L0 blink state (human log-normal interval + double blinks + saccade blinks)
+        self._next_blink_time = self._sample_blink_interval()
         self._blink_start_time: float | None = None
+        self._active_blink_duration = self._blink_duration
+        self._active_blink_peak = 1.0
+        self._pending_double_blink = False
+        self._is_double_blink_second = False
+        self._last_blink_end_time = -100.0
+
+        # L0 random gaze saccades + micro-saccades during holds
+        self._gaze_start_x = 0.0
+        self._gaze_start_y = 0.0
+        self._gaze_target_x = 0.0
+        self._gaze_target_y = 0.0
+        self._gaze_cur_x = 0.0
+        self._gaze_cur_y = 0.0
+        self._gaze_trans_start = 0.0
+        self._gaze_trans_duration = 0.09
+        self._gaze_next_time = self._rng.uniform(0.8, 2.2) if self.organic_idle else 0.0
+        self._gaze_is_glance_away = False
+        self._gaze_head_follow_x = 0.0
+        self._gaze_head_follow_y = 0.0
+        self._micro_start_x = 0.0
+        self._micro_start_y = 0.0
+        self._micro_target_x = 0.0
+        self._micro_target_y = 0.0
+        self._micro_cur_x = 0.0
+        self._micro_cur_y = 0.0
+        self._micro_trans_start = 0.0
+        self._micro_trans_duration = 0.035
+        self._micro_next_time = self._rng.uniform(0.45, 1.1) if self.organic_idle else 0.0
+
+        # L0 occasional interruptible idle fidgets
+        self._next_fidget_time = (
+            self._rng.uniform(self._fidget_min_interval, self._fidget_max_interval)
+            if self.organic_idle
+            else 0.0
+        )
+        self._fidget_name: str | None = None
+        self._last_fidget_name: str | None = None
+        self._fidget_start = 0.0
+        self._fidget_duration = 2.5
+        self._fidget_sign = 1.0
+        self._fidget_weight = 1.0
+        self._fidget_was_busy = False
+        self._fidget_interrupting = False
+        self._fidget_fade_elapsed = 0.0
 
         # L1 emotion state
         self._target_emotion = EmotionName.NEUTRAL
@@ -374,9 +614,22 @@ class MotionMixer:
         self._gestures: list[_ActiveGesture] = []
         self._cheek_puff_closure = 0.0
 
-        # L3 lip-sync and raw parameter overrides
+        # L3 lip-sync, speech-coupled head motion springs, and raw overrides
         self._target_lipsync = 0.0
         self._smoothed_lipsync = 0.0
+        self._speech_env_slow = 0.0
+        self._speech_energy = 0.0
+        self._speech_last_onset_time = -10.0
+        self._speech_tilt_sign = 1.0
+        self._speech_nod_pos = 0.0
+        self._speech_nod_vel = 0.0
+        self._speech_tilt_pos = 0.0
+        self._speech_tilt_vel = 0.0
+        self._speech_body_y_pos = 0.0
+        self._speech_body_y_vel = 0.0
+        self._speech_body_z_pos = 0.0
+        self._speech_body_z_vel = 0.0
+        self._speech_l2_weights: dict[str, float] = {p: 1.0 for p in _SPEECH_MOTION_PARAMS}
         self._speech_mouth_duck = 0.0
         self._effective_mouth_duck = 0.0
         self._speech_mouth_duck_attack_speed = 25.0  # ~0.04s attack
@@ -690,21 +943,364 @@ class MotionMixer:
             self._eye_open_idle = eye
             self._mouth_open_scale = mouth
 
+    @property
+    def active_fidget(self) -> str | None:
+        """Currently playing idle fidget name, or None."""
+        return self._fidget_name
+
+    def _sample_blink_interval(self) -> float:
+        lo = self._blink_min_interval
+        hi = self._blink_max_interval
+        if hi <= lo:
+            return lo
+        if not self.organic_idle:
+            return self._rng.uniform(lo, hi)
+        # Right-skewed log-normal distribution (human mean ~3.79s at defaults).
+        # Rejection-sample inside (lo, hi) to avoid boundary pile-up.
+        target_mean = lo + 0.44 * (hi - lo)
+        sigma = 0.26
+        mu = math.log(target_mean) - 0.5 * sigma * sigma
+        for _ in range(24):
+            sample = self._rng.lognormvariate(mu, sigma)
+            if lo < sample < hi:
+                return sample
+        return self._rng.triangular(lo, hi, lo + 0.38 * (hi - lo))
+
+    def _start_blink(self, t: float, *, is_second: bool) -> None:
+        self._blink_start_time = t
+        self._is_double_blink_second = is_second
+        if is_second:
+            self._pending_double_blink = False
+            self._active_blink_duration = max(
+                min(0.08, self._blink_duration),
+                self._blink_duration * 0.85,
+            )
+            self._active_blink_peak = self._rng.uniform(0.92, 1.0)
+        else:
+            self._pending_double_blink = False
+            self._active_blink_duration = self._blink_duration
+            self._active_blink_peak = 1.0
+
+    def _maybe_trigger_gaze_blink(self, t: float) -> None:
+        if (
+            not self.organic_idle
+            or self._gaze_blink_probability <= 0.0
+            or self._blink_start_time is not None
+            or self._pending_double_blink
+        ):
+            return
+        min_gap = min(1.0, self._blink_min_interval * 0.8)
+        if (t - self._last_blink_end_time) < min_gap:
+            return
+        if self._rng.random() < self._gaze_blink_probability:
+            self._next_blink_time = t
+            self._start_blink(t, is_second=False)
+
     def _compute_blink(self, t: float) -> float:
         """Return blink closure factor in [0, 1] (1.0 = fully closed)."""
         if self._blink_start_time is None and t >= self._next_blink_time:
-            self._blink_start_time = t
+            self._start_blink(t, is_second=self._pending_double_blink)
         if self._blink_start_time is None:
             return 0.0
         elapsed = t - self._blink_start_time
-        if elapsed >= self._blink_duration:
+        dur = self._active_blink_duration
+        if elapsed >= dur:
             self._blink_start_time = None
-            self._next_blink_time = t + self._rng.uniform(
-                self._blink_min_interval,
-                self._blink_max_interval,
-            )
+            self._last_blink_end_time = t
+            if (
+                self.organic_idle
+                and not self._is_double_blink_second
+                and self._rng.random() < self._double_blink_probability
+            ):
+                self._pending_double_blink = True
+                self._next_blink_time = t + self._rng.uniform(0.09, 0.16)
+            else:
+                self._pending_double_blink = False
+                self._is_double_blink_second = False
+                self._next_blink_time = t + self._sample_blink_interval()
             return 0.0
-        return math.sin(math.pi * (elapsed / self._blink_duration))
+        u = elapsed / dur
+        if not self.organic_idle:
+            return math.sin(math.pi * u)
+        # Asymmetric human blink kinematics: brisk close (35%), smoother reopen (65%).
+        close_frac = 0.35
+        if u < close_frac:
+            closure = math.sin(0.5 * math.pi * (u / close_frac))
+        else:
+            k = (u - close_frac) / (1.0 - close_frac)
+            closure = 0.5 * (1.0 + math.cos(math.pi * k))
+        return closure * self._active_blink_peak
+
+    def _advance_gaze(
+        self,
+        t: float,
+        *,
+        attention_active: bool,
+    ) -> tuple[float, float, bool]:
+        """Advance random saccades + micro-saccades; return ``(x, y, large_onset)``."""
+        large_onset = False
+        need_return = attention_active and self._gaze_is_glance_away
+        if t >= self._gaze_next_time or need_return:
+            rng = self._rng
+            if attention_active:
+                # Stay attentive to danmaku/camera/thinking with tiny resting drift.
+                tx = rng.uniform(-0.012, 0.012)
+                ty = rng.uniform(-0.008, 0.008)
+                hold_dur = rng.uniform(1.0, 2.8)
+                self._gaze_is_glance_away = False
+            elif (
+                not self._gaze_is_glance_away
+                and self._fidget_name != "look_away"
+                and rng.random() < 0.10
+            ):
+                side = -1.0 if rng.random() < 0.5 else 1.0
+                tx = side * rng.uniform(0.11, 0.20)
+                ty = rng.uniform(-0.07, 0.08)
+                hold_dur = rng.uniform(1.1, 2.6)
+                self._gaze_is_glance_away = True
+            else:
+                if rng.random() < 0.30:
+                    tx = rng.uniform(-0.012, 0.012)
+                    ty = rng.uniform(-0.008, 0.008)
+                else:
+                    tx = rng.uniform(-0.042, 0.042)
+                    ty = rng.uniform(-0.026, 0.026)
+                hold_dur = rng.uniform(0.6, 3.8)
+                self._gaze_is_glance_away = False
+
+            cur_x = self._gaze_cur_x
+            cur_y = self._gaze_cur_y
+            dist = math.hypot(tx - cur_x, ty - cur_y)
+            dur = max(0.06, min(0.12, 0.06 + dist * 0.28))
+            self._gaze_start_x = cur_x
+            self._gaze_start_y = cur_y
+            self._gaze_target_x = tx
+            self._gaze_target_y = ty
+            self._gaze_trans_start = t
+            self._gaze_trans_duration = dur
+            self._gaze_next_time = t + dur + hold_dur
+            large_onset = (not attention_active) and (dist >= 0.055)
+            # Re-center micro-saccade baseline cleanly across saccades.
+            self._micro_start_x = self._micro_cur_x
+            self._micro_start_y = self._micro_cur_y
+            self._micro_target_x = 0.0
+            self._micro_target_y = 0.0
+            self._micro_trans_start = t
+            self._micro_trans_duration = dur
+            self._micro_next_time = t + dur + rng.uniform(0.35, 1.0)
+
+        g_elapsed = t - self._gaze_trans_start
+        if g_elapsed < self._gaze_trans_duration and self._gaze_trans_duration > 0.0:
+            k = max(0.0, min(1.0, g_elapsed / self._gaze_trans_duration))
+            s = k * k * (3.0 - 2.0 * k)
+            self._gaze_cur_x = self._gaze_start_x + (self._gaze_target_x - self._gaze_start_x) * s
+            self._gaze_cur_y = self._gaze_start_y + (self._gaze_target_y - self._gaze_start_y) * s
+        else:
+            self._gaze_cur_x = self._gaze_target_x
+            self._gaze_cur_y = self._gaze_target_y
+            if t >= self._micro_next_time:
+                scale = 0.35 if attention_active else 1.0
+                self._micro_start_x = self._micro_cur_x
+                self._micro_start_y = self._micro_cur_y
+                self._micro_target_x = self._rng.uniform(-0.006, 0.006) * scale
+                self._micro_target_y = self._rng.uniform(-0.004, 0.004) * scale
+                self._micro_trans_start = t
+                self._micro_trans_duration = self._rng.uniform(0.025, 0.045)
+                self._micro_next_time = (
+                    t + self._micro_trans_duration + self._rng.uniform(0.35, 1.0)
+                )
+
+        m_elapsed = t - self._micro_trans_start
+        if m_elapsed < self._micro_trans_duration and self._micro_trans_duration > 0.0:
+            mk = max(0.0, min(1.0, m_elapsed / self._micro_trans_duration))
+            ms = mk * mk * (3.0 - 2.0 * mk)
+            self._micro_cur_x = (
+                self._micro_start_x + (self._micro_target_x - self._micro_start_x) * ms
+            )
+            self._micro_cur_y = (
+                self._micro_start_y + (self._micro_target_y - self._micro_start_y) * ms
+            )
+        else:
+            self._micro_cur_x = self._micro_target_x
+            self._micro_cur_y = self._micro_target_y
+
+        return (
+            self._gaze_cur_x + self._micro_cur_x,
+            self._gaze_cur_y + self._micro_cur_y,
+            large_onset,
+        )
+
+    def _advance_fidget(self, dt: float, t: float, *, busy: bool) -> dict[str, float]:
+        if not (self.organic_idle and self.fidget_enabled):
+            self._fidget_name = None
+            self._fidget_interrupting = False
+            self._fidget_fade_elapsed = 0.0
+            self._fidget_was_busy = busy
+            return {}
+        was_busy = self._fidget_was_busy
+        self._fidget_was_busy = busy
+
+        if self._fidget_name is not None:
+            elapsed = t - self._fidget_start
+            if busy or self._fidget_interrupting:
+                self._fidget_interrupting = True
+                if dt > 0.0:
+                    self._fidget_fade_elapsed += dt
+                fade_u = min(1.0, self._fidget_fade_elapsed / _FIDGET_FADE_DURATION)
+                # Smoothstep ramp-down gives zero velocity kink on interruption start/end.
+                self._fidget_weight = 1.0 - fade_u * fade_u * (3.0 - 2.0 * fade_u)
+                if fade_u >= 1.0 or elapsed >= self._fidget_duration:
+                    self._fidget_name = None
+                    self._fidget_interrupting = False
+                    self._fidget_fade_elapsed = 0.0
+                    self._fidget_weight = 1.0
+                    self._next_fidget_time = t + self._rng.uniform(
+                        self._fidget_min_interval,
+                        self._fidget_max_interval,
+                    )
+                    return {}
+            elif elapsed >= self._fidget_duration:
+                self._fidget_name = None
+                self._fidget_interrupting = False
+                self._fidget_fade_elapsed = 0.0
+                self._fidget_weight = 1.0
+                self._next_fidget_time = t + self._rng.uniform(
+                    self._fidget_min_interval,
+                    self._fidget_max_interval,
+                )
+                return {}
+            return _evaluate_fidget(
+                self._fidget_name,
+                elapsed,
+                self._fidget_duration,
+                self._fidget_sign,
+                self._fidget_weight,
+            )
+
+        if busy:
+            return {}
+        if was_busy:
+            # Busy period just ended: always wait a full idle interval before fidgeting.
+            self._next_fidget_time = t + self._rng.uniform(
+                self._fidget_min_interval,
+                self._fidget_max_interval,
+            )
+            return {}
+
+        if t >= self._next_fidget_time:
+            candidates = [
+                n
+                for n in _FIDGET_NAMES
+                if n != self._last_fidget_name
+                and not (n == "look_away" and self._gaze_is_glance_away)
+            ]
+            if not candidates:
+                candidates = [
+                    n
+                    for n in _FIDGET_NAMES
+                    if not (n == "look_away" and self._gaze_is_glance_away)
+                ]
+            chosen = self._rng.choice(candidates if candidates else list(_FIDGET_NAMES))
+            lo_d, hi_d = _fidget_duration_range(chosen)
+            self._fidget_name = chosen
+            self._last_fidget_name = chosen
+            self._fidget_start = t
+            self._fidget_duration = self._rng.uniform(lo_d, hi_d)
+            self._fidget_sign = -1.0 if self._rng.random() < 0.5 else 1.0
+            self._fidget_weight = 1.0
+            self._fidget_interrupting = False
+            self._fidget_fade_elapsed = 0.0
+            return _evaluate_fidget(
+                chosen,
+                0.0,
+                self._fidget_duration,
+                self._fidget_sign,
+                1.0,
+            )
+        return {}
+
+    def _advance_speech_head_motion(self, dt: float, t: float) -> None:
+        if self._speech_head_motion <= 0.0 or not math.isfinite(dt) or dt <= 0.0:
+            return
+        lip = self._smoothed_lipsync
+        # Fast-skip when completely quiet and all springs are already at rest.
+        if (
+            lip == 0.0
+            and self._target_lipsync == 0.0
+            and self._speech_env_slow == 0.0
+            and self._speech_energy == 0.0
+            and self._speech_nod_pos == 0.0
+            and self._speech_nod_vel == 0.0
+            and self._speech_tilt_pos == 0.0
+            and self._speech_tilt_vel == 0.0
+            and self._speech_body_y_pos == 0.0
+            and self._speech_body_y_vel == 0.0
+            and self._speech_body_z_pos == 0.0
+            and self._speech_body_z_vel == 0.0
+        ):
+            return
+
+        env_alpha = 1.0 - math.exp(-4.0 * dt)
+        self._speech_env_slow += (lip - self._speech_env_slow) * env_alpha
+        energy_speed = 8.0 if lip > self._speech_energy else 2.6
+        self._speech_energy += (lip - self._speech_energy) * (1.0 - math.exp(-energy_speed * dt))
+        if lip == 0.0 and self._target_lipsync == 0.0:
+            if self._speech_env_slow < 1e-4:
+                self._speech_env_slow = 0.0
+            if self._speech_energy < 1e-4:
+                self._speech_energy = 0.0
+
+        onset = lip - self._speech_env_slow
+        if onset > 0.045 and lip > 0.08 and (t - self._speech_last_onset_time) >= 0.18:
+            self._speech_last_onset_time = t
+            strength = min(1.0, onset * 1.5 + lip * 0.45)
+            if strength > 0.55 and self._rng.random() < 0.22:
+                nod_impulse = 6.5 * strength
+            else:
+                nod_impulse = -14.5 * strength
+            self._speech_nod_vel += nod_impulse
+            if self._rng.random() < 0.45:
+                self._speech_tilt_sign = -self._speech_tilt_sign
+            self._speech_tilt_vel += self._speech_tilt_sign * 7.0 * strength
+
+        target_nod = -0.35 * self._speech_energy
+        target_tilt = self._speech_tilt_sign * 0.55 * self._speech_energy
+
+        # For huge dt jumps (sleep/wake, debugger pause), settle immediately
+        # instead of spinning thousands of sub-steps; otherwise cap at 20 sub-steps.
+        if dt > 1.0:
+            nod_p, nod_v = target_nod, 0.0
+            tilt_p, tilt_v = target_tilt, 0.0
+            by_p, by_v = 0.42 * nod_p, 0.0
+            bz_p, bz_v = 0.45 * tilt_p, 0.0
+        else:
+            remaining = min(dt, 0.5)
+            nod_p, nod_v = self._speech_nod_pos, self._speech_nod_vel
+            tilt_p, tilt_v = self._speech_tilt_pos, self._speech_tilt_vel
+            by_p, by_v = self._speech_body_y_pos, self._speech_body_y_vel
+            bz_p, bz_v = self._speech_body_z_pos, self._speech_body_z_vel
+            while remaining > 0.0:
+                h = remaining if remaining <= 0.025 else 0.025
+                nod_p, nod_v = _step_spring(nod_p, nod_v, target_nod, 10.5, 0.78, h)
+                tilt_p, tilt_v = _step_spring(tilt_p, tilt_v, target_tilt, 6.5, 0.85, h)
+                by_p, by_v = _step_spring(by_p, by_v, 0.42 * nod_p, 5.5, 0.90, h)
+                bz_p, bz_v = _step_spring(bz_p, bz_v, 0.45 * tilt_p, 5.5, 0.90, h)
+                remaining -= h
+
+        if lip == 0.0 and self._target_lipsync == 0.0 and self._speech_energy == 0.0:
+            if abs(nod_p) < 1e-4 and abs(nod_v) < 1e-4:
+                nod_p = nod_v = 0.0
+            if abs(tilt_p) < 1e-4 and abs(tilt_v) < 1e-4:
+                tilt_p = tilt_v = 0.0
+            if abs(by_p) < 1e-4 and abs(by_v) < 1e-4:
+                by_p = by_v = 0.0
+            if abs(bz_p) < 1e-4 and abs(bz_v) < 1e-4:
+                bz_p = bz_v = 0.0
+
+        self._speech_nod_pos, self._speech_nod_vel = nod_p, nod_v
+        self._speech_tilt_pos, self._speech_tilt_vel = tilt_p, tilt_v
+        self._speech_body_y_pos, self._speech_body_y_vel = by_p, by_v
+        self._speech_body_z_pos, self._speech_body_z_vel = bz_p, bz_v
 
     def _advance_emotion(self, dt: float) -> None:
         if (
@@ -783,47 +1379,147 @@ class MotionMixer:
     def tick(self, dt: float | None = None, *, now: float | None = None) -> dict[str, float]:
         """Advance all four layers and return the composed parameter frame."""
         if dt is not None:
-            step = max(0.0, float(dt))
+            raw_dt = float(dt)
+            step = 0.0 if not math.isfinite(raw_dt) else max(0.0, min(raw_dt, _MAX_TICK_STEP))
             self._time += step
         elif now is not None:
-            step = 0.0 if self._last_now is None else max(0.0, float(now) - self._last_now)
-            self._last_now = float(now)
+            raw_now = float(now)
+            if not math.isfinite(raw_now):
+                step = 0.0
+            elif self._last_now is None:
+                step = 0.0
+                self._last_now = raw_now
+            else:
+                raw_delta = raw_now - self._last_now
+                step = (
+                    0.0
+                    if not math.isfinite(raw_delta)
+                    else max(0.0, min(raw_delta, _MAX_TICK_STEP))
+                )
+                self._last_now = raw_now
             self._time += step
         else:
             step = 1.0 / self.fps
             self._time += step
+        if not math.isfinite(self._time):
+            self._time = 0.0
 
         t = self._time
         frame = dict(DEFAULT_BASE_VALUES)
 
-        # L0: Idle breathing & gaze drift (blink applied after L1/L2 eye openness).
+        # L0: Idle breathing, sway, random gaze saccades, fidgets & blink.
         blink_amount = 0.0
+        attention_active = bool(self._target_attention_offsets) or (
+            self._thinking_habit_name is not None
+        )
         if self.idle_enabled:
-            frame["FacePositionY"] += 0.28 * math.sin(2.0 * math.pi * 0.24 * t)
-            frame["FaceAngleY"] += 1.2 * math.sin(2.0 * math.pi * 0.24 * t - 0.5)
-            frame["FaceAngleZ"] += 1.6 * math.sin(2.0 * math.pi * 0.13 * t)
-            frame["BodyAngleX"] += 1.4 * math.sin(2.0 * math.pi * 0.11 * t + 0.3)
-            frame["BodyAngleY"] += 0.9 * math.sin(2.0 * math.pi * 0.24 * t - 0.7)
-            frame["BodyAngleZ"] += 1.8 * math.sin(2.0 * math.pi * 0.13 * t - 0.25)
+            if (
+                self.organic_idle
+                and self._noise_breath_phase is not None
+                and self._noise_breath_amp is not None
+                and self._noise_face_y is not None
+                and self._noise_body_y is not None
+                and self._noise_sway_z is not None
+                and self._noise_body_x is not None
+                and self._noise_body_z is not None
+                and self._noise_face_x is not None
+            ):
+                breath_phase = (
+                    2.0 * math.pi * 0.24 * t
+                    + 0.75 * self._noise_breath_phase.fbm(t * 0.11)
+                )
+                breath_amp = 0.86 + 0.14 * self._noise_breath_amp.sample(t * 0.09)
+                breath_val = breath_amp * math.sin(breath_phase)
+                breath_face = 0.82 * breath_amp * math.sin(
+                    breath_phase - 0.5
+                ) + 0.18 * self._noise_face_y.fbm(t * 0.20 + 7.1)
+                breath_body = 0.82 * breath_amp * math.sin(
+                    breath_phase - 0.7
+                ) + 0.18 * self._noise_body_y.fbm(t * 0.18 + 19.3)
+                sway_z = self._noise_sway_z.fbm(t * 0.22 + 11.3)
+                sway_bx = self._noise_body_x.fbm(t * 0.19 + 29.7)
+                sway_bz = 0.65 * self._noise_sway_z.fbm(
+                    (t - 0.35) * 0.22 + 11.3
+                ) + 0.35 * self._noise_body_z.fbm(t * 0.15 + 53.1)
+                sway_fx = self._noise_face_x.fbm(t * 0.16 + 71.9)
 
-            gaze_x = _calm_gaze_plateau(
-                t,
-                period=10.0,
-                phase=0.05,
-                amplitude=0.035,
-                glide_fraction=0.14,
-            )
-            gaze_y = _calm_gaze_plateau(
-                t,
-                period=13.0,
-                phase=0.30,
-                amplitude=0.022,
-                glide_fraction=0.14,
-            )
-            frame["EyeLeftX"] += gaze_x
-            frame["EyeRightX"] += gaze_x
-            frame["EyeLeftY"] += gaze_y
-            frame["EyeRightY"] += gaze_y
+                frame["FacePositionY"] += 0.28 * breath_val
+                frame["FaceAngleY"] += 1.2 * breath_face
+                frame["FaceAngleZ"] += 1.6 * sway_z
+                frame["FaceAngleX"] += 0.8 * sway_fx
+                frame["BodyAngleX"] += 1.4 * sway_bx
+                frame["BodyAngleY"] += 0.9 * breath_body
+                frame["BodyAngleZ"] += 1.8 * sway_bz
+
+                gaze_x, gaze_y, large_onset = self._advance_gaze(
+                    t,
+                    attention_active=attention_active,
+                )
+                frame["EyeLeftX"] += gaze_x
+                frame["EyeRightX"] += gaze_x
+                frame["EyeLeftY"] += gaze_y
+                frame["EyeRightY"] += gaze_y
+                if self._gaze_is_glance_away and not attention_active:
+                    hf_tgt_x = gaze_x * 6.0
+                    hf_tgt_y = gaze_y * 4.0
+                else:
+                    hf_tgt_x = 0.0
+                    hf_tgt_y = 0.0
+                if step > 0.0 and (
+                    hf_tgt_x != 0.0
+                    or hf_tgt_y != 0.0
+                    or self._gaze_head_follow_x != 0.0
+                    or self._gaze_head_follow_y != 0.0
+                ):
+                    hf_alpha = 1.0 - math.exp(-6.0 * step)
+                    self._gaze_head_follow_x += (hf_tgt_x - self._gaze_head_follow_x) * hf_alpha
+                    self._gaze_head_follow_y += (hf_tgt_y - self._gaze_head_follow_y) * hf_alpha
+                    if hf_tgt_x == 0.0 and abs(self._gaze_head_follow_x) < 1e-4:
+                        self._gaze_head_follow_x = 0.0
+                    if hf_tgt_y == 0.0 and abs(self._gaze_head_follow_y) < 1e-4:
+                        self._gaze_head_follow_y = 0.0
+                frame["FaceAngleX"] += self._gaze_head_follow_x
+                frame["FaceAngleY"] += self._gaze_head_follow_y
+                if large_onset:
+                    self._maybe_trigger_gaze_blink(t)
+
+                fidget_busy = (
+                    self._target_lipsync > 0.02
+                    or self._smoothed_lipsync > 0.02
+                    or bool(self._gestures)
+                    or attention_active
+                )
+                fidget_offsets = self._advance_fidget(step, t, busy=fidget_busy)
+                if fidget_offsets:
+                    for param_id, delta in fidget_offsets.items():
+                        frame[param_id] = frame.get(param_id, 0.0) + delta
+            else:
+                frame["FacePositionY"] += 0.28 * math.sin(2.0 * math.pi * 0.24 * t)
+                frame["FaceAngleY"] += 1.2 * math.sin(2.0 * math.pi * 0.24 * t - 0.5)
+                frame["FaceAngleZ"] += 1.6 * math.sin(2.0 * math.pi * 0.13 * t)
+                frame["BodyAngleX"] += 1.4 * math.sin(2.0 * math.pi * 0.11 * t + 0.3)
+                frame["BodyAngleY"] += 0.9 * math.sin(2.0 * math.pi * 0.24 * t - 0.7)
+                frame["BodyAngleZ"] += 1.8 * math.sin(2.0 * math.pi * 0.13 * t - 0.25)
+
+                gaze_x = _calm_gaze_plateau(
+                    t,
+                    period=10.0,
+                    phase=0.05,
+                    amplitude=0.035,
+                    glide_fraction=0.14,
+                )
+                gaze_y = _calm_gaze_plateau(
+                    t,
+                    period=13.0,
+                    phase=0.30,
+                    amplitude=0.022,
+                    glide_fraction=0.14,
+                )
+                frame["EyeLeftX"] += gaze_x
+                frame["EyeRightX"] += gaze_x
+                frame["EyeLeftY"] += gaze_y
+                frame["EyeRightY"] += gaze_y
+
             blink_amount = self._compute_blink(t)
 
         # L1: Emotion offsets (track MouthOpen separately so speaking can duck static floors).
@@ -862,6 +1558,7 @@ class MotionMixer:
         # L2: Transient procedural gesture primitives (held poses persist at steady state).
         still_active: list[_ActiveGesture] = []
         cheek_puff_closure = 0.0
+        l2_driven_params: set[str] = set()
         for gesture in self._gestures:
             elapsed = t - gesture.start_time
             if gesture.hold:
@@ -887,6 +1584,7 @@ class MotionMixer:
                 still_active.append(gesture)
             for param_id, delta in offsets.items():
                 frame[param_id] = frame.get(param_id, 0.0) + delta
+                l2_driven_params.add(param_id)
             if gesture.action is ActionName.CHEEK_PUFF and gesture.intensity > 0.0:
                 closure_elapsed = (
                     min(elapsed, gesture.duration * 0.5) if gesture.hold else elapsed
@@ -918,6 +1616,37 @@ class MotionMixer:
         # mouth-hold window has elapsed so emotions like SURPRISED do not pin the mouth.
         self._advance_lipsync(step)
         self._advance_speech_mouth_duck(step)
+        self._advance_speech_head_motion(step, t)
+        if self._speech_head_motion > 0.0:
+            if step > 0.0:
+                w_alpha = 1.0 - math.exp(-12.0 * step)
+                weights = self._speech_l2_weights
+                for param_id in _SPEECH_MOTION_PARAMS:
+                    tgt_w = 0.25 if param_id in l2_driven_params else 1.0
+                    cur_w = weights[param_id]
+                    nxt_w = cur_w + (tgt_w - cur_w) * w_alpha
+                    if abs(tgt_w - nxt_w) < 1e-4:
+                        nxt_w = tgt_w
+                    weights[param_id] = nxt_w
+            if (
+                self._speech_nod_pos != 0.0
+                or self._speech_tilt_pos != 0.0
+                or self._speech_body_y_pos != 0.0
+                or self._speech_body_z_pos != 0.0
+            ):
+                nod_d, tilt_d, by_d, bz_d, py_d = _clamp_speech_head_offsets(
+                    self._speech_nod_pos,
+                    self._speech_tilt_pos,
+                    self._speech_body_y_pos,
+                    self._speech_body_z_pos,
+                    self._speech_head_motion,
+                )
+                weights = self._speech_l2_weights
+                frame["FaceAngleY"] += nod_d * weights["FaceAngleY"]
+                frame["FaceAngleZ"] += tilt_d * weights["FaceAngleZ"]
+                frame["BodyAngleY"] += by_d * weights["BodyAngleY"]
+                frame["BodyAngleZ"] += bz_d * weights["BodyAngleZ"]
+                frame["FacePositionY"] += py_d * weights["FacePositionY"]
         if emotion_mouth_open > 0.0 and self._effective_mouth_duck > 0.0:
             frame["MouthOpen"] = max(
                 0.0,
@@ -1295,7 +2024,8 @@ class VTSController:
 
         while not self._stop_event.is_set():
             now = time.monotonic()
-            dt = max(0.0, now - last_tick)
+            raw_dt = now - last_tick
+            dt = 0.0 if not math.isfinite(raw_dt) else max(0.0, min(0.5, raw_dt))
             last_tick = now
 
             try:
