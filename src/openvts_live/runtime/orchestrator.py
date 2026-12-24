@@ -9,7 +9,10 @@ import json
 import logging
 import random
 import re
+import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from openvts_live.danmaku import (
@@ -29,13 +32,19 @@ from openvts_live.llm.agent import (
     ToolEvent,
     ToolRegistry,
     build_default_stage_tools,
+    pick_fallback_line,
 )
-from openvts_live.llm.client import DirectLLMClient, LLMClientError, LLMMessage
+from openvts_live.llm.client import DirectLLMClient, LLMMessage
 from openvts_live.llm.sniffer import redact_secret
 from openvts_live.mcp_server.protocols import VTSBackend
 from openvts_live.memory.categories import MEMORY_CATEGORIES
 from openvts_live.memory.service import MemoryService
-from openvts_live.models.assets import CharacterPreset, RolePersona
+from openvts_live.models.assets import (
+    PERSONA_SCENE_STYLE_KEYS,
+    PERSONA_SCENE_STYLE_LABELS,
+    CharacterPreset,
+    RolePersona,
+)
 from openvts_live.models.config import AppConfig, DanmakuConfig
 from openvts_live.models.events import EventPriority, EventType, Platform, StreamEvent
 from openvts_live.models.mbti import build_mbti_prompt_block
@@ -53,6 +62,7 @@ from openvts_live.stt.capture import MicStreamCapture
 from openvts_live.stt.service import EchoGate, STTService
 from openvts_live.stt.vad import EnergyVAD, create_vad
 from openvts_live.tts.rich_text import TimedStageCue, strip_rich_text
+from openvts_live.tts.segmenter import SentenceSegmenter
 from openvts_live.tts.service import TTSService
 from openvts_live.tts.speech_style import SpeechStyle, normalize_speech_style
 
@@ -152,13 +162,50 @@ STATIC_SYSTEM_PREFIX = "\n\n".join(
         STATIC_RICH_TEXT_GUIDE,
         (
             "工具与表达规则：保持第一人称自然入戏，不要念出或提及系统设定、MBTI 数值或记忆标签。"
-            "可调用 vts_perform_action 做 nod、shake_head、tilt_head、tongue_out、pout、"
-            "cheek_puff、silly_face、wink 等动作（ios / vbridger 双模式均可自然呈现）。"
+            "随台词的一次性表情/动作直接写句内标签（<表情=开心/>、<动作=点头/>），不必为此调用工具；"
+            "需要持续保持、重复或调强度时再用 vts_perform_action（nod、shake_head、tilt_head、"
+            "tongue_out、pout、cheek_puff、silly_face、wink 等，ios / vbridger 双模式均可）；"
+            "热键、原始参数、移动模型、查询状态才用其他工具。"
             "勿写（蹦两下）等括号动作或自造<bounce ud/>英文标签；"
             "直接输出台词即可，若调用了 tts_speak 则勿重复。"
         ),
     ]
 )
+
+
+MAX_PROMPT_EXAMPLE_DIALOGUES = 4
+MAX_PROMPT_CATCHPHRASES = 8
+
+
+def _format_persona_speech_samples(persona: RolePersona) -> list[str]:
+    """Render optional persona speech samples compactly (static per persona, Layer 1)."""
+    blocks: list[str] = []
+    phrases = [p.strip() for p in persona.catchphrases if p.strip()][:MAX_PROMPT_CATCHPHRASES]
+    if phrases:
+        joined = "、".join(f"「{p}」" for p in phrases)
+        blocks.append(f"口头禅（偶尔自然带出，不要每句都用）：{joined}")
+    if persona.max_sentence_chars:
+        blocks.append(
+            f"说话节奏：每句尽量不超过 {persona.max_sentence_chars} 个字，长内容拆成几句短句说。"
+        )
+    scene_lines = [
+        f"- {PERSONA_SCENE_STYLE_LABELS[key]}：{persona.scene_styles[key].strip()}"
+        for key in PERSONA_SCENE_STYLE_KEYS
+        if persona.scene_styles.get(key, "").strip()
+    ]
+    if scene_lines:
+        blocks.append("不同场景的应对方式：\n" + "\n".join(scene_lines))
+    examples = [ex for ex in persona.example_dialogues if ex.reply.strip()]
+    if examples:
+        sample_lines: list[str] = []
+        for ex in examples[:MAX_PROMPT_EXAMPLE_DIALOGUES]:
+            if ex.user.strip():
+                sample_lines.append(f"观众：{ex.user.strip()}")
+            sample_lines.append(f"你：{ex.reply.strip()}")
+        blocks.append(
+            "说话示例（只模仿语气、用词和节奏，不要照搬原句）：\n" + "\n".join(sample_lines)
+        )
+    return blocks
 
 
 def build_persona_system_prompt(
@@ -184,6 +231,7 @@ def build_persona_system_prompt(
         boundaries = "；".join(b.strip() for b in persona.boundaries if b.strip())
         if boundaries:
             lines.append(f"底线与禁忌：{boundaries}")
+    lines.extend(_format_persona_speech_samples(persona))
     if persona.mbti is not None and persona.mbti.enabled:
         lines.append(
             build_mbti_prompt_block(
@@ -221,6 +269,160 @@ def _invoke_sync_safe(callback: Callable[..., Any] | None, *args: Any) -> None:
         callback(*args)
     except Exception:
         logger.exception("Orchestrator sync callback raised an exception")
+
+
+DEFAULT_ACK_FILLERS: tuple[str, ...] = ("嗯？", "诶——", "嗯嗯", "啊，我想想")
+DEFAULT_ERROR_FALLBACK_LINES: tuple[str, ...] = (
+    "哎呀，刚刚走神了一下",
+    "诶，信号好像卡了一下，我们继续",
+)
+ERROR_FALLBACK_COOLDOWN_SECONDS = 60.0
+INTERRUPTED_MARKER = "……（说到这里被打断了）"
+INTERRUPTED_BEFORE_SPEAKING = "（刚要开口就被打断了）"
+DEFAULT_STREAM_SOFT_CAP_CHARS = 40
+_MAX_REPLY_TRACKERS = 8
+_TRACKER_SETTLE_SECONDS = 0.25
+_MAX_EVENT_AGE_FOR_LATENCY_SEC = 30.0
+_FIRST_AUDIO_WAIT_SEC = 120.0
+
+
+def _interrupted_memory_text(played: str) -> str:
+    """Short-term memory text for a reply that was cut off: what was heard + a marker."""
+    heard = (played or "").strip().rstrip("，,、；;：:…。.")
+    return f"{heard}{INTERRUPTED_MARKER}" if heard else INTERRUPTED_BEFORE_SPEAKING
+
+
+def time_of_day_bucket(hour: int) -> str:
+    """Map a local clock hour (0-23) to a coarse Chinese time-of-day label."""
+    h = int(hour) % 24
+    if 5 <= h < 8:
+        return "清晨"
+    if 8 <= h < 11:
+        return "上午"
+    if 11 <= h < 13:
+        return "中午"
+    if 13 <= h < 17:
+        return "下午"
+    if 17 <= h < 19:
+        return "傍晚"
+    if 19 <= h < 23:
+        return "晚上"
+    return "深夜"
+
+
+def format_time_context(now: datetime, stream_started_at: datetime | None) -> str:
+    """Per-turn (dynamic) time hint: time-of-day bucket plus minutes since the stream began."""
+    line = f"现在是{time_of_day_bucket(now.hour)}（{now:%H:%M}）"
+    if stream_started_at is not None:
+        elapsed_min = max(0, int((now - stream_started_at).total_seconds() // 60))
+        if elapsed_min < 1:
+            line += "，这场直播刚开始不久"
+        else:
+            line += f"，这场直播已经进行了约 {elapsed_min} 分钟"
+    return line + "。"
+
+
+@dataclass(slots=True)
+class _TurnSpeechState:
+    """Per-turn bookkeeping shared by the streaming speaker, ack filler and reply tracking."""
+
+    reply_started: bool = False
+    finished: bool = False
+    cancel_event: asyncio.Event | None = None
+    utterance_ids: list[str] = field(default_factory=list)
+    spoken_sentences: list[str] = field(default_factory=list)
+    # Latency bookkeeping: when the triggering event was received (time.monotonic) and the
+    # first utterance that voices the reply (streamed sentence, tts_speak tool or legacy speak).
+    received_mono: float = 0.0
+    first_utterance_id: str | None = None
+
+    def note_reply_utterance(self, utterance_id: Any) -> None:
+        if self.first_utterance_id is None and isinstance(utterance_id, str) and utterance_id:
+            self.first_utterance_id = utterance_id
+
+
+@dataclass(slots=True)
+class _ReplyTracker:
+    """Links a recorded assistant memory entry to the utterances that voiced it (R6)."""
+
+    entry_id: str
+    utterance_ids: list[str]
+    force_interrupted: bool = False
+    done: bool = False
+
+
+class _StreamingReplySpeaker:
+    """Feeds streamed LLM text deltas through a sentence segmenter into the TTS queue."""
+
+    def __init__(
+        self,
+        orchestrator: LiveSessionOrchestrator,
+        cancel_event: asyncio.Event,
+        state: _TurnSpeechState,
+        *,
+        soft_cap_chars: int = DEFAULT_STREAM_SOFT_CAP_CHARS,
+    ) -> None:
+        self._orch = orchestrator
+        self._cancel_event = cancel_event
+        self._state = state
+        self._segmenter = SentenceSegmenter(soft_cap_chars=soft_cap_chars)
+        self._suppressed = False
+        self._style: SpeechStyle | None = None
+
+    @property
+    def suppressed(self) -> bool:
+        return self._suppressed
+
+    async def on_delta(self, piece: str) -> None:
+        if self._suppressed or self._cancel_event.is_set():
+            return
+        for sentence in self._segmenter.feed(piece):
+            await self._speak(sentence)
+
+    async def on_tool_event(self, tool_event: ToolEvent) -> None:
+        if tool_event.name == "tts_speak" and tool_event.ok:
+            # The model voiced its line itself: drop any buffered text (e.g. an unpunctuated
+            # "我看看") and never auto-speak on top of it.
+            self._suppressed = True
+            self._segmenter.reset()
+            return
+        # A tool round ends the streamed text of that round: speak what is left of it.
+        await self.flush()
+
+    async def flush(self) -> None:
+        if self._suppressed or self._cancel_event.is_set():
+            self._segmenter.reset()
+            return
+        for sentence in self._segmenter.flush():
+            await self._speak(sentence)
+
+    async def _speak(self, sentence: str) -> None:
+        orch = self._orch
+        if self._cancel_event.is_set() or orch._closed or orch.tts_service is None:
+            return
+        self._state.reply_started = True
+        if self._style is None:
+            try:
+                self._style = await orch._resolve_reply_speech_style()
+            except Exception:
+                logger.debug("Speech style lookup failed; using normal", exc_info=True)
+                self._style = "normal"
+        if self._cancel_event.is_set() or orch._closed:
+            return
+        try:
+            res = await orch.tts_service.speak(
+                sentence,
+                wait_done=False,
+                speech_style=self._style,
+            )
+        except Exception:
+            logger.exception("Streaming TTS speak failed")
+            return
+        utterance_id = res.get("utterance_id") if isinstance(res, dict) else None
+        if isinstance(utterance_id, str) and utterance_id:
+            self._state.utterance_ids.append(utterance_id)
+            self._state.note_reply_utterance(utterance_id)
+        self._state.spoken_sentences.append(sentence)
 
 
 def _adapter_config_snapshot(danmaku_cfg: DanmakuConfig) -> tuple[Any, ...]:
@@ -313,9 +515,25 @@ class LiveSessionOrchestrator:
         on_tool_event: ToolEventCallback | None = None,
         on_status_change: StatusChangeCallback | None = None,
         on_model_changed: Callable[[str, str, Any | None], Any] | None = None,
+        wall_clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
+        on_turn_timing: TurnResultCallback | None = None,
     ) -> None:
         self.config = config
         self.repo = repo
+        self._wall_clock: Callable[[], datetime] = wall_clock or datetime.now
+        self._monotonic: Callable[[], float] = monotonic or time.monotonic
+        self._liveness_rng = rng if rng is not None else random.Random()
+        self._stream_started_at: datetime = self._wall_clock()
+        self._last_ack_filler: str | None = None
+        self._last_error_fallback_at: float | None = None
+        self._reply_trackers: list[_ReplyTracker] = []
+        self._reply_watch_tasks: set[asyncio.Task[Any]] = set()
+        self._ack_tasks: set[asyncio.Task[Any]] = set()
+        self._on_turn_timing = on_turn_timing
+        self.last_turn_timing: dict[str, Any] | None = None
+        self._timing_seq = 0
         self.preset = preset
         self.persona = self._resolve_persona(preset, persona, repo)
         self.vts_backend = vts_backend
@@ -466,6 +684,13 @@ class LiveSessionOrchestrator:
         self._last_adapter_cfg_snapshot = _adapter_config_snapshot(config.danmaku)
         self._danmaku_adapter_config_dirty = False
         self._danmaku_active = False
+        self._sync_idle_topics()
+
+    def _sync_idle_topics(self) -> None:
+        """Hand the persona's ``topic_pool`` to the scheduler for varied idle talk (R5)."""
+        setter = getattr(self.danmaku_scheduler, "set_idle_topics", None)
+        if callable(setter):
+            _invoke_sync_safe(setter, list(getattr(self.persona, "topic_pool", []) or []))
 
     @staticmethod
     def _resolve_persona(
@@ -676,6 +901,7 @@ class LiveSessionOrchestrator:
         """Hot-apply an edited ``RolePersona`` (respecting active model profile overrides)."""
         self.persona = persona
         self._apply_effective_vts_tuning()
+        self._sync_idle_topics()
 
     @property
     def is_closed(self) -> bool:
@@ -862,6 +1088,8 @@ class LiveSessionOrchestrator:
         self,
         event: StreamEvent,
         exc: Exception,
+        *,
+        speech_state: _TurnSpeechState | None = None,
     ) -> AgentTurnResult:
         """Surface a turn failure as an error result instead of silently swallowing it."""
         api_key = (getattr(self.config.llm, "api_key", "") or "").strip()
@@ -870,8 +1098,47 @@ class LiveSessionOrchestrator:
         logger.warning("LLM turn failed for event %s: %s", event.id[:8], safe_msg)
         result = AgentTurnResult(cancelled=False, finish_reason="error", error=safe_msg)
         await _invoke_maybe_async(self._on_status_change, f"大模型调用失败：{safe_msg}")
-        await _invoke_maybe_async(self._on_turn_result, event, result)
+        await self._speak_error_fallback()
+        if speech_state is not None:
+            await self._deliver_turn_result(event, result, speech_state)
+        else:
+            await _invoke_maybe_async(self._on_turn_result, event, result)
         return result
+
+    async def _speak_error_fallback(self) -> bool:
+        """Say one local line + a light head tilt so the avatar never freezes on errors (R7).
+
+        Uses no LLM call and is rate-limited to once per ``ERROR_FALLBACK_COOLDOWN_SECONDS``.
+        """
+        if self._closed:
+            return False
+        now = self._monotonic()
+        last = self._last_error_fallback_at
+        if last is not None and now - last < ERROR_FALLBACK_COOLDOWN_SECONDS:
+            return False
+        self._last_error_fallback_at = now
+        spoke = False
+        if self.auto_speak and self.tts_service is not None:
+            line = pick_fallback_line(
+                getattr(self.persona, "error_fallback_lines", None),
+                self._liveness_rng.choice(DEFAULT_ERROR_FALLBACK_LINES),
+                rng=self._liveness_rng,
+            )
+            try:
+                await self.tts_service.speak(line, wait_done=False)
+                spoke = True
+            except Exception:
+                logger.exception("Error fallback speech failed")
+        if self.vts_backend is not None:
+            try:
+                await self.vts_backend.perform_action(
+                    action=ActionName.TILT_HEAD,
+                    intensity=0.6,
+                    duration=None,
+                )
+            except Exception as exc:
+                logger.debug("Error fallback head tilt failed: %s", exc)
+        return spoke
 
     def _sanitize_danmaku_error(self, message: str) -> str:
         sanitized = redact_secret(message)
@@ -1002,6 +1269,9 @@ class LiveSessionOrchestrator:
             )
             return {**self.get_danmaku_status(), "errors": errors}
 
+        if not self._danmaku_active:
+            # Going live with danmaku marks the start of the stream for time awareness.
+            self._stream_started_at = self._wall_clock()
         self._danmaku_active = True
         if started_platforms:
             label = "、".join(started_platforms)
@@ -1188,13 +1458,18 @@ class LiveSessionOrchestrator:
         current_task = asyncio.current_task()
         if current_task is not None:
             self._active_turn_tasks.add(current_task)
+        speech_state = _TurnSpeechState(received_mono=self._event_received_monotonic(event))
+        ack_task = self._start_ack_filler(event, speech_state)
         try:
             async with self._turn_lock:
                 if self._closed:
                     return AgentTurnResult(cancelled=True, finish_reason="closed")
 
+                await self._settle_reply_trackers(wait=self._is_mic_event(event))
                 cancel_event = asyncio.Event()
                 self._active_cancel_event = cancel_event
+                speech_state.cancel_event = cancel_event
+                speaker = self._make_streaming_speaker(cancel_event, speech_state)
                 thinking_task: asyncio.Task[None] | None = None
                 try:
                     self._apply_immediate_look_at(event)
@@ -1218,8 +1493,22 @@ class LiveSessionOrchestrator:
                     avatar_state_context = await self._build_avatar_state_context()
 
                     async def _handle_tool_event(tool_event: ToolEvent) -> None:
+                        if tool_event.name == "tts_speak" and tool_event.ok:
+                            self._note_tts_speak_tool(speech_state, tool_event)
+                        if speaker is not None:
+                            await speaker.on_tool_event(tool_event)
                         await _invoke_maybe_async(self._on_tool_event, tool_event)
 
+                    run_kwargs = self._filter_agent_kwargs(
+                        {
+                            "on_text_delta": speaker.on_delta if speaker is not None else None,
+                            "time_context": self._build_time_context(),
+                            "fallback_lines": list(
+                                getattr(self.persona, "error_fallback_lines", []) or []
+                            )
+                            or None,
+                        }
+                    )
                     thinking_task = asyncio.create_task(
                         self._run_thinking_habits_loop(cancel_event),
                         name="openvts-thinking-habits",
@@ -1234,6 +1523,7 @@ class LiveSessionOrchestrator:
                             max_tool_rounds=self.max_tool_rounds,
                             on_tool_event=_handle_tool_event,
                             cancel_event=cancel_event,
+                            **run_kwargs,
                         )
                     )
                     cancel_wait_task = asyncio.create_task(cancel_event.wait())
@@ -1245,10 +1535,23 @@ class LiveSessionOrchestrator:
                         for p in pending:
                             p.cancel()
                         for p in pending:
-                            with contextlib.suppress(asyncio.CancelledError):
+                            try:
                                 await p
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception as unwind_exc:
+                                # The turn raised while being cancelled (e.g. the stream was
+                                # torn down by preemption): a cancellation, not a failure.
+                                logger.debug("Turn raised while cancelling: %s", unwind_exc)
                         if turn_task in done and not turn_task.cancelled():
-                            result = turn_task.result()
+                            turn_exc = turn_task.exception()
+                            if turn_exc is None:
+                                result = turn_task.result()
+                            elif cancel_event.is_set():
+                                logger.debug("Ignoring error of cancelled turn: %s", turn_exc)
+                                result = AgentTurnResult(cancelled=True, finish_reason="cancelled")
+                            else:
+                                raise turn_exc
                         else:
                             result = AgentTurnResult(cancelled=True, finish_reason="cancelled")
                     except asyncio.CancelledError:
@@ -1259,10 +1562,15 @@ class LiveSessionOrchestrator:
                             with contextlib.suppress(asyncio.CancelledError):
                                 await t
                         raise
-                    except LLMClientError as exc:
-                        return await self._handle_turn_failure(event, exc)
-                    except Exception as exc:
-                        return await self._handle_turn_failure(event, exc)
+                    except Exception as exc:  # includes LLMClientError
+                        if not cancel_event.is_set():
+                            return await self._handle_turn_failure(
+                                event, exc, speech_state=speech_state
+                            )
+                        # Cancelled (preempted / stopped) turns never count as failures:
+                        # no fallback line, no head tilt, no cooldown burn, no error hint.
+                        logger.debug("Ignoring error of cancelled turn: %s", exc)
+                        result = AgentTurnResult(cancelled=True, finish_reason="cancelled")
                     finally:
                         if thinking_task is not None and not thinking_task.done():
                             thinking_task.cancel()
@@ -1271,8 +1579,12 @@ class LiveSessionOrchestrator:
                                 await thinking_task
                         self._clear_attention_and_thinking()
 
+                    if speaker is not None and not result.cancelled and not cancel_event.is_set():
+                        # Speak the tail of the streamed reply that had no closing punctuation.
+                        await speaker.flush()
+
+                    gift_tags = [event.gift_name] if event.gift_name else None
                     if not result.cancelled and not cancel_event.is_set():
-                        gift_tags = [event.gift_name] if event.gift_name else None
                         self.memory_service.record_interaction(
                             self.preset,
                             role="user",
@@ -1286,8 +1598,9 @@ class LiveSessionOrchestrator:
                         )
                         reply_text = (result.text or "").strip()
                         clean_reply = strip_rich_text(reply_text).strip() if reply_text else ""
+                        reply_entry: Any = None
                         if clean_reply:
-                            self.memory_service.record_interaction(
+                            reply_entry = self.memory_service.record_interaction(
                                 self.preset,
                                 role="assistant",
                                 content=clean_reply,
@@ -1300,27 +1613,76 @@ class LiveSessionOrchestrator:
                         tts_already_invoked = any(
                             ev.name == "tts_speak" and ev.ok for ev in result.tool_events
                         )
+                        streamed_any = bool(speech_state.spoken_sentences) or (
+                            speaker is not None and speaker.suppressed
+                        )
                         if (
                             self.auto_speak
                             and self.tts_service is not None
                             and reply_text
                             and not tts_already_invoked
+                            and not streamed_any
                             and not cancel_event.is_set()
                         ):
+                            # Legacy one-shot speech: stream_replies off, or nothing streamed
+                            # (non-streaming client, or a local timeout/max-rounds fallback).
                             try:
                                 speech_style = await self._resolve_reply_speech_style()
                                 if not cancel_event.is_set():
-                                    await self.tts_service.speak(
+                                    speech_state.reply_started = True
+                                    speak_res = await self.tts_service.speak(
                                         reply_text,
                                         wait_done=False,
                                         speech_style=speech_style,
                                     )
+                                    utt_id = (
+                                        speak_res.get("utterance_id")
+                                        if isinstance(speak_res, dict)
+                                        else None
+                                    )
+                                    if isinstance(utt_id, str) and utt_id:
+                                        speech_state.utterance_ids.append(utt_id)
+                                        speech_state.note_reply_utterance(utt_id)
                             except Exception:
                                 logger.exception("Auto TTS speak failed")
+                        reply_entry_id = getattr(reply_entry, "id", None)
+                        if isinstance(reply_entry_id, str) and speech_state.utterance_ids:
+                            self._track_reply(reply_entry_id, speech_state.utterance_ids)
+                    elif speech_state.spoken_sentences:
+                        # Cancelled mid-stream (preemption / stop) after some sentences were
+                        # already queued: remember the partial reply and that it was cut off.
+                        self.memory_service.record_interaction(
+                            self.preset,
+                            role="user",
+                            content=content,
+                            speaker=event.user_name,
+                            platform=platform_str,
+                            user_id=user_id_str,
+                            nickname=event.user_name,
+                            gift_tags=gift_tags,
+                            schedule_consolidation=False,
+                        )
+                        partial = strip_rich_text("".join(speech_state.spoken_sentences)).strip()
+                        partial_entry = self.memory_service.record_interaction(
+                            self.preset,
+                            role="assistant",
+                            content=_interrupted_memory_text(partial),
+                            speaker=self.preset.name,
+                            metadata={"interrupted": True},
+                            schedule_consolidation=True,
+                        )
+                        partial_id = getattr(partial_entry, "id", None)
+                        if isinstance(partial_id, str):
+                            self._track_reply(
+                                partial_id,
+                                speech_state.utterance_ids,
+                                force_interrupted=True,
+                            )
 
-                    await _invoke_maybe_async(self._on_turn_result, event, result)
+                    await self._deliver_turn_result(event, result, speech_state)
                     return result
                 finally:
+                    speech_state.finished = True
                     if thinking_task is not None and not thinking_task.done():
                         thinking_task.cancel()
                     if thinking_task is not None:
@@ -1330,8 +1692,345 @@ class LiveSessionOrchestrator:
                     if self._active_cancel_event is cancel_event:
                         self._active_cancel_event = None
         finally:
+            speech_state.finished = True
+            if ack_task is not None and not ack_task.done():
+                ack_task.cancel()
             if current_task is not None:
                 self._active_turn_tasks.discard(current_task)
+
+    # ------------------------------------------------------------------
+    # Liveness helpers (streaming speech, ack filler, interruption memory, time)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _note_tts_speak_tool(state: _TurnSpeechState, tool_event: ToolEvent) -> None:
+        """Treat a successful ``tts_speak`` tool call as the reply starting to be voiced.
+
+        Blocks a late ack filler (R3), tracks the utterance for interruption memory (R6) and
+        first-audio latency, and records its text so a cancel in a later round still writes
+        the partial reply.
+        """
+        state.reply_started = True
+        tool_result = tool_event.result if isinstance(tool_event.result, dict) else {}
+        utterance_id = tool_result.get("utterance_id")
+        if isinstance(utterance_id, str) and utterance_id:
+            if utterance_id not in state.utterance_ids:
+                state.utterance_ids.append(utterance_id)
+            state.note_reply_utterance(utterance_id)
+        text = tool_result.get("text") or tool_event.arguments.get("text")
+        if isinstance(text, str) and text.strip():
+            state.spoken_sentences.append(text.strip())
+
+    def _event_received_monotonic(self, event: StreamEvent) -> float:
+        """Orchestrator-clock time the event was received: its timestamp when plausible
+        (0-30 s old, e.g. danmaku batching / STT hand-off), otherwise "now".
+
+        The event age is measured on the real wall clock (event timestamps are real), then
+        subtracted from the injectable ``self._monotonic`` clock.
+        """
+        now_mono = self._monotonic()
+        ts = getattr(event, "timestamp", None)
+        if not isinstance(ts, datetime):
+            return now_mono
+        try:
+            now_wall = datetime.now(UTC) if ts.tzinfo is not None else datetime.now()
+            age = (now_wall - ts).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return now_mono
+        if 0.0 <= age <= _MAX_EVENT_AGE_FOR_LATENCY_SEC:
+            return now_mono - age
+        return now_mono
+
+    def _first_audio_started_at(self, state: _TurnSpeechState) -> float | None:
+        getter = getattr(self.tts_service, "get_playback_started_at", None)
+        if state.first_utterance_id is None or not callable(getter):
+            return None
+        started = getter(state.first_utterance_id)
+        return float(started) if isinstance(started, (int, float)) else None
+
+    @staticmethod
+    def _latency_ms(start: float, end: float) -> float:
+        return round(max(0.0, end - start) * 1000.0, 1)
+
+    async def _deliver_turn_result(
+        self,
+        event: StreamEvent,
+        result: AgentTurnResult,
+        state: _TurnSpeechState,
+    ) -> None:
+        """Stamp latency fields, fire ``on_turn_result``, then ``on_turn_timing`` once the
+        first reply audio has started (immediately if it already has / there is none).
+
+        Clock note: ``first_audio_latency_ms`` compares ``self._monotonic`` with the TTS
+        service's playback-start stamps (``TTSService(clock=...)``); both default to
+        ``time.monotonic`` and must be the same clock when injected.
+        """
+        self._timing_seq += 1
+        seq = self._timing_seq
+        result.turn_latency_ms = self._latency_ms(state.received_mono, self._monotonic())
+        started = self._first_audio_started_at(state)
+        if started is not None:
+            result.first_audio_latency_ms = self._latency_ms(state.received_mono, started)
+        waiter = getattr(self.tts_service, "wait_playback_start", None)
+        pending = (
+            started is None
+            and state.first_utterance_id is not None
+            and callable(waiter)
+            and not self._closed
+        )
+        await _invoke_maybe_async(self._on_turn_result, event, result)
+        if not pending:
+            await self._emit_turn_timing(event, result)
+            return
+        task = asyncio.create_task(
+            self._await_first_audio(event, result, state, seq),
+            name=f"orch-first-audio-{event.id[:8]}",
+        )
+        self._reply_watch_tasks.add(task)
+        task.add_done_callback(self._reply_watch_tasks.discard)
+
+    async def _await_first_audio(
+        self,
+        event: StreamEvent,
+        result: AgentTurnResult,
+        state: _TurnSpeechState,
+        seq: int,
+    ) -> None:
+        tts = self.tts_service
+        started: Any = None
+        try:
+            if tts is not None and state.first_utterance_id is not None:
+                started = await tts.wait_playback_start(
+                    state.first_utterance_id, timeout=_FIRST_AUDIO_WAIT_SEC
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.debug("First-audio wait failed", exc_info=True)
+        if isinstance(started, (int, float)):
+            # A superseded turn may still complete its own result object...
+            result.first_audio_latency_ms = self._latency_ms(state.received_mono, float(started))
+        if self._closed or seq != self._timing_seq:
+            # ...but must not overwrite a newer turn's timing or fire out of order.
+            return
+        await self._emit_turn_timing(event, result)
+
+    async def _emit_turn_timing(self, event: StreamEvent, result: AgentTurnResult) -> None:
+        self.last_turn_timing = {
+            "event_id": event.id,
+            "platform": event.platform.value
+            if isinstance(event.platform, Platform)
+            else str(event.platform),
+            "first_audio_latency_ms": result.first_audio_latency_ms,
+            "turn_latency_ms": result.turn_latency_ms,
+        }
+        await _invoke_maybe_async(self._on_turn_timing, event, result)
+
+    def _filter_agent_kwargs(self, candidates: dict[str, Any]) -> dict[str, Any]:
+        """Pass newer ``run_turn`` keywords only to agents whose signature accepts them."""
+        wanted = {k: v for k, v in candidates.items() if v is not None and v != ""}
+        if not wanted:
+            return {}
+        try:
+            params = inspect.signature(self.agent.run_turn).parameters
+        except (TypeError, ValueError):
+            return {}
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return wanted
+        return {k: v for k, v in wanted.items() if k in params}
+
+    def _make_streaming_speaker(
+        self,
+        cancel_event: asyncio.Event,
+        state: _TurnSpeechState,
+    ) -> _StreamingReplySpeaker | None:
+        if not (
+            self.auto_speak
+            and self.tts_service is not None
+            and bool(getattr(self.config.llm, "stream_replies", False))
+        ):
+            return None
+        cap = getattr(self.persona, "max_sentence_chars", None)
+        soft_cap = (
+            min(DEFAULT_STREAM_SOFT_CAP_CHARS, int(cap))
+            if isinstance(cap, int) and cap > 0
+            else DEFAULT_STREAM_SOFT_CAP_CHARS
+        )
+        return _StreamingReplySpeaker(self, cancel_event, state, soft_cap_chars=soft_cap)
+
+    def _build_time_context(self) -> str:
+        try:
+            return format_time_context(self._wall_clock(), self._stream_started_at)
+        except Exception:
+            logger.debug("Time context unavailable", exc_info=True)
+            return ""
+
+    @staticmethod
+    def _is_mic_event(event: StreamEvent) -> bool:
+        return event.platform == Platform.MICROPHONE or event.priority == EventPriority.P0_MIC
+
+    def _tts_is_busy(self) -> bool:
+        tts = self.tts_service
+        if tts is None:
+            return False
+        if bool(getattr(tts, "_speaking", False)):
+            return True
+        if getattr(tts, "_voice_state", "idle") != "idle":
+            return True
+        queue = getattr(tts, "_queue", None)
+        try:
+            return bool(queue) and len(queue) > 0
+        except TypeError:
+            return False
+
+    def _start_ack_filler(
+        self,
+        event: StreamEvent,
+        state: _TurnSpeechState,
+    ) -> asyncio.Task[None] | None:
+        """Schedule a short "嗯？" if no reply audio starts soon after a mic utterance (R3)."""
+        delay_ms = int(getattr(self.config.audio, "ack_filler_delay_ms", 0) or 0)
+        if (
+            delay_ms <= 0
+            or self._closed
+            or not self.auto_speak
+            or self.tts_service is None
+            or not self._is_mic_event(event)
+        ):
+            return None
+        task = asyncio.create_task(
+            self._run_ack_filler(delay_ms / 1000.0, state),
+            name=f"orch-ack-{event.id[:8]}",
+        )
+        self._ack_tasks.add(task)
+        task.add_done_callback(self._ack_tasks.discard)
+        return task
+
+    def _pick_ack_filler(self) -> str:
+        persona_fillers = [
+            f.strip() for f in (getattr(self.persona, "ack_fillers", None) or []) if f.strip()
+        ]
+        pool = persona_fillers or list(DEFAULT_ACK_FILLERS)
+        choices = [f for f in pool if f != self._last_ack_filler] or pool
+        filler = self._liveness_rng.choice(choices)
+        self._last_ack_filler = filler
+        return filler
+
+    async def _run_ack_filler(self, delay_sec: float, state: _TurnSpeechState) -> None:
+        try:
+            await asyncio.sleep(delay_sec)
+        except asyncio.CancelledError:
+            return
+        cancel_event = state.cancel_event
+        if (
+            state.reply_started
+            or state.finished
+            or self._closed
+            or self.tts_service is None
+            or (cancel_event is not None and cancel_event.is_set())
+            or self._tts_is_busy()
+        ):
+            return
+        filler = self._pick_ack_filler()
+        try:
+            # Plain speech: never recorded in memory and not a ``tts_speak`` tool event.
+            await self.tts_service.speak(filler, wait_done=False)
+        except Exception:
+            logger.debug("Ack filler speech failed", exc_info=True)
+
+    def _track_reply(
+        self,
+        entry_id: str,
+        utterance_ids: list[str],
+        *,
+        force_interrupted: bool = False,
+    ) -> None:
+        """Watch the utterances of a recorded reply; amend memory if playback was cut (R6)."""
+        tts = self.tts_service
+        if tts is None or not callable(getattr(tts, "get_utterance_outcome", None)):
+            return
+        tracker = _ReplyTracker(
+            entry_id=entry_id,
+            utterance_ids=list(utterance_ids),
+            force_interrupted=force_interrupted,
+        )
+        if self._finalize_reply_tracker(tracker):
+            return
+        self._reply_trackers.append(tracker)
+        while len(self._reply_trackers) > _MAX_REPLY_TRACKERS:
+            self._reply_trackers.pop(0)
+        if callable(getattr(tts, "wait_utterance", None)):
+            task = asyncio.create_task(
+                self._watch_reply_tracker(tracker),
+                name=f"orch-reply-watch-{entry_id[:8]}",
+            )
+            self._reply_watch_tasks.add(task)
+            task.add_done_callback(self._reply_watch_tasks.discard)
+
+    async def _watch_reply_tracker(self, tracker: _ReplyTracker) -> None:
+        tts = self.tts_service
+        if tts is None:
+            return
+        try:
+            for utterance_id in tracker.utterance_ids:
+                await tts.wait_utterance(utterance_id)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.debug("Reply tracker wait failed", exc_info=True)
+            return
+        if self._finalize_reply_tracker(tracker) and tracker in self._reply_trackers:
+            self._reply_trackers.remove(tracker)
+
+    def _finalize_reply_tracker(self, tracker: _ReplyTracker) -> bool:
+        """Apply the played-text outcome once every utterance has finished; ``True`` if done."""
+        if tracker.done:
+            return True
+        tts = self.tts_service
+        getter = getattr(tts, "get_utterance_outcome", None) if tts is not None else None
+        if not callable(getter):
+            return False
+        outcomes = [getter(uid) for uid in tracker.utterance_ids]
+        if any(outcome is None for outcome in outcomes):
+            return False
+        tracker.done = True
+        interrupted = tracker.force_interrupted or any(
+            bool(outcome.get("interrupted")) for outcome in outcomes if outcome is not None
+        )
+        if not interrupted or not tracker.utterance_ids:
+            return True
+        played = strip_rich_text(
+            "".join(str(o.get("played_text") or "") for o in outcomes if o is not None)
+        ).strip()
+        amended = self.memory_service.amend_interaction(
+            self.preset,
+            tracker.entry_id,
+            content=_interrupted_memory_text(played),
+            metadata_updates={"interrupted": True},
+        )
+        if amended:
+            logger.info("Recorded interrupted reply in short-term memory (%d chars)", len(played))
+        return True
+
+    async def _settle_reply_trackers(self, *, wait: bool) -> None:
+        """Finalize finished trackers before building the next prompt (optionally wait briefly).
+
+        Mic turns preempt TTS first, so their interrupted utterances resolve almost
+        immediately; a short bounded wait lets the next prompt see the interruption marker.
+        """
+        if not self._reply_trackers:
+            return
+        if wait:
+            step = 0.02
+            for _ in range(max(1, int(_TRACKER_SETTLE_SECONDS / step))):
+                self._reply_trackers = [
+                    t for t in self._reply_trackers if not self._finalize_reply_tracker(t)
+                ]
+                if not self._reply_trackers:
+                    return
+                await asyncio.sleep(step)
+        self._reply_trackers = [
+            t for t in self._reply_trackers if not self._finalize_reply_tracker(t)
+        ]
 
     async def start_microphone(self) -> bool:
         """Start microphone capture and STT safely; returns ``False`` if unavailable."""
@@ -1454,6 +2153,8 @@ class LiveSessionOrchestrator:
             set(self._bg_tasks)
             | set(self._active_turn_tasks)
             | set(self._active_consolidation_tasks)
+            | set(self._reply_watch_tasks)
+            | set(self._ack_tasks)
         )
         pending_tasks.discard(current_task)  # type: ignore[arg-type]
         for task in pending_tasks:
@@ -1465,6 +2166,9 @@ class LiveSessionOrchestrator:
         self._bg_tasks.difference_update(pending_tasks)
         self._active_turn_tasks.difference_update(pending_tasks)
         self._active_consolidation_tasks.difference_update(pending_tasks)
+        self._reply_watch_tasks.difference_update(pending_tasks)
+        self._ack_tasks.difference_update(pending_tasks)
+        self._reply_trackers.clear()
 
         if self._owns_memory:
             with contextlib.suppress(Exception):
@@ -1476,6 +2180,9 @@ class LiveSessionOrchestrator:
 
 
 __all__ = [
+    "DEFAULT_ACK_FILLERS",
+    "DEFAULT_ERROR_FALLBACK_LINES",
+    "INTERRUPTED_MARKER",
     "LiveSessionOrchestrator",
     "STATIC_RICH_TEXT_GUIDE",
     "STATIC_SYSTEM_PREFIX",
@@ -1483,5 +2190,7 @@ __all__ = [
     "build_persona_system_prompt",
     "build_rag_context_text",
     "build_scheduler_config",
+    "format_time_context",
     "parse_consolidation_json",
+    "time_of_day_bucket",
 ]

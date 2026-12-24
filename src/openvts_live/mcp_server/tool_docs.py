@@ -213,7 +213,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "Returns: {ok: true, emotion: str, intensity: float, duration: float|null}.\n"
             "Notes: 'neutral' resets the active emotion; works in both ios and vbridger "
             "profiles. The prompt's avatar state block shows the live emotion and remaining hold "
-            "time so the model can keep, switch, or reset it naturally."
+            "time so the model can keep, switch, or reset it naturally. For a momentary "
+            "expression that goes with a spoken line, prefer the inline speech tag "
+            "<表情=开心/> inside the reply text (synced to the audio, no extra tool round "
+            "trip); call this tool for persistent holds (duration=0), resets, or silent changes."
         ),
         "parameters": {
             "emotion": {
@@ -262,7 +265,11 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "clear_previous (boolean, default false — clear currently active actions before "
             "starting this one).\n"
             "Returns: {ok: true, action: str, intensity: float, duration: float, repeat: int} "
-            "where duration is the resolved seconds (0.0 when held indefinitely)."
+            "where duration is the resolved seconds (0.0 when held indefinitely).\n"
+            "Notes: For a one-shot action that goes with a spoken line, prefer the inline "
+            "speech tag <动作=歪头/> (点头/摇头/眨眼/吐舌/嘟嘴/鼓腮/蹦跳…) inside the reply text — "
+            "it is synced to the audio and avoids an extra tool round trip; use this tool for "
+            "holds, repeats, intensity/duration control, or silent actions."
         ),
         "parameters": {
             "action": {
@@ -732,7 +739,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "pout_think, nod_think, glance_side: int 0-100}, face_params: {eye_open_idle: "
             "float 0.20-1.00, mouth_open_scale: float 0.20-2.00}, emotion_durations: {smile, "
             "happy, sad, angry, surprised, shy, thinking: float 0.5-60.0, "
-            "surprised_mouth_hold_sec: float 0.0-10.0}}."
+            "surprised_mouth_hold_sec: float 0.0-10.0}, catchphrases: [str], "
+            "example_dialogues: [{user: str, reply: str}], scene_styles: {welcome?, gift?, "
+            "roast?, idle?, farewell?: str}, max_sentence_chars: int 4-200|null, topic_pool: "
+            "[str], ack_fillers: [str], error_fallback_lines: [str]}."
         ),
         "parameters": {},
     },
@@ -745,13 +755,20 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "string, max 12000 chars); traits, vts_habits, boundaries (optional string arrays, "
             "deduplicated and bounded); filter_profanity_and_nsfw (optional boolean — true "
             "injects the content-safety stance into the persona prompt); mbti (optional object "
-            "{enabled: bool, ei/sn/tf/jp: integers 0-100}); mode (enum: merge, replace, append; "
-            "default merge).\n"
+            "{enabled: bool, ei/sn/tf/jp: integers 0-100}); optional speech samples: "
+            "catchphrases, topic_pool, ack_fillers, error_fallback_lines (string arrays, each "
+            "item one sentence, commas kept), example_dialogues ([{user, reply}], max 8), "
+            "scene_styles ({welcome, gift, roast, idle, farewell: str}; empty string clears a "
+            "scene in merge mode), max_sentence_chars (integer 4-200, 0 clears); mode (enum: "
+            "merge, replace, append; default merge).\n"
             "Returns: {ok: true, updated_fields: [str], draft: {same shape as "
             "persona_get_draft}}.\n"
             "Notes: The draft also carries thinking_habits, face_params, and emotion_durations; "
             "persona_update_fields preserves them on edits, and they support partial merge in "
-            "apply_persona_patch / RepositoryPersonaEditProvider.update_fields."
+            "apply_persona_patch / RepositoryPersonaEditProvider.update_fields. catchphrases, "
+            "example_dialogues, scene_styles and max_sentence_chars are rendered into the live "
+            "persona prompt; topic_pool feeds idle small talk; ack_fillers and "
+            "error_fallback_lines are spoken locally (no LLM call)."
         ),
         "parameters": {
             "name": {"description": "Optional new persona name, non-empty string up to 80 chars."},
@@ -782,6 +799,48 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "description": (
                     "Optional object {enabled: bool, ei: int, sn: int, tf: int, jp: int} with "
                     "each axis 0-100."
+                )
+            },
+            "catchphrases": {
+                "description": (
+                    "Optional list of signature catchphrases (one sentence per item, max 24 "
+                    "items, 80 chars each); the persona uses them sparingly."
+                )
+            },
+            "example_dialogues": {
+                "description": (
+                    "Optional list of speech samples [{user: viewer line, reply: in-character "
+                    "reply}] (max 8; the first 4 go into the prompt for tone imitation)."
+                )
+            },
+            "scene_styles": {
+                "description": (
+                    "Optional object mapping scene keys welcome/gift/roast/idle/farewell to how "
+                    "the persona should respond in that scene (max 200 chars each)."
+                )
+            },
+            "max_sentence_chars": {
+                "description": (
+                    "Optional preferred maximum characters per spoken sentence (4-200); 0 "
+                    "clears the limit."
+                )
+            },
+            "topic_pool": {
+                "description": (
+                    "Optional list of small-talk topics used to vary idle chatter when the "
+                    "room is quiet."
+                )
+            },
+            "ack_fillers": {
+                "description": (
+                    "Optional list of short acknowledgement fillers (e.g. 嗯？) spoken locally "
+                    "when a reply to the microphone is slow to start."
+                )
+            },
+            "error_fallback_lines": {
+                "description": (
+                    "Optional list of local fallback lines spoken when the LLM fails or times "
+                    "out (at most once per minute)."
                 )
             },
             "mode": {
@@ -1042,7 +1101,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "(optional {enabled, ei, sn, tf, jp}, axes integers 0-100); "
             "filter_profanity_and_nsfw (boolean, default true).\n"
             "Returns: {ok: true, persona: {id, name, is_builtin, system_prompt, traits, "
-            "vts_habits, boundaries, filter_profanity_and_nsfw, mbti, mbti_code}}."
+            "vts_habits, boundaries, filter_profanity_and_nsfw, mbti, mbti_code, "
+            "catchphrases, example_dialogues, scene_styles, max_sentence_chars, topic_pool, "
+            "ack_fillers, error_fallback_lines}}. Speech-sample fields start empty; set them "
+            "with persona_update_fields."
         ),
         "parameters": {
             "name": {"description": "Required non-empty persona display name."},

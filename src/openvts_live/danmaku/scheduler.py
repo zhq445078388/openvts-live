@@ -6,10 +6,11 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import random
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +30,19 @@ _MIN_TRIMMED_BODY_ROOM = 2
 
 BatchCallback = Callable[[AggregatedBatch], Awaitable[Any] | Any]
 PreemptCallback = Callable[[StreamEvent], Awaitable[Any] | Any]
+
+IDLE_HEARTBEAT_JITTER_RATIO = 0.25
+_IDLE_PREFIX = "直播间暂时比较安静。"
+# Varied idle-talk intents so the quiet-room nudge is not the same sentence every time.
+IDLE_INTENT_TEMPLATES: dict[str, str] = {
+    "topic": "可以主动开一个新话题：「{topic}」，用自己的口吻自然地聊开。",
+    "callback": "可以回想一下刚才聊过的内容或观众说过的话，接着往下聊或补充一句感想。",
+    "muse": "可以像自言自语那样分享一点此刻的小感受或碎碎念，不用刻意招呼大家。",
+    "ask": "可以向观众抛一个轻松、好回答的小问题，邀请大家发弹幕聊聊。",
+    "status": "可以聊聊这场直播到现在的感觉，比如气氛、刚才发生的趣事或接下来想做什么。",
+}
+_RECENT_INTENT_MEMORY = 2
+_RECENT_TOPIC_MEMORY = 3
 
 
 def _sanitize_text(raw: str, *, max_len: int | None = None) -> str:
@@ -269,11 +283,22 @@ class DanmakuScheduler:
         on_batch: BatchCallback | None = None,
         on_preempt: PreemptCallback | None = None,
         clock: Callable[[], float] = time.monotonic,
+        rng: random.Random | None = None,
+        idle_jitter_ratio: float = IDLE_HEARTBEAT_JITTER_RATIO,
     ) -> None:
         self.config = config or SchedulerConfig()
         self._on_batch = on_batch
         self._on_preempt = on_preempt
         self._clock = clock
+        self._rng = rng if rng is not None else random.Random()
+        self._idle_jitter_ratio = max(0.0, min(0.9, float(idle_jitter_ratio)))
+        self._idle_topics: list[str] = []
+        self._idle_streak: int = 0
+        self._recent_idle_intents: deque[str] = deque(maxlen=_RECENT_INTENT_MEMORY)
+        self._recent_idle_topics: deque[str] = deque(maxlen=_RECENT_TOPIC_MEMORY)
+        self._idle_interval_anchor: float | None = None
+        self._idle_interval_base: float | None = None
+        self._idle_interval: float = 0.0
 
         self._blocked_words = tuple(
             w.strip().lower() for w in self.config.filter.blocked_words if w and w.strip()
@@ -306,6 +331,67 @@ class DanmakuScheduler:
         self._wakeup: asyncio.Event | None = None
         self._loop_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
+
+    def set_idle_topics(self, topics: Sequence[str] | None) -> None:
+        """Provide persona small-talk topics (``topic_pool``) for idle-tick prompts."""
+        cleaned: list[str] = []
+        for topic in topics or ():
+            text = _sanitize_text(str(topic), max_len=80) if topic is not None else ""
+            if text and text not in cleaned:
+                cleaned.append(text)
+        self._idle_topics = cleaned
+
+    @property
+    def idle_streak(self) -> int:
+        """Consecutive idle ticks since the last real (non-idle) batch."""
+        return self._idle_streak
+
+    def _effective_idle_interval(self) -> float:
+        """Heartbeat interval for the current quiet period, jittered by ±``idle_jitter_ratio``.
+
+        A new random interval is drawn whenever the activity anchor moves (activity or an
+        idle tick), so the value is stable while waiting and deterministic under a seeded RNG.
+        """
+        base = float(self.config.idle_heartbeat_seconds)
+        if base <= 0:
+            return base
+        if (
+            self._idle_interval_anchor != self._last_activity_ts
+            or self._idle_interval_base != base
+        ):
+            self._idle_interval_anchor = self._last_activity_ts
+            self._idle_interval_base = base
+            ratio = self._idle_jitter_ratio
+            factor = 1.0 + self._rng.uniform(-ratio, ratio) if ratio > 0 else 1.0
+            self._idle_interval = max(0.01, base * factor)
+        return self._idle_interval
+
+    def _pick_idle_intent(self) -> tuple[str, str | None]:
+        intents = [key for key in IDLE_INTENT_TEMPLATES if key != "topic" or self._idle_topics]
+        fresh = [key for key in intents if key not in self._recent_idle_intents] or intents
+        intent = self._rng.choice(fresh)
+        topic: str | None = None
+        if intent == "topic":
+            topics = [t for t in self._idle_topics if t not in self._recent_idle_topics]
+            topic = self._rng.choice(topics or self._idle_topics)
+            self._recent_idle_topics.append(topic)
+        self._recent_idle_intents.append(intent)
+        return intent, topic
+
+    def _build_idle_prompt(self) -> tuple[str, dict[str, Any]]:
+        intent, topic = self._pick_idle_intent()
+        guidance = IDLE_INTENT_TEMPLATES[intent].format(topic=topic or "")
+        streak = self._idle_streak
+        lines = [f"{_IDLE_PREFIX}{guidance}"]
+        if streak >= 2:
+            lines.append(
+                f"（已经连续安静了 {streak} 轮，换个新鲜的说法，别重复之前的开场白和句式。）"
+            )
+        content = _clamp_text("\n".join(lines), self.config.max_prompt_chars)
+        extras: dict[str, Any] = {"idle_intent": intent, "idle_streak": streak}
+        if topic:
+            extras["idle_topic"] = topic
+        return content, extras
 
     @property
     def is_running(self) -> bool:
@@ -674,7 +760,7 @@ class DanmakuScheduler:
         if self._p3_queue:
             return 0.0
         if self.config.idle_heartbeat_seconds > 0:
-            remaining = self.config.idle_heartbeat_seconds - (now - self._last_activity_ts)
+            remaining = self._effective_idle_interval() - (now - self._last_activity_ts)
             return max(0.0, min(remaining, 0.5))
         return None
 
@@ -709,11 +795,12 @@ class DanmakuScheduler:
         if (
             not force
             and self.config.idle_heartbeat_seconds > 0
-            and (now - self._last_activity_ts) >= self.config.idle_heartbeat_seconds
+            and (now - self._last_activity_ts) >= self._effective_idle_interval()
         ):
             elapsed = now - self._last_activity_ts
             self._last_activity_ts = now
             self._idle_ticks += 1
+            self._idle_streak += 1
             return self._build_idle_tick_batch(elapsed)
 
         return None
@@ -915,8 +1002,10 @@ class DanmakuScheduler:
         enters = sum(1 for ev in events if ev.event_type == EventType.ENTER)
         likes = sum(1 for ev in events if ev.event_type == EventType.LIKE)
         has_idle = any(ev.event_type == EventType.IDLE_TICK for ev in events)
+        idle_extras: dict[str, Any] = {}
         if has_idle and enters == 0 and likes == 0:
-            raw = "直播间暂时比较安静，请自然地暖场或聊聊刚才的话题。"
+            self._idle_streak += 1
+            raw, idle_extras = self._build_idle_prompt()
             event_type = EventType.IDLE_TICK
         else:
             parts: list[str] = []
@@ -941,6 +1030,7 @@ class DanmakuScheduler:
                 "collapsed_duplicates": 0,
                 "dropped_count": 0,
                 "is_preempt": False,
+                **idle_extras,
             },
         )
         return AggregatedBatch(
@@ -953,10 +1043,7 @@ class DanmakuScheduler:
         )
 
     def _build_idle_tick_batch(self, elapsed_seconds: float) -> AggregatedBatch:
-        content = _clamp_text(
-            "直播间暂时比较安静，请自然地和大家打招呼、暖场或延伸聊聊刚才的话题。",
-            self.config.max_prompt_chars,
-        )
+        content, idle_extras = self._build_idle_prompt()
         merged = StreamEvent(
             platform=Platform.SYSTEM,
             event_type=EventType.IDLE_TICK,
@@ -968,6 +1055,7 @@ class DanmakuScheduler:
                 "dropped_count": 0,
                 "is_preempt": False,
                 "idle_seconds": round(elapsed_seconds, 2),
+                **idle_extras,
             },
         )
         return AggregatedBatch(
@@ -983,6 +1071,7 @@ class DanmakuScheduler:
         self._dispatched_batches += 1
         if batch.priority != EventPriority.P3_IDLE:
             self._last_activity_ts = self._clock()
+            self._idle_streak = 0
         if self._on_batch is None:
             return
         self._dispatching = True
@@ -1007,6 +1096,7 @@ class DanmakuScheduler:
             "dispatched_batches": self._dispatched_batches,
             "preemptions": self._preemptions,
             "idle_ticks": self._idle_ticks,
+            "idle_streak": self._idle_streak,
             "queue_depths": {
                 "P0_MIC": len(self._p0_queue),
                 "P1_PAID": len(self._p1_queue),

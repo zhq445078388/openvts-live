@@ -221,6 +221,9 @@ class STTService:
                 "barge_in": barge_in,
             },
         )
+        audio_events = tuple(getattr(result, "audio_events", ()) or ())
+        if audio_events:
+            event.metadata["audio_events"] = list(audio_events)
         self._emitted_events += 1
         await self._dispatch_event(event)
         return event

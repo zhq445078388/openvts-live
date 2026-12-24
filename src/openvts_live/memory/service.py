@@ -178,6 +178,26 @@ class MemoryService:
 
         return entry
 
+    def amend_interaction(
+        self,
+        preset: CharacterPreset,
+        entry_id: str,
+        *,
+        content: str,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> bool:
+        """Rewrite a pending short-term entry (no-op once it has been consolidated)."""
+        try:
+            return self.short_term.update_pending_entry(
+                preset.id,
+                entry_id,
+                content=content,
+                metadata_updates=metadata_updates,
+            )
+        except Exception:
+            logger.exception("Failed to amend short-term entry %s", entry_id)
+            return False
+
     def build_context_block(
         self,
         preset_id: str,

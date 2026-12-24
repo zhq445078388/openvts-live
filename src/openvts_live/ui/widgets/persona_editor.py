@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -22,21 +23,65 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import CheckBox, InfoBar, InfoBarPosition, PrimaryPushButton, PushButton
 
 from openvts_live.models.assets import (
+    PERSONA_SCENE_STYLE_KEYS,
+    PERSONA_SCENE_STYLE_LABELS,
     EmotionDurationsConfig,
+    ExampleDialogue,
     FaceParamsConfig,
     MBTIProfile,
     RolePersona,
     ThinkingHabitsConfig,
 )
-from openvts_live.models.persona_patch import clean_tag_list, normalize_persona_draft
+from openvts_live.models.persona_patch import (
+    clean_example_dialogues,
+    clean_line_list,
+    clean_scene_styles,
+    clean_tag_list,
+    normalize_persona_draft,
+)
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.ui.theme import MUTED_TEXT_STYLE, SUBTITLE_TEXT_STYLE, make_card
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
 from openvts_live.ui.widgets.mbti_sliders import MBTISlidersWidget
 
+_SCENE_PLACEHOLDERS: dict[str, str] = {
+    "welcome": "例如：热情地叫出名字，问问是第一次来吗",
+    "gift": "例如：先夸礼物，再小小撒个娇道谢",
+    "roast": "例如：假装生气地怼回去，但别真的凶",
+    "idle": "例如：自言自语聊聊今天的小事",
+    "farewell": "例如：舍不得地说晚安，约好下次再见",
+}
+_EXAMPLE_ARROWS: tuple[str, ...] = ("→", "->", "=>")
+MIN_SENTENCE_CAP = 4  # RolePersona.max_sentence_chars lower bound
+
 
 def _split_tags(raw: str) -> list[str]:
     return clean_tag_list(raw)
+
+
+def _parse_example_lines(raw: str) -> list[dict[str, str]]:
+    """Parse ``观众的话 → 角色的回复`` lines (a line without an arrow is a reply alone)."""
+    items: list[dict[str, str]] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        user, reply = "", text
+        for arrow in _EXAMPLE_ARROWS:
+            if arrow in text:
+                user, reply = (part.strip() for part in text.split(arrow, 1))
+                break
+        items.append({"user": user, "reply": reply})
+    return clean_example_dialogues(items)
+
+
+def _format_example_lines(items: list[Any]) -> str:
+    lines: list[str] = []
+    for item in items:
+        user = item.user if isinstance(item, ExampleDialogue) else str(item.get("user", ""))
+        reply = item.reply if isinstance(item, ExampleDialogue) else str(item.get("reply", ""))
+        lines.append(f"{user} → {reply}" if user.strip() else reply)
+    return "\n".join(lines)
 
 
 class PersonaEditorWidget(QWidget):
@@ -353,12 +398,168 @@ class PersonaEditorWidget(QWidget):
         ed_layout.addLayout(ed_grid)
         root.addWidget(ed_card)
 
+        root.addWidget(self._build_speech_style_card())
+
         action_row = QHBoxLayout()
         action_row.addStretch(1)
         self.save_btn = PrimaryPushButton("保存人设", self)
         self.save_btn.clicked.connect(self._on_save)
         action_row.addWidget(self.save_btn)
         root.addLayout(action_row)
+
+    def _build_speech_style_card(self) -> QWidget:
+        """Collapsible optional "说话风格" section (catchphrases, samples, scenes, lines)."""
+        card, layout = make_card(self, margins=(14, 10, 14, 10))
+        header = QHBoxLayout()
+        title = QLabel("说话风格（可选）", card)
+        title.setStyleSheet(SUBTITLE_TEXT_STYLE)
+        header.addWidget(title, 1)
+        self.speech_style_toggle_btn = PushButton("展开", card)
+        self.speech_style_toggle_btn.clicked.connect(self._toggle_speech_style)
+        header.addWidget(self.speech_style_toggle_btn)
+        layout.addLayout(header)
+
+        hint = QLabel("填了会让角色说话更像本人；不填也完全可以正常直播。", card)
+        hint.setWordWrap(True)
+        hint.setStyleSheet(MUTED_TEXT_STYLE)
+        layout.addWidget(hint)
+
+        self.speech_style_body = QWidget(card)
+        body = QVBoxLayout(self.speech_style_body)
+        body.setContentsMargins(0, 4, 0, 0)
+        body.setSpacing(6)
+
+        def _multi_line(label: str, placeholder: str, height: int = 64) -> QPlainTextEdit:
+            body.addWidget(QLabel(label, self.speech_style_body))
+            edit = QPlainTextEdit(self.speech_style_body)
+            edit.setPlaceholderText(placeholder)
+            edit.setFixedHeight(height)
+            body.addWidget(edit)
+            return edit
+
+        self.catchphrases_edit = _multi_line(
+            "口头禅（每行一句）",
+            "例如：\n好耶！\n这个我熟～",
+        )
+        self.example_dialogues_edit = _multi_line(
+            "说话示例（每行一条：观众说的话 → 角色怎么回）",
+            "例如：\n今天吃了什么？ → 嘿嘿，偷偷告诉你，是草莓蛋糕～\n"
+            "主播好可爱 → 哼哼，算你有眼光！",
+            height=84,
+        )
+        example_hint = QLabel(
+            "最多参考前 4 条，角色会学语气，不会照搬原话。", self.speech_style_body
+        )
+        example_hint.setWordWrap(True)
+        example_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        body.addWidget(example_hint)
+
+        body.addWidget(QLabel("不同场景怎么回应", self.speech_style_body))
+        scene_grid = QGridLayout()
+        scene_grid.setSpacing(6)
+        self.scene_style_edits: dict[str, QLineEdit] = {}
+        for row, key in enumerate(PERSONA_SCENE_STYLE_KEYS):
+            scene_label = QLabel(PERSONA_SCENE_STYLE_LABELS[key], self.speech_style_body)
+            scene_grid.addWidget(scene_label, row, 0)
+            edit = QLineEdit(self.speech_style_body)
+            edit.setPlaceholderText(_SCENE_PLACEHOLDERS.get(key, ""))
+            scene_grid.addWidget(edit, row, 1)
+            self.scene_style_edits[key] = edit
+        body.addLayout(scene_grid)
+
+        cap_row = QHBoxLayout()
+        cap_row.addWidget(QLabel("每句话最多说几个字", self.speech_style_body))
+        self.max_sentence_chars_spin = QSpinBox(self.speech_style_body)
+        self.max_sentence_chars_spin.setRange(0, 200)
+        self.max_sentence_chars_spin.setSpecialValueText("不限制")
+        self.max_sentence_chars_spin.setValue(0)
+        self._last_sentence_cap = 0
+        self.max_sentence_chars_spin.valueChanged.connect(self._on_sentence_cap_changed)
+        cap_row.addWidget(self.max_sentence_chars_spin)
+        cap_row.addStretch(1)
+        body.addLayout(cap_row)
+
+        self.topic_pool_edit = _multi_line(
+            "冷场时可以聊的话题（每行一个）",
+            "例如：\n最近在追的番\n周末想去哪玩",
+        )
+        self.ack_fillers_edit = _multi_line(
+            "听到你说话时先应一声（每行一句）",
+            "例如：\n嗯？\n诶——\n我想想哦",
+        )
+        self.error_fallback_edit = _multi_line(
+            "网络卡住时的救场话（每行一句）",
+            "例如：\n哎呀，刚刚走神了一下\n诶，信号好像卡了，我们继续",
+        )
+
+        self.speech_style_body.setVisible(False)
+        layout.addWidget(self.speech_style_body)
+        return card
+
+    def _on_sentence_cap_changed(self, value: int) -> None:
+        """Skip the invalid 1-3 range: stepping up from 0 lands on 4, stepping down from 4 on 0."""
+        if 1 <= value < MIN_SENTENCE_CAP:
+            target = 0 if self._last_sentence_cap >= MIN_SENTENCE_CAP else MIN_SENTENCE_CAP
+            self._last_sentence_cap = target
+            self.max_sentence_chars_spin.setValue(target)
+            return
+        self._last_sentence_cap = value
+
+    def _toggle_speech_style(self) -> None:
+        self._set_speech_style_expanded(not self.speech_style_body.isVisible())
+
+    def _set_speech_style_expanded(self, expanded: bool) -> None:
+        self.speech_style_body.setVisible(expanded)
+        self.speech_style_toggle_btn.setText("收起" if expanded else "展开")
+
+    def _speech_style_from_widgets(self) -> dict[str, Any]:
+        cap = int(self.max_sentence_chars_spin.value())
+        if 1 <= cap < MIN_SENTENCE_CAP:
+            cap = MIN_SENTENCE_CAP  # never silently turn a small limit into "no limit"
+        return {
+            "catchphrases": clean_line_list(self.catchphrases_edit.toPlainText()),
+            "example_dialogues": _parse_example_lines(
+                self.example_dialogues_edit.toPlainText()
+            ),
+            "scene_styles": clean_scene_styles(
+                {key: edit.text() for key, edit in self.scene_style_edits.items()}
+            ),
+            "max_sentence_chars": cap if cap >= MIN_SENTENCE_CAP else None,
+            "topic_pool": clean_line_list(self.topic_pool_edit.toPlainText()),
+            "ack_fillers": clean_line_list(self.ack_fillers_edit.toPlainText()),
+            "error_fallback_lines": clean_line_list(self.error_fallback_edit.toPlainText()),
+        }
+
+    def _apply_speech_style(self, source: dict[str, Any] | RolePersona) -> None:
+        def _get(name: str) -> Any:
+            if isinstance(source, RolePersona):
+                return getattr(source, name)
+            return source.get(name)
+
+        self.catchphrases_edit.setPlainText("\n".join(_get("catchphrases") or []))
+        self.example_dialogues_edit.setPlainText(
+            _format_example_lines(list(_get("example_dialogues") or []))
+        )
+        scenes = dict(_get("scene_styles") or {})
+        for key, edit in self.scene_style_edits.items():
+            edit.setText(str(scenes.get(key, "")))
+        cap = _get("max_sentence_chars")
+        self.max_sentence_chars_spin.setValue(int(cap) if isinstance(cap, int) else 0)
+        self.topic_pool_edit.setPlainText("\n".join(_get("topic_pool") or []))
+        self.ack_fillers_edit.setPlainText("\n".join(_get("ack_fillers") or []))
+        self.error_fallback_edit.setPlainText("\n".join(_get("error_fallback_lines") or []))
+        has_content = any(
+            (
+                _get("catchphrases"),
+                _get("example_dialogues"),
+                scenes,
+                cap,
+                _get("topic_pool"),
+                _get("ack_fillers"),
+                _get("error_fallback_lines"),
+            )
+        )
+        self._set_speech_style_expanded(bool(has_content))
 
     # ------------------------------------------------------------------
     # Draft <-> widgets synchronization
@@ -388,10 +589,12 @@ class PersonaEditorWidget(QWidget):
             "boundaries": _split_tags(self.boundaries_edit.text()),
             "filter_profanity_and_nsfw": self.filter_profanity_checkbox.isChecked(),
             "mbti": mbti,
+            **self._speech_style_from_widgets(),
         }
 
     def _apply_draft_to_widgets(self, draft: dict[str, Any]) -> None:
         norm = normalize_persona_draft(draft)
+        self._apply_speech_style(norm)
         self._current_id = None if norm["id"] == "draft" else norm["id"]
         self.name_edit.setText(norm["name"])
         self.traits_edit.setText(", ".join(norm["traits"]))
@@ -538,6 +741,7 @@ class PersonaEditorWidget(QWidget):
         self._reset_thinking_habits()
         self._reset_face_params()
         self._reset_emotion_durations()
+        self._apply_speech_style(normalize_persona_draft({}))
 
     def load_persona(self, persona: RolePersona) -> None:
         self._current_id = persona.id
@@ -564,6 +768,7 @@ class PersonaEditorWidget(QWidget):
         self._apply_thinking_habits(persona.thinking_habits)
         self._apply_face_params(persona.face_params)
         self._apply_emotion_durations(persona.emotion_durations)
+        self._apply_speech_style(persona)
 
     def build_persona(self) -> RolePersona:
         persona_id = self._current_id or self.repo.generate_id("persona")
@@ -589,6 +794,7 @@ class PersonaEditorWidget(QWidget):
             thinking_habits=self._thinking_habits_from_widgets(),
             face_params=self._face_params_from_widgets(),
             emotion_durations=self._emotion_durations_from_widgets(),
+            **self._speech_style_from_widgets(),
         )
 
     # ------------------------------------------------------------------

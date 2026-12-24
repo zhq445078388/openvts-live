@@ -160,6 +160,9 @@ class LLMConfig(BaseModel):
         )
     )
     reuse_chat_model: bool = True
+    # Stream live chat replies and speak them sentence by sentence (lower first-audio latency).
+    # ``False`` restores the legacy "wait for the whole turn, then speak once" behaviour.
+    stream_replies: bool = True
 
 
 class VTSConfig(BaseModel):
@@ -203,6 +206,9 @@ class AudioConfig(BaseModel):
     stt_models_dir: str = "./data/models/stt"
     echo_cooldown_ms: int = Field(default=350, ge=0, le=5000)
     barge_in_enabled: bool = False
+    # Speak a short acknowledgement filler ("嗯？") when no reply audio has started this many
+    # milliseconds after a microphone utterance. ``0`` disables the filler.
+    ack_filler_delay_ms: int = Field(default=700, ge=0, le=10000)
     subtitle_host: str = "127.0.0.1"
     subtitle_port: int = Field(default=8765, ge=1, le=65535)
     subtitle_enabled: bool = True

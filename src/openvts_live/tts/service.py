@@ -8,7 +8,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -38,6 +38,7 @@ from openvts_live.tts.subtitles import SubtitleBroadcaster
 
 logger = logging.getLogger(__name__)
 _CHUNK_CANCELLED = object()
+_MAX_TRACKED_OUTCOMES = 128
 
 
 def _wake_chunk_queue(queue: asyncio.Queue[Any] | None) -> None:
@@ -108,8 +109,11 @@ class TTSService:
         speaker_name: str = "",
         tts_tier: TTSTier = "low",
         tts_capabilities: TTSCapabilities | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._synthesizer = synthesizer
+        # Clock for playback-start stamps (latency). Must match the orchestrator's monotonic.
+        self._clock = clock
         self._tts_capabilities = (
             tts_capabilities if tts_capabilities is not None else get_tts_capabilities(tts_tier)
         )
@@ -147,6 +151,12 @@ class TTSService:
         self._last_speech_style: SpeechStyle = "normal"
         self._last_engine: str | None = None
         self._stop_count: int = 0
+        # Per-utterance final outcomes (incl. ``played_text``) for "what was actually heard".
+        self._utterance_outcomes: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._pending_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # First-audio timestamps (``self._clock``, default time.monotonic) for latency.
+        self._playback_started_at: OrderedDict[str, float] = OrderedDict()
+        self._start_events: dict[str, asyncio.Event] = {}
 
     def set_lipsync_callback(self, cb: Callable[[float], None] | None) -> None:
         """Attach or clear the synchronous lip-sync callback (e.g. VTSController)."""
@@ -289,14 +299,110 @@ class TTSService:
                 logger.exception("Error while shutting down TTSService worker")
 
         self._drain_queue(reason="closed")
+        for utterance_id, fut in list(self._pending_futures.items()):
+            self._resolve_future(
+                fut,
+                {
+                    "ok": True,
+                    "utterance_id": utterance_id,
+                    "completed": False,
+                    "interrupted": True,
+                    "status": "closed",
+                },
+            )
         self._current_utterance_id = None
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
 
     def _resolve_future(self, fut: asyncio.Future[dict[str, Any]], payload: dict[str, Any]) -> None:
+        if "played_text" not in payload:
+            payload["played_text"] = (
+                strip_rich_text(str(payload.get("text") or ""))
+                if payload.get("completed")
+                else ""
+            )
+        utterance_id = payload.get("utterance_id")
+        if isinstance(utterance_id, str) and utterance_id:
+            self._pending_futures.pop(utterance_id, None)
+            start_event = self._start_events.pop(utterance_id, None)
+            if start_event is not None:
+                start_event.set()  # wake start waiters even if audio never started
+            if utterance_id not in self._utterance_outcomes:
+                self._utterance_outcomes[utterance_id] = {
+                    "utterance_id": utterance_id,
+                    "status": payload.get("status"),
+                    "completed": bool(payload.get("completed")),
+                    "interrupted": bool(payload.get("interrupted")),
+                    "played_text": str(payload.get("played_text") or ""),
+                    "text": str(payload.get("text") or ""),
+                }
+                while len(self._utterance_outcomes) > _MAX_TRACKED_OUTCOMES:
+                    self._utterance_outcomes.popitem(last=False)
         if not fut.done():
             fut.set_result(payload)
+
+    def get_utterance_outcome(self, utterance_id: str) -> dict[str, Any] | None:
+        """Return the final outcome of a finished utterance, or ``None`` while pending/unknown.
+
+        The outcome carries ``completed`` / ``interrupted`` / ``status`` and ``played_text``:
+        the plain text that was actually played (chunk-level granularity, plus a
+        proportional share of the chunk that was cut off).
+        """
+        outcome = self._utterance_outcomes.get(utterance_id)
+        return dict(outcome) if outcome is not None else None
+
+    async def wait_utterance(
+        self,
+        utterance_id: str,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Await an utterance's final outcome (``None`` on timeout or unknown id)."""
+        known = self.get_utterance_outcome(utterance_id)
+        if known is not None:
+            return known
+        fut = self._pending_futures.get(utterance_id)
+        if fut is None:
+            return None
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+        except TimeoutError:
+            return None
+        return self.get_utterance_outcome(utterance_id)
+
+    def get_playback_started_at(self, utterance_id: str) -> float | None:
+        """``self._clock()`` (default ``time.monotonic``) when the utterance's first audio
+        started playing, else ``None``."""
+        return self._playback_started_at.get(utterance_id)
+
+    async def wait_playback_start(
+        self,
+        utterance_id: str,
+        timeout: float | None = None,
+    ) -> float | None:
+        """Await the first audio of an utterance; ``None`` if it ended/was dropped unplayed,
+        timed out, or the id is unknown."""
+        started = self._playback_started_at.get(utterance_id)
+        if started is not None:
+            return started
+        event = self._start_events.get(utterance_id)
+        if event is None:
+            return None
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except TimeoutError:
+            return None
+        return self._playback_started_at.get(utterance_id)
+
+    def _mark_playback_started(self, utterance_id: str) -> None:
+        if utterance_id in self._playback_started_at:
+            return
+        self._playback_started_at[utterance_id] = self._clock()
+        while len(self._playback_started_at) > _MAX_TRACKED_OUTCOMES:
+            self._playback_started_at.popitem(last=False)
+        event = self._start_events.get(utterance_id)
+        if event is not None:
+            event.set()
 
     def _drain_queue(self, reason: str = "interrupted") -> int:
         cleared = 0
@@ -315,6 +421,7 @@ class TTSService:
                     "completed": False,
                     "interrupted": True,
                     "status": reason,
+                    "played_text": "",
                 },
             )
             cleared += 1
@@ -361,6 +468,8 @@ class TTSService:
             done_future=loop.create_future(),
             enqueued_at=time.monotonic(),
         )
+        self._pending_futures[utterance_id] = req.done_future
+        self._start_events[utterance_id] = asyncio.Event()
         self._queue.append(req)
         assert self._queue_event is not None
         self._queue_event.set()
@@ -563,6 +672,21 @@ class TTSService:
         total_chars = max(1, sum(chunk_char_counts))
         display_text = strip_rich_text(req.text)
         producer_task: asyncio.Task[None] | None = None
+        chunk_plain_texts = ["".join(s.text for s in c if s.kind == "text") for c in chunks]
+        played_chunk_count = 0
+        current_play_idx: int | None = None
+        current_fraction = 0.0
+
+        def _played_text_so_far() -> str:
+            parts = list(chunk_plain_texts[:played_chunk_count])
+            if (
+                current_play_idx is not None
+                and current_play_idx >= played_chunk_count
+                and current_fraction > 0.0
+            ):
+                partial = chunk_plain_texts[current_play_idx]
+                parts.append(partial[: int(len(partial) * min(1.0, current_fraction))])
+            return "".join(parts).strip()
 
         supports_start_hook = False
         with contextlib.suppress(TypeError, ValueError):
@@ -655,6 +779,7 @@ class TTSService:
                             "completed": False,
                             "interrupted": False,
                             "status": "error",
+                            "played_text": _played_text_so_far(),
                         },
                     )
                     return
@@ -726,6 +851,7 @@ class TTSService:
                             "completed": False,
                             "interrupted": False,
                             "status": err_status,
+                            "played_text": _played_text_so_far(),
                         },
                     )
                     return
@@ -768,7 +894,9 @@ class TTSService:
                     est_dur: float = stable_est_total_dur,
                 ) -> Callable[[float], None]:
                     def on_progress(fraction: float) -> None:
-                        nonlocal last_pub_time, last_pub_fraction
+                        nonlocal last_pub_time, last_pub_fraction, current_fraction
+                        if req.generation == self._generation:
+                            current_fraction = max(current_fraction, float(fraction))
                         if (
                             broadcaster is None
                             or not display_text
@@ -815,6 +943,7 @@ class TTSService:
                             return
                         if not playback_started_once:
                             playback_started_once = True
+                            self._mark_playback_started(req.utterance_id)
                             self._set_voice_state("speaking")
                             self._set_speaking(True)
                         if cues_started or not cues_for_chunk or self._stage_cue_callback is None:
@@ -843,6 +972,8 @@ class TTSService:
                 else:
                     on_start_hook()
 
+                current_play_idx = chunk_idx
+                current_fraction = 0.0
                 completed = await self._player.play(
                     samples,
                     sample_rate,
@@ -854,6 +985,8 @@ class TTSService:
                     interrupted = True
                     completed_all = False
                     break
+                played_chunk_count = chunk_idx + 1
+                current_play_idx = None
 
             if progress_tasks:
                 await asyncio.gather(*list(progress_tasks), return_exceptions=True)
@@ -912,6 +1045,7 @@ class TTSService:
                             "completed": False,
                             "interrupted": True,
                             "status": "interrupted",
+                            "played_text": _played_text_so_far(),
                         },
                     )
             else:
@@ -934,6 +1068,7 @@ class TTSService:
                         "completed": False,
                         "interrupted": True,
                         "status": "interrupted",
+                        "played_text": _played_text_so_far(),
                     },
                 )
         finally:

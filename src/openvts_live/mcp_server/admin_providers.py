@@ -157,6 +157,15 @@ def _persona_payload(persona: RolePersona, *, include_full: bool = True) -> dict
                 "vts_habits": list(persona.vts_habits),
                 "boundaries": list(persona.boundaries),
                 "mbti": mbti.model_dump(mode="json") if mbti is not None else None,
+                "catchphrases": list(persona.catchphrases),
+                "example_dialogues": [
+                    item.model_dump(mode="json") for item in persona.example_dialogues
+                ],
+                "scene_styles": dict(persona.scene_styles),
+                "max_sentence_chars": persona.max_sentence_chars,
+                "topic_pool": list(persona.topic_pool),
+                "ack_fillers": list(persona.ack_fillers),
+                "error_fallback_lines": list(persona.error_fallback_lines),
             }
         )
     return payload

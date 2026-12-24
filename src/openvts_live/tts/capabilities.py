@@ -110,8 +110,9 @@ def format_tts_prompt_guidance(caps: TTSCapabilities) -> str:
         )
     else:
         lines.append(
-            "当前低档语音引擎不支持原生情感合成；请通过文字措辞、vts_set_emotion、"
-            "<表情=.../>、<动作=.../> 与音量/速度/音调/停顿等韵律标签表达情绪。"
+            "当前低档语音引擎不支持原生情感合成；请优先用文字措辞、句内 <表情=.../>、"
+            "<动作=.../> 与音量/速度/音调/停顿等韵律标签表达情绪"
+            "（需要持续保持时再用 vts_set_emotion）。"
         )
     return "\n".join(lines)
 

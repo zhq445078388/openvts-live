@@ -740,6 +740,42 @@ class ShortTermMemoryStore:
                 updated += cursor.rowcount
         return updated
 
+    def update_pending_entry(
+        self,
+        preset_id: str,
+        entry_id: str,
+        *,
+        content: str,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> bool:
+        """Rewrite a not-yet-consolidated entry's content (e.g. a reply cut off mid-speech).
+
+        Already-consolidated entries are left untouched so long-term facts never diverge
+        from what was distilled. Returns ``True`` when a row was updated.
+        """
+        if not entry_id:
+            return False
+        _, conn = self._get_conn(preset_id)
+        with self._lock, conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM short_term_entries WHERE id = ? AND consolidated = 0",
+                (entry_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            meta = _safe_json_dict(row["metadata_json"])
+            if metadata_updates:
+                meta.update(metadata_updates)
+            cursor = conn.execute(
+                """
+                UPDATE short_term_entries
+                SET content = ?, metadata_json = ?
+                WHERE id = ? AND consolidated = 0
+                """,
+                (content, json.dumps(meta, ensure_ascii=False), entry_id),
+            )
+            return cursor.rowcount > 0
+
     def close(self) -> None:
         """Close all open preset SQLite connections."""
         with self._lock:

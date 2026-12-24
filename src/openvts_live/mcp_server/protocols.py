@@ -965,6 +965,13 @@ class RepositoryPersonaEditProvider:
                         if persona is not None
                         else {}
                     ),
+                    "catchphrases": new_draft["catchphrases"],
+                    "example_dialogues": new_draft["example_dialogues"],
+                    "scene_styles": new_draft["scene_styles"],
+                    "max_sentence_chars": new_draft["max_sentence_chars"],
+                    "topic_pool": new_draft["topic_pool"],
+                    "ack_fillers": new_draft["ack_fillers"],
+                    "error_fallback_lines": new_draft["error_fallback_lines"],
                 }
             )
             if persona is None or updated_fields:

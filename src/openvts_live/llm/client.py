@@ -6,10 +6,11 @@ and API keys are never echoed in errors or logs.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -252,6 +253,72 @@ def _parse_tool_result_for_gemini(content: str) -> dict[str, Any]:
     return {"result": content}
 
 
+TextDeltaCallback = Callable[[str], Any]
+
+
+async def _emit_delta(callback: TextDeltaCallback | None, delta: str) -> None:
+    if callback is None or not delta:
+        return
+    outcome = callback(delta)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
+async def _iter_sse_events(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str]]:
+    """Yield ``(event_name, data)`` pairs from a ``text/event-stream`` line iterator."""
+    event_name = ""
+    data_lines: list[str] = []
+    async for raw_line in lines:
+        line = raw_line.rstrip("\r")
+        if not line:
+            if data_lines:
+                yield event_name, "\n".join(data_lines)
+            event_name = ""
+            data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event_name = value.strip()
+        elif field == "data":
+            data_lines.append(value)
+    if data_lines:
+        yield event_name, "\n".join(data_lines)
+
+
+class _SSEEventCounter:
+    """Async-iterator wrapper counting SSE events (an empty 200 stream is an error)."""
+
+    def __init__(self, events: AsyncIterator[tuple[str, str]]) -> None:
+        self._events = events
+        self.count = 0
+
+    def __aiter__(self) -> _SSEEventCounter:
+        return self
+
+    async def __anext__(self) -> tuple[str, str]:
+        item = await self._events.__anext__()
+        self.count += 1
+        return item
+
+
+def _stream_error_detail(payload: Any, api_key: str) -> str:
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            raw = str(err.get("message") or err.get("type") or err.get("code") or "")
+        elif isinstance(err, str):
+            raw = err
+        else:
+            raw = str(payload.get("message") or "")
+    else:
+        raw = str(payload)
+    return _redact_secret(raw, api_key)[:300]
+
+
 def _build_url_with_suffix(base_url: str, suffix: str) -> str:
     """Append a path suffix to a base URL while preserving any query string."""
     parsed = urlsplit(base_url)
@@ -314,43 +381,13 @@ class DirectLLMClient:
         max_tokens: int = 1024,
     ) -> LLMResponse:
         """Send a completion request using the configured wire protocol."""
-        protocol = self._config.protocol
-        api_key = self._config.api_key
-        model, effort = resolve_task_slot(self._config, task, model_override=model_override)
-        if not model:
-            raise LLMClientError(
-                f"No model configured for task slot '{task}'.",
-                protocol=protocol,
-            )
-
-        normalized_base, _ = normalize_endpoint_url(
-            self._config.base_url,
-            protocol,
-            self._config.provider_id,
-        )
-        if not normalized_base:
-            raise LLMClientError("LLM base_url must not be empty.", protocol=protocol)
-
-        url, headers, payload = self._build_request(
-            normalized_base=normalized_base,
-            api_key=api_key,
-            protocol=protocol,
-            model=model,
-            effort=effort,
-            messages=messages,
-            tools=tools or (),
+        protocol, api_key, model, url, headers, payload = self._prepare_request(
+            messages,
+            tools=tools,
+            task=task,
+            model_override=model_override,
             temperature=temperature,
             max_tokens=max_tokens,
-        )
-
-        logger.debug(
-            "LLM request protocol=%s task=%s model=%s effort=%s url=%s tools=%d",
-            protocol.value,
-            task,
-            model,
-            effort.value,
-            _redact_secret(url, api_key),
-            len(tools or ()),
         )
 
         client = self._get_client()
@@ -395,6 +432,486 @@ class DirectLLMClient:
             )
 
         return self._parse_response(data, protocol=protocol, requested_model=model)
+
+    def _prepare_request(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[ToolDefinition] | None,
+        task: TaskSlotName,
+        model_override: str | None,
+        temperature: float | None,
+        max_tokens: int,
+        stream: bool = False,
+    ) -> tuple[LLMProtocol, str, str, str, dict[str, str], dict[str, Any]]:
+        protocol = self._config.protocol
+        api_key = self._config.api_key
+        model, effort = resolve_task_slot(self._config, task, model_override=model_override)
+        if not model:
+            raise LLMClientError(
+                f"No model configured for task slot '{task}'.",
+                protocol=protocol,
+            )
+
+        normalized_base, _ = normalize_endpoint_url(
+            self._config.base_url,
+            protocol,
+            self._config.provider_id,
+        )
+        if not normalized_base:
+            raise LLMClientError("LLM base_url must not be empty.", protocol=protocol)
+
+        url, headers, payload = self._build_request(
+            normalized_base=normalized_base,
+            api_key=api_key,
+            protocol=protocol,
+            model=model,
+            effort=effort,
+            messages=messages,
+            tools=tools or (),
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if stream:
+            url, headers, payload = self._apply_stream_options(protocol, url, headers, payload)
+
+        logger.debug(
+            "LLM request protocol=%s task=%s model=%s effort=%s url=%s tools=%d stream=%s",
+            protocol.value,
+            task,
+            model,
+            effort.value,
+            _redact_secret(url, api_key),
+            len(tools or ()),
+            stream,
+        )
+        return protocol, api_key, model, url, headers, payload
+
+    @staticmethod
+    def _apply_stream_options(
+        protocol: LLMProtocol,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        stream_headers = {**headers, "Accept": "text/event-stream"}
+        stream_payload = dict(payload)
+        if protocol == LLMProtocol.GEMINI_NATIVE:
+            parsed = urlsplit(url)
+            path = parsed.path.replace(":generateContent", ":streamGenerateContent")
+            query = f"{parsed.query}&alt=sse" if parsed.query else "alt=sse"
+            return (
+                _join_base_and_path(parsed.scheme, parsed.netloc, path, query),
+                stream_headers,
+                stream_payload,
+            )
+        stream_payload["stream"] = True
+        return url, stream_headers, stream_payload
+
+    async def stream(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        tools: Sequence[ToolDefinition] | None = None,
+        task: TaskSlotName = "chat",
+        model_override: str | None = None,
+        temperature: float | None = 0.7,
+        max_tokens: int = 1024,
+        on_text_delta: TextDeltaCallback | None = None,
+    ) -> LLMResponse:
+        """Stream a completion (SSE), calling ``on_text_delta`` for each visible text delta.
+
+        Returns the same aggregated :class:`LLMResponse` that :meth:`complete` would,
+        including tool calls, thinking blocks and reasoning content, so tool rounds work
+        unchanged. Errors are mapped to :class:`LLMClientError` with secrets redacted.
+        """
+        protocol, api_key, model, url, headers, payload = self._prepare_request(
+            messages,
+            tools=tools,
+            task=task,
+            model_override=model_override,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+
+        client = self._get_client()
+        try:
+            async with client.stream("POST", url, headers=headers, json=payload) as response:
+                if not (200 <= response.status_code < 300):
+                    await response.aread()
+                    detail = _extract_error_detail(response, api_key)
+                    suffix = f": {detail}" if detail else ""
+                    raise LLMClientError(
+                        f"LLM API error HTTP {response.status_code} ({protocol.value}){suffix}",
+                        status_code=response.status_code,
+                        protocol=protocol,
+                    )
+                content_type = response.headers.get("content-type", "").lower()
+                if "event-stream" not in content_type and "json" in content_type:
+                    # Some compatible gateways ignore ``stream`` and answer with plain JSON.
+                    await response.aread()
+                    try:
+                        data = response.json()
+                    except ValueError as exc:
+                        raise LLMClientError(
+                            f"LLM returned non-JSON response ({protocol.value}).",
+                            status_code=response.status_code,
+                            protocol=protocol,
+                        ) from exc
+                    if not isinstance(data, dict):
+                        raise LLMClientError(
+                            f"LLM returned unexpected JSON payload ({type(data).__name__}).",
+                            status_code=response.status_code,
+                            protocol=protocol,
+                        )
+                    parsed = self._parse_response(data, protocol=protocol, requested_model=model)
+                    await _emit_delta(on_text_delta, parsed.text)
+                    return parsed
+                if "html" in content_type:
+                    # e.g. a proxy / CDN challenge page answered with HTTP 200.
+                    raise LLMClientError(
+                        f"LLM returned an HTML page instead of a stream ({protocol.value}).",
+                        status_code=response.status_code,
+                        protocol=protocol,
+                    )
+                counter = _SSEEventCounter(_iter_sse_events(response.aiter_lines()))
+                parsed_stream = await self._consume_stream(
+                    counter,
+                    protocol=protocol,
+                    api_key=api_key,
+                    requested_model=model,
+                    on_text_delta=on_text_delta,
+                )
+                if counter.count == 0:
+                    raise LLMClientError(
+                        f"LLM stream contained no events ({protocol.value}).",
+                        status_code=response.status_code,
+                        protocol=protocol,
+                    )
+                return parsed_stream
+        except httpx.TimeoutException as exc:
+            detail = _redact_secret(str(exc), api_key)
+            raise LLMClientError(
+                f"LLM request timed out ({protocol.value}): {detail}",
+                protocol=protocol,
+            ) from exc
+        except httpx.RequestError as exc:
+            detail = _redact_secret(str(exc), api_key)
+            raise LLMClientError(
+                f"LLM network error ({protocol.value}): {detail}",
+                protocol=protocol,
+            ) from exc
+
+    async def _consume_stream(
+        self,
+        events: AsyncIterator[tuple[str, str]],
+        *,
+        protocol: LLMProtocol,
+        api_key: str,
+        requested_model: str,
+        on_text_delta: TextDeltaCallback | None,
+    ) -> LLMResponse:
+        if protocol == LLMProtocol.OPENAI_CHAT:
+            return await self._consume_openai_chat_stream(
+                events, api_key, requested_model, on_text_delta
+            )
+        if protocol == LLMProtocol.OPENAI_RESPONSES:
+            return await self._consume_openai_responses_stream(
+                events, api_key, requested_model, on_text_delta
+            )
+        if protocol == LLMProtocol.ANTHROPIC_MESSAGES:
+            return await self._consume_anthropic_stream(
+                events, api_key, requested_model, on_text_delta
+            )
+        if protocol == LLMProtocol.GEMINI_NATIVE:
+            return await self._consume_gemini_stream(
+                events, api_key, requested_model, on_text_delta
+            )
+        raise LLMClientError(f"Unsupported LLM protocol: {protocol}", protocol=protocol)
+
+    @staticmethod
+    def _decode_stream_json(data: str, protocol: LLMProtocol, api_key: str) -> Any:
+        try:
+            return json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise LLMClientError(
+                f"LLM stream sent malformed JSON ({protocol.value}): "
+                f"{_redact_secret(data, api_key)[:120]}",
+                protocol=protocol,
+            ) from exc
+
+    async def _consume_openai_chat_stream(
+        self,
+        events: AsyncIterator[tuple[str, str]],
+        api_key: str,
+        requested_model: str,
+        on_text_delta: TextDeltaCallback | None,
+    ) -> LLMResponse:
+        protocol = LLMProtocol.OPENAI_CHAT
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        saw_reasoning = False
+        tool_slots: dict[int, dict[str, Any]] = {}
+        finish_reason: str | None = None
+        usage: Any = None
+        model_name: str | None = None
+        async for _event, data in events:
+            if data.strip() == "[DONE]":
+                break
+            chunk = self._decode_stream_json(data, protocol, api_key)
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                raise LLMClientError(
+                    f"LLM stream error ({protocol.value}): "
+                    f"{_stream_error_detail(chunk, api_key)}",
+                    protocol=protocol,
+                )
+            if isinstance(chunk.get("model"), str):
+                model_name = chunk["model"]
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for choice in chunk.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                reasoning = delta.get("reasoning_content")
+                if isinstance(reasoning, str):
+                    saw_reasoning = True
+                    reasoning_parts.append(reasoning)
+                content = _flatten_text_content(delta.get("content"))
+                if content:
+                    text_parts.append(content)
+                    await _emit_delta(on_text_delta, content)
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    raw_index = tc.get("index")
+                    fn_probe = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    if isinstance(raw_index, int) and not isinstance(raw_index, bool):
+                        index = raw_index
+                    elif tool_slots and not tc.get("id") and not fn_probe.get("name"):
+                        # Index-less continuation chunk: keep filling the current call.
+                        index = max(tool_slots)
+                    else:
+                        index = max(tool_slots) + 1 if tool_slots else 0
+                    slot = tool_slots.setdefault(index, {"id": None, "name": "", "args": []})
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    if fn.get("name"):
+                        slot["name"] += str(fn["name"])
+                    if fn.get("arguments") is not None:
+                        slot["args"].append(str(fn["arguments"]))
+
+        message: dict[str, Any] = {"content": "".join(text_parts)}
+        if saw_reasoning:
+            message["reasoning_content"] = "".join(reasoning_parts)
+        if tool_slots:
+            message["tool_calls"] = [
+                {
+                    "id": slot["id"] or f"call_{uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {"name": slot["name"], "arguments": "".join(slot["args"])},
+                }
+                for _idx, slot in sorted(tool_slots.items())
+            ]
+        data_dict: dict[str, Any] = {
+            "choices": [{"message": message, "finish_reason": finish_reason}],
+            "model": model_name or requested_model,
+        }
+        if usage is not None:
+            data_dict["usage"] = usage
+        return self._parse_openai_chat(data_dict, requested_model)
+
+    async def _consume_anthropic_stream(
+        self,
+        events: AsyncIterator[tuple[str, str]],
+        api_key: str,
+        requested_model: str,
+        on_text_delta: TextDeltaCallback | None,
+    ) -> LLMResponse:
+        protocol = LLMProtocol.ANTHROPIC_MESSAGES
+        blocks: dict[int, dict[str, Any]] = {}
+        json_parts: dict[int, list[str]] = {}
+        stop_reason: str | None = None
+        usage: dict[str, Any] = {}
+        model_name: str | None = None
+        async for event_name, data in events:
+            payload = self._decode_stream_json(data, protocol, api_key)
+            if not isinstance(payload, dict):
+                continue
+            kind = str(payload.get("type") or event_name)
+            if kind == "error":
+                raise LLMClientError(
+                    f"LLM stream error ({protocol.value}): "
+                    f"{_stream_error_detail(payload, api_key)}",
+                    protocol=protocol,
+                )
+            if kind == "message_start":
+                message = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+                if isinstance(message.get("model"), str):
+                    model_name = message["model"]
+                if isinstance(message.get("usage"), dict):
+                    usage.update(message["usage"])
+            elif kind == "content_block_start":
+                index = int(payload.get("index", len(blocks)))
+                block = payload.get("content_block")
+                blocks[index] = dict(block) if isinstance(block, dict) else {"type": "text"}
+                if blocks[index].get("type") == "tool_use":
+                    inline_input = blocks[index].get("input")
+                    # Keep a complete inline input some gateways send without json deltas.
+                    blocks[index]["input"] = inline_input if isinstance(inline_input, dict) else {}
+                    json_parts[index] = []
+                elif blocks[index].get("type") == "text":
+                    initial = blocks[index].get("text")
+                    if isinstance(initial, str) and initial:
+                        await _emit_delta(on_text_delta, initial)
+            elif kind == "content_block_delta":
+                index = int(payload.get("index", 0))
+                block = blocks.setdefault(index, {"type": "text", "text": ""})
+                delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+                delta_type = delta.get("type")
+                if delta_type == "text_delta":
+                    piece = str(delta.get("text") or "")
+                    block["text"] = str(block.get("text") or "") + piece
+                    await _emit_delta(on_text_delta, piece)
+                elif delta_type == "thinking_delta":
+                    block["thinking"] = str(block.get("thinking") or "") + str(
+                        delta.get("thinking") or ""
+                    )
+                elif delta_type == "signature_delta":
+                    block["signature"] = str(block.get("signature") or "") + str(
+                        delta.get("signature") or ""
+                    )
+                elif delta_type == "input_json_delta":
+                    json_parts.setdefault(index, []).append(str(delta.get("partial_json") or ""))
+            elif kind == "message_delta":
+                delta = payload.get("delta") if isinstance(payload.get("delta"), dict) else {}
+                if delta.get("stop_reason"):
+                    stop_reason = str(delta["stop_reason"])
+                if isinstance(payload.get("usage"), dict):
+                    usage.update(payload["usage"])
+            elif kind == "message_stop":
+                break
+
+        content: list[dict[str, Any]] = []
+        for index in sorted(blocks):
+            block = blocks[index]
+            if block.get("type") == "tool_use":
+                raw_json = "".join(json_parts.get(index, []))
+                if raw_json.strip():
+                    block = {**block, "input": raw_json}
+                else:
+                    inline_input = block.get("input")
+                    kept = inline_input if isinstance(inline_input, dict) else {}
+                    block = {**block, "input": kept}
+            content.append(block)
+        data_dict: dict[str, Any] = {
+            "content": content,
+            "stop_reason": stop_reason,
+            "usage": usage,
+            "model": model_name or requested_model,
+        }
+        return self._parse_anthropic_messages(data_dict, requested_model)
+
+    async def _consume_openai_responses_stream(
+        self,
+        events: AsyncIterator[tuple[str, str]],
+        api_key: str,
+        requested_model: str,
+        on_text_delta: TextDeltaCallback | None,
+    ) -> LLMResponse:
+        protocol = LLMProtocol.OPENAI_RESPONSES
+        text_parts: list[str] = []
+        done_items: list[dict[str, Any]] = []
+        final_response: dict[str, Any] | None = None
+        async for event_name, data in events:
+            if data.strip() == "[DONE]":
+                break
+            payload = self._decode_stream_json(data, protocol, api_key)
+            if not isinstance(payload, dict):
+                continue
+            kind = str(payload.get("type") or event_name)
+            if kind in ("error", "response.failed"):
+                source = payload.get("response") if kind == "response.failed" else payload
+                raise LLMClientError(
+                    f"LLM stream error ({protocol.value}): "
+                    f"{_stream_error_detail(source, api_key)}",
+                    protocol=protocol,
+                )
+            if kind == "response.output_text.delta":
+                piece = str(payload.get("delta") or "")
+                text_parts.append(piece)
+                await _emit_delta(on_text_delta, piece)
+            elif kind == "response.output_item.done" and isinstance(payload.get("item"), dict):
+                done_items.append(payload["item"])
+            elif kind in ("response.completed", "response.incomplete") and isinstance(
+                payload.get("response"), dict
+            ):
+                final_response = payload["response"]
+                break
+
+        if final_response is not None:
+            parsed = self._parse_openai_responses(final_response, requested_model)
+            if parsed.text or parsed.tool_calls or not text_parts:
+                return parsed
+        data_dict: dict[str, Any] = {"output": done_items, "model": requested_model}
+        parsed = self._parse_openai_responses(data_dict, requested_model)
+        if not parsed.text and text_parts:
+            parsed = parsed.model_copy(update={"text": "".join(text_parts)})
+        return parsed
+
+    async def _consume_gemini_stream(
+        self,
+        events: AsyncIterator[tuple[str, str]],
+        api_key: str,
+        requested_model: str,
+        on_text_delta: TextDeltaCallback | None,
+    ) -> LLMResponse:
+        protocol = LLMProtocol.GEMINI_NATIVE
+        parts: list[dict[str, Any]] = []
+        finish_reason: str | None = None
+        usage: Any = None
+        model_version: str | None = None
+        async for _event, data in events:
+            chunk = self._decode_stream_json(data, protocol, api_key)
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                raise LLMClientError(
+                    f"LLM stream error ({protocol.value}): "
+                    f"{_stream_error_detail(chunk, api_key)}",
+                    protocol=protocol,
+                )
+            if isinstance(chunk.get("modelVersion"), str):
+                model_version = chunk["modelVersion"]
+            if chunk.get("usageMetadata"):
+                usage = chunk["usageMetadata"]
+            candidates = chunk.get("candidates") or []
+            candidate = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+            if candidate.get("finishReason"):
+                finish_reason = str(candidate["finishReason"])
+            content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                parts.append(part)
+                if "text" in part and not part.get("thought"):
+                    piece = part.get("text")
+                    if isinstance(piece, str):
+                        await _emit_delta(on_text_delta, piece)
+
+        data_dict: dict[str, Any] = {
+            "candidates": [{"content": {"parts": parts}, "finishReason": finish_reason}],
+            "modelVersion": model_version or requested_model,
+        }
+        if usage is not None:
+            data_dict["usageMetadata"] = usage
+        return self._parse_gemini_native(data_dict, requested_model)
 
     def _build_request(
         self,
@@ -944,6 +1461,7 @@ __all__ = [
     "LLMMessage",
     "LLMResponse",
     "TaskSlotName",
+    "TextDeltaCallback",
     "ToolCall",
     "ToolDefinition",
     "resolve_task_slot",
