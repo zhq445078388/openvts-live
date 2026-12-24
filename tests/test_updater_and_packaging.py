@@ -1340,6 +1340,7 @@ def test_launcher_cli_set_prefs(
     assert prefs["skip_model_prompt"] is True
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows native message boxes only")
 def test_launcher_hide_splash_event_signaled_before_dialogs(
     launcher: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
