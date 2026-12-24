@@ -915,7 +915,8 @@ def test_p1_2_running_view_reads_sqlite_pending_count(tmp_path: Path) -> None:
     running.load_preset(preset)
     running.set_short_term_count_provider(lambda: 4096)
     running.refresh_status()
-    assert "4.0K / 16K" in running.short_term_count_label.text()
+    assert "待整理缓存：约 0.5 / 2 万字" in running.short_term_count_label.text()
+    assert "K" not in running.short_term_count_label.text()
     running.close()
 
 

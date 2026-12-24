@@ -35,6 +35,16 @@ _KNOWN_EMOTION_TAGS = frozenset(
         "EMO_UNKNOWN",
     }
 )
+# SenseVoice audio-event tags worth surfacing (plain "Speech"/"Event_UNK" are omitted).
+_KNOWN_AUDIO_EVENT_TAGS: dict[str, str] = {
+    "LAUGHTER": "Laughter",
+    "APPLAUSE": "Applause",
+    "CRY": "Cry",
+    "COUGH": "Cough",
+    "SNEEZE": "Sneeze",
+    "BREATH": "Breath",
+    "BGM": "BGM",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +56,7 @@ class ASRResult:
     emotion: str = ""
     duration_s: float = 0.0
     backend: str = ""
+    audio_events: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -103,6 +114,23 @@ def parse_sensevoice_text(
 
     cleaned_text = _TAG_RE.sub("", raw_text).strip()
     return cleaned_text, resolved_lang, resolved_emotion
+
+
+def extract_sensevoice_audio_events(raw_text: str, *, event: str = "") -> tuple[str, ...]:
+    """Collect SenseVoice audio-event tags (Laughter/Applause/Cry/Cough …) in order.
+
+    ``event`` is the recognizer's separate event field (e.g. sherpa-onnx ``result.event``);
+    inline ``<|Laughter|>`` markers in ``raw_text`` are read as well. Plain ``Speech`` and
+    unknown tags are ignored.
+    """
+    found: list[str] = []
+    candidates = [_normalize_tag(event)] if event else []
+    candidates.extend(tag.strip() for tag in _TAG_RE.findall(raw_text or ""))
+    for token in candidates:
+        canonical = _KNOWN_AUDIO_EVENT_TAGS.get(token.upper())
+        if canonical and canonical not in found:
+            found.append(canonical)
+    return tuple(found)
 
 
 def _pick_model_in_dir(directory: Path) -> tuple[Path, Path] | None:
@@ -322,6 +350,7 @@ class SenseVoiceASR:
         raw_text = str(getattr(result, "text", "") or "")
         raw_lang = str(getattr(result, "lang", "") or "")
         raw_emotion = str(getattr(result, "emotion", "") or "")
+        raw_event = str(getattr(result, "event", "") or "")
         text, language, emotion = parse_sensevoice_text(
             raw_text,
             lang=raw_lang,
@@ -333,6 +362,7 @@ class SenseVoiceASR:
             emotion=emotion,
             duration_s=duration_s,
             backend=self.backend_name,
+            audio_events=extract_sensevoice_audio_events(raw_text, event=raw_event),
         )
 
 

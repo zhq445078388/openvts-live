@@ -954,6 +954,34 @@ def create_mcp_server(
             dict[str, Any] | None,
             Field(description=param_desc("persona_update_fields", "mbti")),
         ] = None,
+        catchphrases: Annotated[
+            list[str] | None,
+            Field(description=param_desc("persona_update_fields", "catchphrases")),
+        ] = None,
+        example_dialogues: Annotated[
+            list[dict[str, str]] | None,
+            Field(description=param_desc("persona_update_fields", "example_dialogues")),
+        ] = None,
+        scene_styles: Annotated[
+            dict[str, str] | None,
+            Field(description=param_desc("persona_update_fields", "scene_styles")),
+        ] = None,
+        max_sentence_chars: Annotated[
+            int | None,
+            Field(description=param_desc("persona_update_fields", "max_sentence_chars")),
+        ] = None,
+        topic_pool: Annotated[
+            list[str] | None,
+            Field(description=param_desc("persona_update_fields", "topic_pool")),
+        ] = None,
+        ack_fillers: Annotated[
+            list[str] | None,
+            Field(description=param_desc("persona_update_fields", "ack_fillers")),
+        ] = None,
+        error_fallback_lines: Annotated[
+            list[str] | None,
+            Field(description=param_desc("persona_update_fields", "error_fallback_lines")),
+        ] = None,
         mode: Annotated[
             Literal["merge", "replace", "append"],
             Field(description=param_desc("persona_update_fields", "mode")),
@@ -968,6 +996,13 @@ def create_mcp_server(
             "boundaries": boundaries,
             "filter_profanity_and_nsfw": filter_profanity_and_nsfw,
             "mbti": mbti,
+            "catchphrases": catchphrases,
+            "example_dialogues": example_dialogues,
+            "scene_styles": scene_styles,
+            "max_sentence_chars": max_sentence_chars,
+            "topic_pool": topic_pool,
+            "ack_fillers": ack_fillers,
+            "error_fallback_lines": error_fallback_lines,
         }
         for field_name, value in supplied.items():
             if value is not None:

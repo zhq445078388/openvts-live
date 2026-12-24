@@ -37,8 +37,12 @@ MISSING_BADGE_STYLE = (
     "background-color: #fef3c7; color: #b45309; font-size: 12px; "
     "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
 )
-BANNER_TEXT = "还没有下载语音包，暂无法播放真人语音；点右边即可自动下载并启用。"
-FRIENDLY_FAILURE_TEXT = "语音包下载失败，请检查网络连接后重试。"
+BANNER_BOTH_MISSING = "AI 现在既不能说话，也听不到你：需要准备两个语音组件。"
+BANNER_TTS_MISSING = "AI 还不能发出声音：需要先安装「说话声音」组件。"
+BANNER_STT_MISSING = "AI 还听不到你说话：需要下载「听音识别」组件。"
+BANNER_TEXT = BANNER_BOTH_MISSING
+STT_BUTTON_TOOLTIP = "下载后 AI 才能听懂你对着麦克风说的话。"
+FRIENDLY_FAILURE_TEXT = "听音识别组件下载失败，请检查网络连接后重试。"
 
 # Retain unparented QThread workers until finished to avoid Qt abort on early close.
 _ACTIVE_MODEL_WORKERS: set[_ModelDownloadWorker] = set()
@@ -122,7 +126,7 @@ class _ModelDownloadWorker(QThread):
                 "failed": [],
                 "errors": {},
                 "readiness": get_voice_model_readiness(self._tts_dir, self._stt_dir),
-                "message_zh": "语音包下载失败，请检查网络连接后重试。",
+                "message_zh": FRIENDLY_FAILURE_TEXT,
             }
         self.completed.emit(report)
 
@@ -138,9 +142,11 @@ class _ModelDownloadWorker(QThread):
 
 
 class VoicePackPanel(QWidget):
-    """Compact banner/row that checks voice pack readiness and downloads with one click."""
+    """Compact banner/row that checks voice component readiness and downloads or routes."""
 
     download_finished = Signal(bool)
+    open_settings_requested = Signal()
+    open_settings_focus_requested = Signal(str)
 
     def __init__(
         self,
@@ -148,10 +154,16 @@ class VoicePackPanel(QWidget):
         parent: QWidget | None = None,
         *,
         show_badges: bool = False,
+        route_to_settings: bool = False,
+        hide_voice_badge: bool = False,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self._show_badges = bool(show_badges)
+        self._route_to_settings = bool(route_to_settings)
+        self._hide_voice_badge = bool(hide_voice_badge)
+        self._action_opens_settings = False
+        self._recommended_focus = ""
         self._worker: _ModelDownloadWorker | None = None
         self._downloading = False
         self._readiness: dict[str, Any] = {}
@@ -176,7 +188,7 @@ class VoicePackPanel(QWidget):
         badges_layout = QHBoxLayout(self.badges_widget)
         badges_layout.setContentsMargins(0, 0, 0, 0)
         badges_layout.setSpacing(8)
-        self.voice_badge = QLabel("语音引擎：尚未安装", self.badges_widget)
+        self.voice_badge = QLabel("说话声音：尚未安装", self.badges_widget)
         self.hearing_badge = QLabel("听音识别：未下载", self.badges_widget)
         self.voice_badge.setSizePolicy(
             QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
@@ -188,6 +200,8 @@ class VoicePackPanel(QWidget):
         self.hearing_badge.setStyleSheet(MISSING_BADGE_STYLE)
         badges_layout.addWidget(self.voice_badge)
         badges_layout.addWidget(self.hearing_badge)
+        if self._hide_voice_badge:
+            self.voice_badge.setVisible(False)
         self.badges_widget.setVisible(False)
         root.addWidget(self.badges_widget, 0)
 
@@ -217,7 +231,8 @@ class VoicePackPanel(QWidget):
         )
         root.addWidget(self._spacer, 1)
 
-        self.action_btn = PrimaryPushButton("一键下载语音包", self)
+        self.action_btn = PrimaryPushButton("下载听音识别", self)
+        self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
         self.action_btn.setSizePolicy(
             QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
         )
@@ -248,40 +263,73 @@ class VoicePackPanel(QWidget):
         stt_fallback = bool(readiness.get("stt_ready") and readiness.get("vad_ready"))
         stt_ready = bool(readiness.get("stt_all_ready", stt_fallback))
         all_ready = bool(readiness.get("all_ready", stt_ready and tts_ready))
-        self.voice_badge.setText(f"语音引擎：{readiness.get('tts_status_zh', '尚未安装')}")
+        self.voice_badge.setText(f"说话声音：{readiness.get('tts_status_zh', '尚未安装')}")
         self.hearing_badge.setText(f"听音识别：{readiness.get('stt_status_zh', '未下载')}")
         self.voice_badge.setStyleSheet(READY_BADGE_STYLE if tts_ready else MISSING_BADGE_STYLE)
         self.hearing_badge.setStyleSheet(READY_BADGE_STYLE if stt_ready else MISSING_BADGE_STYLE)
 
         if self._show_badges:
             self.badges_widget.setVisible(True)
+            self.voice_badge.setVisible(not self._hide_voice_badge)
             self.banner_label.setVisible(False)
+            self._action_opens_settings = False
+            self._recommended_focus = "" if stt_ready else "stt"
             self.action_btn.setVisible(not stt_ready)
             if not stt_ready:
-                self.action_btn.setText("一键下载语音包")
+                self.action_btn.setText("下载听音识别")
+                self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
             self.setVisible(True)
             self._update_spacer()
             return
 
         self.badges_widget.setVisible(False)
         if all_ready:
+            self._action_opens_settings = False
+            self._recommended_focus = ""
             self.banner_label.setVisible(False)
             self.action_btn.setVisible(False)
             self.setVisible(False)
         elif stt_ready and not tts_ready:
-            self.banner_label.setText(
-                "听音识别已就绪；低档语音引擎尚未安装，请在「设置 → 声音」中一键安装。"
-            )
+            self._action_opens_settings = True
+            self._recommended_focus = "tts"
+            self.banner_label.setText(BANNER_TTS_MISSING)
             self.banner_label.setVisible(True)
-            self.action_btn.setVisible(False)
+            self.action_btn.setText("安装说话声音")
+            self.action_btn.setToolTip("打开设置并定位到「说话声音」安装区域。")
+            self.action_btn.setVisible(True)
+            self.setVisible(True)
+        elif tts_ready and not stt_ready:
+            self._action_opens_settings = self._route_to_settings
+            self._recommended_focus = "stt"
+            self.banner_label.setText(BANNER_STT_MISSING)
+            self.banner_label.setVisible(True)
+            self.action_btn.setText("下载听音识别")
+            self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
+            self.action_btn.setVisible(True)
+            self.setVisible(True)
+        elif self._route_to_settings:
+            self._action_opens_settings = True
+            self._recommended_focus = "both"
+            self.banner_label.setText(BANNER_BOTH_MISSING)
+            self.banner_label.setVisible(True)
+            self.action_btn.setText("准备语音功能")
+            self.action_btn.setToolTip("打开设置，准备「说话声音」和「听音识别」两个组件。")
+            self.action_btn.setVisible(True)
             self.setVisible(True)
         else:
-            self.banner_label.setText(BANNER_TEXT)
+            self._action_opens_settings = False
+            self._recommended_focus = "stt"
+            self.banner_label.setText(BANNER_BOTH_MISSING)
             self.banner_label.setVisible(True)
-            self.action_btn.setText("一键下载语音包")
+            self.action_btn.setText("下载听音识别")
+            self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
             self.action_btn.setVisible(True)
             self.setVisible(True)
         self._update_spacer()
+
+    def recommended_focus(self) -> str:
+        """Return the logical focus section (tts / stt / both / '')."""
+        return self._recommended_focus
 
     def readiness(self) -> dict[str, Any]:
         """Return the most recently computed readiness snapshot."""
@@ -299,6 +347,10 @@ class VoicePackPanel(QWidget):
         self.refresh_state()
 
     def _on_download_clicked(self) -> None:
+        if self._action_opens_settings:
+            self.open_settings_focus_requested.emit(self._recommended_focus or "both")
+            self.open_settings_requested.emit()
+            return
         if self._downloading:
             return
         tts_dir, stt_dir = self._model_dirs()
@@ -310,7 +362,7 @@ class VoicePackPanel(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
-        self.progress_label.setText("正在准备下载语音包…")
+        self.progress_label.setText("正在准备下载听音识别组件…")
         self.progress_label.setVisible(True)
         self.progress_box.setVisible(True)
         if not self._show_badges:
@@ -416,7 +468,11 @@ class VoicePackPanel(QWidget):
 
 
 __all__ = [
+    "BANNER_BOTH_MISSING",
+    "BANNER_STT_MISSING",
+    "BANNER_TTS_MISSING",
     "FRIENDLY_FAILURE_TEXT",
+    "STT_BUTTON_TOOLTIP",
     "VoicePackPanel",
     "drain_active_model_workers",
 ]

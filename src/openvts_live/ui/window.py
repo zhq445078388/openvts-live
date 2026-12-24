@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtGui import QIcon
@@ -27,6 +27,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     NavigationItemPosition,
+    PushButton,
     Theme,
     setTheme,
     setThemeColor,
@@ -43,7 +44,6 @@ from openvts_live.models.assets import (
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
 from openvts_live.storage.repository import AssetRepository, BuiltinAssetError
-from openvts_live.tts.capabilities import get_tts_capabilities
 from openvts_live.ui.widgets.asset_dialogs import (
     PersonaEditDialog,
     PersonaWizardDialog,
@@ -63,7 +63,15 @@ from openvts_live.ui.widgets.card_gallery import (
 )
 from openvts_live.ui.widgets.model_adapter_page import ModelAdapterPage
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
-from openvts_live.ui.widgets.running_view import RunningViewWidget
+from openvts_live.ui.widgets.preflight_panel import (
+    PreflightDialog,
+    config_llm_signature,
+    drain_active_preflight_workers,
+    is_llm_fields_configured,
+    is_preflight_dismissed,
+    record_llm_probe_result,
+)
+from openvts_live.ui.widgets.running_view import RunningViewWidget, format_tts_tier_badge
 from openvts_live.ui.widgets.settings_dialog import (
     SettingsDialog,
     drain_active_settings_workers,
@@ -82,6 +90,72 @@ if TYPE_CHECKING:
 logger = get_logger("ui.window")
 
 _ACTIVE_VOICE_RELOAD_WORKERS: set[_VoiceReloadWorker] = set()
+_ROUTINE_STOP_STATUSES = frozenset({"麦克风已关闭", "弹幕已断开", "弹幕已停止"})
+# Finish reasons that represent a real LLM completion (OpenAI/Anthropic/Gemini/agent loop).
+_LLM_OK_FINISH_REASONS = frozenset(
+    {
+        "stop",
+        "length",
+        "tool_calls",
+        "max_tool_rounds",
+        "end_turn",
+        "max_tokens",
+        "tool_use",
+        "stop_sequence",
+        "function_call",
+        "completed",
+    }
+)
+
+
+async def connect_vts_client_once(
+    vts_controller: Any,
+) -> Literal["connected", "connecting", "failed"]:
+    """Connect the controller's current VTS client once without duplicating auth.
+
+    Used by the launch bootstrap so it never replaces a client created by a manual
+    reconnect (which would orphan that client and trigger a second VTS auth popup).
+    """
+    client = getattr(vts_controller, "client", None)
+    if client is None:
+        return "failed"
+    if bool(getattr(vts_controller, "is_vts_ready", False)):
+        return "connected"
+    if getattr(client, "is_connected", False) or bool(
+        getattr(client, "is_connecting", False)
+    ):
+        # A manual reconnect or auto-reconnect already owns the handshake.
+        return "connecting"
+    try:
+        await client.connect(
+            auto_authenticate=True,
+            open_timeout=2.0,
+            auth_timeout=30.0,
+        )
+    except Exception as exc:
+        logger.warning("VTube Studio unavailable (%s); running in local-preview mode.", exc)
+        with contextlib.suppress(Exception):
+            await client.close()
+        return "failed"
+    if bool(getattr(vts_controller, "is_vts_ready", False)):
+        return "connected"
+    if getattr(client, "is_connected", False) or bool(
+        getattr(client, "is_connecting", False)
+    ):
+        return "connecting"
+    return "failed"
+
+
+def _is_qt_alive(obj: object) -> bool:
+    """Return True when a QObject wrapper still backs a live C++ object."""
+    if obj is None:
+        return False
+    try:
+        import shiboken6
+
+        return bool(shiboken6.isValid(obj))
+    except Exception:
+        return True
 
 
 def _set_windows_app_user_model_id(app_id: str = "OpenVTS.Live.Desktop") -> None:
@@ -206,6 +280,8 @@ class HomePresetsPage(QWidget):
     """Top-level Presets page switching between Card Gallery, Wizard, and Running View."""
 
     library_changed = Signal()
+    open_settings_requested = Signal(str)
+    open_preflight_requested = Signal()
 
     def __init__(
         self,
@@ -226,6 +302,12 @@ class HomePresetsPage(QWidget):
         self._owns_memory = False
         self._orchestrator: LiveSessionOrchestrator | None = None
         self._reload_worker: _VoiceReloadWorker | None = None
+        self._paused_resume_mic = False
+        self._paused_resume_danmaku = False
+        self._ai_desired_paused = False
+        self._pause_in_progress = False
+        self._pause_lock: asyncio.Lock | None = None
+        self._pause_lock_loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._teardown_tasks: set[asyncio.Task[object]] = set()
         self._build_ui()
@@ -259,9 +341,13 @@ class HomePresetsPage(QWidget):
             "border-radius: 6px; padding: 3px 10px; font-size: 12px;"
         )
         cfg = self.repo.load_config()
-        caps = get_tts_capabilities(cfg.audio.tts_tier)
-        self.tts_tier_badge.setText(f"{caps.label_zh} · {cfg.audio.tts_language}")
+        tier_label, tier_tip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        self.tts_tier_badge.setText(tier_label)
+        self.tts_tier_badge.setToolTip(tier_tip)
         self.gallery.add_header_widget(self.tts_tier_badge)
+        self.preflight_btn = PushButton("开播前检查", self.gallery)
+        self.preflight_btn.clicked.connect(self.open_preflight_requested.emit)
+        self.gallery.add_header_widget(self.preflight_btn)
         self.search_input.setFixedWidth(220)
         self.search_input.setMinimumHeight(32)
         self.search_input.textChanged.connect(self.gallery.set_filter_text)
@@ -279,7 +365,7 @@ class HomePresetsPage(QWidget):
         self.empty_view = self.gallery
         self.stack.addWidget(self.gallery)
 
-        # 1: 4-step Wizard
+        # 1: 5-step Wizard
         self.wizard = PresetWizardWidget(self.repo, self)
         self.wizard.preset_saved.connect(self._on_wizard_saved)
         self.wizard.cancelled.connect(self.show_home)
@@ -292,10 +378,13 @@ class HomePresetsPage(QWidget):
             vts_controller=self._vts_controller,
             tts_service=self._tts_service,
         )
-        self.running_view.back_requested.connect(self.show_home)
+        self.running_view.back_requested.connect(lambda: self.show_home(confirm=True))
         self.running_view.send_text_requested.connect(self._on_send_text)
         self.running_view.toggle_mic_requested.connect(self._on_toggle_mic)
         self.running_view.toggle_danmaku_requested.connect(self._on_toggle_danmaku)
+        self.running_view.stop_line_requested.connect(self._on_stop_line_requested)
+        self.running_view.pause_ai_toggled.connect(self._on_pause_ai_toggled)
+        self.running_view.open_settings_requested.connect(self.open_settings_requested.emit)
         self.running_view.consolidate_requested.connect(self._on_consolidate_requested)
         self.running_view.voice_pack_ready.connect(self._on_voice_pack_ready)
         self.stack.addWidget(self.running_view)
@@ -331,7 +420,7 @@ class HomePresetsPage(QWidget):
                 badges=[
                     persona_name,
                     voice_name,
-                    f"整理 {preset.short_term_max_kb}K",
+                    f"每约 {max(1, round(preset.short_term_max_kb * 3 / 32))} 万字整理",
                     vault_name,
                 ],
                 status_badge=status_badge,
@@ -460,6 +549,10 @@ class HomePresetsPage(QWidget):
         mem = self._memory_service if self._owns_memory else None
         self._stop_reload_worker()
         self._orchestrator = None
+        self._paused_resume_mic = False
+        self._paused_resume_danmaku = False
+        self._ai_desired_paused = False
+        self._pause_in_progress = False
         if self._owns_memory:
             self._memory_service = self._external_memory_service
             self._owns_memory = False
@@ -493,11 +586,20 @@ class HomePresetsPage(QWidget):
 
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
-        caps = get_tts_capabilities(cfg.audio.tts_tier)
-        self.tts_tier_badge.setText(f"{caps.label_zh} · {cfg.audio.tts_language}")
+        tier_label, tier_tip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        self.tts_tier_badge.setText(tier_label)
+        self.tts_tier_badge.setToolTip(tier_tip)
 
-    def show_home(self) -> None:
+    def show_home(self, *, confirm: bool = False) -> None:
         if self.stack.currentWidget() is self.running_view:
+            if confirm and self._orchestrator is not None and not ask_confirm(
+                self,
+                "结束当前直播？",
+                "现在返回预设列表会断开麦克风、弹幕并停止当前说话。\n确定要离开吗？",
+                confirm_text="离开",
+                cancel_text="取消",
+            ):
+                return
             self.stop_preset()
         self.stack.setCurrentWidget(self.gallery)
         self.refresh_presets()
@@ -506,45 +608,176 @@ class HomePresetsPage(QWidget):
         self.wizard.reset_wizard()
         self.stack.setCurrentWidget(self.wizard)
 
-    def _format_inline_hints(self, orch: LiveSessionOrchestrator) -> str:
+    @staticmethod
+    def _format_inline_hints_with_action(
+        orch: LiveSessionOrchestrator,
+    ) -> tuple[str, str, str]:
         hints: list[str] = []
+        action_text = ""
+        action_tab = ""
         if not orch.is_llm_configured():
-            hints.append("尚未配置大模型 API Key，请前往「连接与设置」填写后再开始对话。")
+            hints.append("还没填写大模型地址或 API Key，填好后 AI 才能回复。")
+            action_text = "去填大模型配置"
+            action_tab = "llm"
         stt_status = orch.get_stt_status()
         asr_ready = bool(stt_status.get("asr_ready", stt_status.get("ready", False)))
         if not asr_ready:
-            hints.append("语音识别模型尚未下载，当前可直接使用文字互动。")
+            hints.append("听音识别组件尚未下载，AI 还听不到你说话；目前可以直接用文字互动。")
+            if not action_tab:
+                action_text = "下载听音识别"
+                action_tab = "voice:stt"
         elif not stt_status.get("vad_ready", True):
-            hints.append("听音识别已就绪（当前使用基础人声检测，下载完整语音包后识别更准）。")
-        return " ".join(hints)
+            hints.append("听音识别已就绪（当前使用基础人声检测，下载完整听音组件后识别更准）。")
+        return " ".join(hints), action_text, action_tab
+
+    def _format_inline_hints(self, orch: LiveSessionOrchestrator) -> str:
+        text, _action, _tab = HomePresetsPage._format_inline_hints_with_action(orch)
+        return text
+
+    def _apply_inline_hints(self, orch: LiveSessionOrchestrator) -> None:
+        text, action_text, action_tab = HomePresetsPage._format_inline_hints_with_action(orch)
+        self.running_view.set_status_hint(text, action_text=action_text, action_tab=action_tab)
+
+    @staticmethod
+    def _orchestrator_llm_configured(orch: object) -> bool:
+        """Return True unless the orchestrator clearly has no LLM endpoint configured."""
+        checker = getattr(orch, "is_llm_configured", None)
+        if callable(checker):
+            with contextlib.suppress(Exception):
+                return bool(checker())
+            return True
+        cfg = getattr(orch, "config", None)
+        llm = getattr(cfg, "llm", None)
+        if llm is None:
+            return True
+        return is_llm_fields_configured(
+            provider_id=str(getattr(llm, "provider_id", "") or ""),
+            base_url=str(getattr(llm, "base_url", "") or ""),
+            api_key=str(getattr(llm, "api_key", "") or ""),
+        )
+
+    def _persist_live_llm_probe(
+        self,
+        orch: object,
+        *,
+        ok: bool,
+        message: str = "",
+    ) -> None:
+        """Persist live turn success/failure when orchestrator config matches saved config."""
+        orch_cfg = getattr(orch, "config", None)
+        if orch_cfg is None or not hasattr(orch_cfg, "llm"):
+            return
+        if not is_llm_fields_configured(
+            provider_id=str(getattr(orch_cfg.llm, "provider_id", "") or ""),
+            base_url=str(getattr(orch_cfg.llm, "base_url", "") or ""),
+            api_key=str(getattr(orch_cfg.llm, "api_key", "") or ""),
+        ):
+            # Never record a failed probe for a not-yet-configured endpoint.
+            return
+        with contextlib.suppress(Exception):
+            saved_cfg = self.repo.load_config()
+            if config_llm_signature(orch_cfg) != config_llm_signature(saved_cfg):
+                return
+            record_llm_probe_result(
+                self.repo,
+                provider_id=orch_cfg.llm.provider_id,
+                protocol=orch_cfg.llm.protocol,
+                base_url=orch_cfg.llm.base_url,
+                api_key=orch_cfg.llm.api_key,
+                model=orch_cfg.llm.chat.model,
+                ok=ok,
+                message=message,
+            )
 
     def _on_orchestrator_turn_result(self, event: object, result: object) -> None:
         from openvts_live.models.events import Platform
         from openvts_live.tts.rich_text import strip_rich_text
 
         orch = self._orchestrator
-        finish_reason = str(getattr(result, "finish_reason", "") or "")
+        finish_reason = str(getattr(result, "finish_reason", "") or "").strip().lower()
+        timed_out = bool(getattr(result, "timed_out", False)) or finish_reason == "timeout"
         rounds_used = int(getattr(result, "rounds_used", 0) or 0)
         usage = getattr(result, "usage", None) or {}
         total_tokens = int(usage.get("total_tokens", 0) or 0) if isinstance(usage, dict) else 0
         if rounds_used > 0 or total_tokens > 0:
             self.running_view.record_llm_usage(rounds_used, total_tokens)
 
-        if orch is not None and finish_reason not in ("error", "cancelled"):
+        llm_configured = orch is None or self._orchestrator_llm_configured(orch)
+        if finish_reason == "error":
+            err_msg = str(getattr(result, "error", "") or "请检查大模型设置").strip()
+            if not llm_configured:
+                self.running_view.set_llm_status("unconfigured")
+            else:
+                self.running_view.set_llm_status("failed", err_msg)
+                if orch is not None:
+                    self._persist_live_llm_probe(orch, ok=False, message=err_msg)
+        elif timed_out:
+            # A timed-out turn never answered: report a failure and never persist ok.
+            if not llm_configured:
+                self.running_view.set_llm_status("unconfigured")
+            else:
+                self.running_view.set_llm_status("failed", "等待回复超时")
+                if orch is not None:
+                    self._persist_live_llm_probe(orch, ok=False, message="等待回复超时")
+        elif (
+            orch is not None
+            and llm_configured
+            and finish_reason in _LLM_OK_FINISH_REASONS
+        ):
+            self.running_view.set_llm_status("ok")
+            self._persist_live_llm_probe(orch, ok=True)
             current_hint = self.running_view.hint_label.text().strip()
             if current_hint.startswith("大模型调用失败"):
-                self.running_view.set_status_hint(self._format_inline_hints(orch))
+                self._apply_inline_hints(orch)
 
         reply_text = str(getattr(result, "text", "") or "").strip()
         display_reply = strip_rich_text(reply_text).strip() if reply_text else ""
         error_text = str(getattr(result, "error", "") or "").strip()
         platform = getattr(event, "platform", None)
-        user_text = "" if platform == Platform.TEST else str(getattr(event, "content", "") or "")
+        if platform == Platform.TEST:
+            user_text = ""
+            source_label = "手动输入"
+        elif platform == Platform.MICROPHONE:
+            user_text = str(getattr(event, "content", "") or "")
+            source_label = "你（麦克风）"
+        else:
+            user_text = str(getattr(event, "content", "") or "")
+            nick = str(getattr(event, "user_name", "") or "").strip()
+            source_label = f"弹幕 · {nick}" if nick else "弹幕"
+
         if finish_reason == "error" and error_text:
-            self.running_view.show_turn_result(user_text, f"（大模型调用失败：{error_text}）")
+            self.running_view.show_turn_result(
+                user_text,
+                f"（大模型调用失败：{error_text}）",
+                source_label=source_label,
+            )
         elif display_reply or user_text:
-            self.running_view.show_turn_result(user_text, display_reply)
+            self.running_view.show_turn_result(
+                user_text,
+                display_reply,
+                source_label=source_label,
+            )
         self.running_view.refresh_status()
+
+    def on_llm_probe_changed(self, ok: bool, message: str = "") -> None:
+        """Sync the running-view LLM chip with a manual/save probe of the saved config."""
+        if ok:
+            self.running_view.set_llm_status("ok")
+        else:
+            self.running_view.set_llm_status("failed", message or "连接测试未通过")
+        orch = self._orchestrator
+        if ok and orch is not None:
+            current_hint = self.running_view.hint_label.text().strip()
+            if current_hint.startswith("大模型调用失败"):
+                self._apply_inline_hints(orch)
+
+    def _on_orchestrator_turn_timing(self, event: object, result: object) -> None:
+        del event
+        first_audio_ms = getattr(result, "first_audio_latency_ms", None)
+        if first_audio_ms is None:
+            return
+        if isinstance(first_audio_ms, (int, float)) and first_audio_ms >= 0:
+            self.running_view.set_last_latency(float(first_audio_ms) / 1000.0)
 
     def _on_orchestrator_tool_event(self, tool_event: object) -> None:
         name = str(getattr(tool_event, "name", "") or "")
@@ -560,7 +793,9 @@ class HomePresetsPage(QWidget):
             return
         if not orch.is_llm_configured():
             self.running_view.set_status_hint(
-                "尚未配置大模型 API Key，请先打开「连接与设置」完成配置。"
+                "还没填写大模型地址或 API Key，请先去设置完成配置。",
+                action_text="去填大模型配置",
+                action_tab="llm",
             )
             return
 
@@ -571,79 +806,282 @@ class HomePresetsPage(QWidget):
                 logger.warning("Failed to handle user message: %s", exc)
                 if self._orchestrator is not orch:
                     return
-                self.running_view.set_status_hint(f"回复失败：{exc}")
+                self.running_view.set_llm_status("failed", str(exc))
+                self.running_view.set_status_hint(
+                    f"回复失败：{exc}",
+                    action_text="检查大模型",
+                    action_tab="llm",
+                )
 
         if not self._schedule_task(_send):
             if self._orchestrator is not orch:
                 return
             self.running_view.set_status_hint("当前尚未启动事件循环，暂无法发送在线对话。")
 
+    def _on_stop_line_requested(self) -> None:
+        orch = self._orchestrator
+        if orch is None:
+            return
+        orch.cancel_current_turn()
+
+        async def _stop_tts() -> None:
+            tts = getattr(orch, "tts_service", None)
+            if tts is not None:
+                with contextlib.suppress(Exception):
+                    await tts.stop(fade_ms=120)
+
+        self._schedule_task(_stop_tts)
+
+    def _get_pause_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._pause_lock is None or self._pause_lock_loop is not loop:
+            self._pause_lock = asyncio.Lock()
+            self._pause_lock_loop = loop
+        return self._pause_lock
+
+    def _on_pause_ai_toggled(self, paused: bool) -> None:
+        orch = self._orchestrator
+        if orch is None:
+            self.running_view.set_ai_paused(False)
+            return
+
+        desired = bool(paused)
+        if desired and not self._ai_desired_paused:
+            # Snapshot currently active inputs before any async stop changes them;
+            # keep resume flags already recorded by an in-flight transition.
+            self._paused_resume_mic = self._paused_resume_mic or self.running_view.is_mic_active()
+            self._paused_resume_danmaku = (
+                self._paused_resume_danmaku or self.running_view.is_danmaku_active()
+            )
+        self._ai_desired_paused = desired
+        self.running_view.set_ai_paused(desired)
+
+        async def _transition() -> None:
+            lock = self._get_pause_lock()
+            async with lock:
+                if self._orchestrator is not orch:
+                    return
+                self._pause_in_progress = True
+                try:
+                    if self._ai_desired_paused:
+                        await self._stop_inputs_for_pause(orch)
+                        return
+
+                    # Resume: restore only currently inactive inputs, and keep each
+                    # resume flag until that input has actually come back up.
+                    if self._paused_resume_mic and not self._ai_desired_paused:
+                        if self.running_view.is_mic_active():
+                            self._paused_resume_mic = False
+                        else:
+                            try:
+                                started = await orch.start_microphone()
+                            except Exception as exc:
+                                logger.warning("Failed to resume microphone: %s", exc)
+                                started = False
+                            if self._orchestrator is not orch:
+                                return
+                            if self._ai_desired_paused:
+                                # A newer pause arrived mid-resume: stop it again, keep flag.
+                                if started:
+                                    with contextlib.suppress(Exception):
+                                        await orch.stop_microphone()
+                                    if self._orchestrator is not orch:
+                                        return
+                                    self._paused_resume_mic = True
+                                self.running_view.set_mic_active(False)
+                                await self._stop_inputs_for_pause(orch)
+                                return
+                            self.running_view.set_mic_active(started)
+                            if started:
+                                self._paused_resume_mic = False
+
+                    if self._ai_desired_paused:
+                        await self._stop_inputs_for_pause(orch)
+                        return
+                    if self._paused_resume_danmaku and not self._ai_desired_paused:
+                        if self.running_view.is_danmaku_active():
+                            self._paused_resume_danmaku = False
+                        else:
+                            await HomePresetsPage._connect_danmaku_async(self, orch)
+                            if self._orchestrator is not orch:
+                                return
+                            if self._ai_desired_paused:
+                                # Pause arrived mid-connect: _connect_danmaku_async kept
+                                # the flag for the next resume; stop anything still active.
+                                await self._stop_inputs_for_pause(orch)
+                                return
+                            # Resumed, or a terminal failure (no platform / network error,
+                            # with the plain failure hint already shown). Clear the flag so
+                            # later unrelated pause→resume cycles do not silently retry.
+                            self._paused_resume_danmaku = False
+                    if self._ai_desired_paused and self._orchestrator is orch:
+                        await self._stop_inputs_for_pause(orch)
+                finally:
+                    self._pause_in_progress = False
+
+        self._schedule_task(_transition)
+
+    async def _stop_inputs_for_pause(self, orch: LiveSessionOrchestrator) -> None:
+        """Stop the mic/danmaku that feed the AI while paused, remembering what was on."""
+        if self.running_view.is_mic_active():
+            self._paused_resume_mic = True
+            with contextlib.suppress(Exception):
+                await orch.stop_microphone()
+            if self._orchestrator is not orch:
+                return
+            self.running_view.set_mic_active(False)
+        if self._ai_desired_paused and self.running_view.is_danmaku_active():
+            self._paused_resume_danmaku = True
+            with contextlib.suppress(Exception):
+                await orch.stop_danmaku()
+            if self._orchestrator is not orch:
+                return
+            self.running_view.set_danmaku_status(False, "已暂停")
+
     def _on_toggle_mic(self, enabled: bool) -> None:
         orch = self._orchestrator
         if orch is None:
             self.running_view.set_mic_active(False)
             return
+        if enabled and self._ai_desired_paused:
+            # Paused: keep the mic off so nothing feeds the AI.
+            self.running_view.set_mic_active(False)
+            return
 
         async def _toggle() -> None:
-            if enabled:
-                started = await orch.start_microphone()
+            async with self._get_pause_lock():
                 if self._orchestrator is not orch:
                     return
-                self.running_view.set_mic_active(started)
-            else:
-                await orch.stop_microphone()
-                if self._orchestrator is not orch:
-                    return
-                self.running_view.set_mic_active(False)
+                if enabled:
+                    if self._ai_desired_paused:
+                        self.running_view.set_mic_active(False)
+                        return
+                    try:
+                        started = await orch.start_microphone()
+                    except Exception as exc:
+                        logger.warning("Failed to start microphone: %s", exc)
+                        started = False
+                    if self._orchestrator is not orch:
+                        return
+                    if self._ai_desired_paused:
+                        # A pause arrived while the mic was starting: stop it again.
+                        if started:
+                            with contextlib.suppress(Exception):
+                                await orch.stop_microphone()
+                            if self._orchestrator is not orch:
+                                return
+                            self._paused_resume_mic = True
+                        self.running_view.set_mic_active(False)
+                        return
+                    self.running_view.set_mic_active(started)
+                    if not started:
+                        self.running_view.set_status_hint(
+                            "麦克风未能开启，请检查设备连接或是否已下载「听音识别」组件。",
+                            action_text="检查听音识别",
+                            action_tab="voice:stt",
+                        )
+                else:
+                    await orch.stop_microphone()
+                    if self._orchestrator is not orch:
+                        return
+                    self.running_view.set_mic_active(False)
 
         if not self._schedule_task(_toggle):
             self.running_view.set_mic_active(False)
             self.running_view.set_status_hint("语音功能需在桌面运行模式中启用。")
+
+    async def _connect_danmaku_async(self, orch: LiveSessionOrchestrator) -> None:
+        if getattr(self, "_ai_desired_paused", False):
+            self._paused_resume_danmaku = True
+            self.running_view.set_danmaku_status(False, "已暂停")
+            return
+        try:
+            status = await orch.start_danmaku()
+        except Exception as exc:
+            from openvts_live.llm.sniffer import redact_secret
+
+            safe_err = redact_secret(str(exc))
+            logger.warning("Failed to start danmaku: %s", safe_err)
+            if self._orchestrator is not orch:
+                return
+            if getattr(self, "_ai_desired_paused", False):
+                self._paused_resume_danmaku = True
+                self.running_view.set_danmaku_status(False, "已暂停")
+                return
+            self.running_view.set_danmaku_status(False, "连接失败")
+            self.running_view.set_status_hint(f"弹幕连接失败：{safe_err}")
+            self.running_view.set_hint_action("去检查弹幕设置", "voice:danmaku")
+            return
+        if self._orchestrator is not orch:
+            return
+        if getattr(self, "_ai_desired_paused", False):
+            # A pause arrived while connecting: stop again and restore on resume.
+            self._paused_resume_danmaku = True
+            with contextlib.suppress(Exception):
+                await orch.stop_danmaku()
+            if self._orchestrator is not orch:
+                return
+            self.running_view.set_danmaku_status(False, "已暂停")
+            return
+        if not status.get("active", False):
+            self.running_view.set_danmaku_status(False, "连接失败")
+            errors = status.get("errors") or {}
+            if errors:
+                summary = "；".join(f"{k}: {v}" for k, v in errors.items())
+                self.running_view.set_status_hint(f"弹幕连接失败：{summary}")
+                self.running_view.set_hint_action("去检查弹幕设置", "voice:danmaku")
+            else:
+                self.running_view.set_status_hint("还没有开启任何弹幕平台")
+                self.running_view.set_hint_action("去开启弹幕", "voice:danmaku")
+            return
+        adapters = status.get("adapters") or []
+        active_names = [
+            str(item.get("platform", ""))
+            for item in adapters
+            if item.get("is_running")
+        ]
+        if not active_names:
+            with contextlib.suppress(Exception):
+                await orch.stop_danmaku()
+            if self._orchestrator is not orch:
+                return
+            self.running_view.set_danmaku_status(False, "未开启平台")
+            self.running_view.set_status_hint("还没有开启任何弹幕平台")
+            self.running_view.set_hint_action("去开启弹幕", "voice:danmaku")
+            return
+        detail = " / ".join(active_names)
+        self.running_view.set_danmaku_status(True, detail)
 
     def _on_toggle_danmaku(self, enabled: bool) -> None:
         orch = self._orchestrator
         if orch is None:
             self.running_view.set_danmaku_status(False, "未启动")
             return
+        if enabled and getattr(self, "_ai_desired_paused", False):
+            self.running_view.set_danmaku_status(False, "已暂停")
+            return
 
         async def _toggle() -> None:
-            if enabled:
-                try:
-                    status = await orch.start_danmaku()
-                except Exception as exc:
-                    from openvts_live.llm.sniffer import redact_secret
-
-                    safe_err = redact_secret(str(exc))
-                    logger.warning("Failed to start danmaku: %s", safe_err)
+            async def _apply_toggle() -> None:
+                if self._orchestrator is not orch:
+                    return
+                if enabled:
+                    if getattr(self, "_ai_desired_paused", False):
+                        self.running_view.set_danmaku_status(False, "已暂停")
+                        return
+                    await HomePresetsPage._connect_danmaku_async(self, orch)
+                else:
+                    await orch.stop_danmaku()
                     if self._orchestrator is not orch:
                         return
-                    self.running_view.set_danmaku_status(False, "连接失败")
-                    self.running_view.set_status_hint(f"弹幕连接失败：{safe_err}")
-                    return
-                if self._orchestrator is not orch:
-                    return
-                if not status.get("active", False):
-                    self.running_view.set_danmaku_status(False, "连接失败")
-                    errors = status.get("errors") or {}
-                    if errors:
-                        summary = "；".join(f"{k}: {v}" for k, v in errors.items())
-                        self.running_view.set_status_hint(f"弹幕连接失败：{summary}")
-                    else:
-                        self.running_view.set_status_hint("弹幕连接失败，请检查配置后重试。")
-                    return
-                adapters = status.get("adapters") or []
-                active_names = [
-                    str(item.get("platform", ""))
-                    for item in adapters
-                    if item.get("is_running")
-                ]
-                detail = " / ".join(active_names) if active_names else "调度就绪"
-                self.running_view.set_danmaku_status(True, detail)
+                    self.running_view.set_danmaku_status(False, "已断开")
+
+            lock_fn = getattr(self, "_get_pause_lock", None)
+            if callable(lock_fn):
+                async with lock_fn():
+                    await _apply_toggle()
             else:
-                await orch.stop_danmaku()
-                if self._orchestrator is not orch:
-                    return
-                self.running_view.set_danmaku_status(False, "已断开")
+                await _apply_toggle()
 
         if not self._schedule_task(_toggle):
             self.running_view.set_danmaku_status(False, "未启动")
@@ -687,7 +1125,7 @@ class HomePresetsPage(QWidget):
 
             if isinstance(cfg, AppConfig):
                 orch.update_config(cfg)
-                self.running_view.set_status_hint(self._format_inline_hints(orch))
+                self._apply_inline_hints(orch)
 
     def _stop_reload_worker(self) -> None:
         worker = self._reload_worker
@@ -706,7 +1144,7 @@ class HomePresetsPage(QWidget):
         if self._orchestrator is not orch:
             return
         self.running_view.refresh_status()
-        self.running_view.set_status_hint(self._format_inline_hints(orch))  # type: ignore[arg-type]
+        self._apply_inline_hints(orch)  # type: ignore[arg-type]
 
     def refresh_voice_pack_state(self, *, reload_models: bool = True) -> None:
         """Refresh the voice pack banner and hot-reload models off the GUI thread."""
@@ -716,7 +1154,7 @@ class HomePresetsPage(QWidget):
             return
         reload_fn = getattr(orch, "reload_voice_models", None)
         if not callable(reload_fn):
-            self.running_view.set_status_hint(self._format_inline_hints(orch))
+            self._apply_inline_hints(orch)
             return
         self._stop_reload_worker()
         worker = _VoiceReloadWorker(orch)
@@ -767,6 +1205,11 @@ class HomePresetsPage(QWidget):
                 return
             self._on_orchestrator_turn_result(event, result)
 
+        def _guard_turn_timing(event: object, result: object) -> None:
+            if self._orchestrator is not orch:
+                return
+            self._on_orchestrator_turn_timing(event, result)
+
         def _guard_tool_event(tool_event: object) -> None:
             if self._orchestrator is not orch:
                 return
@@ -775,7 +1218,29 @@ class HomePresetsPage(QWidget):
         def _guard_status_change(text: str) -> None:
             if self._orchestrator is not orch:
                 return
-            self.running_view.set_status_hint(text)
+            cleaned = str(text or "").strip()
+            if cleaned.startswith("大模型调用失败：") or cleaned.startswith("大模型调用失败:"):
+                sep = "：" if "：" in cleaned else ":"
+                reason = cleaned.split(sep, 1)[-1].strip()
+                if not HomePresetsPage._orchestrator_llm_configured(orch):
+                    # Not configured yet: show 未配置 and the plain setup hint, no failed probe.
+                    self.running_view.set_llm_status("unconfigured")
+                    self._apply_inline_hints(orch)
+                    return
+                self.running_view.set_llm_status("failed", reason)
+                self._persist_live_llm_probe(orch, ok=False, message=reason)
+                self.running_view.set_status_hint(
+                    cleaned,
+                    action_text="检查大模型",
+                    action_tab="llm",
+                )
+            elif (self._pause_in_progress or self._ai_desired_paused) and (
+                cleaned in _ROUTINE_STOP_STATUSES
+            ):
+                # Do not let pause-triggered stop notices clobber an active warning hint.
+                return
+            else:
+                self.running_view.set_status_hint(cleaned)
 
         def _guard_model_changed(
             old_name: str,
@@ -795,6 +1260,7 @@ class HomePresetsPage(QWidget):
             tts_service=self._tts_service,
             memory_service=self._memory_service,
             on_turn_result=_guard_turn_result,
+            on_turn_timing=_guard_turn_timing,
             on_tool_event=_guard_tool_event,
             on_status_change=_guard_status_change,
             on_model_changed=_guard_model_changed,
@@ -808,7 +1274,7 @@ class HomePresetsPage(QWidget):
         self.running_view.set_orchestrator_active(True)
         self.running_view.set_active_model_status("", matched=False)
         self.running_view.refresh_status()
-        self.running_view.set_status_hint(self._format_inline_hints(orch))
+        self._apply_inline_hints(orch)
         self.stack.setCurrentWidget(self.running_view)
         self._start_model_poll(orch)
 
@@ -1452,6 +1918,7 @@ class OpenVTSMainWindow(FluentWindow):
         self.vts_controller = vts_controller
         self.subtitle_broadcaster = subtitle_broadcaster
         self.memory_service = memory_service
+        self._reconnect_tasks: set[asyncio.Task[object]] = set()
         initial_cfg = self.repo.load_config()
         self._tts_models_dir = str(initial_cfg.audio.tts_runtime_dir)
         self._tts_engine_signature = self._build_tts_engine_signature(initial_cfg.audio)
@@ -1503,6 +1970,10 @@ class OpenVTSMainWindow(FluentWindow):
         self.home_page.running_view.open_model_adapter_requested.connect(
             lambda: self.switchTo(self.model_adapter_page)
         )
+        self.home_page.open_settings_requested.connect(
+            lambda tab: self.open_settings_dialog(tab=tab)
+        )
+        self.home_page.open_preflight_requested.connect(self.open_preflight_dialog)
         for page in (self.home_page, self.persona_page, self.voice_page, self.vault_page):
             page.library_changed.connect(self._refresh_all_libraries)
 
@@ -1605,7 +2076,13 @@ class OpenVTSMainWindow(FluentWindow):
             speaker_name=str(getattr(active_preset, "name", "")),
         )
 
-    def open_settings_dialog(self, *, exec_dialog: bool = True) -> SettingsDialog:
+    def open_settings_dialog(
+        self,
+        *,
+        exec_dialog: bool = True,
+        tab: str | int | None = None,
+        focus: str | None = None,
+    ) -> SettingsDialog:
         initial_cfg = self.repo.load_config()
         if self.vts_controller is not None:
             initial_cfg.vts.tracking_profile = self.vts_controller.tracking_profile
@@ -1614,13 +2091,123 @@ class OpenVTSMainWindow(FluentWindow):
             self,
             initial_config=initial_cfg,
             vts_controller=self.vts_controller,
+            initial_tab=tab,
+            initial_focus=focus,
         )
         dialog.config_saved.connect(self._on_settings_saved)
         dialog.voice_pack_changed.connect(self._on_settings_voice_pack_changed)
+        dialog.llm_probe_changed.connect(self._on_settings_llm_probe_changed)
         if exec_dialog:
             dialog.exec()
             dialog.deleteLater()
         return dialog
+
+    def open_preflight_dialog(self, *, exec_dialog: bool = True) -> PreflightDialog:
+        dialog = PreflightDialog(
+            self.repo,
+            self,
+            vts_controller=self.vts_controller,
+        )
+        dialog.open_settings_requested.connect(
+            lambda tab: self.open_settings_dialog(tab=tab)
+        )
+        dialog.reconnect_vts_requested.connect(lambda: self._schedule_vts_reconnect(dialog))
+        if exec_dialog:
+            dialog.exec()
+            dialog.deleteLater()
+        return dialog
+
+    def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
+        if is_preflight_dismissed(self.repo):
+            return None
+        dialog = self.open_preflight_dialog(exec_dialog=False)
+        dialog.show()
+        return dialog
+
+    async def reconnect_vts_async(self) -> Literal["connected", "connecting", "failed"]:
+        ctrl = self.vts_controller
+        if ctrl is None:
+            return "failed"
+        if ctrl.is_vts_ready:
+            self.home_page.running_view.set_vts_connected(True)
+            return "connected"
+        from openvts_live.vts.client import VTSClient
+
+        client = ctrl.client
+        if client is None:
+            cfg = self.repo.load_config()
+            client = VTSClient(config=cfg.vts)
+            ctrl.client = client
+        # Never restart connect() while already connected/authenticating (keeps VTS popup alive).
+        if client.is_connected or bool(getattr(client, "is_connecting", False)):
+            return "connecting"
+        try:
+            await client.connect(
+                auto_authenticate=True,
+                open_timeout=2.0,
+                auth_timeout=30.0,
+            )
+            if ctrl.is_vts_ready:
+                self.home_page.running_view.set_vts_connected(True)
+                return "connected"
+            if client.is_connected or bool(getattr(client, "is_connecting", False)):
+                return "connecting"
+            self.home_page.running_view.set_vts_connected(False)
+            return "failed"
+        except Exception as exc:
+            logger.warning("Manual VTS reconnect failed (%s).", exc)
+            with contextlib.suppress(Exception):
+                await client.close()
+            self.home_page.running_view.set_vts_connected(False)
+            return "failed"
+
+    def _schedule_vts_reconnect(self, dialog: PreflightDialog | None = None) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            parent = dialog if _is_qt_alive(dialog) else self
+            InfoBar.warning(
+                title="无法重连",
+                content="请在桌面运行模式中连接 VTube Studio。",
+                position=InfoBarPosition.TOP,
+                parent=parent,
+            )
+            return
+
+        async def _run() -> None:
+            status = await self.reconnect_vts_async()
+            dialog_alive = _is_qt_alive(dialog)
+            if dialog_alive and dialog is not None:
+                with contextlib.suppress(RuntimeError):
+                    dialog.panel.recheck()
+            toast_parent = dialog if (dialog_alive and dialog is not None) else self
+            if not _is_qt_alive(toast_parent):
+                return
+            if status == "connected":
+                InfoBar.success(
+                    title="VTube Studio 已连接",
+                    content="表情和口型现在可以同步了。",
+                    position=InfoBarPosition.TOP,
+                    parent=toast_parent,
+                )
+            elif status == "connecting":
+                InfoBar.info(
+                    title="正在等待 VTube Studio 授权",
+                    content="正在等待 VTube Studio 授权，请在 VTS 弹窗里点「允许」。",
+                    position=InfoBarPosition.TOP,
+                    parent=toast_parent,
+                )
+            else:
+                InfoBar.warning(
+                    title="尚未连上 VTube Studio",
+                    content="请确认已开启「插件 API」（端口 8001），并在 VTS 弹窗里点「允许」。",
+                    position=InfoBarPosition.TOP,
+                    parent=toast_parent,
+                )
+
+        task = loop.create_task(_run())
+        self._reconnect_tasks.add(task)
+        task.add_done_callback(self._reconnect_tasks.discard)
 
     def _reload_tts_engine(self) -> None:
         synthesizer = getattr(self.tts_service, "_synthesizer", None)
@@ -1708,6 +2295,16 @@ class OpenVTSMainWindow(FluentWindow):
             self._reload_tts_engine()
         self.home_page.refresh_voice_pack_state()
 
+    def _on_settings_llm_probe_changed(
+        self, ok: bool, message: str, signature: str = ""
+    ) -> None:
+        """Sync the running-view chip with a probe result for the saved LLM config."""
+        saved_cfg = self.repo.load_config()
+        if signature and config_llm_signature(saved_cfg) != signature:
+            # The probe was for unsaved edits; the saved config's status is unchanged.
+            return
+        self.home_page.on_llm_probe_changed(bool(ok), str(message or ""))
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self.home_page.stop_preset()
         if drain_active_model_workers(wait_ms=1500):
@@ -1717,6 +2314,10 @@ class OpenVTSMainWindow(FluentWindow):
         if drain_active_settings_workers(wait_ms=1500):
             logger.warning(
                 "Some settings workers did not exit within the shutdown window."
+            )
+        if drain_active_preflight_workers(wait_ms=1500):
+            logger.warning(
+                "Some preflight workers did not exit within the shutdown window."
             )
         for t in list(getattr(self, "_engine_close_threads", ())):
             with contextlib.suppress(Exception):
@@ -1777,7 +2378,7 @@ def launch_desktop_app(
         cfg.vts.tracking_profile = vts_profile  # type: ignore[assignment]
     vts_client = VTSClient(config=cfg.vts) if connect_vts else None
     vts_controller = VTSController(
-        client=None,
+        client=vts_client,
         config=cfg.vts,
         fps=60.0,
         tracking_profile=cfg.vts.tracking_profile,
@@ -1824,16 +2425,23 @@ def launch_desktop_app(
     def _on_vts_inject_error(err: str | None) -> None:
         rv = window.home_page.running_view
         if err:
-            rv.set_status_hint(f"VTS 参数发送失败：{err}")
+            rv.set_status_hint(
+                f"VTS 参数发送失败：{err}",
+                action_text="去检查 VTS",
+                action_tab="vts",
+            )
         elif rv.hint_label.text().strip().startswith("VTS 参数发送失败"):
             orch = window.home_page._orchestrator
-            rv.set_status_hint(
-                window.home_page._format_inline_hints(orch) if orch is not None else ""
-            )
+            if orch is not None:
+                window.home_page._apply_inline_hints(orch)
+            else:
+                rv.set_status_hint("")
 
     vts_controller.set_on_inject_error(_on_vts_inject_error)
     window.show()
     QTimer.singleShot(0, signal_ready_event)
+    if not headless_audio:
+        QTimer.singleShot(250, lambda: window.maybe_show_first_run_preflight())
 
     async def _bootstrap_vts() -> None:
         nonlocal subtitle_broadcaster
@@ -1855,30 +2463,27 @@ def launch_desktop_app(
                 tts_service.set_subtitle_broadcaster(None)
                 window.subtitle_broadcaster = None
         await tts_service.start()
-        if vts_client is None:
+        if vts_controller.client is None:
             window.home_page.running_view.set_vts_connected(False)
             return
-        vts_controller.client = vts_client
-        try:
-            await vts_client.connect(
-                auto_authenticate=True,
-                open_timeout=2.0,
-                auth_timeout=30.0,
-            )
-            window.home_page.running_view.set_vts_connected(vts_controller.is_vts_ready)
-        except Exception as exc:
-            logger.warning("VTube Studio unavailable (%s); running in local-preview mode.", exc)
-            with contextlib.suppress(Exception):
-                await vts_client.close()
-            window.home_page.running_view.set_vts_connected(False)
+        # Reuse whatever client is on the controller (a manual reconnect may have started
+        # the handshake already) instead of overwriting it with a second client.
+        status = await connect_vts_client_once(vts_controller)
+        window.home_page.running_view.set_vts_connected(
+            status == "connected" or vts_controller.is_vts_ready
+        )
 
     async def _shutdown_vts() -> None:
         with contextlib.suppress(Exception):
             window.home_page.stop_preset()
+        reconnect_tasks = list(getattr(window, "_reconnect_tasks", ()))
+        for task in reconnect_tasks:
+            task.cancel()
         pending_bg = (
             set(window.home_page._bg_tasks)
             | set(window.home_page._teardown_tasks)
             | set(window.home_page.running_view._background_tasks)
+            | set(reconnect_tasks)
         )
         if pending_bg:
             await asyncio.gather(*pending_bg, return_exceptions=True)
@@ -1889,9 +2494,13 @@ def launch_desktop_app(
                 await subtitle_broadcaster.stop()
         with contextlib.suppress(Exception):
             await vts_controller.stop()
-        if vts_client is not None:
+        clients: list[Any] = []
+        for candidate in (getattr(vts_controller, "client", None), vts_client):
+            if candidate is not None and not any(candidate is c for c in clients):
+                clients.append(candidate)
+        for client in clients:
             with contextlib.suppress(Exception):
-                await vts_client.close()
+                await client.close()
 
     bootstrap_task: asyncio.Task[None] | None = None
 

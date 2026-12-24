@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -43,6 +44,20 @@ ToolHandler = Callable[[dict[str, Any]], Awaitable[Any]]
 
 _DEFAULT_MAX_ROUNDS_FALLBACK = "刚才操作有点忙，我先把话题接回来啦！"
 _DEFAULT_TIMEOUT_FALLBACK = "思考超时了一点点，我们继续聊吧！"
+_FALLBACK_RNG = random.Random()
+
+
+def pick_fallback_line(
+    lines: Sequence[str] | None,
+    default: str,
+    *,
+    rng: random.Random | None = None,
+) -> str:
+    """Pick a persona-provided local fallback line, else ``default``."""
+    candidates = [line.strip() for line in (lines or ()) if isinstance(line, str) and line.strip()]
+    if not candidates:
+        return default
+    return (rng or _FALLBACK_RNG).choice(candidates)
 
 
 def _tool_definition(name: str, parameters: dict[str, Any]) -> ToolDefinition:
@@ -79,6 +94,13 @@ class AgentTurnResult(BaseModel):
     usage: dict[str, int] = Field(default_factory=dict)
     finish_reason: str | None = None
     error: str | None = None
+    # Every text delta forwarded to ``on_text_delta`` across all rounds (streaming mode only).
+    streamed_text: str = ""
+    # Filled by LiveSessionOrchestrator: event received -> first reply audio playing (the ack
+    # filler does not count; may be set after ``on_turn_result`` fires — see ``on_turn_timing``)
+    # and event received -> turn completion.
+    first_audio_latency_ms: float | None = None
+    turn_latency_ms: float | None = None
 
 
 class ToolRegistry:
@@ -155,6 +177,51 @@ def _event_source_label(ev: StreamEvent) -> str:
     return f"【来源：{ev.platform.value}】"
 
 
+VOCAL_EMOTION_LABELS: dict[str, str] = {
+    "HAPPY": "听起来很开心",
+    "SAD": "听起来有点难过",
+    "ANGRY": "听起来有点生气",
+    "FEARFUL": "听起来有点害怕",
+    "DISGUSTED": "听起来有点嫌弃",
+    "SURPRISED": "听起来很惊讶",
+}
+
+AUDIO_EVENT_LABELS: dict[str, str] = {
+    "LAUGHTER": "笑声",
+    "APPLAUSE": "掌声",
+    "CRY": "哭腔",
+    "COUGH": "咳嗽",
+    "SNEEZE": "打喷嚏",
+    "BREATH": "叹气声",
+    "BGM": "背景音乐",
+}
+
+
+def format_vocal_emotion(raw: Any) -> str:
+    """Map a SenseVoice emotion tag to a short Chinese tone hint ('' for neutral/unknown)."""
+    if not isinstance(raw, str):
+        return ""
+    return VOCAL_EMOTION_LABELS.get(raw.strip().strip("<|>").upper(), "")
+
+
+def format_audio_events(raw: Any) -> str:
+    """Render SenseVoice audio-event tags as e.g. ``（伴随笑声）``; unknown tags are skipped."""
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return ""
+    labels: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        label = AUDIO_EVENT_LABELS.get(item.strip().strip("<|>").upper())
+        if label and label not in labels:
+            labels.append(label)
+    return f"（伴随{'、'.join(labels)}）" if labels else ""
+
+
 def _format_event_prompt(event_or_prompt: StreamEvent | str) -> str:
     if isinstance(event_or_prompt, str):
         return event_or_prompt
@@ -171,6 +238,13 @@ def _format_event_prompt(event_or_prompt: StreamEvent | str) -> str:
         lines.append(f"amount_cny: {ev.amount_cny:.2f}")
     if ev.content:
         lines.append(f"content: {ev.content}")
+    metadata = ev.metadata if isinstance(ev.metadata, dict) else {}
+    tone = format_vocal_emotion(metadata.get("emotion"))
+    if tone:
+        lines.append(f"语气：{tone}")
+    audio_events = format_audio_events(metadata.get("audio_events"))
+    if audio_events:
+        lines.append(audio_events)
     return "\n".join(lines)
 
 
@@ -179,9 +253,13 @@ def _compose_dynamic_context(
     rag_context: str = "",
     short_term_context: str = "",
     avatar_state_context: str = "",
+    time_context: str = "",
 ) -> str:
     """Build the volatile Layer-2 context block kept out of the cached system prefix."""
     sections: list[str] = []
+    time_text = time_context.strip()
+    if time_text:
+        sections.append(f"## 当前时间\n{time_text}")
     rag = rag_context.strip()
     if rag:
         sections.append(
@@ -214,6 +292,7 @@ def _compose_system_prompt(
     rag_context: str = "",
     short_term_context: str = "",
     avatar_state_context: str = "",
+    time_context: str = "",
 ) -> str:
     """Order prompt content strictly from most static (Layer 0/1) to dynamic (Layer 2)."""
     sections: list[str] = []
@@ -224,6 +303,7 @@ def _compose_system_prompt(
         rag_context=rag_context,
         short_term_context=short_term_context,
         avatar_state_context=avatar_state_context,
+        time_context=time_context,
     )
     if dynamic:
         sections.append(dynamic)
@@ -826,8 +906,17 @@ class LiveAgent:
         temperature: float | None = None,
         max_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        on_text_delta: Callable[[str], Any] | None = None,
+        time_context: str = "",
+        fallback_lines: Sequence[str] | None = None,
     ) -> AgentTurnResult:
-        """Execute a single bounded tool-calling turn."""
+        """Execute a single bounded tool-calling turn.
+
+        When ``on_text_delta`` is given and the client supports ``stream()``, every round is
+        streamed and visible text deltas are forwarded as they arrive (tool rounds still work
+        as before). If streaming fails before any delta arrived, that round is retried once
+        with the non-streaming ``complete()``.
+        """
         if max_tool_rounds < 1:
             raise ValueError("max_tool_rounds must be >= 1")
 
@@ -847,6 +936,7 @@ class LiveAgent:
             rag_context=rag_context,
             short_term_context=short_term_context,
             avatar_state_context=avatar_state_context,
+            time_context=time_context,
         )
         event_prompt = _format_event_prompt(event_or_prompt)
         user_prompt = f"{dynamic_context}\n\n{event_prompt}" if dynamic_context else event_prompt
@@ -860,6 +950,57 @@ class LiveAgent:
         total_usage: dict[str, int] = {}
         last_text = ""
         rounds_used = 0
+        streamed_parts: list[str] = []
+        stream_fn = getattr(self._client, "stream", None) if on_text_delta is not None else None
+        use_stream = callable(stream_fn)
+
+        def _streamed() -> str:
+            return "".join(streamed_parts)
+
+        def _spoken_or(fallback: str) -> str:
+            streamed = _streamed()
+            return streamed if streamed else fallback
+
+        async def _request_round(tool_defs: list[ToolDefinition]) -> Any:
+            request_kwargs: dict[str, Any] = {
+                "tools": tool_defs or None,
+                "task": "chat",
+                "model_override": model_override,
+                "temperature": effective_temp,
+                "max_tokens": effective_max_tokens,
+            }
+            if not use_stream or on_text_delta is None:
+                return await self._client.complete(messages, **request_kwargs)
+
+            round_deltas = 0
+
+            async def _forward(piece: str) -> None:
+                nonlocal round_deltas
+                if not piece:
+                    return
+                round_deltas += 1
+                streamed_parts.append(piece)
+                outcome = on_text_delta(piece)
+                if inspect.isawaitable(outcome):
+                    await outcome
+
+            try:
+                return await stream_fn(messages, on_text_delta=_forward, **request_kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if round_deltas or (cancel_event is not None and cancel_event.is_set()):
+                    # Partial text already spoken, or the turn is being cancelled: no retry.
+                    raise
+                logger.warning(
+                    "LLM streaming failed before any text arrived; retrying this round "
+                    "without streaming: %s",
+                    f"{type(exc).__name__}: {exc}",
+                )
+            response = await self._client.complete(messages, **request_kwargs)
+            if response.text:
+                await _forward(response.text)
+            return response
 
         async def _execute_loop() -> AgentTurnResult:
             nonlocal last_text, rounds_used
@@ -869,22 +1010,16 @@ class LiveAgent:
             for round_idx in range(1, max_tool_rounds + 1):
                 if cancel_event is not None and cancel_event.is_set():
                     return AgentTurnResult(
-                        text=last_text,
+                        text=_spoken_or(last_text),
                         tool_events=tool_events,
                         rounds_used=rounds_used,
                         cancelled=True,
                         usage=total_usage,
                         finish_reason="cancelled",
+                        streamed_text=_streamed(),
                     )
 
-                response = await self._client.complete(
-                    messages,
-                    tools=tool_defs or None,
-                    task="chat",
-                    model_override=model_override,
-                    temperature=effective_temp,
-                    max_tokens=effective_max_tokens,
-                )
+                response = await _request_round(tool_defs)
                 rounds_used = round_idx
                 _accumulate_usage(total_usage, response.usage)
                 last_finish_reason = response.finish_reason
@@ -893,12 +1028,13 @@ class LiveAgent:
 
                 if not response.tool_calls:
                     return AgentTurnResult(
-                        text=response.text,
+                        text=_spoken_or(response.text),
                         tool_events=tool_events,
                         rounds_used=rounds_used,
                         reached_max_rounds=False,
                         usage=total_usage,
                         finish_reason=response.finish_reason,
+                        streamed_text=_streamed(),
                     )
 
                 messages.append(
@@ -914,12 +1050,13 @@ class LiveAgent:
                 for tc in response.tool_calls:
                     if cancel_event is not None and cancel_event.is_set():
                         return AgentTurnResult(
-                            text=last_text,
+                            text=_spoken_or(last_text),
                             tool_events=tool_events,
                             rounds_used=rounds_used,
                             cancelled=True,
                             usage=total_usage,
                             finish_reason="cancelled",
+                            streamed_text=_streamed(),
                         )
 
                     started = time.perf_counter()
@@ -998,12 +1135,16 @@ class LiveAgent:
                 max_tool_rounds,
             )
             return AgentTurnResult(
-                text=last_text or _DEFAULT_MAX_ROUNDS_FALLBACK,
+                text=_spoken_or(
+                    last_text
+                    or pick_fallback_line(fallback_lines, _DEFAULT_MAX_ROUNDS_FALLBACK)
+                ),
                 tool_events=tool_events,
                 rounds_used=rounds_used,
                 reached_max_rounds=True,
                 usage=total_usage,
                 finish_reason=last_finish_reason or "max_tool_rounds",
+                streamed_text=_streamed(),
             )
 
         try:
@@ -1013,12 +1154,15 @@ class LiveAgent:
         except TimeoutError:
             logger.warning("LiveAgent turn timed out after %.1fs", effective_timeout)
             return AgentTurnResult(
-                text=last_text or _DEFAULT_TIMEOUT_FALLBACK,
+                text=_spoken_or(
+                    last_text or pick_fallback_line(fallback_lines, _DEFAULT_TIMEOUT_FALLBACK)
+                ),
                 tool_events=tool_events,
                 rounds_used=rounds_used,
                 timed_out=True,
                 usage=total_usage,
                 finish_reason="timeout",
+                streamed_text=_streamed(),
             )
 
 
@@ -1029,4 +1173,7 @@ __all__ = [
     "ToolHandler",
     "ToolRegistry",
     "build_default_stage_tools",
+    "format_audio_events",
+    "format_vocal_emotion",
+    "pick_fallback_line",
 ]

@@ -106,7 +106,7 @@ def test_agent_guide_card_resolves_paths_and_builds_four_prompts(qt_app, tmp_pat
         f'openvts-live mcp --data-dir "{repo.base_dir.resolve()}"'
     )
     assert card.mcp_command_edit.text() == card.mcp_command
-    assert card.skill_copy_btn.text() == "复制 Skill 路径"
+    assert card.skill_copy_btn.text() == "复制说明文件路径"
     assert card.mcp_copy_btn.text() == "复制接入命令"
 
     assert len(card.prompt_templates) == 4

@@ -278,7 +278,8 @@ def test_voicelab_runtime_status_and_ui_smoke(tmp_path: Path) -> None:
     dlg.close()
 
     mixer = VoiceMixerDialog(repo)
-    assert "OpenVoice V2 + MeloTTS" in mixer.blend_tip_label.text()
+    assert "OpenVoice V2 + MeloTTS" not in mixer.blend_tip_label.text()
+    assert "OpenVoice V2 + MeloTTS" in mixer.blend_tip_label.toolTip()
     assert "12 轨" in mixer.blend_tip_label.text()
     mixer.close()
     app.processEvents()

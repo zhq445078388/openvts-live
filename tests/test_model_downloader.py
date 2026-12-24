@@ -924,7 +924,8 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
 
     panel = VoicePackPanel(repo)
     assert panel.isHidden() is False
-    assert panel.action_btn.text() == "一键下载语音包"
+    assert panel.action_btn.text() == "下载听音识别"
+    assert "麦克风" in panel.action_btn.toolTip()
     assert panel.action_btn.isHidden() is False
     for jargon in ("ONNX", "SenseVoice", "Silero", "Kokoro", "NoopASR", "EnergyVAD", "data/models"):
         assert jargon not in panel.banner_label.text()
@@ -935,15 +936,17 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
 
     dlg = SettingsDialog(repo)
     dlg.resize(720, 640)
-    dlg.tabs.setCurrentIndex(1)
+    dlg.tabs.setCurrentIndex(2)
     dlg.show()
     for _ in range(5):
         app.processEvents()
     settings_panel = dlg.voice_pack_panel
     assert settings_panel.isHidden() is False
-    assert settings_panel.voice_badge.text() == "语音引擎：尚未安装"
+    assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：未下载"
+    assert dlg.voicelab_status_badge.text() == "说话声音：尚未安装"
     assert settings_panel.action_btn.isHidden() is False
+    assert settings_panel.action_btn.text() == "下载听音识别"
     assert (
         settings_panel.badges_widget.sizePolicy().horizontalPolicy()
         == QSizePolicy.Policy.Maximum
@@ -984,10 +987,12 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     assert running.voice_pack_panel.isHidden() is True
 
     settings_panel.refresh_state()
+    dlg._refresh_voicelab_status()
     app.processEvents()
     assert settings_panel.isHidden() is False
-    assert settings_panel.voice_badge.text() == "语音引擎：已就绪"
+    assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：已就绪"
+    assert dlg.voicelab_status_badge.text() == "说话声音：已就绪"
     assert settings_panel.action_btn.isHidden() is True
     assert (
         settings_panel.badges_widget.width()

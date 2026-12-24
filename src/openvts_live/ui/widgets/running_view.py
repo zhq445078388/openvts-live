@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import InfoBar, InfoBarPosition, PrimaryPushButton, PushButton
 
 from openvts_live.models.assets import CharacterPreset
+from openvts_live.storage.model_downloader import get_voice_model_readiness
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.capabilities import get_tts_capabilities
 from openvts_live.tts.speech_style import SPEECH_STYLES, SpeechStyle, normalize_speech_style
@@ -31,6 +33,11 @@ from openvts_live.ui.theme import (
     make_card,
 )
 from openvts_live.ui.widgets.avatar_mirror import AvatarMirrorWidget
+from openvts_live.ui.widgets.preflight_panel import (
+    config_llm_signature,
+    get_llm_probe_state,
+    shorten_error_reason,
+)
 from openvts_live.ui.widgets.voice_pack_panel import VoicePackPanel
 
 if TYPE_CHECKING:
@@ -38,27 +45,69 @@ if TYPE_CHECKING:
     from openvts_live.vts.mixer import VTSController
 
 
+_TIER_SHORT_LABELS: dict[str, str] = {
+    "low": "标准",
+    "medium": "增强",
+    "high": "旗舰",
+}
+_LANG_SHORT_LABELS: dict[str, str] = {
+    "ZH": "中文",
+    "EN": "英文",
+    "JP": "日文",
+}
+
+
+def format_tts_tier_badge(tier: str, language: str) -> tuple[str, str]:
+    """Return ``(plain_label, technical_tooltip)`` for the active TTS tier/language badge."""
+    caps = get_tts_capabilities(tier)
+    tier_key = str(tier or "low").strip().lower()
+    lang_code = str(language or "ZH").strip().upper()
+    tier_short = _TIER_SHORT_LABELS.get(tier_key, "标准")
+    lang_short = _LANG_SHORT_LABELS.get(lang_code, lang_code)
+    return (
+        f"声音：{tier_short} · {lang_short}",
+        f"{caps.label_zh} · {lang_code}",
+    )
+
+
+def format_short_term_pending(pending_bytes: int, max_kb: int) -> str:
+    """Return plain-Chinese pending short-term memory text (no raw 'K' units)."""
+    safe_kb = max(1, int(max_kb or 32))
+    total_wan = max(1, round(safe_kb * 3 / 32))
+    pending_wan = max(0.0, float(pending_bytes)) / (safe_kb * 1024.0) * total_wan
+    return f"待整理缓存：约 {pending_wan:.1f} / {total_wan} 万字"
+
+
 class _StatusLight(QLabel):
     """Compact colored status indicator chip."""
+
+    _PALETTE = {
+        "ok": ("#059669", "#ecfdf5"),
+        "warn": ("#b45309", "#fffbeb"),
+        "error": ("#b91c1c", "#fef2f2"),
+        "off": ("#6b7280", "#f3f4f6"),
+    }
 
     def __init__(self, label: str, online: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._label = label
         self.set_online(online)
 
-    def set_online(self, online: bool) -> None:
-        dot = "●"
-        color = "#059669" if online else "#9ca3af"
-        bg = "#ecfdf5" if online else "#f3f4f6"
-        self.setText(f"{dot} {self._label}")
+    def set_state(self, label: str, state: str, *, tooltip: str = "") -> None:
+        self._label = label
+        color, bg = self._PALETTE.get(state, self._PALETTE["off"])
+        self.setText(f"● {self._label}")
         self.setStyleSheet(
             f"background-color: {bg}; color: {color}; font-size: 12px; "
             "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
         )
+        self.setToolTip(tooltip)
+
+    def set_online(self, online: bool) -> None:
+        self.set_state(self._label, "ok" if online else "off")
 
     def set_status(self, label: str, online: bool) -> None:
-        self._label = label
-        self.set_online(online)
+        self.set_state(label, "ok" if online else "off")
 
 
 class RunningViewWidget(QWidget):
@@ -69,15 +118,21 @@ class RunningViewWidget(QWidget):
     send_text_requested = Signal(str)
     toggle_mic_requested = Signal(bool)
     toggle_danmaku_requested = Signal(bool)
+    stop_line_requested = Signal()
+    pause_ai_toggled = Signal(bool)
+    open_settings_requested = Signal(str)
     _speaking_changed_signal = Signal(bool)
     _voice_state_signal = Signal(str)
     _subtitle_changed_signal = Signal(str)
-    _reply_changed_signal = Signal(str, str)
+    _reply_changed_signal = Signal(str, str, str)
     _tool_status_signal = Signal(str)
-    _hint_changed_signal = Signal(str)
+    _hint_changed_signal = Signal(str, str, str)
     _usage_changed_signal = Signal(int, int)
     _mic_state_signal = Signal(bool)
     _danmaku_state_signal = Signal(bool, str)
+    _llm_state_signal = Signal(str, str)
+    _latency_signal = Signal(float)
+    _paused_state_signal = Signal(bool)
     _model_changed_signal = Signal(str, str, object)
     open_model_adapter_requested = Signal()
     voice_pack_ready = Signal()
@@ -100,6 +155,13 @@ class RunningViewWidget(QWidget):
         self._orchestrator_active = False
         self._llm_call_count = 0
         self._llm_total_tokens = 0
+        self._llm_runtime_override: tuple[str, str] | None = None
+        self._last_cfg_llm_sig: str = ""
+        self._tts_ready = False
+        self._mic_is_active = False
+        self._danmaku_is_active = False
+        self._ai_paused = False
+        self._hint_action_tab = ""
         self._short_term_count_provider: Callable[[], int] | None = None
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._lipsync_pulse_gen = 0
@@ -118,8 +180,12 @@ class RunningViewWidget(QWidget):
         self._usage_changed_signal.connect(self._apply_llm_usage)
         self._mic_state_signal.connect(self._apply_mic_active)
         self._danmaku_state_signal.connect(self._apply_danmaku_status)
+        self._llm_state_signal.connect(self._apply_llm_status)
+        self._latency_signal.connect(self._apply_last_latency)
+        self._paused_state_signal.connect(self._apply_ai_paused)
         self._model_changed_signal.connect(self._apply_model_changed)
         self._build_ui()
+        self._refresh_llm_and_voice_chips()
         if vts_controller is not None:
             self.set_vts_controller(vts_controller)
         if tts_service is not None:
@@ -145,10 +211,12 @@ class RunningViewWidget(QWidget):
         header.addStretch(1)
 
         self.status_vts = _StatusLight("VTS", False, self)
-        self.status_voice = _StatusLight("语音", True, self)
-        self.status_llm = _StatusLight("大模型", False, self)
-        self.status_mcp = _StatusLight("MCP", True, self)
-        for chip in (self.status_vts, self.status_voice, self.status_llm, self.status_mcp):
+        self.status_voice = _StatusLight("语音：未安装", False, self)
+        self.status_llm = _StatusLight("大模型：未配置", False, self)
+        # Keep status_mcp hidden from main status row; external access lives in 高级.
+        self.status_mcp = _StatusLight("外部 AI 助手接入", False, self)
+        self.status_mcp.setVisible(False)
+        for chip in (self.status_vts, self.status_voice, self.status_llm):
             header.addWidget(chip)
 
         self.back_btn = PushButton("返回预设", self)
@@ -156,9 +224,26 @@ class RunningViewWidget(QWidget):
         header.addWidget(self.back_btn)
         root.addLayout(header)
 
-        self.voice_pack_panel = VoicePackPanel(self.repo, self)
+        self.voice_pack_panel = VoicePackPanel(self.repo, self, route_to_settings=True)
         self.voice_pack_panel.download_finished.connect(self._on_voice_pack_download_finished)
+        self.voice_pack_panel.open_settings_focus_requested.connect(
+            lambda focus: self.open_settings_requested.emit(
+                f"voice:{focus}" if focus else "voice"
+            )
+        )
         root.addWidget(self.voice_pack_panel)
+
+        self.paused_banner = QLabel(
+            "⏸ AI 回应已暂停：麦克风和弹幕暂不送给 AI，点「继续 AI」恢复。",
+            self,
+        )
+        self.paused_banner.setWordWrap(True)
+        self.paused_banner.setStyleSheet(
+            "background-color: #fffbeb; color: #92400e; border: 1px solid #fcd34d; "
+            "border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600;"
+        )
+        self.paused_banner.setVisible(False)
+        root.addWidget(self.paused_banner)
 
         tier_row = QHBoxLayout()
         tier_row.setContentsMargins(0, 0, 0, 0)
@@ -237,37 +322,72 @@ class RunningViewWidget(QWidget):
         self.tool_status_label.setVisible(False)
         log_layout.addWidget(self.tool_status_label)
 
-        self.llm_usage_label = QLabel("模型调用：0 次 · 0 Token", log_card)
+        stats_row = QHBoxLayout()
+        self.llm_usage_label = QLabel("AI 回复：0 次", log_card)
         self.llm_usage_label.setStyleSheet(MUTED_TEXT_STYLE)
-        log_layout.addWidget(self.llm_usage_label)
+        stats_row.addWidget(self.llm_usage_label)
+        self.latency_label = QLabel("", log_card)
+        self.latency_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.latency_label.setVisible(False)
+        stats_row.addWidget(self.latency_label)
+        stats_row.addStretch(1)
+        log_layout.addLayout(stats_row)
 
+        hint_row = QHBoxLayout()
         self.hint_label = QLabel("", log_card)
         self.hint_label.setWordWrap(True)
         self.hint_label.setStyleSheet("color: #b45309; font-size: 12px;")
         self.hint_label.setVisible(False)
-        log_layout.addWidget(self.hint_label)
+        hint_row.addWidget(self.hint_label, 1)
 
-        input_row = QHBoxLayout()
+        self.hint_action_btn = PushButton("", log_card)
+        self.hint_action_btn.setVisible(False)
+        self.hint_action_btn.clicked.connect(self._on_hint_action_clicked)
+        hint_row.addWidget(self.hint_action_btn)
+        log_layout.addLayout(hint_row)
+
+        controls_row = QHBoxLayout()
         self.mic_toggle_btn = PushButton("开启麦克风", log_card)
         self.mic_toggle_btn.setCheckable(True)
         self.mic_toggle_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
         self.mic_toggle_btn.toggled.connect(self._on_mic_toggled)
-        input_row.addWidget(self.mic_toggle_btn)
+        controls_row.addWidget(self.mic_toggle_btn)
 
         self.danmaku_toggle_btn = PushButton("连接弹幕", log_card)
         self.danmaku_toggle_btn.setCheckable(True)
         self.danmaku_toggle_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
         self.danmaku_toggle_btn.toggled.connect(self._on_danmaku_toggled)
-        input_row.addWidget(self.danmaku_toggle_btn)
+        controls_row.addWidget(self.danmaku_toggle_btn)
 
         self.danmaku_status_label = QLabel("弹幕: 未连接", log_card)
         self.danmaku_status_label.setStyleSheet(MUTED_TEXT_STYLE)
-        input_row.addWidget(self.danmaku_status_label)
+        controls_row.addWidget(self.danmaku_status_label)
 
+        controls_row.addStretch(1)
+
+        self.stop_line_btn = PushButton("停止这句", log_card)
+        self.stop_line_btn.setToolTip("立刻打断当前正在说或正在生成的话")
+        self.stop_line_btn.clicked.connect(self._on_stop_line_clicked)
+        controls_row.addWidget(self.stop_line_btn)
+
+        self.pause_ai_btn = PushButton("暂停 AI 回应", log_card)
+        self.pause_ai_btn.setCheckable(True)
+        self.pause_ai_btn.setEnabled(False)
+        self.pause_ai_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
+        self.pause_ai_btn.setToolTip("暂停期间不把麦克风和弹幕送给 AI")
+        self.pause_ai_btn.toggled.connect(self._on_pause_ai_toggled)
+        controls_row.addWidget(self.pause_ai_btn)
+        log_layout.addLayout(controls_row)
+
+        input_row = QHBoxLayout()
         self.test_input = QLineEdit(log_card)
-        self.test_input.setPlaceholderText("输入一句消息或模拟弹幕...")
+        self.test_input.setPlaceholderText("输入一句消息发给 AI，或勾选「直接念出」原话播报...")
         self.test_input.returnPressed.connect(self._on_send_test)
         input_row.addWidget(self.test_input, 1)
+
+        self.speak_verbatim_cb = QCheckBox("直接念出", log_card)
+        self.speak_verbatim_cb.setToolTip("勾选后不经过 AI，直接把你打的字念出来")
+        input_row.addWidget(self.speak_verbatim_cb)
 
         self.send_test_btn = PrimaryPushButton("发送", log_card)
         self.send_test_btn.clicked.connect(self._on_send_test)
@@ -298,7 +418,10 @@ class RunningViewWidget(QWidget):
         adv_layout.setContentsMargins(14, 10, 14, 10)
         adv_layout.setSpacing(14)
 
-        self.short_term_count_label = QLabel("待整理：0.0K / 32K", self.advanced_panel)
+        self.short_term_count_label = QLabel(
+            format_short_term_pending(0, 32), self.advanced_panel
+        )
+        self.short_term_count_label.setToolTip("攒够约 3 万字会自动整理成长期记忆")
         self.short_term_count_label.setStyleSheet("color: #374151; font-size: 12px;")
         adv_layout.addWidget(self.short_term_count_label)
 
@@ -325,8 +448,9 @@ class RunningViewWidget(QWidget):
             adv_layout.addWidget(btn)
             self._style_buttons[info.id] = btn
 
-        self.mcp_endpoint_label = QLabel("MCP：stdio", self.advanced_panel)
+        self.mcp_endpoint_label = QLabel("外部 AI 助手接入：已开启", self.advanced_panel)
         self.mcp_endpoint_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.mcp_endpoint_label.setVisible(False)
         adv_layout.addWidget(self.mcp_endpoint_label)
         adv_layout.addStretch(1)
 
@@ -345,7 +469,10 @@ class RunningViewWidget(QWidget):
         self.log_list.addItem(f"已载入预设「{preset.name}」")
         self._llm_call_count = 0
         self._llm_total_tokens = 0
+        self._llm_runtime_override = None
         self._apply_llm_usage(0, 0)
+        self.latency_label.setVisible(False)
+        self._apply_ai_paused(False)
         self.subtitle_label.setText(f"「嗨，我是{preset.name}，准备好了。」")
         self.refresh_status()
 
@@ -381,29 +508,69 @@ class RunningViewWidget(QWidget):
             service.set_subtitle_callback(self.set_subtitle_text)
             if self._vts_controller is not None:
                 service.set_lipsync_callback(self._vts_controller.set_lipsync_level_sync)
-            self.status_voice.set_status("语音", True)
+            self._apply_voice_state("idle")
         else:
-            self.status_voice.set_status("语音", False)
+            self.status_voice.set_state("语音：未启动", "off")
 
     def set_orchestrator_active(self, active: bool) -> None:
         """Mark whether an active live orchestrator handles outgoing text messages."""
         self._orchestrator_active = bool(active)
+        self.pause_ai_btn.setEnabled(self._orchestrator_active)
+        if not self._orchestrator_active:
+            self._apply_ai_paused(False)
 
     def set_short_term_count_provider(self, provider: Callable[[], int] | None) -> None:
         """Attach a provider returning live pending SQLite short-term memory count."""
         self._short_term_count_provider = provider
 
-    def show_turn_result(self, user_text: str, reply_text: str) -> None:
+    def show_turn_result(
+        self,
+        user_text: str,
+        reply_text: str,
+        *,
+        source_label: str = "弹幕",
+    ) -> None:
         """Thread-safely display a completed reply from the live session orchestrator."""
-        self._reply_changed_signal.emit(user_text, reply_text)
+        self._reply_changed_signal.emit(user_text, reply_text, source_label)
 
     def show_tool_event(self, summary: str) -> None:
         """Thread-safely update the concise recent tool-action indicator."""
         self._tool_status_signal.emit(summary)
 
-    def set_status_hint(self, text: str) -> None:
-        """Thread-safely show or clear a compact inline notice in the interaction card."""
-        self._hint_changed_signal.emit(text)
+    def set_status_hint(
+        self,
+        text: str,
+        *,
+        action_text: str = "",
+        action_tab: str = "",
+    ) -> None:
+        """Thread-safely show or clear a compact inline notice with optional settings jump."""
+        self._hint_changed_signal.emit(text, action_text, action_tab)
+
+    def set_hint_action(self, action_text: str, action_tab: str) -> None:
+        """Attach an optional settings-jump button to the currently displayed hint."""
+        self._hint_changed_signal.emit(self.hint_label.text(), action_text, action_tab)
+
+    def set_llm_status(self, state: str, reason: str = "") -> None:
+        """Thread-safely update the 大模型 chip (unconfigured/untested/ok/failed)."""
+        self._llm_state_signal.emit(str(state or "unconfigured"), str(reason or ""))
+
+    def set_last_latency(self, seconds: float) -> None:
+        """Thread-safely display the response delay of the last completed AI turn."""
+        self._latency_signal.emit(max(0.0, float(seconds)))
+
+    def is_mic_active(self) -> bool:
+        return bool(self._mic_is_active)
+
+    def is_danmaku_active(self) -> bool:
+        return bool(self._danmaku_is_active)
+
+    def is_ai_paused(self) -> bool:
+        return bool(self._ai_paused)
+
+    def set_ai_paused(self, paused: bool) -> None:
+        """Thread-safely synchronize the paused UI banner and toggle button."""
+        self._paused_state_signal.emit(bool(paused))
 
     def set_mic_active(self, active: bool) -> None:
         """Thread-safely synchronize the microphone toggle button state without re-emitting."""
@@ -413,13 +580,19 @@ class RunningViewWidget(QWidget):
         """Thread-safely update the danmaku toggle button and status label."""
         self._danmaku_state_signal.emit(bool(active), str(detail or ""))
 
-    def _apply_turn_reply(self, user_text: str, reply_text: str) -> None:
+    def _apply_turn_reply(
+        self,
+        user_text: str,
+        reply_text: str,
+        source_label: str = "弹幕",
+    ) -> None:
         cleaned_reply = reply_text.strip()
         if user_text.strip():
-            self.log_list.addItem(f"语音/弹幕：{user_text.strip()}")
+            prefix = source_label.strip() or "弹幕"
+            self.log_list.addItem(f"{prefix}：{user_text.strip()}")
         if cleaned_reply:
             self.subtitle_label.setText(f"「{cleaned_reply}」")
-            self.log_list.addItem(f"回复：{cleaned_reply}")
+            self.log_list.addItem(f"AI：{cleaned_reply}")
             self.log_list.scrollToBottom()
 
     def _apply_tool_status(self, summary: str) -> None:
@@ -436,14 +609,90 @@ class RunningViewWidget(QWidget):
         self._usage_changed_signal.emit(self._llm_call_count, self._llm_total_tokens)
 
     def _apply_llm_usage(self, calls: int, total_tokens: int) -> None:
-        self.llm_usage_label.setText(f"模型调用：{calls} 次 · {total_tokens:,} Token")
+        self.llm_usage_label.setText(f"AI 回复：{calls} 次")
+        self.llm_usage_label.setToolTip(
+            f"累计模型调用 {calls} 次 · 消耗 {total_tokens:,} Token"
+        )
 
-    def _apply_status_hint(self, text: str) -> None:
+    def _apply_last_latency(self, seconds: float) -> None:
+        if seconds < 0:
+            self.latency_label.setVisible(False)
+            return
+        self.latency_label.setText(f"上次反应 {seconds:.1f} 秒")
+        self.latency_label.setVisible(True)
+
+    def _apply_status_hint(self, text: str, action_text: str = "", action_tab: str = "") -> None:
         cleaned = text.strip()
         self.hint_label.setText(cleaned)
         self.hint_label.setVisible(bool(cleaned))
+        self._hint_action_tab = action_tab.strip()
+        btn_text = action_text.strip()
+        self.hint_action_btn.setText(btn_text)
+        self.hint_action_btn.setVisible(bool(cleaned and btn_text and self._hint_action_tab))
+
+    def _on_hint_action_clicked(self) -> None:
+        if self._hint_action_tab:
+            self.open_settings_requested.emit(self._hint_action_tab)
+
+    def _apply_llm_status(self, state: str, reason: str) -> None:
+        self._llm_runtime_override = (state, reason) if state in ("ok", "failed") else None
+        clean_reason = shorten_error_reason(reason) if reason else ""
+        if state == "ok":
+            self.status_llm.set_state("大模型：正常", "ok", tooltip="大模型连接正常")
+        elif state == "failed":
+            short = shorten_error_reason(reason, max_len=14) if reason else ""
+            chip_label = f"大模型：失败（{short}）" if short else "大模型：失败"
+            self.status_llm.set_state(
+                chip_label,
+                "error",
+                tooltip=clean_reason or "大模型调用失败，请检查设置",
+            )
+        elif state == "untested":
+            self.status_llm.set_state(
+                "大模型：未测试",
+                "warn",
+                tooltip=clean_reason or "已填写配置，请到「设置 → 大模型」测试并保存",
+            )
+        else:
+            self.status_llm.set_state(
+                "大模型：未配置",
+                "off",
+                tooltip="还没有填写大模型地址或密钥",
+            )
+
+    def _apply_ai_paused(self, paused: bool) -> None:
+        self._ai_paused = bool(paused)
+        self.pause_ai_btn.blockSignals(True)
+        self.pause_ai_btn.setChecked(self._ai_paused)
+        self.pause_ai_btn.setText("继续 AI" if self._ai_paused else "暂停 AI 回应")
+        self.pause_ai_btn.blockSignals(False)
+        self.paused_banner.setVisible(self._ai_paused)
+        # While paused, mic/danmaku would feed the AI again, so keep them locked.
+        for btn in (self.mic_toggle_btn, self.danmaku_toggle_btn):
+            btn.setEnabled(not self._ai_paused)
+        if self._ai_paused:
+            paused_tip = "已暂停 AI 回应，点「继续 AI」后再操作。"
+            self.mic_toggle_btn.setToolTip(paused_tip)
+            self.danmaku_toggle_btn.setToolTip(paused_tip)
+        else:
+            self.mic_toggle_btn.setToolTip("开启后 AI 会听你说话")
+            self.danmaku_toggle_btn.setToolTip("连接后弹幕会送给 AI 回应")
+
+    def _on_pause_ai_toggled(self, checked: bool) -> None:
+        if not self._orchestrator_active:
+            self._apply_ai_paused(False)
+            return
+        self._apply_ai_paused(checked)
+        self.pause_ai_toggled.emit(bool(checked))
+
+    def _on_stop_line_clicked(self) -> None:
+        self._stop_lipsync_pulse(reset_level=True)
+        self.stop_line_requested.emit()
+        if not self._orchestrator_active and self._tts_service is not None:
+            self._schedule_vts(lambda: self._tts_service.stop(fade_ms=120))  # type: ignore[union-attr]
 
     def _apply_mic_active(self, active: bool) -> None:
+        self._mic_is_active = bool(active)
         self.mic_toggle_btn.blockSignals(True)
         self.mic_toggle_btn.setChecked(active)
         self.mic_toggle_btn.setText("关闭麦克风" if active else "开启麦克风")
@@ -454,6 +703,7 @@ class RunningViewWidget(QWidget):
         self.toggle_mic_requested.emit(checked)
 
     def _apply_danmaku_status(self, active: bool, detail: str) -> None:
+        self._danmaku_is_active = bool(active)
         self.danmaku_toggle_btn.blockSignals(True)
         self.danmaku_toggle_btn.setChecked(active)
         self.danmaku_toggle_btn.setText("断开弹幕" if active else "连接弹幕")
@@ -478,23 +728,35 @@ class RunningViewWidget(QWidget):
             self.subtitle_label.setText(f"「{cleaned}」")
 
     def _apply_speaking_state(self, speaking: bool) -> None:
-        self.status_voice.set_status("正在说话" if speaking else "语音", True)
+        if speaking:
+            self.status_voice.set_state("正在说话", "ok")
+        elif self._tts_ready:
+            self.status_voice.set_state("语音", "ok")
+        else:
+            self.status_voice.set_state(
+                "语音：未安装",
+                "warn",
+                tooltip="尚未安装「说话声音」组件，请到「设置 → 声音与弹幕」安装。",
+            )
 
     def _apply_voice_state(self, state: str) -> None:
         if state == "synthesizing":
-            self.status_voice.setText("● 正在准备语音")
-            self.status_voice.setStyleSheet(
-                "background-color: #fffbeb; color: #b45309; font-size: 12px; "
-                "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
-            )
+            self.status_voice.set_state("正在准备语音", "warn")
         elif state == "speaking":
-            self.status_voice.set_status("正在说话", True)
+            self.status_voice.set_state("正在说话", "ok")
+        elif self._tts_ready:
+            self.status_voice.set_state("语音", "ok")
         else:
-            self.status_voice.set_status("语音", True)
+            self.status_voice.set_state(
+                "语音：未安装",
+                "warn",
+                tooltip="尚未安装「说话声音」组件，请到「设置 → 声音与弹幕」安装。",
+            )
 
     def stop_preset(self) -> None:
         """Stop active speech output when leaving or closing a running preset."""
         self._stop_lipsync_pulse(reset_level=False)
+        self._apply_ai_paused(False)
         self._apply_mic_active(False)
         self._apply_danmaku_status(False, "")
         self._apply_tool_status("")
@@ -508,8 +770,33 @@ class RunningViewWidget(QWidget):
 
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
-        caps = get_tts_capabilities(cfg.audio.tts_tier)
-        self.tts_tier_badge.setText(f"{caps.label_zh} · {cfg.audio.tts_language}")
+        label, tooltip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        self.tts_tier_badge.setText(label)
+        self.tts_tier_badge.setToolTip(tooltip)
+
+    def _refresh_llm_and_voice_chips(self, cfg=None) -> None:
+        if cfg is None:
+            cfg = self.repo.load_config()
+        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+        self._tts_ready = bool(readiness.get("tts_ready"))
+        if self._tts_service is None:
+            self.status_voice.set_state(
+                "语音：未启动",
+                "off",
+                tooltip="尚未启动语音播放服务。",
+            )
+        else:
+            self._apply_voice_state("idle")
+
+        sig = config_llm_signature(cfg)
+        if sig != self._last_cfg_llm_sig:
+            self._last_cfg_llm_sig = sig
+            self._llm_runtime_override = None
+        if self._llm_runtime_override is not None:
+            state, reason = self._llm_runtime_override
+        else:
+            state, reason = get_llm_probe_state(self.repo, cfg)
+        self._apply_llm_status(state, reason)
 
     def refresh_status(self) -> None:
         cfg = self.repo.load_config()
@@ -519,14 +806,18 @@ class RunningViewWidget(QWidget):
             self.set_vts_connected(self._vts_controller.is_vts_ready)
         else:
             self.set_vts_connected(False)
-        self.status_llm.set_online(
-            bool(cfg.llm.base_url and (cfg.llm.api_key or cfg.llm.provider_id == "ollama"))
-        )
-        self.status_mcp.set_online(cfg.mcp.enabled)
-        if cfg.mcp.transport == "stdio":
-            self.mcp_endpoint_label.setText("MCP：stdio")
-        else:
-            self.mcp_endpoint_label.setText(f"MCP：http://{cfg.mcp.host}:{cfg.mcp.port}")
+        self._refresh_llm_and_voice_chips(cfg)
+
+        self.status_mcp.setVisible(False)
+        self.mcp_endpoint_label.setVisible(bool(cfg.mcp.enabled))
+        if cfg.mcp.enabled:
+            self.mcp_endpoint_label.setText("外部 AI 助手接入：已开启")
+            if cfg.mcp.transport == "stdio":
+                self.mcp_endpoint_label.setToolTip("MCP 传输方式：stdio")
+            else:
+                self.mcp_endpoint_label.setToolTip(
+                    f"MCP 地址：http://{cfg.mcp.host}:{cfg.mcp.port}"
+                )
 
         if self._preset is not None:
             if self._short_term_count_provider is not None:
@@ -543,7 +834,11 @@ class RunningViewWidget(QWidget):
                     for item in self.repo.load_short_term_buffer(self._preset.id)
                 )
             self.short_term_count_label.setText(
-                f"待整理：{pending_b / 1024:.1f}K / {self._preset.short_term_max_kb}K"
+                format_short_term_pending(pending_b, self._preset.short_term_max_kb)
+            )
+            total_wan = max(1, round(int(self._preset.short_term_max_kb or 32) * 3 / 32))
+            self.short_term_count_label.setToolTip(
+                f"攒够约 {total_wan} 万字会自动整理成长期记忆"
             )
 
     def set_vts_connected(self, connected: bool) -> None:
@@ -556,8 +851,8 @@ class RunningViewWidget(QWidget):
         self.refresh_status()
         self.voice_pack_ready.emit()
         InfoBar.success(
-            title="语音包已就绪",
-            content="语音包已就绪，可以直接开播了！",
+            title="听音识别已就绪",
+            content="听音识别组件已就绪，现在可以用麦克风对话了！",
             position=InfoBarPosition.TOP,
             parent=self,
         )
@@ -644,12 +939,26 @@ class RunningViewWidget(QWidget):
             button.setChecked(style_id == self._speech_style)
 
     def _on_test_speak(self) -> None:
+        if not self._tts_ready:
+            self.set_status_hint(
+                "「说话声音」组件尚未安装，无法试说。",
+                action_text="安装说话声音",
+                action_tab="voice:tts",
+            )
+            return
+        if self._tts_service is None:
+            self.set_status_hint(
+                "语音播放服务尚未启动，无法试说。",
+                action_text="去看声音设置",
+                action_tab="voice:tts",
+            )
+            return
         name = self._preset.name if self._preset is not None else "我"
         sample = f"嗨，我是{name}，现在的声音和口型都准备好了。"
         self._apply_subtitle_text(sample)
         self.log_list.addItem(f"试说：{sample}")
         self.log_list.scrollToBottom()
-        if self._tts_service is not None and self._schedule_vts(
+        if self._schedule_vts(
             lambda: self._tts_service.speak(  # type: ignore[union-attr]
                 sample,
                 interrupt=True,
@@ -665,16 +974,48 @@ class RunningViewWidget(QWidget):
         if not text:
             return
         self.test_input.clear()
+
+        # Verbatim mode: speak directly without going through the AI.
+        if self.speak_verbatim_cb.isChecked():
+            if not self._tts_ready:
+                self.set_status_hint(
+                    "「说话声音」组件尚未安装，无法直接念出。",
+                    action_text="安装说话声音",
+                    action_tab="voice:tts",
+                )
+                return
+            if self._tts_service is None:
+                self.set_status_hint(
+                    "语音播放服务尚未启动，无法直接念出。",
+                    action_text="去看声音设置",
+                    action_tab="voice:tts",
+                )
+                return
+            self.subtitle_label.setText(f"「{text}」")
+            self.log_list.addItem(f"直接念出：{text}")
+            self.log_list.scrollToBottom()
+            if self._schedule_vts(
+                lambda t=text: self._tts_service.speak(  # type: ignore[union-attr]
+                    t,
+                    interrupt=True,
+                    wait_done=False,
+                    speech_style=self._speech_style,
+                )
+            ):
+                return
+            self._dispatch_lipsync_pulse(level=0.75, duration_ms=1200)
+            return
+
         self.send_text_requested.emit(text)
         if self._orchestrator_active:
-            self.log_list.addItem(f"弹幕：{text}")
+            self.log_list.addItem(f"手动输入：{text}")
             self.log_list.scrollToBottom()
             return
 
-        self.log_list.addItem(f"弹幕：{text}")
+        self.log_list.addItem(f"手动输入：{text}")
         reply = f"收到：{text}"
         self.subtitle_label.setText(f"「{reply}」")
-        self.log_list.addItem(f"回复：{reply}")
+        self.log_list.addItem(f"AI：{reply}")
         self.log_list.scrollToBottom()
         if self._tts_service is not None and self._schedule_vts(
             lambda: self._tts_service.speak(  # type: ignore[union-attr]
@@ -771,7 +1112,7 @@ class RunningViewWidget(QWidget):
                 title="检测到新模型",
                 content=(
                     f"检测到 VTS 模型切换为「{new_name}」（尚未适配），"
-                    "已回退默认参数；可前往「模型适配」页嗅探配置。"
+                    "已回退默认参数；可前往「模型适配」页读取配置。"
                 ),
                 position=InfoBarPosition.TOP,
                 parent=self,
@@ -792,4 +1133,4 @@ class RunningViewWidget(QWidget):
             self.set_status_hint("当前为离线预览模式，尚未启动记忆整理服务。")
 
 
-__all__ = ["RunningViewWidget"]
+__all__ = ["RunningViewWidget", "format_short_term_pending", "format_tts_tier_badge"]

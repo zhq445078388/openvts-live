@@ -7,7 +7,9 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from openvts_live.models.assets import (
+    PERSONA_SCENE_STYLE_KEYS,
     EmotionDurationsConfig,
+    ExampleDialogue,
     FaceParamsConfig,
     MBTIProfile,
     ThinkingHabitsConfig,
@@ -24,8 +26,22 @@ PERSONA_PATCH_FIELDS: tuple[str, ...] = (
     "thinking_habits",
     "face_params",
     "emotion_durations",
+    "catchphrases",
+    "example_dialogues",
+    "scene_styles",
+    "max_sentence_chars",
+    "topic_pool",
+    "ack_fillers",
+    "error_fallback_lines",
 )
 PERSONA_PATCH_MODES: tuple[str, ...] = ("merge", "replace", "append")
+# Free-form sentence lists: items may contain commas, so only newlines separate string input.
+PERSONA_LINE_LIST_FIELDS: tuple[str, ...] = (
+    "catchphrases",
+    "topic_pool",
+    "ack_fillers",
+    "error_fallback_lines",
+)
 
 MAX_NAME_CHARS = 80
 MAX_PROMPT_CHARS = 12_000
@@ -33,8 +49,109 @@ MAX_TAG_ITEMS = 32
 MAX_TAG_CHARS = 40
 MAX_RAW_TAG_INPUT_CHARS = 20_000
 MAX_RAW_TAG_LIST_ITEMS = 128
+MAX_LINE_ITEMS = 24
+MAX_LINE_CHARS = 80
+MAX_EXAMPLE_DIALOGUES = 8
+MAX_EXAMPLE_USER_CHARS = 200
+MAX_EXAMPLE_REPLY_CHARS = 400
+MAX_SCENE_STYLE_CHARS = 200
 MBTI_AXIS_KEYS: tuple[str, ...] = ("ei", "sn", "tf", "jp")
 _TAG_SEPARATOR_RE = re.compile(r"[,，、;；\n\r]+")
+_LINE_SEPARATOR_RE = re.compile(r"[\n\r]+")
+
+
+def clean_line_list(raw: Any) -> list[str]:
+    """Normalize sentence-list input (newline-separated string or list) without comma splitting."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        source_items: list[Any] = _LINE_SEPARATOR_RE.split(raw[:MAX_RAW_TAG_INPUT_CHARS])
+    elif isinstance(raw, Iterable) and not isinstance(raw, (bytes, bytearray, Mapping)):
+        source_items = list(raw)[:MAX_RAW_TAG_LIST_ITEMS]
+    else:
+        raise ValueError("Sentence-list fields must be a string or a list of strings.")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in source_items:
+        if item is None:
+            continue
+        for piece in _LINE_SEPARATOR_RE.split(str(item)[: MAX_LINE_CHARS * 4]):
+            line = piece.strip()[:MAX_LINE_CHARS]
+            if not line or line in seen:
+                continue
+            seen.add(line)
+            cleaned.append(line)
+            if len(cleaned) >= MAX_LINE_ITEMS:
+                return cleaned
+    return cleaned
+
+
+def clean_example_dialogues(raw: Any) -> list[dict[str, str]]:
+    """Normalize ``[{user, reply}]`` speech samples; entries without a reply are dropped."""
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Iterable):
+        raise ValueError("example_dialogues must be a list of {user, reply} objects.")
+    cleaned: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in list(raw)[:MAX_RAW_TAG_LIST_ITEMS]:
+        if isinstance(item, ExampleDialogue):
+            user, reply = item.user, item.reply
+        elif isinstance(item, Mapping):
+            unknown = sorted(set(item.keys()) - {"user", "reply"})
+            if unknown:
+                raise ValueError(
+                    f"Unknown example_dialogues field(s): {', '.join(str(k) for k in unknown)}"
+                )
+            user = "" if item.get("user") is None else str(item.get("user"))
+            reply = "" if item.get("reply") is None else str(item.get("reply"))
+        else:
+            raise ValueError("example_dialogues items must be {user, reply} objects.")
+        user = user.strip()[:MAX_EXAMPLE_USER_CHARS]
+        reply = reply.strip()[:MAX_EXAMPLE_REPLY_CHARS]
+        if not reply or (user, reply) in seen:
+            continue
+        seen.add((user, reply))
+        cleaned.append({"user": user, "reply": reply})
+        if len(cleaned) >= MAX_EXAMPLE_DIALOGUES:
+            break
+    return cleaned
+
+
+def clean_scene_styles(raw: Any, *, strict: bool = False) -> dict[str, str]:
+    """Normalize ``{scene: style}``; only welcome/gift/roast/idle/farewell keys are kept."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("scene_styles must be an object mapping scene keys to text.")
+    unknown = sorted(str(k) for k in raw if str(k) not in PERSONA_SCENE_STYLE_KEYS)
+    if unknown and strict:
+        raise ValueError(
+            f"Unknown scene_styles key(s): {', '.join(unknown)} "
+            f"(allowed: {', '.join(PERSONA_SCENE_STYLE_KEYS)})"
+        )
+    cleaned: dict[str, str] = {}
+    for key in PERSONA_SCENE_STYLE_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        text = str(value).strip()[:MAX_SCENE_STYLE_CHARS]
+        if text:
+            cleaned[key] = text
+    return cleaned
+
+
+def normalize_sentence_cap(raw: Any) -> int | None:
+    """Validate ``max_sentence_chars`` (``None``/0 = unset, else 4-200)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError("max_sentence_chars must be an integer between 4 and 200, or null.")
+    if raw == 0:
+        return None
+    if raw < 4 or raw > 200:
+        raise ValueError(f"max_sentence_chars must be between 4 and 200 (got {raw}).")
+    return raw
 
 
 def clean_tag_list(raw: Any) -> list[str]:
@@ -153,7 +270,21 @@ def normalize_persona_draft(current_draft: Mapping[str, Any] | None) -> dict[str
                 else {}
             ).model_dump(mode="json")
         ),
+        "catchphrases": clean_line_list(source.get("catchphrases") or []),
+        "example_dialogues": clean_example_dialogues(source.get("example_dialogues") or []),
+        "scene_styles": clean_scene_styles(source.get("scene_styles") or {}),
+        "max_sentence_chars": _lenient_sentence_cap(source.get("max_sentence_chars")),
+        "topic_pool": clean_line_list(source.get("topic_pool") or []),
+        "ack_fillers": clean_line_list(source.get("ack_fillers") or []),
+        "error_fallback_lines": clean_line_list(source.get("error_fallback_lines") or []),
     }
+
+
+def _lenient_sentence_cap(raw: Any) -> int | None:
+    try:
+        return normalize_sentence_cap(raw)
+    except ValueError:
+        return None
 
 
 def _merge_mbti(current: dict[str, Any] | None, raw_patch: Any) -> dict[str, Any]:
@@ -282,6 +413,52 @@ def apply_persona_patch(
             draft["emotion_durations"] = merged_ed
             updated.append("emotion_durations")
 
+    for field in PERSONA_LINE_LIST_FIELDS:
+        raw_lines = patch.get(field)
+        if raw_lines is None:
+            continue
+        incoming_lines = clean_line_list(raw_lines)
+        merged_lines = (
+            incoming_lines
+            if mode == "replace"
+            else clean_line_list([*draft[field], *incoming_lines])
+        )
+        if merged_lines != draft[field]:
+            draft[field] = merged_lines
+            updated.append(field)
+
+    if patch.get("example_dialogues") is not None:
+        incoming_examples = clean_example_dialogues(patch["example_dialogues"])
+        merged_examples = (
+            incoming_examples
+            if mode == "replace"
+            else clean_example_dialogues([*draft["example_dialogues"], *incoming_examples])
+        )
+        if merged_examples != draft["example_dialogues"]:
+            draft["example_dialogues"] = merged_examples
+            updated.append("example_dialogues")
+
+    if patch.get("scene_styles") is not None:
+        raw_scenes = patch["scene_styles"]
+        clean_scene_styles(raw_scenes, strict=True)
+        if mode == "replace":
+            merged_scenes = clean_scene_styles(raw_scenes)
+        else:
+            # Merge per scene; an explicit empty string clears that scene.
+            combined = dict(draft["scene_styles"])
+            for key, value in dict(raw_scenes).items():
+                combined[str(key)] = "" if value is None else str(value)
+            merged_scenes = clean_scene_styles(combined)
+        if merged_scenes != draft["scene_styles"]:
+            draft["scene_styles"] = merged_scenes
+            updated.append("scene_styles")
+
+    if "max_sentence_chars" in patch and patch.get("max_sentence_chars") is not None:
+        new_cap = normalize_sentence_cap(patch["max_sentence_chars"])
+        if new_cap != draft["max_sentence_chars"]:
+            draft["max_sentence_chars"] = new_cap
+            updated.append("max_sentence_chars")
+
     return draft, updated
 
 
@@ -291,10 +468,15 @@ __all__ = [
     "MAX_TAG_CHARS",
     "MAX_TAG_ITEMS",
     "MBTI_AXIS_KEYS",
+    "PERSONA_LINE_LIST_FIELDS",
     "PERSONA_PATCH_FIELDS",
     "PERSONA_PATCH_MODES",
     "apply_persona_patch",
+    "clean_example_dialogues",
+    "clean_line_list",
+    "clean_scene_styles",
     "clean_tag_list",
+    "normalize_sentence_cap",
     "normalize_mbti_draft",
     "normalize_persona_draft",
 ]

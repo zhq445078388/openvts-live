@@ -98,6 +98,25 @@ class EmotionDurationsConfig(BaseModel):
     )
 
 
+PERSONA_SCENE_STYLE_KEYS: tuple[str, ...] = ("welcome", "gift", "roast", "idle", "farewell")
+PERSONA_SCENE_STYLE_LABELS: dict[str, str] = {
+    "welcome": "欢迎新观众",
+    "gift": "收到礼物",
+    "roast": "被吐槽/调侃",
+    "idle": "冷场暖场",
+    "farewell": "下播道别",
+}
+
+
+class ExampleDialogue(BaseModel):
+    """One short speech sample (viewer line -> in-character reply) used for tone imitation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user: str = Field(default="", max_length=200)
+    reply: str = Field(default="", max_length=400)
+
+
 class RolePersona(BaseModel):
     """Pure character persona asset (no memory limits or voice parameters)."""
 
@@ -117,6 +136,21 @@ class RolePersona(BaseModel):
     emotion_durations: EmotionDurationsConfig = Field(
         default_factory=EmotionDurationsConfig
     )
+    # Optional "speech samples" (说话风格). All default empty so old .role.yaml files load.
+    catchphrases: list[str] = Field(default_factory=list)
+    example_dialogues: list[ExampleDialogue] = Field(default_factory=list)
+    scene_styles: dict[str, str] = Field(default_factory=dict)
+    max_sentence_chars: int | None = Field(default=None, ge=4, le=200)
+    topic_pool: list[str] = Field(default_factory=list)
+    ack_fillers: list[str] = Field(default_factory=list)
+    error_fallback_lines: list[str] = Field(default_factory=list)
+
+    @field_validator("max_sentence_chars", mode="before")
+    @classmethod
+    def _zero_sentence_cap_means_unset(cls, value: object) -> object:
+        if value is None or value == "" or value == 0:
+            return None
+        return value
 
 
 class VoiceTrack(BaseModel):

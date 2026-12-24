@@ -265,7 +265,7 @@ def test_idle_blink_breathing_and_gaze_drift() -> None:
     min_eye = 1.0
     breath_ys: list[float] = []
     gaze_xs: list[float] = []
-    for _ in range(600):  # 10 seconds at 60Hz covering a full calm gaze cycle
+    for _ in range(600):  # 10 seconds at 60Hz
         frame = mixer.tick(dt=1.0 / 60.0)
         min_eye = min(min_eye, frame["EyeOpenLeft"])
         breath_ys.append(frame["FacePositionY"])
@@ -273,13 +273,19 @@ def test_idle_blink_breathing_and_gaze_drift() -> None:
 
     assert min_eye < 0.15, "Expected at least one full natural blink"
     assert (max(breath_ys) - min(breath_ys)) > 0.25
-    # Calm resting-plateau gaze drift: gentle amplitude <= 0.08 total span, with holds.
+    # Random saccades + occasional glance-away stay bounded with calm fixational holds.
     gaze_span = max(gaze_xs) - min(gaze_xs)
-    assert 0.04 <= gaze_span <= 0.09
+    assert 0.04 <= gaze_span <= 0.45
     steady_frames = sum(
         1 for a, b in zip(gaze_xs, gaze_xs[1:], strict=False) if abs(b - a) < 1e-6
     )
-    assert steady_frames > len(gaze_xs) * 0.60, "Expected calm resting plateaus between glances"
+    assert steady_frames > len(gaze_xs) * 0.60, "Expected calm resting holds between saccades"
+
+    # Legacy fixed-plateau idle mode remains available via organic_idle=False.
+    legacy = MotionMixer(idle_enabled=True, organic_idle=False, fidget_enabled=False, seed=42)
+    legacy_xs = [legacy.tick(dt=1.0 / 60.0)["EyeLeftX"] for _ in range(600)]
+    legacy_span = max(legacy_xs) - min(legacy_xs)
+    assert 0.04 <= legacy_span <= 0.09
 
 
 def test_lipsync_tracks_rms_and_preserves_mouth_smile() -> None:
