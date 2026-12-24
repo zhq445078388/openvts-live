@@ -37,7 +37,8 @@ jobs:
             libxkbcommon0 \
             libgl1 \
             libdbus-1-3 \
-            libfontconfig1
+            libfontconfig1 \
+            libportaudio2
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -50,7 +51,8 @@ jobs:
           uv python install "${{ matrix.python-version }}"
           uv venv --python "${{ matrix.python-version }}" .venv
           if [ -d ".venv/Scripts" ]; then
-            echo "$PWD/.venv/Scripts" >> "$GITHUB_PATH"
+            # GITHUB_PATH needs a native Windows path; Git Bash's $PWD is POSIX-style.
+            cygpath -w "$PWD/.venv/Scripts" >> "$GITHUB_PATH"
           else
             echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           fi

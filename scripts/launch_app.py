@@ -451,6 +451,11 @@ def is_process_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+    # A terminated-but-unreaped (zombie) process still answers kill(0); treat it as exited.
+    with contextlib.suppress(OSError, IndexError):
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        if stat_text[stat_text.rfind(")") + 2 :].split()[0] in ("Z", "X"):
+            return False
     return True
 
 
@@ -521,6 +526,27 @@ def cleanup_instance_lock(lock_path: str | Path, *, owner_pid: int | None = None
         return False
 
 
+def _cmdline_looks_like_openvts(cmdline: str) -> bool:
+    """Match our launcher/app by program name or arguments, not by interpreter path.
+
+    A venv living under an ``openvts-live`` checkout puts "openvts" into *every*
+    Python command line, so the interpreter path (argv[0]) only counts when its
+    basename itself is an OpenVTS executable.
+    """
+    text = cmdline.strip().lower()
+    if not text:
+        return False
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        argv0, rest = (text[1:end], text[end + 1 :]) if end > 0 else (text[1:], "")
+    else:
+        argv0, _, rest = text.partition(" ")
+    prog = argv0.replace("\\", "/").rsplit("/", 1)[-1]
+    if prog.startswith("openvts"):
+        return True
+    return "launch_app.py" in rest or "openvts" in rest
+
+
 def is_openvts_instance(record: dict[str, Any] | None) -> bool:
     """Verify a lockfile record still refers to our live OpenVTS-Live process."""
     if not isinstance(record, dict) or record.get("marker") != INSTANCE_MARKER:
@@ -548,6 +574,10 @@ def is_openvts_instance(record: dict[str, Any] | None) -> bool:
 
     rec_ct = record.get("create_time")
     live_ct = live.get("create_time")
+    if rec_ct is None and live_ct is not None:
+        # The live process has a start time but the record doesn't: PID reuse can't be
+        # ruled out, so don't fall back to the (weaker) command-line heuristic.
+        return False
     ct_available = False
     if rec_ct is not None and live_ct is not None:
         try:
@@ -558,9 +588,7 @@ def is_openvts_instance(record: dict[str, Any] | None) -> bool:
             return False
 
     cmdline = str(live.get("cmdline") or "").lower()
-    cmdline_matches = bool(cmdline) and (
-        "launch_app.py" in cmdline or "openvts" in cmdline
-    )
+    cmdline_matches = _cmdline_looks_like_openvts(cmdline)
     if cmdline and not cmdline_matches:
         return False
     return ct_available or cmdline_matches
