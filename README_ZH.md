@@ -2,28 +2,30 @@
 
 [English](README.md) | **简体中文**
 
-**100% 纯 CPU、本地优先（Local-First）的开源 AI 虚拟主播运行时**，基于 **GNU AGPL-3.0-or-later** 协议发布（见 [LICENSE](LICENSE)）。无需 CUDA、ROCm 或 Vulkan GPU 环境即可完整运行。
+**本地优先（Local-First）的开源 AI 虚拟主播运行时**，基于 **GNU AGPL-3.0-or-later** 协议发布（见 [LICENSE](LICENSE)）。语音合成、语音识别、口型同步与动作混合都在本机 CPU 上运行，不需要 CUDA、ROCm 或 Vulkan GPU 环境。
 
-OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本地 SQLite 三层记忆、纯 CPU 语音识别、多平台弹幕防刷屏调度、VTube Studio 动作控制与 MCP（Model Context Protocol）工具集整合为统一的桌面端与无头（Headless）运行时。
+OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本地 SQLite 三层记忆、本地语音识别、多平台弹幕调度、VTube Studio 动作控制与 MCP（Model Context Protocol）工具集整合为桌面端与无头（Headless）运行时。
 
 ## 核心特性
 
-- **100% 纯 CPU 本地优先内核**：基于 ONNX（`sherpa-onnx`）、SQLite 与 Python 异步架构，TTS、VAD、STT、口型同步、记忆检索与 60Hz Live2D 参数混合全部可在纯 CPU 上运行。
+- **本地优先内核**：基于 ONNX（`sherpa-onnx`）、SQLite 与 Python 异步架构，语音合成（TTS）、静音检测（VAD）、语音识别（STT）、口型同步、记忆检索与 60Hz Live2D 参数混合都在 CPU 上运行。
+- **边想边说与更自然的直播表现**：大模型回复边生成边播报，第一句完成即开始说话；主播说完后可以先应一声再回答，并能根据说话语气（如笑声）调整回应；被打断后会记住已经说过的内容；大模型出错时会说一句救场话。待机时的呼吸、眼神和眨眼更接近真人，说话时头部会随节奏轻轻点动。
+- **直播页控制与开播前检查**：直播页支持「停止这句」「暂停 AI 回应」「直接念出」，返回前会先确认；「开播前检查」逐项检查大模型、声音、听音识别、VTube Studio、麦克风与虚拟声卡，并可直接打开对应设置；保存大模型设置前会先测试连接。人设编辑器新增「说话风格」，可填写口头禅、示例对话、不同场合的回应等。
 - **原创多轨道捏声与混音**：低档默认采用 **OpenVoice V2 + MeloTTS**（统一 Python 3.11.9 进程内运行，内置 7 个中/英/日预设音色），支持多轨道权重混合、纯 NumPy 5 阶段音频后处理及共振峰保留变调；中/高档架构已预留，将在后续版本接入。专注创造原创虚拟声线。
- - **可试听的含糊语音效果与动作/表情时长语义**：内置「正常 / 吐舌含糊 / 鼓腮闷声」三种纯 CPU 语音效果（吐舌柔和齿音并带轻微漏风含糊、元音保持明亮；鼓腮低通闷声并增强低中频共鸣），说话时会随吐舌/做鬼脸/鼓腮自动匹配，也可在声线编辑与运行页试听；`vts_perform_action` 不传时长时使用各动作的推荐单次时长，传 `duration=0` 持续保持，传正数则播放对应秒数后回正。`vts_set_emotion` 默认使用符合人类常见节奏的自动回正时长（如惊讶 `2.0s`、微笑 `5.0s`；惊讶触发瞬间保留 `0.75s` 张嘴保持后平滑让位给说话口型），并可在人设编辑器中逐项调节。
+ - **可试听的含糊语音效果与动作/表情时长语义**：内置「正常 / 吐舌含糊 / 鼓腮闷声」三种语音效果（吐舌柔和齿音并带轻微漏风含糊、元音保持明亮；鼓腮低通闷声并增强低中频共鸣），说话时会随吐舌/做鬼脸/鼓腮自动匹配，也可在声线编辑与运行页试听；`vts_perform_action` 不传时长时使用各动作的推荐单次时长，传 `duration=0` 持续保持，传正数则播放对应秒数后回正。`vts_set_emotion` 默认使用符合人类常见节奏的自动回正时长（如惊讶 `2.0s`、微笑 `5.0s`；惊讶触发瞬间保留 `0.75s` 张嘴保持后平滑让位给说话口型），并可在人设编辑器中逐项调节。
 - **VTube Studio 双追踪配置与 12 种动作**：默认使用标准 **`ios`** 追踪模式，可无损切换至 **`vbridger`** ARKit 自定义参数模式（完整覆盖 `CheekPuff`、`TongueOut` 等参数），不修改任何原有 `.vtube.json` 或模型配置。内置 12 种程序化动作——身体/头部动作以及 `tongue_out`（吐舌头）、`pout`（嘟嘴）、`cheek_puff`（鼓腮）、`silly_face`（做鬼脸）、`wink`（眨眼）等表情动作——在 `vbridger` 模式下驱动真实 ARKit/VB 参数，在 `ios` 模式下自动过滤 VB 专属参数并保留自然的 Live2D 标准反馈。已通过 VTube Studio `1.35.10` 实机验证。
-- **独立「模型适配」与表情白名单门禁**：按 VTS 模型名独立保存追踪模式、待机睁眼度/嘴部幅度、表情默认时长及 `.exp3.json` / 热键表情列表（创建预设与人设不再依赖 VTS 在线）。支持一键嗅探合并、31 项常见表情自动匹配开启（保护已有修改、规避否定词误伤）、填描述才可勾选及三重白名单硬门禁，区分「持续开关 / 持续切换 / 单次播放」并实时向大模型报告持续状态；中途切模型自动热切换/安全回退并弹窗提示。
+- **独立「模型适配」与表情白名单**：按 VTS 模型名单独保存追踪模式、待机睁眼度/嘴部幅度、表情默认时长及 `.exp3.json` / 热键表情列表，创建预设和人设不需要 VTS 在线。可以一键读取当前模型的表情，31 项常见表情会自动匹配（保留手动修改，避开否定词误伤），填写描述后才可启用；只有名单里启用的表情会被触发，并区分「持续开关 / 持续切换 / 单次播放」实时告知大模型当前状态；直播中途切换模型时会自动切换对应设置并弹窗提示。
 - **多协议大模型 API 直连**：无需任何第三方客户端中转，直接支持 `openai_chat`、`openai_responses`、`anthropic_messages` 与 `gemini_native` 协议，内置 DeepSeek、阿里云百炼（Qwen）、OpenAI 等主流预设。
-- **三层本地 SQLite 记忆 + 流式 Lore RAG**：单文件 SQLite（WAL 模式）实现零运维本地存储，涵盖支持纯本地快速关键词/上下文检索（零 Token 消耗）的短期会话缓冲、按 7 个严格维度（事实、偏好、事件、关系、话题、直播间梗、承诺待办）异步幂等巩固的长期记忆库，以及支持流式切块的知识库检索（`FTS5` + CJK 回退 + 可选 `sqlite-vec`）。
-- **纯 CPU 麦克风输入与防自听回声**：`Silero VAD`（支持 `Energy VAD` 回退）+ `SenseVoice` STT，内置 `EchoGate` 抑制播报回声（TTS 结束后默认 `350 ms` 尾音冷却，可选打断模式与 `600 ms` 保持窗口）。
-- **B站 & 抖音弹幕接入与防刷屏调度**：支持 **B站**（官方开放平台 Open Live 与 Web WS）与 **抖音**（本地 Relay WS 与被动式 CDP 监听），通过确定性优先级调度器（`P0_MIC` > `P1_PAID` > `P2_DANMAKU` > `P3_IDLE`）完成去重、单用户冷却、屏蔽词过滤与批量聚合，轻松应对 50+ msg/s 高并发弹幕。
-- **MCP 服务（`stdio` 与 Streamable HTTP）**：内置 **38 个工具**与 `vts://state` 资源，覆盖 VTS 表演、TTS 播报、短/长期记忆检索与观众上下文、LLM 接口配置（脱敏读取/更新/连通性测试）、预设与人设、7 音色 MeloTTS 目录与自定义混音、长期记忆库/Lore 文档，以及指定 `vault_id` 的幂等记忆提交。服务 `instructions` 与全部工具/参数契约统一来自 `tool_docs.py`，由 MCP 服务端与进程内 `LiveAgent` 共用；敏感字段一律脱敏，`vault_create` 拒绝同名覆盖。
-- **开源 Agent Skill（`skills/openvts-live/SKILL.md`）**：提供可直接交给 Claude Code / Codex / Cursor / Cindy / OpenClaw 等外部 AI 助手的操作手册，涵盖「看录播/资料建预设」、接口配置、声线混音、短期记忆清洗与便携文件格式；内置 `AgentGuideCard` 卡片可一键复制 Skill 路径、MCP 接入命令与 4 个现成提示词，人设编辑回归轻量的手动表单优先体验。
+- **三层本地 SQLite 记忆 + 流式 Lore RAG**：使用单文件 SQLite（WAL 模式）本地存储，涵盖短期会话缓冲（支持本地关键词/上下文快速检索，不消耗 Token）、按 7 个维度（事实、偏好、事件、关系、话题、直播间梗、承诺待办）异步整理并幂等写入的长期记忆库，以及支持流式分块的知识库检索（`FTS5` + CJK 回退 + 可选 `sqlite-vec`）。
+- **麦克风输入与防自听回声**：`Silero VAD`（支持 `Energy VAD` 回退）+ `SenseVoice` STT，内置 `EchoGate` 抑制播报回声（TTS 结束后默认 `350 ms` 尾音冷却，可选打断模式与 `600 ms` 保持窗口）。
+- **B站 & 抖音弹幕接入与防刷屏调度**：支持 **B站**（官方开放平台 Open Live 与 Web WS）与 **抖音**（本地 Relay WS 与被动式 CDP 监听），通过优先级调度器（`P0_MIC` > `P1_PAID` > `P2_DANMAKU` > `P3_IDLE`）完成去重、单用户冷却、屏蔽词过滤与批量聚合。
+- **MCP 服务（`stdio` 与 Streamable HTTP）**：内置 **38 个工具**与 `vts://state` 资源，覆盖 VTS 表演、TTS 播报、短/长期记忆检索与观众上下文、LLM 接口配置（脱敏读取/更新/连通性测试）、预设与人设、7 音色 MeloTTS 目录与自定义混音、长期记忆库/Lore 文档，以及指定 `vault_id` 的幂等记忆提交。服务 `instructions` 与全部工具/参数契约统一来自 `tool_docs.py`，由 MCP 服务端与进程内 `LiveAgent` 共用；敏感字段会脱敏，`vault_create` 拒绝同名覆盖。
+- **开源 Agent Skill（`skills/openvts-live/SKILL.md`）**：提供可直接交给 Claude Code / Codex / Cursor / Cindy / OpenClaw 等外部 AI 助手的操作手册，涵盖「看录播/资料建预设」、接口配置、声线混音、短期记忆清洗与便携文件格式；内置 `AgentGuideCard` 卡片可一键复制 Skill 路径、MCP 接入命令与 4 个现成提示词；人设编辑默认手动填写。
 - **Fluent 桌面端与本地 Web 调试台**：提供 `PySide6-Fluent-Widgets` 原生桌面界面（`openvts-live ui`）、离线可用的本地 Web 调试台（`openvts-live web`）以及 OBS 透明背景字幕页面。
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.3.1.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.4.0.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 1. **安装或解压**：运行 `OpenVTS-Live-Setup-<version>.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`，无需管理员权限），或解压 `OpenVTS-Live-<version>-win64-portable.zip`。发布目录严格只包含 4 个根项目：`OpenVTS-Live.exe`、`data\`、`skills\`、`runtime\`。
 2. **启动软件**：双击 `OpenVTS-Live.exe`。发布包自带完整的便携版 Python 3.11.9 运行环境（位于 `runtime\python\`），不依赖系统 Python、不需要 `venv`，也无需手动准备依赖或模型；如果官方下载源较慢或无法访问（下载模型/检查更新时），会自动探测并切换到国内镜像（可用环境变量 `OPENVTS_MIRROR_MODE=cn|auto|global` 控制，默认 `auto`）。
@@ -69,7 +71,7 @@ flowchart LR
         MCPClient["外部 MCP 客户端 (stdio / HTTP)"]
     end
 
-    subgraph Core["OpenVTS-Live 内核 (纯 CPU)"]
+    subgraph Core["OpenVTS-Live 内核"]
         Echo["EchoGate (防自听回声)"]
         Sched["优先级调度器 (P0-P3)"]
         Agent["Live Agent (多协议 LLM 直连)"]
@@ -123,7 +125,7 @@ uv pip install -e ".[desktop,audio,danmaku,dev]"
 | Extra | 包含依赖 | 用途 |
 | --- | --- | --- |
 | `desktop` | `PySide6`, `PySide6-Fluent-Widgets`, `qasync` | 原生 Fluent 桌面端 UI |
-| `audio` | `numpy`, `sounddevice`, `sherpa-onnx`, `soundfile` | 纯 CPU TTS、VAD/STT、声线混合与音频播放 |
+| `audio` | `numpy`, `sounddevice`, `sherpa-onnx`, `soundfile` | TTS、VAD/STT、声线混合与音频播放 |
 | `danmaku` | `aiohttp` | 弹幕相关可选异步 HTTP 支持 |
 | `dev` | `pytest`, `pytest-asyncio`, `ruff` | 单元测试与代码检查 |
 
@@ -245,8 +247,8 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.3.1-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.3.1.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-0.4.0-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.4.0.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。
