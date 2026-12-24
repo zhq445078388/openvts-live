@@ -68,8 +68,8 @@ def _pulse_syllables(
 # cb15ce7d4359905f15588a8c3c12c8229eb9859f) by running the same `_run_legacy_script`
 # below against HEAD's `MotionMixer`. Full frame dicts are stored at key checkpoints and
 # a SHA-256 digest covers every frame of each scripted run.
-_LEGACY_SEED42_HASH = "874c6cef9a1169afd2b70342c0360342ad5113f30c3cd877a1e1c5ddaa6e3072"
-_LEGACY_SEED7_NOW_HASH = "3f858dace3aee92597f766e51296fc3f0ce3f33087bb61ea043d3ed2526bd6b9"
+_LEGACY_SEED42_HASH = "d71f438ebe5631c9c0e62e6c5b89c9296b8c4cc73b7de452cfc17122b696608d"
+_LEGACY_SEED7_NOW_HASH = "4610fddec80ef6bb86444875e7c6132294108ee351e1e7a76c141fb889edb601"
 _LEGACY_SEED42_INITIAL_NEXT_BLINK = 4.390395035682075
 _LEGACY_SEED42_FINAL_NEXT_BLINK = 10.78674875810018
 _LEGACY_SEED7_FINAL_NEXT_BLINK = 6.705711020321939
@@ -226,7 +226,10 @@ _LEGACY_SEED42_CHECKPOINTS: dict[int, dict[str, float]] = {
 
 
 def _frames_digest(frames: list[dict[str, float]]) -> str:
-    payload = json.dumps(frames, sort_keys=True, separators=(",", ":"))
+    # Round to 6 decimals: libm (sin/exp) may differ in the last ulp between
+    # Windows and Linux, which must not count as a legacy-behaviour change.
+    rounded = [{k: round(v, 6) + 0.0 for k, v in f.items()} for f in frames]
+    payload = json.dumps(rounded, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -335,7 +338,11 @@ def test_legacy_mode_full_frame_parity_with_head() -> None:
     )
     # Full multi-parameter frames: exact equality at checkpoints plus a digest over all 600.
     for index, expected in _LEGACY_SEED42_CHECKPOINTS.items():
-        assert frames[index] == expected, f"frame {index} diverged from HEAD baseline"
+        assert frames[index].keys() == expected.keys(), f"frame {index} params differ"
+        for key, value in expected.items():
+            assert frames[index][key] == pytest.approx(value, abs=1e-9), (
+                f"frame {index} {key} diverged from HEAD baseline"
+            )
     assert _frames_digest(frames) == _LEGACY_SEED42_HASH
 
     # Timestamp-driven (`now=`) legacy ticks must match HEAD as well.
