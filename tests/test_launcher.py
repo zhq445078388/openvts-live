@@ -38,7 +38,9 @@ launcher = _load_launcher()
 
 @contextlib.contextmanager
 def _sleeping_child() -> Iterator[subprocess.Popen[Any]]:
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # The trailing "launch_app.py" argument makes the stand-in look like our launcher on
+    # platforms where the command line is inspected (POSIX /proc), as a real instance would.
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "launch_app.py"])
     try:
         time.sleep(0.3)
         yield proc
