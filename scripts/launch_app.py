@@ -574,6 +574,10 @@ def is_openvts_instance(record: dict[str, Any] | None) -> bool:
 
     rec_ct = record.get("create_time")
     live_ct = live.get("create_time")
+    if rec_ct is None and live_ct is not None:
+        # The live process has a start time but the record doesn't: PID reuse can't be
+        # ruled out, so don't fall back to the (weaker) command-line heuristic.
+        return False
     ct_available = False
     if rec_ct is not None and live_ct is not None:
         try:
