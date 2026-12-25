@@ -1097,6 +1097,8 @@ def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
     shell_name: str, tmp_path: Path
 ) -> None:
     import json
+    import os
+    import shlex
     import shutil
     import subprocess
 
@@ -1104,13 +1106,23 @@ def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
     if not shell_path:
         pytest.skip(f"{shell_name} not installed")
 
-    wrapper = tmp_path / "noisy_python.cmd"
-    wrapper.write_text(
-        "@echo off\r\n"
-        "echo startup warning: simulated native stderr 1>&2\r\n"
-        f'"{sys.executable}" %*\r\n',
-        encoding="utf-8",
-    )
+    if os.name == "nt":
+        wrapper = tmp_path / "noisy_python.cmd"
+        wrapper.write_text(
+            "@echo off\r\n"
+            "echo startup warning: simulated native stderr 1>&2\r\n"
+            f'"{sys.executable}" %*\r\n',
+            encoding="utf-8",
+        )
+    else:
+        wrapper = tmp_path / "noisy_python.sh"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'echo "startup warning: simulated native stderr" >&2\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
     proc = subprocess.run(
         [
