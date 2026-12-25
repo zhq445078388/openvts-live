@@ -32,6 +32,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+# Shield against OpenMP duplicate DLL aborts (libiomp5md.dll) when numpy,
+# PyTorch, ONNX Runtime, and PySide6 are loaded in the same Windows process.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 
 def _detect_layout() -> tuple[Path, bool]:
     """Resolve the app root for both the source repo and the packaged 4-item layout."""
@@ -2560,6 +2564,11 @@ def launch_gui(
     smoke_exit_ms: int | None = None,
 ) -> int:
     """Launch the Fluent desktop GUI; ``smoke_exit_ms`` is a test-only auto-close hook."""
+    ensure_src_on_path()
+    with contextlib.suppress(Exception):
+        from openvts_live.logging_setup import install_runtime_crash_diagnostics
+
+        install_runtime_crash_diagnostics(data_dir / "logs")
     if smoke_exit_ms and smoke_exit_ms > 0:
         from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QApplication

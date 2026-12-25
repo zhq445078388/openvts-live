@@ -596,7 +596,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.6.0";
+            return "0.6.1";
         }
     }
 

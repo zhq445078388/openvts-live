@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -25,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import site
 import sys
 import tempfile
 import threading
@@ -79,6 +81,7 @@ MAX_TEXT_CHARS = 280
 MAX_MIX_SOURCES = 12
 READY_STAMP_FILENAME = ".voicelab_ready.json"
 OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
+HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 DEFAULT_TAU = 0.3
 
 _STRONG_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
@@ -262,7 +265,91 @@ def _read_wav_file(path: Path) -> tuple[np.ndarray, int]:
 
 
 def _has_module(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def refresh_voicelab_import_paths(runtime_dir: str | Path | None = None) -> None:
+    """Refresh ``sys.path`` and ``.pth`` / editable finders for OpenVoice & MeloTTS.
+
+    When ``bootstrap_voicelab.ps1`` installs packages into an already-running
+    process, newly written ``.pth`` files are not executed automatically. Calling
+    :func:`site.addsitedir` activates them in-process, and falling back to
+    ``<runtime_dir>/src/{OpenVoice,MeloTTS}`` handles moved portable folders.
+    """
+    importlib.invalidate_caches()
+    if not (_has_module("openvoice") and _has_module("melo")):
+        raw_candidates: list[str] = []
+        with contextlib.suppress(Exception):
+            raw_candidates.extend(site.getsitepackages())
+        with contextlib.suppress(Exception):
+            user_sp = site.getusersitepackages()
+            if isinstance(user_sp, str) and user_sp:
+                raw_candidates.append(user_sp)
+        raw_candidates.append(str(Path(sys.prefix) / "Lib" / "site-packages"))
+        with contextlib.suppress(Exception):
+            exe_sp = Path(sys.executable).resolve().parent / "Lib" / "site-packages"
+            raw_candidates.append(str(exe_sp))
+
+        seen_dirs: set[str] = set()
+        for raw_dir in raw_candidates:
+            if not raw_dir:
+                continue
+            norm = os.path.normcase(os.path.abspath(raw_dir))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            if os.path.isdir(raw_dir):
+                with contextlib.suppress(Exception):
+                    site.addsitedir(raw_dir)
+        importlib.invalidate_caches()
+
+    if runtime_dir is not None and not (_has_module("openvoice") and _has_module("melo")):
+        rt = Path(runtime_dir)
+        existing_norm = {
+            os.path.normcase(os.path.abspath(p)) for p in sys.path if p
+        }
+        fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("openvoice", ("src/OpenVoice", "sources/OpenVoice")),
+            ("melo", ("src/MeloTTS", "sources/MeloTTS")),
+        )
+        for pkg, rel_candidates in fallbacks:
+            if _has_module(pkg):
+                continue
+            for rel in rel_candidates:
+                cand = rt / rel
+                if (cand / pkg / "__init__.py").is_file():
+                    cand_str = str(cand)
+                    norm = os.path.normcase(os.path.abspath(cand_str))
+                    if norm not in existing_norm:
+                        sys.path.insert(0, cand_str)
+                        existing_norm.add(norm)
+                    importlib.invalidate_caches()
+                    break
+
+
+def has_voicelab_python_deps(
+    runtime_dir: str | Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Check ``torch``, ``openvoice``, and ``melo`` via fast ``find_spec`` only."""
+    refresh_voicelab_import_paths(runtime_dir)
+    missing = [name for name in ("torch", "openvoice", "melo") if not _has_module(name)]
+    return (len(missing) == 0, missing)
+
+
+def _read_ready_stamp(runtime_dir: Path | None) -> dict[str, Any] | None:
+    if runtime_dir is None:
+        return None
+    stamp_path = runtime_dir / READY_STAMP_FILENAME
+    if not stamp_path.is_file():
+        return None
+    try:
+        data = json.loads(stamp_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def _has_checkpoints(runtime_dir: Path | None) -> bool:
@@ -321,11 +408,18 @@ def _sync_hf_endpoint_modules(endpoint: str) -> None:
             mod.HUGGINGFACE_CO_URL_TEMPLATE = url_template  # type: ignore[attr-defined]
 
     hf_api_mod = sys.modules.get("huggingface_hub.hf_api")
+    if hf_api_mod is None:
+        hf_root = sys.modules.get("huggingface_hub")
+        hf_api_mod = getattr(hf_root, "hf_api", None) if hf_root is not None else None
     if hf_api_mod is not None:
         if hasattr(hf_api_mod, "ENDPOINT"):
             hf_api_mod.ENDPOINT = clean  # type: ignore[attr-defined]
         if hasattr(hf_api_mod, "_api"):
             hf_api_mod._api = None  # type: ignore[attr-defined]
+        api_inst = getattr(hf_api_mod, "api", None)
+        if api_inst is not None and hasattr(api_inst, "endpoint"):
+            with contextlib.suppress(AttributeError, TypeError):
+                api_inst.endpoint = clean
         hf_api_cls = getattr(hf_api_mod, "HfApi", None)
         if hf_api_cls is not None and hasattr(hf_api_cls, "endpoint"):
             with contextlib.suppress(AttributeError, TypeError):
@@ -357,6 +451,53 @@ def _is_hf_mirror_metadata_error(exc: BaseException) -> bool:
     return False
 
 
+_HF_TIMEOUT_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "MaxRetryError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ConnectTimeoutError",
+        "ReadTimeoutError",
+        "NewConnectionError",
+        "ConnectionError",
+        "Timeout",
+        "SSLError",
+        "ProxyError",
+    }
+)
+_HF_TIMEOUT_KEYWORDS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "connection",
+    "max retries exceeded",
+    "huggingface.co",
+    "ssl",
+    "winerror 10060",
+    "winerror 10054",
+    "winerror 10061",
+)
+
+
+def _is_hf_network_timeout_error(exc: BaseException) -> bool:
+    """Return ``True`` when ``exc`` looks like a HuggingFace network/connection timeout."""
+    cur: BaseException | None = exc
+    seen = 0
+    while cur is not None and seen < 5:
+        seen += 1
+        if isinstance(cur, (ConnectionError, TimeoutError)):
+            return True
+        if type(cur).__name__ in _HF_TIMEOUT_TYPE_NAMES:
+            return True
+        msg = str(cur).lower()
+        if isinstance(cur, OSError) and any(k in msg for k in _HF_TIMEOUT_KEYWORDS):
+            return True
+        if any(k in msg for k in _HF_TIMEOUT_KEYWORDS):
+            return True
+        next_exc = cur.__cause__ or cur.__context__
+        cur = next_exc if next_exc is not cur else None
+    return False
+
+
 def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     data_root = runtime_dir / "data"
     dirs = {
@@ -378,9 +519,14 @@ def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     os.environ["HF_HOME"] = str(dirs["hf_cache"])
     os.environ["NLTK_DATA"] = str(dirs["nltk_data"])
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     endpoint = _read_ready_stamp_hf_endpoint(runtime_dir)
     if endpoint:
         os.environ.setdefault("HF_ENDPOINT", endpoint)
+    active_endpoint = os.environ.get("HF_ENDPOINT", "").strip()
+    if active_endpoint:
+        _sync_hf_endpoint_modules(active_endpoint)
     return dirs
 
 
@@ -435,31 +581,51 @@ class OpenVoiceMixerTTSEngine:
         self._closed = False
 
     def _maybe_fallback_hf_endpoint(self, exc: BaseException) -> bool:
-        """Switch auto-injected mirror ``HF_ENDPOINT`` back to official HuggingFace on error."""
+        """Bidirectionally fall back ``HF_ENDPOINT`` between mirror and official hub."""
         global _AUTO_INJECTED_HF_ENDPOINT
         with _GLOBAL_ENGINE_LOCK:
-            injected = (_AUTO_INJECTED_HF_ENDPOINT or "").strip().rstrip("/")
-            if not injected:
-                return False
             current = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
-            if current != injected:
-                # User explicitly changed HF_ENDPOINT; drop stale auto-injection provenance.
+            injected = (_AUTO_INJECTED_HF_ENDPOINT or "").strip().rstrip("/")
+
+            # Path 1: auto-injected mirror (e.g. hf-mirror.com) metadata/308 -> official HF.
+            if injected and current == injected and _is_hf_mirror_metadata_error(exc):
+                logger.warning(
+                    "Auto-configured HF_ENDPOINT (%s) failed with mirror metadata error (%s); "
+                    "falling back to %s and retrying once.",
+                    current,
+                    exc,
+                    OFFICIAL_HF_ENDPOINT,
+                )
+                os.environ["HF_ENDPOINT"] = OFFICIAL_HF_ENDPOINT
+                _sync_hf_endpoint_modules(OFFICIAL_HF_ENDPOINT)
+                _AUTO_INJECTED_HF_ENDPOINT = None
+                clear_melo_bert_device_caches()
+                return True
+
+            # User explicitly set a non-official mirror; drop stale auto-injection provenance.
+            if injected and current and current != injected:
                 _AUTO_INJECTED_HF_ENDPOINT = None
                 return False
-            if not _is_hf_mirror_metadata_error(exc):
-                return False
-            logger.warning(
-                "Auto-configured HF_ENDPOINT (%s) failed with mirror metadata error (%s); "
-                "falling back to %s and retrying once.",
-                current,
-                exc,
-                OFFICIAL_HF_ENDPOINT,
-            )
-            os.environ["HF_ENDPOINT"] = OFFICIAL_HF_ENDPOINT
-            _sync_hf_endpoint_modules(OFFICIAL_HF_ENDPOINT)
-            _AUTO_INJECTED_HF_ENDPOINT = None
-            clear_melo_bert_device_caches()
-            return True
+
+            # Path 2: official huggingface.co (or unset) timeout/network -> hf-mirror.com.
+            if (
+                current in ("", OFFICIAL_HF_ENDPOINT.rstrip("/"))
+                and _is_hf_network_timeout_error(exc)
+            ):
+                logger.warning(
+                    "Official HuggingFace endpoint (%s) failed with network/timeout error (%s); "
+                    "falling back to %s and retrying once.",
+                    current or OFFICIAL_HF_ENDPOINT,
+                    exc,
+                    HF_MIRROR_ENDPOINT,
+                )
+                os.environ["HF_ENDPOINT"] = HF_MIRROR_ENDPOINT
+                _sync_hf_endpoint_modules(HF_MIRROR_ENDPOINT)
+                _AUTO_INJECTED_HF_ENDPOINT = HF_MIRROR_ENDPOINT
+                clear_melo_bert_device_caches()
+                return True
+
+            return False
 
     def _resolve_device(self, *, refresh: bool = False) -> ResolvedDevice:
         if self._resolved_device is not None and not refresh:
@@ -585,8 +751,13 @@ class OpenVoiceMixerTTSEngine:
             return False
         if not _has_checkpoints(self.runtime_dir):
             return False
-        deps_ok = _has_module("torch") and _has_module("openvoice") and _has_module("melo")
-        return deps_ok or _has_ready_stamp(self.runtime_dir)
+        deps_ok, _ = has_voicelab_python_deps(self.runtime_dir)
+        if deps_ok:
+            return True
+        stamp = _read_ready_stamp(self.runtime_dir)
+        if stamp is None or not bool(stamp.get("ready")):
+            return False
+        return not str(stamp.get("python_exe") or "").strip()
 
     def _apply_voicelab_paths(self, cfg_mod: Any, dirs: dict[str, Path]) -> None:
         cfg_mod.CHECKPOINTS_DIR = dirs["checkpoints"]
@@ -637,6 +808,8 @@ class OpenVoiceMixerTTSEngine:
             vendor_str = str(self.vendor_dir)
             if vendor_str not in sys.path:
                 sys.path.insert(0, vendor_str)
+
+            refresh_voicelab_import_paths(self.runtime_dir)
 
             from voicelab import config as vl_config  # noqa: PLC0415
             from voicelab import embeddings as vl_embeddings  # noqa: PLC0415
@@ -945,6 +1118,19 @@ class OpenVoiceMixerTTSEngine:
                         text,
                         resolved_voice_id,
                         "语音引擎已关闭，本次合成已取消",
+                    )
+                except ModuleNotFoundError as exc:
+                    logger.warning(
+                        "In-process OpenVoice+Melo missing module: %s", exc
+                    )
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        (
+                            f"语音运行环境缺少组件（{exc}），"
+                            "请到「设置 → 声音与弹幕」点击「重新检查 / 修复」，"
+                            "或在安装完成后重启软件再试。"
+                        ),
                     )
                 except Exception as exc:
                     if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):

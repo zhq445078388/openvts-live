@@ -25,7 +25,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.6.0.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.6.1.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 1. **安装或解压**：运行 `OpenVTS-Live-Setup-<version>.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`，无需管理员权限），或解压 `OpenVTS-Live-<version>-win64-portable.zip`。发布目录严格只包含 4 个根项目：`OpenVTS-Live.exe`、`data\`、`skills\`、`runtime\`。
 2. **启动软件**：双击 `OpenVTS-Live.exe`。发布包自带完整的便携版 Python 3.11.9 运行环境（位于 `runtime\python\`），不依赖系统 Python、不需要 `venv`，也无需手动准备依赖或模型；如果官方下载源较慢或无法访问（下载模型/检查更新时），会自动探测并切换到国内镜像（可用环境变量 `OPENVTS_MIRROR_MODE=cn|auto|global` 控制，默认 `auto`）。
@@ -247,8 +247,8 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.6.0-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.6.0.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-0.6.1-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.6.1.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。

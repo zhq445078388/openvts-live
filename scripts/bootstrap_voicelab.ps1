@@ -880,7 +880,8 @@ try {
             [string]$Repo,
             [string]$Commit,
             [string]$ModuleCheck,
-            [string]$DirName
+            [string]$DirName,
+            [switch]$Editable
         )
         $modCheckRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import sys; sys.exit(0) if __import__('importlib.util').util.find_spec('$ModuleCheck') else sys.exit(1)") -Quiet -NoLog
         if ($modCheckRes.ExitCode -eq 0) {
@@ -914,8 +915,13 @@ try {
             throw "Extracted $DirName archive is empty."
         }
         Move-Item -LiteralPath $inner.FullName -Destination $extractRoot -Force
-        Write-Step "[STAGE] Installing $DirName (--no-deps --no-build-isolation) from $extractRoot"
-        $pipRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--no-deps', '--no-build-isolation', '-e', $extractRoot)
+        $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--no-deps', '--no-build-isolation')
+        if ($Editable) {
+            $pipArgs += '-e'
+        }
+        $pipArgs += $extractRoot
+        Write-Step "[STAGE] Installing $DirName (--no-deps --no-build-isolation$(if ($Editable) { ' -e' } else { '' })) from $extractRoot"
+        $pipRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $pipArgs
         if ($pipRes.ExitCode -ne 0) {
             $detail = if (-not [string]::IsNullOrWhiteSpace($pipRes.RootError)) { ": $($pipRes.RootError)" } else { '' }
             throw "Failed to install $DirName from source$detail"
@@ -924,7 +930,7 @@ try {
 
     Write-Step '[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...'
     Install-GitHubArchive -Repo 'myshell-ai/OpenVoice' -Commit $OpenVoiceCommit -ModuleCheck 'openvoice' -DirName 'OpenVoice'
-    Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS'
+    Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS' -Editable
 
     Write-Step '[PROGRESS] 75% Checking UniDic dictionary...'
     if (-not (Test-UnidicReady -PythonPath $ResolvedPy)) {
@@ -1033,6 +1039,83 @@ print('UniDic installed to', dicdir)
         if (-not (Invoke-DownloadWithFallback -Urls $urls -Destination $dest -Label $item.Hf -MinBytes $item.MinBytes -TimeoutSec 600 -RequireTorchMagic:$requireMagic)) {
             throw "Failed to download OpenVoice V2 checkpoint: $($item.Hf)"
         }
+    }
+
+    Write-Step '[PROGRESS] 92% Pre-downloading Chinese MeloTTS & BERT weights...'
+    $hfEndpoints = @()
+    $primaryHf = if ($hasPreExistingHfEndpoint) {
+        $preExistingHfEndpoint.Trim().TrimEnd('/')
+    } elseif (-not [string]::IsNullOrWhiteSpace($selectedHfEndpoint)) {
+        $selectedHfEndpoint.Trim().TrimEnd('/')
+    } else {
+        'https://huggingface.co'
+    }
+    $hfEndpoints += $primaryHf
+    if (-not $hasPreExistingHfEndpoint -and $MirrorMode -ne 'global') {
+        $altHf = if ($primaryHf -match 'hf-mirror\.com') { 'https://huggingface.co' } else { 'https://hf-mirror.com' }
+        if ($hfEndpoints -notcontains $altHf) {
+            $hfEndpoints += $altHf
+        }
+    }
+    $prewarmCode = @'
+import os
+import sys
+from huggingface_hub import snapshot_download
+
+endpoint = sys.argv[1].strip().rstrip("/")
+os.environ["HF_ENDPOINT"] = endpoint
+os.environ["HF_HUB_DISABLE_XET"] = "1"
+os.environ["HF_HUB_ETAG_TIMEOUT"] = "15"
+os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
+
+import huggingface_hub.constants as hfc
+hfc.ENDPOINT = endpoint
+hfc.HUGGINGFACE_CO_URL_TEMPLATE = f"{endpoint}/{{repo_id}}/resolve/{{revision}}/{{filename}}"
+
+print(f"Pre-warming MeloTTS-Chinese via {endpoint}...", flush=True)
+snapshot_download(
+    repo_id="myshell-ai/MeloTTS-Chinese",
+    allow_patterns=["config.json", "checkpoint.pth"],
+)
+print(f"Pre-warming bert-base-multilingual-uncased via {endpoint}...", flush=True)
+snapshot_download(
+    repo_id="bert-base-multilingual-uncased",
+    ignore_patterns=["flax_model*", "tf_model*", "rust_model*", "*.h5", "*.ot", "*.msgpack"],
+)
+print("PREWARM_OK", flush=True)
+'@
+    $prewarmBytes = [System.Text.Encoding]::UTF8.GetBytes($prewarmCode)
+    $prewarmB64 = [Convert]::ToBase64String($prewarmBytes)
+    $prewarmOk = $false
+    $prevEtagTimeout = $env:HF_HUB_ETAG_TIMEOUT
+    $prevDlTimeout = $env:HF_HUB_DOWNLOAD_TIMEOUT
+    $prevHfEndpointLoop = $env:HF_ENDPOINT
+    try {
+        $env:HF_HOME = $HfCacheDir
+        $env:HF_HUB_DISABLE_XET = '1'
+        $env:HF_HUB_ETAG_TIMEOUT = '15'
+        $env:HF_HUB_DOWNLOAD_TIMEOUT = '120'
+        foreach ($ep in $hfEndpoints) {
+            Write-Step "[STAGE] Pre-warming MeloTTS-Chinese & BERT via $ep"
+            $env:HF_ENDPOINT = $ep
+            $pwRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import base64; exec(base64.b64decode('$prewarmB64').decode('utf-8'))", $ep)
+            if ($pwRes.ExitCode -eq 0) {
+                $prewarmOk = $true
+                break
+            }
+            if ($ep -ne $hfEndpoints[-1]) {
+                Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError)); trying fallback endpoint..."
+            } else {
+                Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError))."
+            }
+        }
+    } finally {
+        if ($null -eq $prevEtagTimeout) { Remove-Item Env:HF_HUB_ETAG_TIMEOUT -ErrorAction SilentlyContinue } else { $env:HF_HUB_ETAG_TIMEOUT = $prevEtagTimeout }
+        if ($null -eq $prevDlTimeout) { Remove-Item Env:HF_HUB_DOWNLOAD_TIMEOUT -ErrorAction SilentlyContinue } else { $env:HF_HUB_DOWNLOAD_TIMEOUT = $prevDlTimeout }
+        if ($null -eq $prevHfEndpointLoop) { Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue } else { $env:HF_ENDPOINT = $prevHfEndpointLoop }
+    }
+    if (-not $prewarmOk) {
+        Write-Step '[WARN] Could not pre-download MeloTTS-Chinese / BERT weights right now; first preview will retry automatically with mirror fallback.'
     }
 
     Write-Step '[PROGRESS] 96% Verifying imports and writing ready stamp...'
