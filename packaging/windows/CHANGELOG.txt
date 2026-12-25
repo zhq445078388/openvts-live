@@ -1,6 +1,13 @@
 OpenVTS-Live 更新日志
 ====================
 
+v0.6.1（2026-12-25）
+--------------------
+- 修复在软件运行中完成「安装说话声音」后立即混音/试听报 `No module named 'openvoice'` 的问题：安装完成后自动刷新进程内 `.pth` 与导入路径，无需重启软件即可生效。
+- OpenVoice 改为非 editable 安装（直接写入 `site-packages/openvoice/`），避免可编辑 `.pth` 在便携版移动目录或热安装时失效；MeloTTS 保留 `-Editable` 以确保词典与配置数据文件完整。
+- 强化运行时就绪状态检测与自愈：当安装记录包含真实 `python_exe` 时校验 `torch` / `openvoice` / `melo` 是否真实可定位，缺失时在设置页提示「依赖缺失，请修复」并支持目录搬迁后回退到 `<runtime_dir>/src/`。
+- 改进合成缺少组件时的错误提示，引导用户到「设置 → 声音与弹幕」点击「重新检查 / 修复」。
+
 v0.6.0（2026-12-25）
 --------------------
 - 新增四档语音架构：`high` 高档（CosyVoice2-0.5B + OpenVoice V2 进程内桥接，支持 AMD ROCm FP16/MIOpen-OFF 优化与说话人张量缓存）与 `xhigh` 超高档（Qwen3-TTS 1.7B 独立 sidecar 进程隔离）。

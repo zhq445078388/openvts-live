@@ -86,8 +86,8 @@ class _ChunkCountSynth:
         return SynthesizedAudio(samples=samples, sample_rate=sr, duration_sec=0.05, text=text)
 
 
-def test_version_is_060() -> None:
-    assert __version__ == "0.6.0"
+def test_version_is_061() -> None:
+    assert __version__ == "0.6.1"
 
 
 def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
