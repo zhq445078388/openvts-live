@@ -133,12 +133,10 @@ class _VoicePreviewWorker(QThread):
                 self.finished_preview.emit(False, "试听已取消")
                 return
 
+            from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
             from openvts_live.tts.factory import create_tts_engine
             from openvts_live.tts.playback import AudioPlayer
-            from openvts_live.tts.voicemixer_engine import (
-                ENGINE_NAME_OPENVOICE_MELO,
-                OpenVoiceMixerTTSEngine,
-            )
+            from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
             if self._audio_config is not None:
                 engine = create_tts_engine(self._audio_config)
@@ -160,7 +158,9 @@ class _VoicePreviewWorker(QThread):
                 speed=self._speed,
                 pitch_shift=self._pitch_shift,
             )
-            if not self._headless and audio.engine_name != ENGINE_NAME_OPENVOICE_MELO:
+            if not self._headless and (
+                audio.engine_name == ENGINE_NAME_FALLBACK or audio.samples.size == 0
+            ):
                 self.finished_preview.emit(
                     False,
                     audio.synthesis_mode_detail

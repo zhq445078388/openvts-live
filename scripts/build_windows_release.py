@@ -590,6 +590,10 @@ def verify_release_root(
         problems.append(f"missing root items: {missing}")
     if extra:
         problems.append(f"unexpected root items: {extra}")
+    if (target / "runtime" / "app").is_dir():
+        qwen_bootstrap = target / "runtime" / "app" / "bootstrap_qwen_tts.ps1"
+        if not qwen_bootstrap.is_file():
+            problems.append("missing runtime script: runtime/app/bootstrap_qwen_tts.ps1")
     return problems
 
 
@@ -905,6 +909,13 @@ def stage_release(
     shutil.copy2(ROOT / "scripts" / "launch_app.py", staged_app / "launch_app.py")
     shutil.copy2(ROOT / "scripts" / "bootstrap_portable.ps1", staged_app / "bootstrap_portable.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_voicelab.ps1", staged_app / "bootstrap_voicelab.ps1")
+    shutil.copy2(
+        ROOT / "scripts" / "bootstrap_cosyvoice.ps1", staged_app / "bootstrap_cosyvoice.ps1"
+    )
+    shutil.copy2(
+        ROOT / "scripts" / "bootstrap_qwen_tts.ps1",
+        staged_app / "bootstrap_qwen_tts.ps1",
+    )
     vendor_vm_src = ROOT / "vendor" / "voice-mixer"
     if vendor_vm_src.is_dir():
         shutil.copytree(
@@ -968,6 +979,13 @@ def stage_release(
     shutil.copy2(launcher_exe, release_dir / "OpenVTS-Live.exe")
 
     problems = verify_release_root(release_dir)
+    for required in (
+        Path("runtime") / "app" / "bootstrap_voicelab.ps1",
+        Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
+        Path("runtime") / "app" / "bootstrap_qwen_tts.ps1",
+    ):
+        if not (release_dir / required).is_file():
+            problems.append(f"missing release runtime file: {required.as_posix()}")
     if problems:
         raise RuntimeError(f"Release root verification failed: {problems}")
 
@@ -996,6 +1014,8 @@ def verify_lite_release(release_dir: str | Path) -> list[str]:
         Path("runtime") / "app" / "launch_app.py",
         Path("runtime") / "app" / "bootstrap_portable.ps1",
         Path("runtime") / "app" / "bootstrap_voicelab.ps1",
+        Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
+        Path("runtime") / "app" / "bootstrap_qwen_tts.ps1",
         Path("runtime") / "app" / "vendor" / "voice-mixer" / "voicelab" / "engine.py",
         Path("runtime") / "app" / "pyproject.toml",
         Path("runtime") / "app" / "release_manifest.json",
@@ -1045,6 +1065,13 @@ def stage_lite_release(
     shutil.copy2(ROOT / "scripts" / "launch_app.py", staged_app / "launch_app.py")
     shutil.copy2(ROOT / "scripts" / "bootstrap_portable.ps1", staged_app / "bootstrap_portable.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_voicelab.ps1", staged_app / "bootstrap_voicelab.ps1")
+    shutil.copy2(
+        ROOT / "scripts" / "bootstrap_cosyvoice.ps1", staged_app / "bootstrap_cosyvoice.ps1"
+    )
+    shutil.copy2(
+        ROOT / "scripts" / "bootstrap_qwen_tts.ps1",
+        staged_app / "bootstrap_qwen_tts.ps1",
+    )
     vendor_vm_src = ROOT / "vendor" / "voice-mixer"
     if vendor_vm_src.is_dir():
         shutil.copytree(

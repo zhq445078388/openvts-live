@@ -1836,7 +1836,7 @@ def resolve_model_dirs(data_dir: str | Path) -> tuple[Path, Path]:
     )
 
 
-TTS_TIER_MODES: tuple[str, ...] = ("low", "medium", "high")
+TTS_TIER_MODES: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 
 
 def load_tts_engine_mode(data_dir: str | Path) -> str:
@@ -2648,9 +2648,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--set-tts-engine",
-        choices=("low", "medium", "high"),
+        choices=("low", "medium", "high", "xhigh"),
         default=None,
-        help="Persist audio.tts_tier in config.yaml (low, medium, or high)",
+        help="Persist audio.tts_tier in config.yaml (low, medium, high, or xhigh)",
     )
     parser.add_argument(
         "--download-models",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -576,15 +577,26 @@ def _register_tts_tools(
         text = str(args.get("text", "")).strip()
         if not text:
             raise ValueError("text must not be empty")
-        return await tts.speak(
-            text=text,
-            emotion=args.get("emotion") if resolved_caps.supports_native_emotion else None,
-            voice=args.get("voice"),
-            speed=float(args.get("speed", 1.0)),
-            interrupt=bool(args.get("interrupt", False)),
-            wait_done=bool(args.get("wait_done", False)),
-            speech_style=args.get("speech_style", "normal"),
-        )
+        speak_kwargs: dict[str, Any] = {
+            "text": text,
+            "emotion": args.get("emotion") if resolved_caps.supports_native_emotion else None,
+            "voice": args.get("voice"),
+            "speed": float(args.get("speed", 1.0)),
+            "interrupt": bool(args.get("interrupt", False)),
+            "wait_done": bool(args.get("wait_done", False)),
+            "speech_style": args.get("speech_style", "normal"),
+        }
+        if resolved_caps.supports_native_emotion and args.get("emotion_intensity") is not None:
+            from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
+
+            val = clamp_emotion_intensity(args["emotion_intensity"])
+            with contextlib.suppress(TypeError, ValueError):
+                params = inspect.signature(tts.speak).parameters
+                if "emotion_intensity" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    speak_kwargs["emotion_intensity"] = val
+        return await tts.speak(**speak_kwargs)
 
     properties: dict[str, Any] = {
         "text": {"type": "string"},
@@ -599,6 +611,12 @@ def _register_tts_tools(
     }
     if resolved_caps.supports_native_emotion:
         properties["emotion"] = {"type": "string"}
+        properties["emotion_intensity"] = {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Optional emotion expressiveness (0.0-1.0, default 0.7).",
+        }
 
     speak_params = apply_schema_descriptions(
         "tts_speak",

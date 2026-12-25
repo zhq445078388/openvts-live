@@ -33,6 +33,8 @@ param(
     [ValidateSet('auto', 'cn', 'global')]
     [string]$MirrorMode = 'auto',
 
+    [switch]$WithCosyVoice,
+
     [switch]$CheckOnly
 )
 
@@ -835,18 +837,20 @@ try {
         }
     }
 
-    Write-Step '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins)...'
+    Write-Step '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins for OpenVoice + optional CosyVoice2)...'
+    # transformers==4.51.3 / tokenizers==0.21.4 / huggingface-hub==0.36.2 / inflect==7.3.1
+    # are validated across both OpenVoice V2 + MeloTTS and optional CosyVoice2-0.5B.
     $deps = @(
         'numpy==1.26.4',
         'scipy==1.11.4',
-        'transformers==4.27.4',
-        'tokenizers==0.13.3',
-        'huggingface-hub==0.24.7',
+        'transformers==4.51.3',
+        'tokenizers==0.21.4',
+        'huggingface-hub==0.36.2',
         'librosa==0.10.2.post1',
         'soundfile>=0.12',
         'wavmark==0.0.3',
         'pydub==0.25.1',
-        'inflect==7.0.0',
+        'inflect==7.3.1',
         'unidecode==1.3.7',
         'eng_to_ipa==0.0.2',
         'pypinyin==0.50.0',
@@ -1065,6 +1069,20 @@ print('UniDic installed to', dicdir)
     $stampTmp = $StampPath + '.tmp'
     [System.IO.File]::WriteAllText($stampTmp, ($stamp | ConvertTo-Json -Depth 4), $Utf8NoBom)
     Move-Item -LiteralPath $stampTmp -Destination $StampPath -Force
+
+    if ($WithCosyVoice) {
+        $cosyScript = Join-Path $PSScriptRoot 'bootstrap_cosyvoice.ps1'
+        if (-not (Test-Path -LiteralPath $cosyScript -PathType Leaf)) {
+            throw "CosyVoice bootstrap script not found: $cosyScript"
+        }
+        Write-Step '[PROGRESS] 98% Installing optional high-tier CosyVoice2-0.5B runtime...'
+        $cosyArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cosyScript, '-TargetDir', $TargetDir, '-PythonExe', $ResolvedPy, '-MirrorMode', $MirrorMode)
+        $cosyRes = Invoke-NativeCommand -FilePath 'powershell.exe' -Arguments $cosyArgs
+        if ($cosyRes.ExitCode -ne 0) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($cosyRes.RootError)) { ": $($cosyRes.RootError)" } else { '' }
+            throw "CosyVoice2-0.5B bootstrap failed (exit $($cosyRes.ExitCode))$detail"
+        }
+    }
 
     Write-Step '[PROGRESS] 100% Ready.'
     Write-Step "[READY] OpenVoice V2 + MeloTTS installed into unified Python $pyVer ($TargetDir)"

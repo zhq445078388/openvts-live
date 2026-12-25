@@ -1,0 +1,296 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+  Install optional high-tier CosyVoice2-0.5B runtime dependencies, pinned sources,
+  model weights, and 4 local wetext FST files into the unified Python 3.11 environment.
+.DESCRIPTION
+  Designed to be called standalone or from scripts/bootstrap_voicelab.ps1 -WithCosyVoice.
+  Preserves existing AMD ROCm or NVIDIA CUDA torch/torchaudio untouched.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$TargetDir = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$PythonExe = '',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('auto', 'cn', 'global')]
+    [string]$MirrorMode = 'auto',
+
+    [switch]$SkipModels,
+    [switch]$SkipWetext
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$CosyVoiceCommit = '06becc8476ae40d1cb9afe8143e7311e650a301c'
+$MatchaTTSCommit = 'dd9105b34bf2be2230f4aa1e4769fb586a3c824e'
+
+# Optional SHA-256 verification overrides (set via env when mirroring archives offline).
+$CosyVoiceZipSha256 = if ($env:OPENVTS_COSYVOICE_ZIP_SHA256) { $env:OPENVTS_COSYVOICE_ZIP_SHA256.Trim().ToLowerInvariant() } else { '' }
+$MatchaZipSha256 = if ($env:OPENVTS_MATCHA_ZIP_SHA256) { $env:OPENVTS_MATCHA_ZIP_SHA256.Trim().ToLowerInvariant() } else { '' }
+
+$RepoOrAppRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+    $TargetDir = Join-Path $RepoOrAppRoot 'data\tts_runtime'
+}
+$TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+
+if ([string]::IsNullOrWhiteSpace($PythonExe)) {
+    $venvPy = Join-Path $RepoOrAppRoot '.venv\Scripts\python.exe'
+    if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
+        $PythonExe = $venvPy
+    } else {
+        $cmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($cmd) { $PythonExe = $cmd.Source }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($PythonExe) -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+    throw 'Could not locate Python 3.11 interpreter. Pass -PythonExe explicitly.'
+}
+
+function Invoke-NativeSafe {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                Write-Host $line
+            }
+        }
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+# Validate Python 3.11 requirement for unified runtime compatibility.
+$pyVerOut = & $PythonExe -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"
+if ($LASTEXITCODE -ne 0 -or ($pyVerOut -notmatch '^3\.11\.')) {
+    throw "CosyVoice2 bootstrap requires Python 3.11.x (detected: '$pyVerOut'). Pass -PythonExe pointing to Python 3.11."
+}
+Write-Host "[STAGE] Using Python $pyVerOut ($PythonExe)"
+
+function Invoke-PipWithFallback {
+    param(
+        [string[]]$Packages,
+        [string]$Label,
+        [string[]]$ExtraArgs = @()
+    )
+    $official = @('https://pypi.org/simple')
+    $china = @(
+        'https://pypi.tuna.tsinghua.edu.cn/simple',
+        'https://mirrors.aliyun.com/pypi/simple/',
+        'https://pypi.mirrors.ustc.edu.cn/simple/'
+    )
+    $indexes = if ($MirrorMode -eq 'cn') { $china + $official } else { $official + $china }
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_PIP_INDEX)) {
+        $indexes = @($env:OPENVTS_PIP_INDEX.Trim()) + $indexes
+    }
+    foreach ($idx in $indexes) {
+        Write-Host "[STAGE] Installing $Label via $idx"
+        $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
+        $code = Invoke-NativeSafe -FilePath $PythonExe -Arguments $pipArgs
+        if ($code -eq 0) { return }
+        Write-Host "[STAGE] Mirror $idx failed for $Label (exit $code), trying next..."
+    }
+    throw "Failed to install $Label"
+}
+
+function Install-ZipArchive {
+    param(
+        [string]$Repo,
+        [string]$Commit,
+        [string]$Destination,
+        [string]$MarkerRelativePath,
+        [string]$Label,
+        [string]$ExpectedSha256 = ''
+    )
+    if (Test-Path -LiteralPath (Join-Path $Destination $MarkerRelativePath) -PathType Leaf) {
+        Write-Host "[STAGE] $Label already present at $Destination, skipping."
+        return
+    }
+    $officialUrl = "https://codeload.github.com/$Repo/zip/$Commit"
+    $urls = if ($MirrorMode -eq 'cn') {
+        @("https://gh-proxy.com/$officialUrl", $officialUrl)
+    } else {
+        @($officialUrl, "https://gh-proxy.com/$officialUrl")
+    }
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-cosy-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    try {
+        $zipPath = Join-Path $tmpRoot 'archive.zip'
+        $downloaded = $false
+        foreach ($url in $urls) {
+            Write-Host "[STAGE] Downloading $Label from $url"
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+                $downloaded = $true
+                break
+            } catch {
+                Write-Host "[STAGE] Download failed from $url : $($_.Exception.Message)"
+            }
+        }
+        if (-not $downloaded) {
+            throw "Failed to download $Label ($Commit)"
+        }
+        $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Host "[STAGE] $Label archive SHA-256: $actualSha"
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and $actualSha -ne $ExpectedSha256) {
+            throw "$Label archive SHA-256 mismatch (expected $ExpectedSha256, got $actualSha)"
+        }
+        $extractDir = Join-Path $tmpRoot 'extracted'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+        $inner = Get-ChildItem -LiteralPath $extractDir -Directory | Select-Object -First 1
+        if (-not $inner) {
+            throw "Extracted archive for $Label is empty"
+        }
+        $parent = Split-Path -Parent $Destination
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        if (Test-Path -LiteralPath $Destination) {
+            Remove-Item -LiteralPath $Destination -Recurse -Force
+        }
+        Move-Item -LiteralPath $inner.FullName -Destination $Destination -Force
+    } finally {
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host '[PROGRESS] 5% Ensuring build tools and numpy<2 pins...'
+Invoke-PipWithFallback -Packages @('setuptools==80.9.0', 'wheel==0.45.1', 'numpy==1.26.4') -Label 'CosyVoice2 build prerequisites'
+
+Write-Host '[PROGRESS] 15% Installing CosyVoice2-0.5B Python dependencies (preserving existing PyTorch)...'
+$cosyDeps = @(
+    'matplotlib>=3.7,<3.10',
+    'onnxruntime==1.18.0',
+    'HyperPyYAML==1.2.3',
+    'hydra-core==1.3.2',
+    'omegaconf==2.3.0',
+    'conformer==0.3.2',
+    'pyworld==0.3.4',
+    'x-transformers==2.11.24',
+    'diffusers==0.29.0',
+    'lightning==2.2.4',
+    'wetext==0.0.4',
+    'kaldifst>=1.7,<2.0',
+    'modelscope>=1.37.1,<2.0',
+    'protobuf>=4.25,<5.0',
+    'gdown>=5.0,<6.0',
+    'wget==3.2',
+    'rich>=13.0,<15.0',
+    'tiktoken>=0.7,<1.0',
+    'more-itertools>=10.0,<11.0'
+)
+Invoke-PipWithFallback -Packages $cosyDeps -Label 'CosyVoice2 dependencies'
+
+Write-Host '[PROGRESS] 30% Installing openai-whisper==20231117 (--no-deps --no-build-isolation)...'
+Invoke-PipWithFallback -Packages @('openai-whisper==20231117') -Label 'openai-whisper' -ExtraArgs @('--no-deps', '--no-build-isolation')
+
+Write-Host '[PROGRESS] 45% Downloading pinned CosyVoice + Matcha-TTS sources...'
+$CosySrcDir = Join-Path $TargetDir 'src\CosyVoice'
+$MatchaDir = Join-Path $CosySrcDir 'third_party\Matcha-TTS'
+Install-ZipArchive -Repo 'FunAudioLLM/CosyVoice' -Commit $CosyVoiceCommit -Destination $CosySrcDir -MarkerRelativePath 'cosyvoice\cli\cosyvoice.py' -Label 'CosyVoice' -ExpectedSha256 $CosyVoiceZipSha256
+Install-ZipArchive -Repo 'shivammehta25/Matcha-TTS' -Commit $MatchaTTSCommit -Destination $MatchaDir -MarkerRelativePath 'matcha\utils\utils.py' -Label 'Matcha-TTS' -ExpectedSha256 $MatchaZipSha256
+
+if (-not $SkipModels) {
+    Write-Host '[PROGRESS] 60% Downloading iic/CosyVoice2-0.5B model weights via ModelScope...'
+    $ModelDir = Join-Path $TargetDir 'models\CosyVoice2-0.5B'
+    $RequiredModelFiles = @(
+        'cosyvoice2.yaml',
+        'llm.pt',
+        'flow.pt',
+        'hift.pt',
+        'campplus.onnx',
+        'speech_tokenizer_v2.onnx'
+    )
+    $RequiredModelDirs = @('CosyVoice-BlankEN')
+    $MissingModelItems = @()
+    foreach ($f in $RequiredModelFiles) {
+        $p = Join-Path $ModelDir $f
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            $MissingModelItems += $f
+        } elseif ((Get-Item -LiteralPath $p).Length -le 0) {
+            $MissingModelItems += "$f (empty)"
+        }
+    }
+    foreach ($d in $RequiredModelDirs) {
+        $p = Join-Path $ModelDir $d
+        if (-not (Test-Path -LiteralPath $p -PathType Container)) {
+            $MissingModelItems += "$d/"
+        } elseif (-not (Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+            $MissingModelItems += "$d/ (empty)"
+        }
+    }
+    if ($MissingModelItems.Count -eq 0) {
+        Write-Host "[STAGE] CosyVoice2-0.5B already present at $ModelDir, skipping."
+    } else {
+        if (Test-Path -LiteralPath $ModelDir -PathType Container) {
+            Write-Host "[STAGE] CosyVoice2-0.5B incomplete (missing: $($MissingModelItems -join ', ')); repairing via ModelScope download..."
+        }
+        New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
+        $prevModelDir = $env:OPENVTS_DL_MODEL_DIR
+        try {
+            $env:OPENVTS_DL_MODEL_DIR = $ModelDir
+            $dlCode = 'import os; from modelscope import snapshot_download; snapshot_download("iic/CosyVoice2-0.5B", local_dir=os.environ["OPENVTS_DL_MODEL_DIR"]); print("OK")'
+            $dlExit = Invoke-NativeSafe -FilePath $PythonExe -Arguments @('-c', $dlCode)
+            if ($dlExit -ne 0) {
+                throw "Failed to download iic/CosyVoice2-0.5B via ModelScope (exit $dlExit)"
+            }
+        } finally {
+            $env:OPENVTS_DL_MODEL_DIR = $prevModelDir
+        }
+    }
+}
+
+if (-not $SkipWetext) {
+    Write-Host '[PROGRESS] 85% Downloading 4 local wetext FST files (zh/en)...'
+    $WetextDir = Join-Path $TargetDir 'models\wetext'
+    New-Item -ItemType Directory -Force -Path $WetextDir | Out-Null
+    $prevWtDir = $env:OPENVTS_DL_WETEXT_DIR
+    try {
+        $env:OPENVTS_DL_WETEXT_DIR = $WetextDir
+        $wtCode = @"
+import os, pathlib
+from modelscope.hub.file_download import model_file_download
+root = pathlib.Path(os.environ['OPENVTS_DL_WETEXT_DIR'])
+files = [
+    'zh/tn/tagger.fst',
+    'zh/tn/verbalizer.fst',
+    'en/tn/tagger.fst',
+    'en/tn/verbalizer.fst',
+]
+for rel in files:
+    dest = root / rel
+    if dest.is_file() and dest.stat().st_size > 100:
+        print('SKIP', rel)
+        continue
+    model_file_download(model_id='pengzhendong/wetext', file_path=rel, local_dir=str(root))
+    print('OK', rel)
+"@
+        $wtExit = Invoke-NativeSafe -FilePath $PythonExe -Arguments @('-c', $wtCode)
+        if ($wtExit -ne 0) {
+            Write-Host "[WARN] Local wetext FST download failed (exit $wtExit). CosyVoice2 will run offline without wetext normalization (no runtime download will be triggered). Re-run scripts/bootstrap_cosyvoice.ps1 to retry."
+        }
+    } finally {
+        $env:OPENVTS_DL_WETEXT_DIR = $prevWtDir
+    }
+}
+
+Write-Host '[PROGRESS] 100% CosyVoice2-0.5B bootstrap complete.'
+exit 0

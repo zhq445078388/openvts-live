@@ -318,6 +318,7 @@ def test_clear_melo_bert_caches_and_engine_switch_device(monkeypatch: pytest.Mon
 def test_factory_maps_low_to_cpu_and_medium_to_gpu_with_device_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("OPENVTS_IGNORE_HARDWARE_TIER_GATE", "1")
     cfg = AppConfig()
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
 
@@ -830,7 +831,7 @@ def test_hardware_honest_recommendations_and_badge_fallback() -> None:
         cpu_cores=8,
         ram_mb=16 * 1024,
     )
-    assert "DirectML" in text_rx6000 and "回退" in text_rx6000
+    assert "RDNA 3+" in text_rx6000 and "低档" in text_rx6000
 
     _, text_arc = hw.recommend_voice_tier(
         {
@@ -843,7 +844,7 @@ def test_hardware_honest_recommendations_and_badge_fallback() -> None:
         cpu_cores=8,
         ram_mb=16 * 1024,
     )
-    assert "DirectML" in text_arc and "回退" in text_arc
+    assert "Intel" in text_arc and "低档" in text_arc
     assert gb > 0
 
     label_unknown, _ = format_tts_tier_badge("medium", "ZH")
@@ -951,6 +952,59 @@ def test_settings_device_hint_honors_pinned_unavailable_device(
     assert captured
     assert "rocm:1" in captured[-1]
     assert "回退到 CPU" in captured[-1]
+
+
+def test_settings_dialog_xhigh_hint_prefers_qwen_stamp_gpu_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from openvts_live.tts import gpu_runtime as gr_mod
+    from openvts_live.tts import qwen_tts_engine as qe_mod
+    from openvts_live.ui.widgets.settings_dialog import SettingsDialog
+
+    monkeypatch.setattr(
+        gr_mod,
+        "detect_torch_gpu_runtime",
+        lambda *_a, **_kw: gr_mod.TorchGPURuntime(
+            available=False,
+            backend="cpu",
+            vendor="CPU",
+            device="cpu",
+            gpu_name=None,
+            device_count=0,
+            vram_total_mb=None,
+            vram_free_mb=None,
+            reason="CPU only in main env",
+        ),
+    )
+    monkeypatch.setattr(
+        qe_mod,
+        "qwen_tts_runtime_status",
+        lambda *_a, **_kw: {
+            "ready": True,
+            "venv_dir": "fake_venv",
+            "python_exe": "fake_python",
+            "gpu_backend": "rocm",
+            "gpu_name": "AMD Radeon AI PRO R9700",
+        },
+    )
+
+    captured: list[str] = []
+    cfg = AppConfig()
+    cfg.audio.tts_tier = "xhigh"
+    fake_dlg = SimpleNamespace(
+        _config=cfg,
+        tts_tier_combo=SimpleNamespace(currentData=lambda: "xhigh"),
+        tts_device_status_label=SimpleNamespace(setText=lambda s: captured.append(s)),
+    )
+    SettingsDialog._refresh_tts_device_hint(fake_dlg)  # type: ignore[arg-type]
+    assert captured
+    hint = captured[-1]
+    assert "Qwen3-TTS 独立环境后端" in hint
+    assert "AMD ROCm" in hint
+    assert "AMD Radeon AI PRO R9700" in hint
+    assert "未检测到 GPU" not in hint
 
 
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])

@@ -398,7 +398,16 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
     except Exception:
         pass
 
-    if ready and gpu_available:
+    from openvts_live.tts.cosyvoice_engine import is_cosyvoice_runtime_ready
+
+    cosyvoice_ready, cosy_src_ok, cosy_model_ok = is_cosyvoice_runtime_ready(root)
+
+    if ready and cosyvoice_ready and gpu_available:
+        summary_zh = (
+            "语音引擎（OpenVoice V2 + MeloTTS + CosyVoice2-0.5B，"
+            f"支持低档 CPU / 中档 {gpu_label} GPU / 高档原生情感）已就绪"
+        )
+    elif ready and gpu_available:
         summary_zh = (
             f"语音引擎（OpenVoice V2 + MeloTTS，支持低档 CPU / 中档 {gpu_label} GPU）已就绪"
         )
@@ -412,6 +421,9 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
         "ready": ready,
         "stamp_ready": stamp_ready,
         "checkpoints_ready": checkpoints_ready,
+        "cosyvoice_ready": cosyvoice_ready,
+        "cosyvoice_source_ready": cosy_src_ok,
+        "cosyvoice_model_ready": cosy_model_ok,
         "languages_ready": {"ZH": zh_ok, "JP": jp_ok, "EN": en_ok},
         "gpu_available": gpu_available,
         "gpu_backend": gpu_backend,

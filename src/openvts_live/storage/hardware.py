@@ -14,7 +14,7 @@ import ctypes
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +27,38 @@ MEDIUM_GPU_MIN_VRAM_MB = 4096
 ENHANCED_GPU_MIN_VRAM_MB = 6144
 ZIPVOICE_CPU_MIN_CORES = 4
 ZIPVOICE_CPU_MIN_RAM_MB = 8192
+
+# 4-tier hardware VRAM hard gates (DXGI reported MiB, 512 MB driver-reserve tolerance)
+TIER_MEDIUM_MIN_VRAM_MB = 3584
+TIER_HIGH_MIN_VRAM_MB = 4609
+TIER_XHIGH_MIN_VRAM_MB = 11264
+HARDWARE_TIER_GATE_OVERRIDE_ENV = "OPENVTS_IGNORE_HARDWARE_TIER_GATE"
+
+_SUPPORTED_AMD_ROCM_ARCHES = frozenset(
+    {"gfx1100", "gfx1101", "gfx1102", "gfx1151", "gfx1200", "gfx1201"}
+)
+_TIER_GATE_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+
+_NVIDIA_EXCLUDED_RE = re.compile(
+    r"\bgtx\b"
+    r"|\bgt\s*\d{3,4}\b"
+    r"|\bmx\s*\d{3}\b"
+    r"|\bquadro\s+[pmk]\d+\b"
+    r"|\btesla\s+(?:p\d+|v\d+|k\d+|m\d+)\b"
+    r"|\btitan\s+(?:x|xp|v|k|black|z)\b"
+)
+_NVIDIA_SUPPORTED_RE = re.compile(
+    r"\brtx\s*(?:20|30|40|50)\d{2}\b"
+    r"|\bquadro\s+rtx\b"
+    r"|\brtx\s+a\d{3,4}\b"
+    r"|\brtx\s+pro\b"
+    r"|\brtx\s+\d{3,4}\s*(?:ada|blackwell)\b"
+    r"|\btitan\s+rtx\b"
+    r"|\btesla\s+t4\b"
+    r"|\bl40s?\b"
+    r"|\bl4\b"
+    r"|\b(?:a2|a10g?|a16|a30|a40|a100|h100|h200|b100|b200|gb200)\b"
+)
 
 VENDOR_NAMES: dict[int, str] = {
     0x10DE: "NVIDIA",
@@ -442,20 +474,254 @@ def detect_total_ram_mb() -> int:
     return 0
 
 
+def is_hardware_tier_gate_overridden(ignore_gate: bool | None = None) -> bool:
+    """Return True when the developer override env var bypasses hardware tier gating."""
+    if ignore_gate is not None:
+        return bool(ignore_gate)
+    return os.environ.get(HARDWARE_TIER_GATE_OVERRIDE_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _get_amd_rocm_arch(gpu_name: str) -> str | None:
+    from openvts_live.tts.gpu_runtime import suggest_amd_rocm_arch
+
+    return suggest_amd_rocm_arch(gpu_name)
+
+
+def _effective_vram_mb_for_adapter(adapter: Mapping[str, Any] | None) -> int:
+    if adapter is None or adapter.get("is_virtual_filtered"):
+        return 0
+    dedicated = max(0, int(adapter.get("dedicated_vram_mb") or 0))
+    name = str(adapter.get("name") or "")
+    vendor = str(adapter.get("vendor") or "").strip()
+    if not vendor:
+        vendor = classify_vendor(0, name)
+    if vendor == "AMD" and _get_amd_rocm_arch(name) == "gfx1151":
+        shared = max(0, int(adapter.get("shared_system_memory_mb") or 0))
+        return max(dedicated, shared // 2)
+    return dedicated
+
+
+def is_supported_tts_gpu(adapter: Mapping[str, Any] | None) -> tuple[bool, str]:
+    """Return ``(supported, reason_zh)`` for whether ``adapter`` qualifies for GPU TTS tiers."""
+    if adapter is None:
+        return False, "未检测到支持本地加速的独立显卡，仅支持低档纯 CPU 语音"
+    if adapter.get("is_virtual_filtered"):
+        return False, "检测到虚拟/远程显示适配器，仅支持低档纯 CPU 语音"
+    name = str(adapter.get("name") or "").strip()
+    lower = name.lower()
+    vendor = str(adapter.get("vendor") or "").strip()
+    if not vendor:
+        vendor = classify_vendor(0, name)
+
+    if vendor == "NVIDIA":
+        if _NVIDIA_EXCLUDED_RE.search(lower):
+            return (
+                False,
+                "NVIDIA GTX 10/16 系及更老显卡不满足本地高档语音推理硬件要求（需 RTX 20 系及以上）",
+            )
+        if _NVIDIA_SUPPORTED_RE.search(lower):
+            return True, ""
+        return (
+            False,
+            f"当前 NVIDIA 显卡（{name or '未知型号'}）不在支持列表中"
+            "（需 RTX 20 系及以上或 SM 7.5+）",
+        )
+
+    if vendor == "AMD":
+        arch = _get_amd_rocm_arch(name)
+        if arch in _SUPPORTED_AMD_ROCM_ARCHES:
+            return True, ""
+        return (
+            False,
+            "当前 AMD 显卡不在 Windows ROCm RDNA 3+ 支持列表中"
+            "（需 RX 7600 / PRO W7500 / RX 9060 / R9700 / Ryzen AI Max 及以上）",
+        )
+
+    if vendor == "Intel":
+        return (
+            False,
+            "当前阶段暂不支持 Intel 显卡（含 Arc / 核显）加速，仅支持低档纯 CPU 语音",
+        )
+
+    return (
+        False,
+        f"当前显卡（{name or vendor or '未知'}）暂不支持本地 GPU 语音加速，仅支持低档纯 CPU 语音",
+    )
+
+
 def select_best_gpu(adapters: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
-    """Select the strongest real non-virtual GPU (preferring discrete adapters)."""
+    """Select the strongest real non-virtual GPU (preferring supported TTS GPUs)."""
     real = [item for item in adapters if not item.get("is_virtual_filtered")]
     if not real:
         return None
     return max(
         real,
         key=lambda item: (
+            1 if is_supported_tts_gpu(item)[0] else 0,
             1 if item.get("is_discrete") else 0,
+            _effective_vram_mb_for_adapter(item),
             int(item.get("dedicated_vram_mb") or 0),
             int(item.get("shared_system_memory_mb") or 0),
             str(item.get("name") or ""),
         ),
     )
+
+
+def _format_tier_recommendation(
+    *,
+    best_gpu: Mapping[str, Any] | None,
+    cpu_cores: int,
+    ram_mb: int,
+    gpu_supported: bool,
+    gpu_support_reason: str,
+    effective_vram_mb: int,
+    recommended_tier: str,
+) -> str:
+    cores = max(1, int(cpu_cores))
+    mem_mb = max(0, int(ram_mb))
+    ram_gb = mem_mb / 1024.0
+    if best_gpu is not None and gpu_supported:
+        gpu_name = str(best_gpu.get("name") or "独立显卡")
+        vendor = str(best_gpu.get("vendor") or "").strip()
+        vram_gb = effective_vram_mb / 1024.0
+        backend = (
+            "AMD ROCm"
+            if vendor == "AMD"
+            else ("NVIDIA CUDA" if vendor == "NVIDIA" else "GPU")
+        )
+        if recommended_tier == "xhigh":
+            return (
+                f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
+                f"推荐使用超高档（Qwen3-TTS 1.7B · {backend} 加速，支持原生情绪与零样本克隆）；"
+                "也可随时切换中档（OpenVoice V2 + MeloTTS GPU）或低档纯 CPU 运行。"
+            )
+        if recommended_tier == "high":
+            return (
+                f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
+                f"推荐使用高档（CosyVoice2-0.5B + OpenVoice V2 · 原生情感合成，"
+                f"支持中/英双语，{backend} 加速）；"
+                "超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+            )
+        if recommended_tier == "medium":
+            return (
+                f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
+                f"推荐使用中档（OpenVoice V2 + MeloTTS · {backend} 加速，"
+                "支持中/英/日三语与多轨混音）；"
+                "高档需约 4.5 GB+ 显存，超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+            )
+        return (
+            f"检测到显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
+            "显存低于中档最低要求（3.5 GB），推荐使用默认低档（OpenVoice V2 + MeloTTS，纯 CPU）。"
+        )
+    if best_gpu is not None and gpu_support_reason:
+        gpu_name = str(best_gpu.get("name") or "显卡")
+        return (
+            f"检测到 {gpu_name}，{gpu_support_reason}；"
+            f"推荐使用默认低档（OpenVoice V2 + MeloTTS，纯 CPU，"
+            f"{cores} 核 / {ram_gb:.0f} GB 内存）。"
+        )
+    if cores >= ZIPVOICE_CPU_MIN_CORES and mem_mb >= ZIPVOICE_CPU_MIN_RAM_MB:
+        return (
+            f"当前设备为纯 CPU 环境（{cores} 核 / {ram_gb:.0f} GB 内存），"
+            "推荐使用默认低档（OpenVoice V2 + MeloTTS，支持中/英/日三语与最多 12 轨融合）；"
+            "有 RTX 20 系+ / AMD RDNA 3+ 显卡的机器可解锁更高档位。"
+        )
+    return (
+        f"当前设备配置偏轻量（{cores} 核 / {ram_gb:.0f} GB 内存），"
+        "推荐使用默认低档（OpenVoice V2 + MeloTTS，仅需 CPU 即可运行）。"
+    )
+
+
+def evaluate_hardware_tts_tiers(
+    best_gpu: Mapping[str, Any] | None,
+    cpu_cores: int,
+    ram_mb: int,
+    *,
+    available_tiers: Sequence[str] = _TIER_GATE_ORDER,
+    ignore_gate: bool | None = None,
+) -> dict[str, Any]:
+    """Evaluate allowed TTS tiers, restrictions, and recommendation from hardware specs."""
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES
+
+    ordered_available = tuple(t for t in _TIER_GATE_ORDER if t in set(available_tiers))
+    if not ordered_available:
+        ordered_available = ("low",)
+
+    gpu_supported, gpu_support_reason = is_supported_tts_gpu(best_gpu)
+    effective_vram_mb = _effective_vram_mb_for_adapter(best_gpu)
+    gate_overridden = is_hardware_tier_gate_overridden(ignore_gate)
+
+    if gate_overridden:
+        raw_allowed: tuple[str, ...] = _TIER_GATE_ORDER
+    elif not gpu_supported or effective_vram_mb < TIER_MEDIUM_MIN_VRAM_MB:
+        raw_allowed = ("low",)
+    elif effective_vram_mb < TIER_HIGH_MIN_VRAM_MB:
+        raw_allowed = ("low", "medium")
+    elif effective_vram_mb < TIER_XHIGH_MIN_VRAM_MB:
+        raw_allowed = ("low", "medium", "high")
+    else:
+        raw_allowed = ("low", "medium", "high", "xhigh")
+
+    allowed_tiers = tuple(t for t in ordered_available if t in raw_allowed)
+    if not allowed_tiers and "low" in ordered_available:
+        allowed_tiers = ("low",)
+    max_tier = allowed_tiers[-1] if allowed_tiers else "low"
+
+    gpu_name = str(best_gpu.get("name") or "").strip() if best_gpu is not None else ""
+    vram_gb = effective_vram_mb / 1024.0
+    threshold_notes = {
+        "medium": ("3.5 GB（标称 4 GB）", TIER_MEDIUM_MIN_VRAM_MB),
+        "high": ("4.5 GB（标称 6 GB+）", TIER_HIGH_MIN_VRAM_MB),
+        "xhigh": ("11.0 GB（标称 12 GB+）", TIER_XHIGH_MIN_VRAM_MB),
+    }
+    tier_restrictions: dict[str, str] = {}
+    for tier_key in ordered_available:
+        if tier_key in allowed_tiers:
+            continue
+        if not gpu_supported:
+            tier_restrictions[tier_key] = gpu_support_reason
+        else:
+            label_req, _min_mb = threshold_notes.get(tier_key, ("更高显存", 0))
+            dev_desc = (
+                f"{gpu_name}（约 {vram_gb:.1f} GB 显存）"
+                if gpu_name
+                else f"约 {vram_gb:.1f} GB 显存"
+            )
+            tier_restrictions[tier_key] = (
+                f"当前显卡 {dev_desc} 低于该档位最低显存要求（需 ≥ {label_req}）。"
+            )
+
+    implemented_allowed = [
+        t
+        for t in allowed_tiers
+        if t in TTS_CAPABILITIES and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
+    ]
+    recommended_tier = implemented_allowed[-1] if implemented_allowed else "low"
+    recommendation_text = _format_tier_recommendation(
+        best_gpu=best_gpu,
+        cpu_cores=cpu_cores,
+        ram_mb=ram_mb,
+        gpu_supported=gpu_supported,
+        gpu_support_reason=gpu_support_reason,
+        effective_vram_mb=effective_vram_mb,
+        recommended_tier=recommended_tier,
+    )
+    return {
+        "allowed_tiers": allowed_tiers,
+        "max_tier": max_tier,
+        "recommended_tier": recommended_tier,
+        "tier_restrictions": tier_restrictions,
+        "gpu_supported": gpu_supported,
+        "gpu_support_reason": gpu_support_reason,
+        "effective_vram_mb": effective_vram_mb,
+        "gate_overridden": gate_overridden,
+        "recommendation_text": recommendation_text,
+    }
 
 
 def recommend_voice_tier(
@@ -464,71 +730,70 @@ def recommend_voice_tier(
     ram_mb: int,
 ) -> tuple[str, str]:
     """Compute ``(recommended_tier, recommendation_text)`` in plain Chinese."""
-    cores = max(1, int(cpu_cores))
-    mem_mb = max(0, int(ram_mb))
-    ram_gb = mem_mb / 1024.0
+    gate = evaluate_hardware_tts_tiers(best_gpu, cpu_cores, ram_mb)
+    return str(gate["recommended_tier"]), str(gate["recommendation_text"])
 
-    if (
-        best_gpu is not None
-        and not best_gpu.get("is_virtual_filtered")
-        and bool(best_gpu.get("is_discrete"))
-        and int(best_gpu.get("dedicated_vram_mb") or 0) >= MEDIUM_GPU_MIN_VRAM_MB
-    ):
-        gpu_name = str(best_gpu.get("name") or "独立显卡")
-        vendor = str(best_gpu.get("vendor") or "").strip()
-        vram_gb = int(best_gpu.get("dedicated_vram_mb") or 0) / 1024.0
-        if vendor == "AMD":
-            from openvts_live.tts.gpu_runtime import suggest_amd_rocm_arch
 
-            rocm_arch = suggest_amd_rocm_arch(gpu_name)
-            if rocm_arch:
-                text = (
-                    f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
-                    "推荐使用中档（OpenVoice V2 + MeloTTS · AMD ROCm GPU 加速，"
-                    "支持中/英/日三语与多轨混音）；"
-                    "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
-                )
-            else:
-                text = (
-                    f"检测到 AMD 独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
-                    "当前型号需手动配置 ROCm 或 DirectML 环境，未配置时将自动回退低档 CPU；"
-                    "推荐使用中档（OpenVoice V2 + MeloTTS，支持中/英/日三语与多轨混音），"
-                    "高档全功能引擎将在后续版本接入。"
-                )
-        elif vendor == "Intel":
-            text = (
-                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
-                "中档可选 GPU 加速（需自行安装 DirectML 环境，否则将自动回退 CPU）；"
-                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
-            )
-        elif vendor == "NVIDIA":
-            text = (
-                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
-                "推荐使用中档（OpenVoice V2 + MeloTTS · NVIDIA CUDA GPU 加速，"
-                "支持中/英/日三语与多轨混音）；"
-                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
-            )
-        else:
-            text = (
-                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
-                "推荐使用中档（OpenVoice V2 + MeloTTS · GPU 加速，支持中/英/日三语与多轨混音）；"
-                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
-            )
-        return "medium", text
+def resolve_allowed_tts_tier(
+    requested_tier: str,
+    *,
+    hardware_report: Mapping[str, Any] | None = None,
+    ignore_gate: bool | None = None,
+) -> tuple[str, bool, str]:
+    """Resolve ``requested_tier`` against hardware hard gates and implementation status.
 
-    if cores >= ZIPVOICE_CPU_MIN_CORES and mem_mb >= ZIPVOICE_CPU_MIN_RAM_MB:
-        text = (
-            f"当前设备为纯 CPU 环境（{cores} 核 / {ram_gb:.0f} GB 内存），"
-            "推荐使用默认低档（OpenVoice V2 + MeloTTS，支持中/英/日三语与最多 12 轨融合）；"
-            "有 NVIDIA / AMD 独立显卡的机器可启用中档 GPU 加速，高档引擎将在后续版本接入。"
+    Returns ``(effective_tier, downgraded, reason_zh)``.
+    """
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES, normalize_tts_tier
+
+    req = normalize_tts_tier(requested_tier)
+    overridden = is_hardware_tier_gate_overridden(ignore_gate)
+
+    report = probe_hardware() if hardware_report is None else hardware_report
+
+    if "allowed_tiers" in report and "tier_restrictions" in report and not overridden:
+        allowed_tiers = tuple(str(t) for t in report["allowed_tiers"])
+        restrictions = dict(report["tier_restrictions"] or {})
+    else:
+        gate = evaluate_hardware_tts_tiers(
+            report.get("best_gpu") if isinstance(report, Mapping) else None,
+            int(report.get("cpu_cores") or 1) if isinstance(report, Mapping) else 1,
+            int(report.get("ram_mb") or 0) if isinstance(report, Mapping) else 0,
+            ignore_gate=overridden,
         )
-        return "low", text
+        allowed_tiers = gate["allowed_tiers"]
+        restrictions = gate["tier_restrictions"]
 
-    text = (
-        f"当前设备配置偏轻量（{cores} 核 / {ram_gb:.0f} GB 内存），"
-        "推荐使用默认低档（OpenVoice V2 + MeloTTS，仅需 CPU 即可运行）。"
+    req_caps = TTS_CAPABILITIES[req]
+    if (overridden or req in allowed_tiers) and req_caps.implemented:
+        return req, False, ""
+
+    def _highest_implemented(candidates: Sequence[str]) -> str:
+        valid = [
+            t
+            for t in _TIER_GATE_ORDER
+            if t in candidates and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
+        ]
+        return valid[-1] if valid else "low"
+
+    if not overridden and req not in allowed_tiers:
+        effective = _highest_implemented(allowed_tiers)
+        reason = restrictions.get(req) or "当前硬件不满足所选语音档位要求。"
+        if not req_caps.implemented:
+            reason = f"{reason}（且该档位暂未接入）"
+        return (
+            effective,
+            True,
+            f"原配置选择了 {req} 档，因硬件受限已自动降级为 {effective} 档：{reason}",
+        )
+
+    # Hardware allows (or gate overridden), but tier is not yet implemented (e.g. high stub).
+    effective = "low"
+    return (
+        effective,
+        True,
+        f"原配置选择了暂未开放的档位（{req_caps.label_zh}），已自动切回标准档（low）。",
     )
-    return "low", text
 
 
 def probe_hardware(
@@ -537,7 +802,7 @@ def probe_hardware(
     cpu_cores: int | None = None,
     ram_mb: int | None = None,
 ) -> dict[str, Any]:
-    """Probe local GPUs (64-bit VRAM), CPU cores, RAM, and voice-tier recommendation."""
+    """Probe local GPUs (64-bit VRAM), CPU cores, RAM, and voice-tier hard gate."""
     detection_source: str
     raw_adapters: list[RawAdapterDescriptor]
     if adapters is not None:
@@ -558,7 +823,7 @@ def probe_hardware(
     best_gpu = select_best_gpu(classified)
     cores = detect_cpu_cores() if cpu_cores is None else max(1, int(cpu_cores))
     mem_mb = detect_total_ram_mb() if ram_mb is None else max(0, int(ram_mb))
-    tier, recommendation_text = recommend_voice_tier(best_gpu, cores, mem_mb)
+    gate = evaluate_hardware_tts_tiers(best_gpu, cores, mem_mb)
 
     return {
         "status": "ok",
@@ -568,8 +833,15 @@ def probe_hardware(
         "best_gpu": best_gpu,
         "cpu_cores": cores,
         "ram_mb": mem_mb,
-        "recommended_tier": tier,
-        "recommendation_text": recommendation_text,
+        "recommended_tier": gate["recommended_tier"],
+        "recommendation_text": gate["recommendation_text"],
+        "allowed_tiers": gate["allowed_tiers"],
+        "max_tier": gate["max_tier"],
+        "tier_restrictions": gate["tier_restrictions"],
+        "gpu_supported": gate["gpu_supported"],
+        "gpu_support_reason": gate["gpu_support_reason"],
+        "effective_vram_mb": gate["effective_vram_mb"],
+        "gate_overridden": gate["gate_overridden"],
     }
 
 
@@ -578,8 +850,12 @@ __all__ = [
     "DXGI_ADAPTER_FLAG_REMOTE",
     "DXGI_ADAPTER_FLAG_SOFTWARE",
     "ENHANCED_GPU_MIN_VRAM_MB",
+    "HARDWARE_TIER_GATE_OVERRIDE_ENV",
     "MEDIUM_GPU_MIN_VRAM_MB",
     "RawAdapterDescriptor",
+    "TIER_HIGH_MIN_VRAM_MB",
+    "TIER_MEDIUM_MIN_VRAM_MB",
+    "TIER_XHIGH_MIN_VRAM_MB",
     "VENDOR_NAMES",
     "ZIPVOICE_CPU_MIN_CORES",
     "ZIPVOICE_CPU_MIN_RAM_MB",
@@ -590,8 +866,12 @@ __all__ = [
     "detect_virtual_filter_reason",
     "enumerate_dxgi_adapters",
     "enumerate_registry_gpu_adapters",
+    "evaluate_hardware_tts_tiers",
     "is_discrete_gpu",
+    "is_hardware_tier_gate_overridden",
+    "is_supported_tts_gpu",
     "probe_hardware",
     "recommend_voice_tier",
+    "resolve_allowed_tts_tier",
     "select_best_gpu",
 ]

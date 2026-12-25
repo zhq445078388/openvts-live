@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from openvts_live.models.vts import VTSTrackingProfile
 
-TTSTier = Literal["low", "medium", "high"]
+TTSTier = Literal["low", "medium", "high", "xhigh"]
 _DEFAULT_POSTPROCESS_MAP: dict[str, bool] = {
     "trim_silence": True,
     "dc_offset": True,
@@ -198,8 +198,14 @@ class AudioConfig(BaseModel):
     input_device: str = ""
     tts_tier: TTSTier = "low"
     tts_device: str = "auto"
+    tts_cosyvoice_fp16: bool | None = None
     tts_language: Literal["ZH", "EN", "JP"] = "ZH"
     tts_runtime_dir: str = "./data/tts_runtime"
+    tts_qwen_venv_dir: str = ""
+    tts_qwen_model_mode: Literal["auto", "custom_voice", "base"] = "auto"
+    tts_qwen_speaker: str = ""
+    tts_qwen_model_id: str = ""
+    tts_qwen_base_model_id: str = ""
     tts_postprocess: dict[str, bool] = Field(
         default_factory=lambda: dict(_DEFAULT_POSTPROCESS_MAP)
     )
@@ -238,7 +244,17 @@ class AudioConfig(BaseModel):
     @classmethod
     def _validate_tts_tier(cls, value: object) -> TTSTier:
         raw = str(value if value is not None else "low").strip().lower()
-        return raw if raw in ("low", "medium", "high") else "low"  # type: ignore[return-value]
+        return raw if raw in ("low", "medium", "high", "xhigh") else "low"  # type: ignore[return-value]
+
+    @field_validator("tts_qwen_model_mode", mode="before")
+    @classmethod
+    def _validate_tts_qwen_model_mode(
+        cls, value: object
+    ) -> Literal["auto", "custom_voice", "base"]:
+        raw = str(value if value is not None else "auto").strip().lower()
+        if raw in ("auto", "custom_voice", "base"):
+            return raw  # type: ignore[return-value]
+        return "auto"
 
     @field_validator("tts_device", mode="before")
     @classmethod

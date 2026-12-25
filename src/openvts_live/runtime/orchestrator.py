@@ -571,11 +571,21 @@ class LiveSessionOrchestrator:
             self.memory_service.consolidator._llm_callback = self._run_consolidation_llm
             self._installed_consolidation_cb = True
 
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
         from openvts_live.tts.capabilities import get_tts_capabilities
 
-        effective_caps = getattr(self.tts_service, "_tts_capabilities", None) or (
-            get_tts_capabilities(getattr(config.audio, "tts_tier", "low"))
-        )
+        effective_caps = getattr(self.tts_service, "_tts_capabilities", None)
+        if effective_caps is None:
+            raw_tier = str(getattr(config.audio, "tts_tier", "low") or "low")
+            eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(raw_tier)
+            if downgraded:
+                logger.warning(
+                    "Orchestrator TTS tier %r downgraded to %r: %s",
+                    raw_tier,
+                    eff_tier,
+                    downgrade_reason,
+                )
+            effective_caps = get_tts_capabilities(eff_tier)
         allowed_exprs = self._current_allowed_expressions()
         self.tool_registry: ToolRegistry = (
             agent.registry
@@ -863,9 +873,17 @@ class LiveSessionOrchestrator:
 
     def refresh_tts_capabilities(self, tier: str) -> None:
         """Rebuild stage tools and update the running agent's TTS capability gating."""
-        from openvts_live.tts.capabilities import get_tts_capabilities, normalize_tts_tier
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+        from openvts_live.tts.capabilities import get_tts_capabilities
 
-        normalized = normalize_tts_tier(tier)
+        normalized, downgraded, downgrade_reason = resolve_allowed_tts_tier(tier)
+        if downgraded:
+            logger.warning(
+                "refresh_tts_capabilities downgraded %r to %r: %s",
+                tier,
+                normalized,
+                downgrade_reason,
+            )
         caps = get_tts_capabilities(normalized)
         if hasattr(self.config, "audio") and self.config.audio is not None:
             with contextlib.suppress(Exception):
@@ -873,6 +891,33 @@ class LiveSessionOrchestrator:
         if self.tts_service is not None and hasattr(self.tts_service, "set_tts_tier"):
             self.tts_service.set_tts_tier(normalized)
         self._rebuild_stage_tools(tts_capabilities=caps)
+
+    def switch_tts_tier(self, tier: str) -> None:
+        """Hot-switch TTS tier (low/medium/high), swapping synthesizer & releasing VRAM."""
+        from openvts_live.tts.capabilities import normalize_tts_tier
+        from openvts_live.tts.factory import create_tts_engine
+
+        normalized = normalize_tts_tier(tier)
+        audio_cfg = getattr(self.config, "audio", None)
+        if audio_cfg is not None:
+            with contextlib.suppress(Exception):
+                audio_cfg.tts_tier = normalized
+            new_engine = create_tts_engine(audio_cfg)
+            if self.tts_service is not None:
+                if hasattr(self.tts_service, "replace_synthesizer"):
+                    self.tts_service.replace_synthesizer(new_engine)
+                else:
+                    old_engine = getattr(self.tts_service, "_synthesizer", None)
+                    self.tts_service._synthesizer = new_engine
+                    close_fn = getattr(old_engine, "close", None)
+                    if (
+                        old_engine is not None
+                        and old_engine is not new_engine
+                        and callable(close_fn)
+                    ):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+        self.refresh_tts_capabilities(normalized)
 
     def update_preset(self, preset: CharacterPreset) -> None:
         """Hot-apply an edited ``CharacterPreset`` (keeps active model profile allowlist)."""

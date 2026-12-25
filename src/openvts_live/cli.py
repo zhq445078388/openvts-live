@@ -560,7 +560,20 @@ async def _run_mcp_command(
             vbridger_auto_create_missing=vts_cfg.vbridger_auto_create_missing,
         )
 
-        tts_engine = create_tts_engine(audio_cfg)
+        from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
+        hw_report = probe_hardware()
+        effective_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+            audio_cfg.tts_tier, hardware_report=hw_report
+        )
+        if downgraded:
+            logger.warning(
+                "MCP CLI TTS tier %r downgraded to %r: %s",
+                audio_cfg.tts_tier,
+                effective_tier,
+                downgrade_reason,
+            )
+        tts_engine = create_tts_engine(audio_cfg, hardware_report=hw_report)
         player = AudioPlayer(
             device=audio_cfg.output_device or None,
             headless=headless_audio,
@@ -588,7 +601,7 @@ async def _run_mcp_command(
             synthesizer=tts_engine,
             player=player,
             subtitle_broadcaster=broadcaster,
-            tts_tier=audio_cfg.tts_tier,
+            tts_tier=effective_tier,
         )
         tts_service.set_lipsync_callback(controller.set_lipsync_level_sync)
 
@@ -624,7 +637,7 @@ async def _run_mcp_command(
                 persona_backend=persona_provider,
                 config_backend=config_backend,
                 workspace_backend=workspace_backend,
-                tts_tier=audio_cfg.tts_tier,
+                tts_tier=effective_tier,
             )
             if transport == "stdio":
                 logger.info("Starting MCP server '%s' over stdio", server.name)
@@ -857,7 +870,20 @@ async def _run_web_command(
             vbridger_auto_create_missing=vts_cfg.vbridger_auto_create_missing,
         )
 
-        tts_engine = create_tts_engine(audio_cfg)
+        from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
+        hw_report = probe_hardware()
+        effective_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+            audio_cfg.tts_tier, hardware_report=hw_report
+        )
+        if downgraded:
+            logger.warning(
+                "Web CLI TTS tier %r downgraded to %r: %s",
+                audio_cfg.tts_tier,
+                effective_tier,
+                downgrade_reason,
+            )
+        tts_engine = create_tts_engine(audio_cfg, hardware_report=hw_report)
         player = AudioPlayer(device=audio_cfg.output_device or None, headless=False)
 
         sub_host = audio_cfg.subtitle_host
@@ -878,7 +904,7 @@ async def _run_web_command(
             synthesizer=tts_engine,
             player=player,
             subtitle_broadcaster=broadcaster,
-            tts_tier=audio_cfg.tts_tier,
+            tts_tier=effective_tier,
         )
         tts_service.set_lipsync_callback(controller.set_lipsync_level_sync)
 
@@ -943,17 +969,26 @@ async def _run_web_command(
                     raise ValueError("Missing 'text' field for speak action")
                 emotion_raw = payload.get("emotion")
                 emotion = str(emotion_raw).strip() if emotion_raw else None
+                raw_intensity = payload.get("emotion_intensity")
+                if raw_intensity is not None and raw_intensity != "":
+                    from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
+
+                    emotion_intensity: float | None = clamp_emotion_intensity(raw_intensity)
+                else:
+                    emotion_intensity = None
                 voice_raw = payload.get("voice")
                 voice = str(voice_raw).strip() if voice_raw else None
                 speed = float(payload.get("speed", 1.0))
                 interrupt = bool(payload.get("interrupt", False))
-                return await tts_service.speak(
-                    text,
-                    emotion=emotion,
-                    voice=voice,
-                    speed=speed,
-                    interrupt=interrupt,
-                )
+                speak_kwargs: dict[str, Any] = {
+                    "emotion": emotion,
+                    "voice": voice,
+                    "speed": speed,
+                    "interrupt": interrupt,
+                }
+                if emotion_intensity is not None:
+                    speak_kwargs["emotion_intensity"] = emotion_intensity
+                return await tts_service.speak(text, **speak_kwargs)
 
             if action == "stop":
                 fade_ms = int(payload.get("fade_ms", 120))

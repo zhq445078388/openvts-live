@@ -444,22 +444,29 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "automatically stripped of inline tags). Call once per spoken reply and do not repeat "
             "the same text in your final assistant message.\n"
             "Inline rich-text tags (optional, compact): <音量=0.2..3|速度=0.5..2|音调=-4..4|"
-            "情绪=开心/强调/温柔/委屈/惊讶/生气/害羞/撒娇|语气=气声/悄悄话/吐舌/鼓嘴|"
-            "重音=1|拖音=1.3>文本</>, plus inline <停顿=0.5/> <表情=开心/> <动作=歪头/> "
-            "<笑/> <轻笑/> <叹气/> <吸气/> <哼/>.\n"
-            "Parameters: text (required non-empty string); emotion (optional string such as "
-            "happy, smile, shy); voice (optional voice-pack id or name override); speed (number "
-            "0.5-2.0, default 1.0); interrupt (boolean, default false — stop current playback and "
-            "clear pending queue first); wait_done (boolean, default false — await completion when "
-            "true, otherwise enqueue immediately); speech_style (enum: normal, tongue_out, "
-            "cheek_puff; default normal — normal is untouched, tongue_out gives softened "
-            "sibilants plus a subtle airy lisp while keeping vowels bright, cheek_puff gives a "
-            "steep low-pass plus warm 260-550 Hz cavity resonance and softened attacks).\n"
+            "情绪=开心/兴奋/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/思考/委屈/哭腔/生气/嫌弃/"
+            "害羞/尴尬/撒娇/傲娇/得意/害怕/疲惫/嘲讽[:0.0..1.0]|"
+            "强度=0.0..1.0|语气=气声/悄悄话/吐舌/鼓嘴|重音=1|拖音=1.3>文本</>, plus inline "
+            "<停顿=0.5/> <表情=开心/> <动作=歪头/> <笑/> <轻笑/> <叹气/> <吸气/> <哼/> "
+            "(also supports <情绪=开心:0.8> and <情绪=开心|强度=0.8>).\n"
+            "Parameters: text (required non-empty string); emotion (optional string: "
+            "neutral, happy, excited, friendly, gentle, calm, serious, emphasis, surprised, "
+            "questioning, thinking, sad, angry, shy, playful, fearful, disgusted, crying, "
+            "proud, tired, embarrassed, tsundere, sarcastic, or ZH aliases); emotion_intensity "
+            "(optional number 0.0-1.0, default 0.7 — controls native emotion expressiveness on "
+            "high-tier CosyVoice2 / xhigh-tier Qwen3-TTS); "
+            "voice (optional voice-pack id or name override); speed (number 0.5-2.0, default "
+            "1.0); interrupt (boolean, default false — stop current playback and clear pending "
+            "queue first); wait_done (boolean, default false — await completion when true, "
+            "otherwise enqueue immediately); speech_style (enum: normal, tongue_out, cheek_puff; "
+            "default normal — normal is untouched, tongue_out gives softened sibilants plus a "
+            "subtle airy lisp while keeping vowels bright, cheek_puff gives a steep low-pass "
+            "plus warm 260-550 Hz cavity resonance and softened attacks).\n"
             "Returns: {ok: true, utterance_id: str, queued: bool, queue_size: int, text, emotion, "
-            "voice, speed, speech_style, interrupt, wait_done} (wait_done=true resolves with "
-            "final playback result); empty text returns {ok: false, error: 'Empty text', "
-            "utterance_id: null, queued: false, queue_size: int}. The offline StubTTSBackend "
-            "returns the same core fields but omits queued/queue_size."
+            "emotion_intensity, voice, speed, speech_style, interrupt, wait_done} (wait_done=true "
+            "resolves with final playback result including emotion_intensity); empty text returns "
+            "{ok: false, error: 'Empty text', utterance_id: null, queued: false, queue_size: int}. "
+            "The offline StubTTSBackend returns the same core fields but omits queued/queue_size."
         ),
         "parameters": {
             "text": {
@@ -469,7 +476,21 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 )
             },
             "emotion": {
-                "description": "Optional emotion hint such as happy, smile, or shy."
+                "description": (
+                    "Optional emotion hint: neutral, happy, excited, friendly, gentle, calm, "
+                    "serious, emphasis, surprised, questioning, thinking, sad, angry, shy, "
+                    "playful, fearful, disgusted, crying, proud, tired, embarrassed, tsundere, "
+                    "sarcastic, or ZH aliases."
+                )
+            },
+            "emotion_intensity": {
+                "description": (
+                    "Optional native emotion intensity 0.0-1.0 (default 0.7; <0.4 subtle, "
+                    "0.4-0.75 moderate, >=0.75 expressive) for native-emotion tiers "
+                    "(high CosyVoice2 / xhigh Qwen3-TTS)."
+                ),
+                "minimum": 0.0,
+                "maximum": 1.0,
             },
             "voice": {
                 "description": "Optional voice-pack id or name override; omit for active voice."
