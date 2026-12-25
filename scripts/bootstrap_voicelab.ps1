@@ -1,11 +1,15 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-  OpenVTS-Live unified single-Python 3.11.9 installer for OpenVoice V2 + MeloTTS.
+  OpenVTS-Live unified single-Python 3.11 installer for OpenVoice V2 + MeloTTS (CPU low tier + NVIDIA/AMD GPU medium tier).
 .DESCRIPTION
-  Installs the pinned OpenVoice V2 + MeloTTS CPU stack directly into the
-  existing OpenVTS-Live Python 3.11.9 interpreter (NO second Python runtime),
-  downloads pinned OpenVoice / MeloTTS source archives without requiring git,
+  Installs the OpenVoice V2 + MeloTTS stack directly into the existing
+  OpenVTS-Live Python 3.11 interpreter (NO second Python runtime), supporting:
+  - CPU (low tier): pinned CPU PyTorch 2.3.1 (never downgrades existing GPU PyTorch)
+  - NVIDIA GPU (medium tier): CUDA PyTorch wheels
+  - AMD GPU (medium tier): official AMD Windows multi-arch ROCm PyTorch wheels
+    (e.g. Radeon AI PRO R9700 / RX 9070 gfx1201, RX 7900 gfx1100, etc.)
+  Downloads pinned OpenVoice / MeloTTS source archives without requiring git,
   fetches unidic + NLTK data + OpenVoice V2 checkpoints with mainland China
   mirror fallback, and writes an atomic .voicelab_ready.json stamp.
 
@@ -20,6 +24,10 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$PythonExe = '',
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('auto', 'cpu', 'gpu', 'cuda', 'rocm')]
+    [string]$DeviceMode = 'auto',
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('auto', 'cn', 'global')]
@@ -129,6 +137,44 @@ function Test-UrlReachable {
         $resp = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
         $code = [int]$resp.StatusCode
         return ($code -ge 200 -and $code -lt 400)
+    } catch {
+        return $false
+    }
+}
+
+function Test-HfEndpointUsable {
+    param([string]$Endpoint, [int]$TimeoutSec = 6)
+    $base = $Endpoint.TrimEnd('/')
+    $probeUrl = "$base/tohoku-nlp/bert-base-japanese-v3/resolve/main/config.json"
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($probeUrl)
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = $TimeoutSec * 1000
+        $resp = $req.GetResponse()
+        try {
+            $code = [int]$resp.StatusCode
+            return ($code -ge 200 -and $code -lt 400 -and $code -ne 308)
+        } finally {
+            $resp.Close()
+        }
+    } catch [System.Net.WebException] {
+        $webResp = $_.Exception.Response
+        if ($null -ne $webResp) {
+            try {
+                $code = [int]$webResp.StatusCode
+                $loc = [string]$webResp.Headers['Location']
+                if ($code -eq 308 -and $loc -match 'huggingface\.co') {
+                    return $false
+                }
+                if ($code -ge 300 -and $code -lt 400 -and $loc -notmatch 'huggingface\.co') {
+                    return $true
+                }
+            } finally {
+                $webResp.Close()
+            }
+        }
+        return $false
     } catch {
         return $false
     }
@@ -244,6 +290,146 @@ function Test-CheckpointsReady {
     return [bool](Get-CheckpointsStatus -CkptRoot $CkptRoot).checkpoints_ready
 }
 
+function Get-DetectedGpuHardware {
+    $result = [ordered]@{
+        vendor = 'CPU'
+        name = ''
+        rocm_arch = ''
+        has_nvidia = $false
+        has_amd = $false
+    }
+    try {
+        $controllers = Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop
+    } catch {
+        try {
+            $controllers = Get-WmiObject -Class Win32_VideoController -ErrorAction Stop
+        } catch {
+            return $result
+        }
+    }
+    foreach ($gpu in $controllers) {
+        $name = [string]$gpu.Name
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        $lower = $name.ToLowerInvariant()
+        if ($lower -match 'microsoft basic|oray|gameviewer|parsec|virtual|vmware|virtualbox|citrix|todesk|spacedesk|indirect display') {
+            continue
+        }
+        $pnp = [string]$gpu.PNPDeviceID
+        if ($pnp -match 'VEN_10DE' -or $lower -match 'nvidia|geforce|\brtx\b|\bgtx\b|quadro|tesla') {
+            $result.has_nvidia = $true
+            if ($result.vendor -eq 'CPU') {
+                $result.vendor = 'NVIDIA'
+                $result.name = $name.Trim()
+            }
+        } elseif (($pnp -match 'VEN_1002' -or $lower -match 'amd|radeon|instinct') -and ($lower -match 'radeon.*\b(rx|pro|ai\s+pro|instinct|vii|w\d{4}|r\d{4})\b' -or $lower -match 'instinct|8060s|8050s')) {
+            $result.has_amd = $true
+            if ($result.vendor -eq 'CPU') {
+                $result.vendor = 'AMD'
+                $result.name = $name.Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($result.rocm_arch)) {
+                if ($lower -match '\brx\s*9060(?![0-9])') {
+                    $result.rocm_arch = 'gfx1200'
+                } elseif ($lower -match '\b(?:r9700|rx\s*9070|ai\s+pro\s+r9700)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1201'
+                } elseif ($lower -match '\b(?:8060s|8050s|strix\s*halo|ryzen\s+ai\s+max)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1151'
+                } elseif ($lower -match '\b(?:rx\s*7900|w7900|w7800)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1100'
+                } elseif ($lower -match '\b(?:rx\s*7800|rx\s*7700|w7700)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1101'
+                } elseif ($lower -match '\b(?:rx\s*7600|w7600|w7500)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1102'
+                }
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_ROCM_ARCH)) {
+        $result.rocm_arch = $env:OPENVTS_ROCM_ARCH.Trim()
+    }
+    return $result
+}
+
+function Get-TorchGpuStatus {
+    param([string]$PythonPath)
+    $fallback = [ordered]@{
+        torch_installed = $false
+        torchaudio_installed = $false
+        torch_version = ''
+        gpu_available = $false
+        gpu_backend = 'cpu'
+        gpu_name = ''
+        cuda_version = ''
+        hip_version = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($PythonPath)) { return $fallback }
+    $probeCode = @'
+import json
+out = {
+    "torch_installed": False,
+    "torchaudio_installed": False,
+    "torch_version": "",
+    "gpu_available": False,
+    "gpu_backend": "cpu",
+    "gpu_name": "",
+    "cuda_version": "",
+    "hip_version": "",
+}
+try:
+    import torch
+    out["torch_installed"] = True
+    out["torch_version"] = str(getattr(torch, "__version__", "") or "")
+    v = getattr(torch, "version", None)
+    hip = getattr(v, "hip", None)
+    cuda = getattr(v, "cuda", None)
+    out["hip_version"] = str(hip) if hip else ""
+    out["cuda_version"] = str(cuda) if cuda else ""
+    try:
+        import torchaudio  # noqa: F401
+        out["torchaudio_installed"] = True
+    except Exception:
+        pass
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+        name = str(torch.cuda.get_device_name(0) or "")
+        out["gpu_available"] = True
+        out["gpu_name"] = name
+        out["gpu_backend"] = "rocm" if (hip or "amd" in name.lower() or "radeon" in name.lower()) else "cuda"
+    else:
+        try:
+            import torch_directml
+            if torch_directml.is_available() and torch_directml.device_count() > 0:
+                out["gpu_available"] = True
+                out["gpu_backend"] = "directml"
+                out["gpu_name"] = str(torch_directml.device_name(0) or "")
+        except Exception:
+            pass
+except Exception:
+    pass
+print(json.dumps(out, ensure_ascii=False))
+'@
+    try {
+        # Encode as UTF-8 Base64 so Windows PowerShell 5.1 does not strip embedded double quotes.
+        $probeBytes = [System.Text.Encoding]::UTF8.GetBytes($probeCode)
+        $probeB64 = [Convert]::ToBase64String($probeBytes)
+        $raw = & $PythonPath -c "import base64; exec(base64.b64decode('$probeB64').decode('utf-8'))" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $null -ne $raw) {
+            $jsonStr = ([string]($raw | Out-String)).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($jsonStr)) {
+                $parsed = $jsonStr | ConvertFrom-Json
+                $fallback.torch_installed = [bool]$parsed.torch_installed
+                $fallback.torchaudio_installed = [bool]$parsed.torchaudio_installed
+                $fallback.torch_version = [string]$parsed.torch_version
+                $fallback.gpu_available = [bool]$parsed.gpu_available
+                $fallback.gpu_backend = [string]$parsed.gpu_backend
+                $fallback.gpu_name = [string]$parsed.gpu_name
+                $fallback.cuda_version = [string]$parsed.cuda_version
+                $fallback.hip_version = [string]$parsed.hip_version
+            }
+        }
+    } catch { }
+    return $fallback
+}
+
 $StampPath = Join-Path $TargetDir '.voicelab_ready.json'
 $CkptDir = Join-Path $TargetDir 'checkpoints'
 $HfCacheDir = Join-Path $TargetDir 'hf_cache'
@@ -254,6 +440,7 @@ if ($CheckOnly) {
     $pyFound = ''
     $pyVersion = ''
     $depsReady = $false
+    $gpuStatus = Get-TorchGpuStatus -PythonPath ''
     try {
         $pyFound = Resolve-TargetPython -Explicit $PythonExe
         $pyVerRaw = & $pyFound -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null
@@ -262,6 +449,7 @@ if ($CheckOnly) {
         }
         & $pyFound -c "import torch, openvoice, melo, librosa, transformers, numpy" *> $null
         $depsReady = ($LASTEXITCODE -eq 0)
+        $gpuStatus = Get-TorchGpuStatus -PythonPath $pyFound
     } catch { }
     $ckptInfo = Get-CheckpointsStatus -CkptRoot $CkptDir
     $ckptsReady = [bool]$ckptInfo.checkpoints_ready
@@ -281,6 +469,12 @@ if ($CheckOnly) {
         jp_ready = [bool]$ckptInfo.jp_ready
         en_ready = [bool]$ckptInfo.en_ready
         languages_ready = $ckptInfo.languages_ready
+        gpu_available = [bool]$gpuStatus.gpu_available
+        gpu_backend = [string]$gpuStatus.gpu_backend
+        gpu_name = [string]$gpuStatus.gpu_name
+        torch_version = [string]$gpuStatus.torch_version
+        cuda_version = [string]$gpuStatus.cuda_version
+        hip_version = [string]$gpuStatus.hip_version
         python_exe = $pyFound
         python_version = $pyVersion
         target_dir = $TargetDir
@@ -303,14 +497,29 @@ try {
     $env:HF_HUB_DISABLE_XET = '1'
     $env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
 
+    # Capture any user-explicit HF_ENDPOINT before auto-selection so we never discard or overwrite it.
+    $preExistingHfEndpoint = [string]$env:HF_ENDPOINT
+    $hasPreExistingHfEndpoint = -not [string]::IsNullOrWhiteSpace($preExistingHfEndpoint)
+
     # Probe HuggingFace reachability before forcing HF_ENDPOINT so proxies where
     # hf-mirror.com fails still use official huggingface.co smoothly.
     $selectedHfEndpoint = ''
-    if ($MirrorMode -eq 'cn') {
-        if (Test-UrlReachable -Url 'https://hf-mirror.com') {
+    if ($hasPreExistingHfEndpoint) {
+        $selectedHfEndpoint = ''
+        Write-Host "[STAGE] Preserving user-configured HF_ENDPOINT: $($preExistingHfEndpoint.Trim())"
+    } elseif ($MirrorMode -eq 'cn') {
+        if (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
             Write-Host '[STAGE] Using HF mirror: https://hf-mirror.com'
+        } elseif (Test-UrlReachable -Url 'https://huggingface.co') {
+            Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+            $selectedHfEndpoint = ''
+            Write-Host '[STAGE] hf-mirror.com redirects to huggingface.co (308); keeping default official HF_ENDPOINT.'
+        } else {
+            Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
+            $selectedHfEndpoint = ''
+            Write-Host '[STAGE] hf-mirror.com HEAD probe failed; not persisting hf_endpoint in ready stamp.'
         }
     } elseif ($MirrorMode -eq 'global') {
         Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
@@ -321,7 +530,7 @@ try {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
             Write-Host '[STAGE] Official huggingface.co reachable; keeping default HF_ENDPOINT.'
-        } elseif (Test-UrlReachable -Url 'https://hf-mirror.com') {
+        } elseif (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
             Write-Host '[STAGE] huggingface.co unreachable; switching HF_ENDPOINT to https://hf-mirror.com'
@@ -368,31 +577,122 @@ try {
     Write-Host '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
     Invoke-PipInstall -Packages @('setuptools==80.9.0', 'wheel') -Label 'build helpers'
 
-    Write-Host '[PROGRESS] 25% Installing CPU PyTorch 2.3.1...'
-    & $ResolvedPy -c "import torch, torchaudio; assert torch.__version__.startswith('2.3.1')" *> $null
-    if ($LASTEXITCODE -ne 0) {
-        $torchOk = $false
-        $torchIndexes = @(
-            'https://download.pytorch.org/whl/cpu',
-            'https://pypi.tuna.tsinghua.edu.cn/simple',
-            'https://pypi.org/simple'
-        )
-        if ($MirrorMode -eq 'cn') {
-            $torchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
+    Write-Host '[PROGRESS] 25% Checking / installing PyTorch (CPU / NVIDIA CUDA / AMD ROCm)...'
+    $existingTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
+    $hwGpu = Get-DetectedGpuHardware
+
+    $targetAccel = 'cpu'
+    if ($DeviceMode -eq 'cuda') {
+        $targetAccel = 'cuda'
+    } elseif ($DeviceMode -eq 'rocm') {
+        $targetAccel = 'rocm'
+    } elseif ($DeviceMode -eq 'gpu') {
+        if ($hwGpu.has_nvidia) { $targetAccel = 'cuda' }
+        elseif ($hwGpu.has_amd) { $targetAccel = 'rocm' }
+        else { $targetAccel = 'cpu' }
+    } elseif ($DeviceMode -eq 'auto') {
+        if ($existingTorch.gpu_available) {
+            $targetAccel = [string]$existingTorch.gpu_backend
+        } elseif ($hwGpu.has_nvidia) {
+            $targetAccel = 'cuda'
+        } elseif ($hwGpu.has_amd -and -not [string]::IsNullOrWhiteSpace($hwGpu.rocm_arch)) {
+            $targetAccel = 'rocm'
+        } else {
+            $targetAccel = 'cpu'
         }
-        foreach ($tidx in $torchIndexes) {
-            Write-Host "[STAGE] Installing torch==2.3.1 torchaudio==2.3.1 via $tidx"
-            & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $tidx 'torch==2.3.1' 'torchaudio==2.3.1'
-            if ($LASTEXITCODE -eq 0) {
-                $torchOk = $true
-                break
+    }
+
+    $keepExistingGpu = (
+        $existingTorch.gpu_available -and
+        $existingTorch.torchaudio_installed -and
+        (
+            ($DeviceMode -in @('auto', 'gpu', 'cpu')) -or
+            ($existingTorch.gpu_backend -eq $targetAccel)
+        )
+    )
+    if ($keepExistingGpu) {
+        Write-Host ("[STAGE] Keeping existing GPU PyTorch {0} ({1}: {2})." -f $existingTorch.torch_version, $existingTorch.gpu_backend, $existingTorch.gpu_name)
+    } elseif ($targetAccel -eq 'cpu' -and $existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
+        Write-Host '[STAGE] CPU PyTorch 2.3.1 already installed, skipping.'
+    } else {
+        $torchOk = $false
+
+        if ($targetAccel -eq 'cuda') {
+            $cudaIndexes = @(
+                'https://download.pytorch.org/whl/cu124',
+                'https://download.pytorch.org/whl/cu126',
+                'https://download.pytorch.org/whl/cu128'
+            )
+            foreach ($cidx in $cudaIndexes) {
+                Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
+                & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $cidx 'torch' 'torchaudio'
+                if ($LASTEXITCODE -eq 0) {
+                    $torchOk = $true
+                    break
+                }
+            }
+            if (-not $torchOk) {
+                Write-Host '[STAGE] CUDA PyTorch install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable.'
+            }
+        } elseif ($targetAccel -eq 'rocm') {
+            $rocmArch = [string]$hwGpu.rocm_arch
+            if ([string]::IsNullOrWhiteSpace($rocmArch)) {
+                Write-Host "[STAGE] AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override. Falling back to CPU PyTorch 2.3.1."
+            } else {
+                $rocmIndexes = @(
+                    'https://stable.repo.amd.com/rocm/whl-next/',
+                    'https://repo.amd.com/rocm/whl-multi-arch/'
+                )
+                if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_ROCM_INDEX)) {
+                    $rocmIndexes = @($env:OPENVTS_ROCM_INDEX.Trim()) + $rocmIndexes
+                }
+                $torchSpec = "torch[device-$rocmArch]"
+                foreach ($ridx in $rocmIndexes) {
+                    Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
+                    & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $ridx $torchSpec 'torchaudio'
+                    if ($LASTEXITCODE -eq 0) {
+                        $torchOk = $true
+                        break
+                    }
+                }
+                if (-not $torchOk) {
+                    Write-Host "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable."
+                }
             }
         }
+
         if (-not $torchOk) {
-            throw 'Failed to install torch==2.3.1 and torchaudio==2.3.1.'
+            # Re-probe before falling back so a failed GPU install never overwrites a working GPU torch.
+            $postFailTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
+            if ($postFailTorch.gpu_available -and $postFailTorch.torchaudio_installed) {
+                $torchOk = $true
+                Write-Host ("[STAGE] GPU install failed; retaining existing usable GPU PyTorch {0} ({1}: {2})." -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_name)
+            } elseif ($existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
+                $torchOk = $true
+                Write-Host '[STAGE] Keeping existing CPU PyTorch 2.3.1.'
+            } else {
+                $torchIndexes = @(
+                    'https://download.pytorch.org/whl/cpu',
+                    'https://pypi.tuna.tsinghua.edu.cn/simple',
+                    'https://pypi.org/simple'
+                )
+                if ($MirrorMode -eq 'cn') {
+                    $torchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
+                }
+                foreach ($tidx in $torchIndexes) {
+                    Write-Host "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
+                    & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $tidx 'torch==2.3.1' 'torchaudio==2.3.1'
+                    if ($LASTEXITCODE -eq 0) {
+                        $torchOk = $true
+                        break
+                    }
+                }
+            }
         }
-    } else {
-        Write-Host '[STAGE] PyTorch 2.3.1 already installed, skipping.'
+
+        if (-not $torchOk) {
+            throw 'Failed to install PyTorch and torchaudio.'
+        }
     }
 
     Write-Host '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins)...'
@@ -527,9 +827,17 @@ try {
     }
 
     $convSha = Get-Sha256Hex -Path (Join-Path $CkptDir 'converter\checkpoint.pth')
+    $finalGpu = Get-TorchGpuStatus -PythonPath $ResolvedPy
     $stamp = [ordered]@{
         ready = $true
         architecture = 'unified-python-3.11-in-process'
+        device_mode = $DeviceMode
+        torch_version = [string]$finalGpu.torch_version
+        gpu_available = [bool]$finalGpu.gpu_available
+        gpu_backend = [string]$finalGpu.gpu_backend
+        gpu_name = [string]$finalGpu.gpu_name
+        cuda_version = [string]$finalGpu.cuda_version
+        hip_version = [string]$finalGpu.hip_version
         python_exe = $ResolvedPy
         python_version = $pyVer
         openvoice_commit = $OpenVoiceCommit

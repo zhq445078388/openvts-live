@@ -580,7 +580,8 @@ class VoiceMixerDialog(QDialog):
             ratio_card,
         )
         self.blend_tip_label.setToolTip(
-            "底层引擎：低档 OpenVoice V2 + MeloTTS（支持最多 12 轨真实声纹混合）"
+            "底层引擎：OpenVoice V2 + MeloTTS（支持低档 CPU / 中档 GPU 加速，"
+            "最多 12 轨真实声纹混合）"
         )
         self.blend_tip_label.setWordWrap(True)
         self.blend_tip_label.setStyleSheet(MUTED_TEXT_STYLE)

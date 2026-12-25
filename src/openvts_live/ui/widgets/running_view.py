@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 _TIER_SHORT_LABELS: dict[str, str] = {
     "low": "标准",
-    "medium": "增强",
+    "medium": "中档",
     "high": "旗舰",
 }
 _LANG_SHORT_LABELS: dict[str, str] = {
@@ -57,12 +57,27 @@ _LANG_SHORT_LABELS: dict[str, str] = {
 }
 
 
-def format_tts_tier_badge(tier: str, language: str) -> tuple[str, str]:
+def format_tts_tier_badge(
+    tier: str,
+    language: str,
+    *,
+    active_device: str | None = None,
+) -> tuple[str, str]:
     """Return ``(plain_label, technical_tooltip)`` for the active TTS tier/language badge."""
     caps = get_tts_capabilities(tier)
     tier_key = str(tier or "low").strip().lower()
     lang_code = str(language or "ZH").strip().upper()
-    tier_short = _TIER_SHORT_LABELS.get(tier_key, "标准")
+    if tier_key == "medium":
+        if active_device is not None:
+            tier_short = (
+                "中档（CPU 回退）"
+                if str(active_device).strip().lower() == "cpu"
+                else "中档 GPU"
+            )
+        else:
+            tier_short = _TIER_SHORT_LABELS["medium"]
+    else:
+        tier_short = _TIER_SHORT_LABELS.get(tier_key, "标准")
     lang_short = _LANG_SHORT_LABELS.get(lang_code, lang_code)
     return (
         f"声音：{tier_short} · {lang_short}",
@@ -770,7 +785,18 @@ class RunningViewWidget(QWidget):
 
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
-        label, tooltip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        active_device: str | None = None
+        if self._tts_service is not None:
+            synth = getattr(self._tts_service, "_synthesizer", None)
+            resolved = getattr(synth, "_resolved_device", None) if synth is not None else None
+            dev = getattr(resolved, "device", None) if resolved is not None else None
+            if isinstance(dev, str) and dev.strip():
+                active_device = dev.strip()
+        label, tooltip = format_tts_tier_badge(
+            cfg.audio.tts_tier,
+            cfg.audio.tts_language,
+            active_device=active_device,
+        )
         self.tts_tier_badge.setText(label)
         self.tts_tier_badge.setToolTip(tooltip)
 

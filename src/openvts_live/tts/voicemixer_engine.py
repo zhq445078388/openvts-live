@@ -1,8 +1,12 @@
-"""In-process OpenVoice V2 + MeloTTS low-tier TTS engine for OpenVTS-Live.
+"""In-process OpenVoice V2 + MeloTTS TTS engine (CPU low tier / GPU medium tier).
 
 Runs the vendored headless ``voicelab.engine.OpenVoiceEngine`` directly inside
 OpenVTS-Live's **single unified Python interpreter** under a thread ``RLock``
 (zero second Python, zero FastAPI/uvicorn subprocess, zero loopback port).
+
+Supports runtime CPU (``low`` tier) and GPU (``medium`` tier, covering both
+NVIDIA CUDA and AMD ROCm/HIP, plus DirectML fallback) switching with automatic
+MeloTTS global BERT cache cleanup and GPU allocator release.
 
 Upstream weights notice:
 OpenVoice V2 pretrained weights downloaded into ``<runtime_dir>/checkpoints/``
@@ -43,6 +47,17 @@ from openvts_live.tts.engine import (
     _clamp_speed,
     _clamp_speed_multiplier,
 )
+from openvts_live.tts.gpu_runtime import (
+    ResolvedDevice,
+    TorchGPURuntime,
+    clear_torch_gpu_cache,
+    detect_torch_gpu_runtime,
+    format_gpu_backend_label,
+    invalidate_gpu_runtime_cache,
+    normalize_device_preference,
+    resolve_inference_device,
+    rocm_conv_inference_context,
+)
 from openvts_live.tts.pitch import shift_pitch_formant_preserving
 from openvts_live.tts.postprocess import (
     normalize_postprocess_options,
@@ -62,11 +77,48 @@ _BASE_SPEAKER_BY_LANGUAGE: dict[str, str] = {
 MAX_TEXT_CHARS = 280
 MAX_MIX_SOURCES = 12
 READY_STAMP_FILENAME = ".voicelab_ready.json"
+OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
 DEFAULT_TAU = 0.3
 
 _STRONG_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
 _SOFT_SPLIT_RE = re.compile(r"(?<=[，、,:：])")
 _GLOBAL_ENGINE_LOCK = threading.RLock()
+_LAST_ACTIVE_TORCH_DEVICE: str | None = None
+_LAST_ACTIVE_ENGINE_ID: int | None = None
+_AUTO_INJECTED_HF_ENDPOINT: str | None = None
+
+
+class _EngineClosedError(RuntimeError):
+    """Raised internally when a disposed engine attempts to recreate a backend."""
+
+_MELO_BERT_MODULES: tuple[str, ...] = (
+    "melo.text.chinese_bert",
+    "melo.text.chinese_mix_bert",
+    "melo.text.japanese_bert",
+    "melo.text.english_bert",
+    "melo.text.french_bert",
+    "melo.text.spanish_bert",
+    "melo.text.korean_bert",
+)
+
+
+def clear_melo_bert_device_caches() -> None:
+    """Clear MeloTTS's module-level BERT model caches before switching inference devices.
+
+    MeloTTS stores BERT weights in module globals keyed only by model ID (not
+    device). Without clearing them on CPU <-> GPU transitions (both NVIDIA CUDA
+    and AMD ROCm), tensors remain pinned to the previous device and raise
+    ``RuntimeError: Expected all tensors to be on the same device``.
+    """
+    for mod_name in _MELO_BERT_MODULES:
+        module = sys.modules.get(mod_name)
+        if module is None:
+            continue
+        models = getattr(module, "models", None)
+        if isinstance(models, dict):
+            models.clear()
+        if hasattr(module, "model"):
+            module.model = None  # type: ignore[attr-defined]
 
 
 def _normalize_language(language: str | None) -> str:
@@ -253,6 +305,57 @@ def _read_ready_stamp_hf_endpoint(runtime_dir: Path) -> str:
     return ""
 
 
+def _sync_hf_endpoint_modules(endpoint: str) -> None:
+    """Sync already-imported ``huggingface_hub`` / ``transformers`` endpoint globals."""
+    clean = endpoint.strip().rstrip("/")
+    url_template = f"{clean}/{{repo_id}}/resolve/{{revision}}/{{filename}}"
+
+    for mod_name in ("huggingface_hub.constants", "huggingface_hub.file_download"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        if hasattr(mod, "ENDPOINT"):
+            mod.ENDPOINT = clean  # type: ignore[attr-defined]
+        if hasattr(mod, "HUGGINGFACE_CO_URL_TEMPLATE"):
+            mod.HUGGINGFACE_CO_URL_TEMPLATE = url_template  # type: ignore[attr-defined]
+
+    hf_api_mod = sys.modules.get("huggingface_hub.hf_api")
+    if hf_api_mod is not None:
+        if hasattr(hf_api_mod, "ENDPOINT"):
+            hf_api_mod.ENDPOINT = clean  # type: ignore[attr-defined]
+        if hasattr(hf_api_mod, "_api"):
+            hf_api_mod._api = None  # type: ignore[attr-defined]
+        hf_api_cls = getattr(hf_api_mod, "HfApi", None)
+        if hf_api_cls is not None and hasattr(hf_api_cls, "endpoint"):
+            with contextlib.suppress(AttributeError, TypeError):
+                hf_api_cls.endpoint = clean
+
+    hub_mod = sys.modules.get("transformers.utils.hub")
+    if hub_mod is not None:
+        if hasattr(hub_mod, "HUGGINGFACE_CO_RESOLVE_ENDPOINT"):
+            hub_mod.HUGGINGFACE_CO_RESOLVE_ENDPOINT = clean  # type: ignore[attr-defined]
+        if hasattr(hub_mod, "HUGGINGFACE_CO_PREFIX"):
+            hub_mod.HUGGINGFACE_CO_PREFIX = (  # type: ignore[attr-defined]
+                f"{clean}/{{model_id}}/resolve/{{revision}}/{{filename}}"
+            )
+
+
+def _is_hf_mirror_metadata_error(exc: BaseException) -> bool:
+    """Return ``True`` when ``exc`` looks like a HuggingFace mirror 308/metadata failure."""
+    cur: BaseException | None = exc
+    seen = 0
+    while cur is not None and seen < 5:
+        seen += 1
+        if type(cur).__name__ == "FileMetadataError":
+            return True
+        msg = str(cur).lower()
+        if "hf-mirror" in msg or "308" in msg:
+            return True
+        next_exc = cur.__cause__ or cur.__context__
+        cur = next_exc if next_exc is not cur else None
+    return False
+
+
 def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     data_root = runtime_dir / "data"
     dirs = {
@@ -289,6 +392,9 @@ class OpenVoiceMixerTTSEngine:
         vendor_dir: Path | str | None = None,
         *,
         language: str = "ZH",
+        device: str = "cpu",
+        fallback_to_cpu: bool = True,
+        gpu_runtime: TorchGPURuntime | None = None,
         postprocess_options: Mapping[str, Any] | None = None,
         speed_multiplier: float = 1.0,
         tau: float = DEFAULT_TAU,
@@ -304,6 +410,11 @@ class OpenVoiceMixerTTSEngine:
             else resolve_vendor_voicemixer_dir().resolve()
         )
         self.language = _normalize_language(language)
+        self._device_preference = normalize_device_preference(device)
+        self._fallback_to_cpu = bool(fallback_to_cpu)
+        self._gpu_runtime_override = gpu_runtime
+        self._resolved_device: ResolvedDevice | None = None
+        self._fallback_logged = False
         self.postprocess_options = normalize_postprocess_options(postprocess_options)
         self.speed_multiplier = _clamp_speed_multiplier(speed_multiplier)
         self.tau = max(0.0, min(1.0, float(tau)))
@@ -320,6 +431,148 @@ class OpenVoiceMixerTTSEngine:
         self._lock = threading.RLock()
         self._preset_ready_cache: set[str] = set()
         self._file_sha_to_speaker: dict[str, str] = {}
+        self._closed = False
+
+    def _maybe_fallback_hf_endpoint(self, exc: BaseException) -> bool:
+        """Switch auto-injected mirror ``HF_ENDPOINT`` back to official HuggingFace on error."""
+        global _AUTO_INJECTED_HF_ENDPOINT
+        with _GLOBAL_ENGINE_LOCK:
+            injected = (_AUTO_INJECTED_HF_ENDPOINT or "").strip().rstrip("/")
+            if not injected:
+                return False
+            current = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+            if current != injected:
+                # User explicitly changed HF_ENDPOINT; drop stale auto-injection provenance.
+                _AUTO_INJECTED_HF_ENDPOINT = None
+                return False
+            if not _is_hf_mirror_metadata_error(exc):
+                return False
+            logger.warning(
+                "Auto-configured HF_ENDPOINT (%s) failed with mirror metadata error (%s); "
+                "falling back to %s and retrying once.",
+                current,
+                exc,
+                OFFICIAL_HF_ENDPOINT,
+            )
+            os.environ["HF_ENDPOINT"] = OFFICIAL_HF_ENDPOINT
+            _sync_hf_endpoint_modules(OFFICIAL_HF_ENDPOINT)
+            _AUTO_INJECTED_HF_ENDPOINT = None
+            clear_melo_bert_device_caches()
+            return True
+
+    def _resolve_device(self, *, refresh: bool = False) -> ResolvedDevice:
+        if self._resolved_device is not None and not refresh:
+            return self._resolved_device
+        runtime = (
+            self._gpu_runtime_override
+            if self._gpu_runtime_override is not None
+            else detect_torch_gpu_runtime()
+        )
+        resolved = resolve_inference_device(
+            self._device_preference,
+            fallback_to_cpu=self._fallback_to_cpu,
+            runtime=runtime,
+        )
+        self._resolved_device = resolved
+        return resolved
+
+    @property
+    def requested_device(self) -> str:
+        """Normalized requested device preference (e.g. ``cpu``, ``gpu``, ``rocm:0``)."""
+        return self._device_preference
+
+    @property
+    def device(self) -> str:
+        """Active concrete torch device string (e.g. ``cpu``, ``cuda:0``)."""
+        if self._engine is not None:
+            eng_dev = getattr(self._engine, "device", None)
+            if isinstance(eng_dev, str) and eng_dev.strip():
+                return eng_dev.strip()
+        return self._resolve_device().device
+
+    @property
+    def gpu_backend(self) -> str:
+        """Resolved accelerator backend: ``rocm``, ``cuda``, ``directml``, or ``cpu``."""
+        return self._resolve_device().backend
+
+    @property
+    def gpu_name(self) -> str | None:
+        """Human-readable active GPU name when running on GPU, else ``None``."""
+        return self._resolve_device().gpu_name
+
+    @property
+    def used_cpu_fallback(self) -> bool:
+        """``True`` when GPU was requested but unavailable and engine fell back to CPU."""
+        return self._resolve_device().used_cpu_fallback
+
+    @property
+    def fallback_reason(self) -> str:
+        """Diagnostic reason when ``used_cpu_fallback`` is ``True``."""
+        return self._resolve_device().fallback_reason
+
+    def device_info(self) -> dict[str, Any]:
+        """Return structured runtime device & GPU availability details."""
+        resolved = self._resolve_device()
+        payload = resolved.to_dict()
+        payload["device"] = self.device
+        payload["backend_label"] = format_gpu_backend_label(resolved.backend, resolved.vendor)
+        return payload
+
+    def switch_device(
+        self,
+        device: str,
+        *,
+        strict: bool = False,
+        gpu_runtime: TorchGPURuntime | None = None,
+    ) -> dict[str, Any]:
+        """Switch inference device (CPU <-> NVIDIA CUDA / AMD ROCm / DirectML) safely.
+
+        Releases loaded OpenVoice converter & MeloTTS models, drops MeloTTS's
+        module-level BERT global caches, and flushes GPU allocator memory under
+        ``_GLOBAL_ENGINE_LOCK`` so subsequent synthesis runs cleanly on the new
+        device without cross-device tensor errors.
+        """
+        global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID
+        normalized = normalize_device_preference(device)
+        runtime = (
+            gpu_runtime
+            if gpu_runtime is not None
+            else (
+                self._gpu_runtime_override
+                if self._gpu_runtime_override is not None
+                else detect_torch_gpu_runtime()
+            )
+        )
+        new_resolved = resolve_inference_device(
+            normalized,
+            fallback_to_cpu=not strict,
+            runtime=runtime,
+        )
+        with _GLOBAL_ENGINE_LOCK, self._lock:
+            prev_device = self._resolved_device.device if self._resolved_device else None
+            self._device_preference = normalized
+            self._fallback_to_cpu = not strict
+            if gpu_runtime is not None:
+                self._gpu_runtime_override = gpu_runtime
+            self._resolved_device = new_resolved
+            self._fallback_logged = False
+            self._init_failed = False
+
+            if self._engine is not None and self._injected_engine is None:
+                with contextlib.suppress(Exception):
+                    self._engine.close()
+                self._engine = None
+
+            if (
+                prev_device != new_resolved.device
+                or new_resolved.device != _LAST_ACTIVE_TORCH_DEVICE
+            ):
+                clear_melo_bert_device_caches()
+                clear_torch_gpu_cache()
+                _LAST_ACTIVE_TORCH_DEVICE = None
+                _LAST_ACTIVE_ENGINE_ID = None
+
+        return self.device_info()
 
     def is_real_model_ready(self) -> bool:
         """Return ``True`` when the unified single-Python OpenVoice V2 + MeloTTS stack is ready."""
@@ -344,9 +597,24 @@ class OpenVoiceMixerTTSEngine:
         cfg_mod.EMBEDDING_CACHE_DIR = dirs["embedding_cache"]
 
     def _ensure_backend(self) -> tuple[Any, Any, Any]:
-        with self._lock:
+        global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID, _AUTO_INJECTED_HF_ENDPOINT
+        with _GLOBAL_ENGINE_LOCK, self._lock:
+            if self._closed:
+                raise _EngineClosedError("语音引擎已关闭，无法重新初始化后端")
+
             if self.runtime_dir is not None and self._injected_engine is None:
+                current_hf_before = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+                had_hf_endpoint = bool(current_hf_before)
                 dirs = _configure_voicelab_env(self.runtime_dir)
+                if not had_hf_endpoint:
+                    injected = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+                    if injected:
+                        _AUTO_INJECTED_HF_ENDPOINT = injected
+                elif (
+                    _AUTO_INJECTED_HF_ENDPOINT
+                    and current_hf_before != _AUTO_INJECTED_HF_ENDPOINT
+                ):
+                    _AUTO_INJECTED_HF_ENDPOINT = None
             else:
                 dirs = None
 
@@ -357,6 +625,9 @@ class OpenVoiceMixerTTSEngine:
             ):
                 if self._voicelab_config is not None and dirs is not None:
                     self._apply_voicelab_paths(self._voicelab_config, dirs)
+                if self._injected_engine is None:
+                    _LAST_ACTIVE_ENGINE_ID = id(self)
+                    _LAST_ACTIVE_TORCH_DEVICE = self._resolve_device().device
                 return self._engine, self._storage, self._embeddings
 
             if not (self.vendor_dir / "voicelab" / "engine.py").is_file():
@@ -374,10 +645,33 @@ class OpenVoiceMixerTTSEngine:
             if dirs is not None:
                 self._apply_voicelab_paths(vl_config, dirs)
 
+            resolved = self._resolve_device()
+            if resolved.used_cpu_fallback and not self._fallback_logged:
+                self._fallback_logged = True
+                logger.warning(
+                    "GPU TTS requested (%s) but unavailable (%s); falling back to CPU.",
+                    resolved.requested,
+                    resolved.fallback_reason,
+                )
+
+            if (
+                _LAST_ACTIVE_TORCH_DEVICE is not None
+                and resolved.device != _LAST_ACTIVE_TORCH_DEVICE
+            ):
+                logger.info(
+                    "OpenVoice+Melo device transition %s -> %s; clearing MeloTTS BERT caches.",
+                    _LAST_ACTIVE_TORCH_DEVICE,
+                    resolved.device,
+                )
+                clear_melo_bert_device_caches()
+                clear_torch_gpu_cache()
+
             self._voicelab_config = vl_config
             self._storage = vl_storage
             self._embeddings = vl_embeddings
-            self._engine = OpenVoiceEngine(device="cpu")
+            self._engine = OpenVoiceEngine(device=resolved.device)
+            _LAST_ACTIVE_TORCH_DEVICE = resolved.device
+            _LAST_ACTIVE_ENGINE_ID = id(self)
             return self._engine, self._storage, self._embeddings
 
     def _ensure_preset_recording(
@@ -399,42 +693,48 @@ class OpenVoiceMixerTTSEngine:
         )
         assert preset is not None
 
-        model = engine._tts_model(preset.language)
-        spk2id = model.hps.data.spk2id
-        if preset.speaker not in spk2id:
-            raise ValueError(
-                f"MeloTTS {preset.language} model missing speaker {preset.speaker!r}; "
-                f"available: {sorted(spk2id.keys())}"
-            )
-        speaker_id = spk2id[preset.speaker]
+        resolved = self._resolve_device()
+        for attempt in range(2):
+            tmp_path: Path | None = None
+            try:
+                with rocm_conv_inference_context(resolved.backend):
+                    model = engine._tts_model(preset.language)
+                    spk2id = model.hps.data.spk2id
+                    if preset.speaker not in spk2id:
+                        raise ValueError(
+                            f"MeloTTS {preset.language} model missing speaker {preset.speaker!r}; "
+                            f"available: {sorted(spk2id.keys())}"
+                        )
+                    speaker_id = spk2id[preset.speaker]
 
-        tmp_path: Path | None = None
-        try:
-            fd, raw_tmp = tempfile.mkstemp(prefix=f"melo-{preset.id}-", suffix=".wav")
-            os.close(fd)
-            tmp_path = Path(raw_tmp)
-            logger.info(
-                "Generating built-in MeloTTS reference clip %s (%s/%s)",
-                preset.id,
-                preset.language,
-                preset.speaker,
-            )
-            model.tts_to_file(preset.preview_text, speaker_id, str(tmp_path), speed=1.0)
-            storage_mod.add_recording(
-                preset.id,
-                tmp_path,
-                original_filename=f"{preset.name}.wav",
-                source="preset",
-                move=True,
-            )
-            tmp_path = None
-        except Exception:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
-            with contextlib.suppress(Exception):
-                shutil.rmtree(storage_mod.speaker_dir(preset.id), ignore_errors=True)
-            raise
+                    fd, raw_tmp = tempfile.mkstemp(prefix=f"melo-{preset.id}-", suffix=".wav")
+                    os.close(fd)
+                    tmp_path = Path(raw_tmp)
+                    logger.info(
+                        "Generating built-in MeloTTS reference clip %s (%s/%s)",
+                        preset.id,
+                        preset.language,
+                        preset.speaker,
+                    )
+                    model.tts_to_file(preset.preview_text, speaker_id, str(tmp_path), speed=1.0)
+                storage_mod.add_recording(
+                    preset.id,
+                    tmp_path,
+                    original_filename=f"{preset.name}.wav",
+                    source="preset",
+                    move=True,
+                )
+                tmp_path = None
+                break
+            except Exception as exc:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(storage_mod.speaker_dir(preset.id), ignore_errors=True)
+                if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
+                    continue
+                raise
 
         self._preset_ready_cache.add(preset.id)
         return preset.id
@@ -571,43 +871,63 @@ class OpenVoiceMixerTTSEngine:
         effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
 
         with _GLOBAL_ENGINE_LOCK, self._lock:
-            try:
-                engine, storage_mod, embeddings_mod = self._ensure_backend()
-                mix_entries = self._resolve_mix_entries(
-                    engine, storage_mod, embeddings_mod, voice_profile, voice_id
-                )
-                blend_applied = len(mix_entries) > 1
-                audio_parts: list[np.ndarray] = []
-                sample_rate = self.default_sample_rate
-                base_speaker_key = _BASE_SPEAKER_BY_LANGUAGE.get(self.language, self.language)
-                for chunk in chunks:
-                    result = engine.synthesize(
-                        chunk,
-                        mix_entries,
-                        language=self.language,
-                        speed=effective_speed,
-                        tau=self.tau,
-                        base_speaker_key=base_speaker_key,
-                        backend="melo",
-                        postprocess=self.postprocess_options,
-                    )
-                    part, sr = _read_wav_file(Path(result.item.audio_path))
-                    sample_rate = sr
-                    if part.size > 0:
-                        audio_parts.append(part)
-
-                samples = (
-                    np.concatenate(audio_parts)
-                    if audio_parts
-                    else np.zeros(0, dtype=np.float32)
-                )
-            except Exception as exc:
-                logger.warning("In-process OpenVoice+Melo synthesis failed: %s", exc)
+            if self._closed:
                 return self._fallback_result(
                     text,
                     resolved_voice_id,
-                    f"低档语音引擎合成失败：{exc}",
+                    "语音引擎已关闭，本次合成已取消",
                 )
+            resolved = self._resolve_device()
+            for attempt in range(2):
+                try:
+                    with rocm_conv_inference_context(resolved.backend):
+                        engine, storage_mod, embeddings_mod = self._ensure_backend()
+                        mix_entries = self._resolve_mix_entries(
+                            engine, storage_mod, embeddings_mod, voice_profile, voice_id
+                        )
+                        blend_applied = len(mix_entries) > 1
+                        audio_parts: list[np.ndarray] = []
+                        sample_rate = self.default_sample_rate
+                        base_speaker_key = _BASE_SPEAKER_BY_LANGUAGE.get(
+                            self.language, self.language
+                        )
+                        for chunk in chunks:
+                            result = engine.synthesize(
+                                chunk,
+                                mix_entries,
+                                language=self.language,
+                                speed=effective_speed,
+                                tau=self.tau,
+                                base_speaker_key=base_speaker_key,
+                                backend="melo",
+                                postprocess=self.postprocess_options,
+                            )
+                            part, sr = _read_wav_file(Path(result.item.audio_path))
+                            sample_rate = sr
+                            if part.size > 0:
+                                audio_parts.append(part)
+
+                        samples = (
+                            np.concatenate(audio_parts)
+                            if audio_parts
+                            else np.zeros(0, dtype=np.float32)
+                        )
+                    break
+                except _EngineClosedError:
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        "语音引擎已关闭，本次合成已取消",
+                    )
+                except Exception as exc:
+                    if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
+                        continue
+                    logger.warning("In-process OpenVoice+Melo synthesis failed: %s", exc)
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        f"语音引擎合成失败：{exc}",
+                    )
 
         if samples.size > 0 and abs(float(pitch_shift)) >= 1e-3:
             samples = shift_pitch_formant_preserving(samples, sample_rate, float(pitch_shift))
@@ -619,10 +939,20 @@ class OpenVoiceMixerTTSEngine:
             dtype=np.float32,
         )
         duration_sec = float(samples.size) / float(sample_rate) if sample_rate > 0 else 0.0
+        resolved = self._resolve_device()
+        if resolved.backend != "cpu":
+            backend_label = format_gpu_backend_label(resolved.backend, resolved.vendor)
+            device_tag = (
+                f"{backend_label} · {resolved.gpu_name}" if resolved.gpu_name else backend_label
+            )
+        elif resolved.used_cpu_fallback:
+            device_tag = "CPU 回退"
+        else:
+            device_tag = "CPU"
         mode_detail = (
-            f"OpenVoice V2 + MeloTTS（{self.language}，{len(mix_entries)} 轨融合）"
+            f"OpenVoice V2 + MeloTTS（{self.language}，{device_tag}，{len(mix_entries)} 轨融合）"
             if blend_applied
-            else f"OpenVoice V2 + MeloTTS（{self.language}）"
+            else f"OpenVoice V2 + MeloTTS（{self.language}，{device_tag}）"
         )
         return SynthesizedAudio(
             samples=samples,
@@ -673,25 +1003,62 @@ class OpenVoiceMixerTTSEngine:
 
     def reload(self) -> bool:
         """Clear cached speaker registrations and re-initialize engine on next call."""
+        global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID
+        invalidate_gpu_runtime_cache()
         with _GLOBAL_ENGINE_LOCK, self._lock:
+            self._closed = False
             self._preset_ready_cache.clear()
             self._file_sha_to_speaker.clear()
             self._init_failed = False
+            self._resolved_device = None
+            self._fallback_logged = False
+            is_active_owner = id(self) == _LAST_ACTIVE_ENGINE_ID
             if self._engine is not None and self._injected_engine is None:
                 with contextlib.suppress(Exception):
                     self._engine.close()
                 self._engine = None
+            clear_melo_bert_device_caches()
+            clear_torch_gpu_cache()
+            if is_active_owner or _LAST_ACTIVE_ENGINE_ID is None:
+                _LAST_ACTIVE_TORCH_DEVICE = None
+                _LAST_ACTIVE_ENGINE_ID = None
         return self.is_real_model_ready()
 
     def close(self) -> None:
-        """Release underlying engine resources cleanly."""
+        """Release underlying engine resources, MeloTTS BERT caches, and GPU memory cleanly."""
+        global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID
         with _GLOBAL_ENGINE_LOCK, self._lock:
+            self._closed = True
             self._preset_ready_cache.clear()
             self._file_sha_to_speaker.clear()
-            if self._engine is not None and self._injected_engine is None:
-                with contextlib.suppress(Exception):
-                    self._engine.close()
+            had_real_engine = self._engine is not None and self._injected_engine is None
+            is_active_owner = id(self) == _LAST_ACTIVE_ENGINE_ID
+            if had_real_engine:
+                eng = self._engine
                 self._engine = None
+                if is_active_owner:
+                    with contextlib.suppress(Exception):
+                        eng.close()  # type: ignore[union-attr]
+                    clear_melo_bert_device_caches()
+                    clear_torch_gpu_cache()
+                    _LAST_ACTIVE_TORCH_DEVICE = None
+                    _LAST_ACTIVE_ENGINE_ID = None
+                else:
+                    # Stale background close: release only this engine's own model references
+                    # without clobbering a newer active engine's BERT cache or device state.
+                    with contextlib.suppress(Exception):
+                        qwen = getattr(eng, "_qwen_worker", None)
+                        if qwen is not None:
+                            qwen.close()
+                            eng._qwen_worker = None
+                        if hasattr(eng, "_converter"):
+                            eng._converter = None
+                        tts_models = getattr(eng, "_tts_models", None)
+                        if isinstance(tts_models, dict):
+                            tts_models.clear()
+            elif is_active_owner:
+                _LAST_ACTIVE_TORCH_DEVICE = None
+                _LAST_ACTIVE_ENGINE_ID = None
 
 
 __all__ = [
@@ -703,5 +1070,6 @@ __all__ = [
     "OpenVoiceMixerTTSEngine",
     "READY_STAMP_FILENAME",
     "SUPPORTED_LANGUAGES",
+    "clear_melo_bert_device_caches",
     "split_text_for_voicemixer",
 ]
