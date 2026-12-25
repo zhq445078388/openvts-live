@@ -17,60 +17,111 @@ DEFAULT_EMOTION_INTENSITY = 0.7
 MIN_COSYVOICE_SPEED = 0.5
 MAX_COSYVOICE_SPEED = 2.0
 
-# Canonical CosyVoice2 natural-language prompt templates (short, non-theatrical).
+# Canonical CosyVoice2 single-clause descriptive bodies (no negative tails).
+_EMOTION_BODIES_ZH: dict[str, str] = {
+    "friendly": "亲切热情、自然温暖",
+    "calm": "沉稳清晰、平和",
+    "gentle": "温柔耐心、轻柔",
+    "happy": "开心愉悦、充满活力",
+    "excited": "兴奋热烈、元气满满",
+    "serious": "严肃认真、坚定有力",
+    "emphasis": "认真强调、吐字清晰有力",
+    "surprised": "惊讶吃惊",
+    "questioning": "好奇疑问",
+    "thinking": "若有所思、慢慢思考",
+    "sad": "低落委屈、难过",
+    "angry": "生气不满、坚定犀利",
+    "shy": "害羞腼腆、轻柔",
+    "playful": "俏皮撒娇、带点笑意",
+    "fearful": "紧张害怕、压低声音",
+    "disgusted": "嫌弃、无语吐槽",
+    "crying": "带着哭腔和哽咽感",
+    "proud": "得意自信、带点小骄傲",
+    "tired": "疲惫困倦、有气无力",
+    "embarrassed": "尴尬窘迫、略带犹豫",
+    "tsundere": "傲娇、微微赌气又可爱",
+    "sarcastic": "调侃吐槽、略带戏谑",
+}
+
+# Tailored mild (<0.4) and strong (>=0.75) bodies for natural grammar and contrast.
+_EMOTION_BODIES_ZH_MILD: dict[str, str] = {
+    "happy": "温和、带一点淡淡笑意",
+    "excited": "兴奋、带点活力",
+    "crying": "委屈、略带轻微哭腔",
+    "disgusted": "嫌弃、有点无语",
+    "proud": "得意、带点小自信",
+    "tired": "疲惫、有点犯困",
+    "embarrassed": "尴尬、有点不好意思",
+    "tsundere": "傲娇、有点小别扭",
+    "sarcastic": "调侃、轻轻吐槽",
+    "playful": "俏皮、带点笑意",
+}
+
+_EMOTION_BODIES_ZH_STRONG: dict[str, str] = {
+    "happy": "十分开心、充满喜悦和活力",
+    "excited": "兴奋热烈、元气满满",
+    "crying": "充满哭腔和明显哽咽感",
+    "disgusted": "非常嫌弃、无语吐槽",
+    "proud": "十分得意自信、骄傲满满",
+    "tired": "十分疲惫困倦、有气无力",
+    "embarrassed": "十分尴尬窘迫、微带犹豫",
+    "tsundere": "十分傲娇、赌气嘴硬又可爱",
+    "sarcastic": "十分戏谑、满带调侃吐槽",
+}
+
+# Canonical CosyVoice2 prompt templates (unified single-sentence framing).
 EMOTION_TEMPLATES: dict[str, str | None] = {
-    "friendly": "请用亲切、自然、热情但不过度夸张的语气说话。",
-    "calm": "请用沉稳、清晰、平和的语气说话。",
-    "gentle": "请用温柔、耐心、轻柔的语气说话。",
-    "happy": "请用轻快、愉悦、有喜悦感的语气说话。",
-    "excited": "请用非常兴奋、元气满满、活泼热烈的语气说话。",
-    "serious": "请用严肃、明确、有力度但不喊叫的语气说话。",
-    "emphasis": "请用认真强调、吐字清晰有力的语气说话。",
-    "surprised": "请用自然惊讶的语气说话，避免夸张表演。",
-    "questioning": "请体现疑问，突出疑问重点，句尾自然收束。",
-    "thinking": "请用若有所思、缓慢思考的语气说话。",
-    "sad": "请用低落、略带委屈和难过的语气说话，保持克制自然。",
-    "angry": "请用生气、不满、语气坚定的方式说话，不要尖叫。",
-    "shy": "请用害羞、略带腼腆和轻柔的语气说话，保持自然。",
-    "playful": "请用俏皮、撒娇、带一点笑意的语气说话，不要过度表演。",
-    "fearful": "紧张害怕、略带发颤或压低声音但吐字清晰的语气。",
-    "disgusted": "略带嫌弃、无语、微皱眉头的吐槽语气，不要过度夸张。",
-    "crying": "带着明显哭腔和哽咽感、声音微颤地说话，保持自然不刻意做作。",
-    "proud": "得意洋洋、自信满满、带点小骄傲和轻快笑意的语气。",
-    "tired": "疲惫慵懒、略带困意和有气无力、语速偏慢放松的语气。",
-    "embarrassed": "有些尴尬窘迫、略带停顿和干笑掩饰的语气。",
-    "tsundere": "带着点傲娇、嘴硬心软、微微赌气又不失可爱的语气。",
-    "sarcastic": "带着调侃、吐槽和轻微阴阳怪气的戏谑语气，保持自然分寸。",
+    **{key: f"请用{body}的语气说话。" for key, body in _EMOTION_BODIES_ZH.items()},
     "neutral": None,
 }
 
-# Canonical CosyVoice2 English prompt templates (used when language == "EN").
+_EMOTION_BODIES_EN: dict[str, str] = {
+    "friendly": "friendly, warm, welcoming",
+    "calm": "calm, clear, steady",
+    "gentle": "gentle, patient, soft",
+    "happy": "cheerful, upbeat, happy",
+    "excited": "excited, energetic, enthusiastic",
+    "serious": "serious, clear, firm",
+    "emphasis": "clear, emphatic, earnest",
+    "surprised": "surprised, amazed",
+    "questioning": "curious, questioning",
+    "thinking": "thoughtful, pondering",
+    "sad": "subdued, sad, low",
+    "angry": "angry, firm, sharp",
+    "shy": "shy, soft, hesitant",
+    "playful": "playful, lighthearted, smiling",
+    "fearful": "fearful, nervous, hushed",
+    "disgusted": "unimpressed, annoyed, deadpan",
+    "crying": "tearful, choking-up",
+    "proud": "proud, confident, smug",
+    "tired": "tired, sleepy, low-energy",
+    "embarrassed": "embarrassed, awkward, hesitant",
+    "tsundere": "tsundere, pouty, cute",
+    "sarcastic": "teasing, witty, sarcastic",
+}
+
+_EMOTION_BODIES_EN_MILD: dict[str, str] = {
+    "happy": "lightly cheerful, warmly smiling",
+}
+
+_EMOTION_BODIES_EN_STRONG: dict[str, str] = {
+    "happy": "cheerful, joyful, energetic",
+}
+
+
+def _en_article(phrase: str) -> str:
+    stripped = phrase.strip().lower()
+    if stripped and stripped[0] in "aeiou":
+        return "an"
+    return "a"
+
+
+# Canonical CosyVoice2 English prompt templates (unified single-sentence imperative framing).
 EMOTION_TEMPLATES_EN: dict[str, str | None] = {
-    "friendly": "Please speak in a friendly, natural, warm tone without exaggerating.",
-    "calm": "Please speak in a calm, clear, steady tone.",
-    "gentle": "Please speak in a gentle, patient, soft tone.",
-    "happy": "Please speak in a cheerful, upbeat, happy tone.",
-    "excited": "Please speak with high excitement, energy, and enthusiasm.",
-    "serious": "Please speak in a serious, clear, firm tone without shouting.",
-    "emphasis": "Please speak seriously with clear emphasis and conviction.",
-    "surprised": "Please speak in a naturally surprised tone without exaggerating.",
-    "questioning": "Please speak with a natural questioning tone and clear focus.",
-    "thinking": "Please speak thoughtfully in a calm, pondering tone.",
-    "sad": "Please speak in a subdued, slightly sad, restrained tone.",
-    "angry": "Please speak in a firm, dissatisfied, annoyed tone without screaming.",
-    "shy": "Please speak in a shy, soft, slightly hesitant tone.",
-    "playful": "Please speak in a playful, lighthearted tone with a hint of a smile.",
-    "fearful": "Speak fearfully and nervously with a slightly trembling, tense tone.",
-    "disgusted": "Speak with mild disgust, annoyance, and an unimpressed, deadpan tone.",
-    "crying": "Speak with a tearful, choking-up voice on the verge of crying.",
-    "proud": "Speak proudly and smugly with bright confidence and a self-satisfied smile.",
-    "tired": "Speak in a tired, sleepy, languid, low-energy tone at a relaxed pace.",
-    "embarrassed": "Speak awkwardly and embarrassedly with slight hesitation.",
-    "tsundere": (
-        "Speak in a pouty, tsundere tone—slightly prickly on the surface yet affectionate "
-        "underneath."
-    ),
-    "sarcastic": "Speak in a teasing, witty, mildly sarcastic tone.",
+    **{
+        key: f"Please speak in {_en_article(body)} {body} tone."
+        for key, body in _EMOTION_BODIES_EN.items()
+    },
     "neutral": None,
 }
 
@@ -85,20 +136,29 @@ SPEAKING_STYLE_ALIASES: dict[str, str] = {
     "轻喘": "breathy",
 }
 
+_SPEAKING_STYLE_BODIES_ZH: dict[str, str] = {
+    "whisper": "轻声耳语、贴近麦克风说悄悄话",
+    "breathy": "轻柔带气声、呼吸感自然",
+}
+
 SPEAKING_STYLE_TEMPLATES: dict[str, str] = {
-    "whisper": "用轻声耳语、贴近麦克风说悄悄话的语气说话。",
-    "breathy": "用轻柔带气声、呼吸感明显的语气说话。",
+    key: f"请用{body}的语气说话。" for key, body in _SPEAKING_STYLE_BODIES_ZH.items()
+}
+
+_SPEAKING_STYLE_BODIES_EN: dict[str, str] = {
+    "whisper": "soft, intimate whisper",
+    "breathy": "soft, airy, breathy",
 }
 
 SPEAKING_STYLE_TEMPLATES_EN: dict[str, str] = {
-    "whisper": "Speak in a soft, intimate whisper.",
-    "breathy": "Speak in a soft, airy, breathy voice.",
+    "whisper": "Please speak in a soft, intimate whisper.",
+    "breathy": "Please speak in a soft, airy, breathy tone.",
 }
 
 INTENSITY_HINTS_EN: tuple[tuple[float, str], ...] = (
-    (0.4, "Keep the emotion subtle and natural."),
-    (0.75, "Use a natural, moderate emotional intensity."),
-    (1.01, "Express the emotion clearly while staying natural."),
+    (0.4, "slightly"),
+    (0.75, "naturally"),
+    (1.01, "very"),
 )
 # Mapping from Chinese/English aliases across openvts-live -> canonical EMOTION_TEMPLATES keys.
 EMOTION_ALIASES: dict[str, str] = {
@@ -253,9 +313,9 @@ EMOTION_ALIASES: dict[str, str] = {
 }
 
 INTENSITY_HINTS: tuple[tuple[float, str], ...] = (
-    (0.4, "语气轻微，保持自然，不要夸张。"),
-    (0.75, "语气自然，情绪强度适中。"),
-    (1.01, "情绪表达明显一些，但仍然自然、不要表演化。"),
+    (0.4, "略微"),
+    (0.75, "自然"),
+    (1.01, "十分"),
 )
 
 
@@ -329,6 +389,32 @@ def _ensure_prompt_end(instruction: str) -> str:
     return cleaned
 
 
+def _format_emotion_body(canonical: str, intensity: float | None, *, is_en: bool) -> str:
+    value = clamp_emotion_intensity(intensity)
+    if is_en:
+        body = _EMOTION_BODIES_EN[canonical]
+        if value < 0.4:
+            if canonical in _EMOTION_BODIES_EN_MILD:
+                return f"slightly {_EMOTION_BODIES_EN_MILD[canonical]}"
+            return f"slightly {body}"
+        if value >= 0.75:
+            if canonical in _EMOTION_BODIES_EN_STRONG:
+                return f"very {_EMOTION_BODIES_EN_STRONG[canonical]}"
+            return f"very {body}"
+        return body
+
+    body = _EMOTION_BODIES_ZH[canonical]
+    if value < 0.4:
+        if canonical in _EMOTION_BODIES_ZH_MILD:
+            return f"略微{_EMOTION_BODIES_ZH_MILD[canonical]}"
+        return f"略微{body}"
+    if value >= 0.75:
+        if canonical in _EMOTION_BODIES_ZH_STRONG:
+            return _EMOTION_BODIES_ZH_STRONG[canonical]
+        return f"十分{body}"
+    return body
+
+
 def build_cosyvoice_instruction(
     emotion: str | None = None,
     intensity: float | None = DEFAULT_EMOTION_INTENSITY,
@@ -340,7 +426,11 @@ def build_cosyvoice_instruction(
     language: str = "ZH",
     strict: bool = False,
 ) -> str | None:
-    """Build a CosyVoice2 ``inference_instruct2`` prompt ending with ``<|endofprompt|>``.
+    """Build a single-sentence CosyVoice2 ``inference_instruct2`` prompt.
+
+    Intensity is folded directly into the sentence as a leading degree modifier
+    and all extra cues are joined with commas inside one sentence before
+    ``<|endofprompt|>`` to prevent multi-sentence prompt leakage.
 
     Returns ``None`` for purely neutral requests (no emotion, emphasis, speaking style,
     or custom instruction) so callers route to fast cached ``inference_zero_shot``.
@@ -362,36 +452,56 @@ def build_cosyvoice_instruction(
     if not base and not style_text and not words:
         return None
 
-    parts: list[str] = []
-    if base:
-        parts.append(base)
-        parts.append(intensity_hint(intensity, language=lang))
-    if style_text:
-        style_key = SPEAKING_STYLE_ALIASES.get(style_text.lower())
-        style_templates = SPEAKING_STYLE_TEMPLATES_EN if is_en else SPEAKING_STYLE_TEMPLATES
-        if style_key is not None and style_key in style_templates:
-            parts.append(style_templates[style_key])
+    style_key = SPEAKING_STYLE_ALIASES.get(style_text.lower()) if style_text else None
+    style_bodies = _SPEAKING_STYLE_BODIES_EN if is_en else _SPEAKING_STYLE_BODIES_ZH
+    known_style_body = style_bodies.get(style_key) if style_key is not None else None
+
+    tone_parts: list[str] = []
+    if base and canonical is not None:
+        tone_parts.append(_format_emotion_body(canonical, intensity, is_en=is_en))
+    if known_style_body:
+        tone_parts.append(known_style_body)
+
+    clauses: list[str] = []
+    if is_en:
+        if tone_parts:
+            if known_style_body == "soft, intimate whisper" and not base:
+                clauses.append(f"Please speak in a {known_style_body}")
+            else:
+                phrase = ", ".join(tone_parts)
+                clauses.append(f"Please speak in {_en_article(phrase)} {phrase} tone")
         else:
-            parts.append(f"Speaking style: {style_text}." if is_en else f"表达风格：{style_text}。")
-    if words:
-        if is_en:
+            clauses.append("Please speak clearly and naturally")
+        if style_text and not known_style_body:
+            clauses.append(f"in a {style_text} style")
+        if words:
             joined = ", ".join(words[:8])
-            parts.append(f"Emphasize: {joined}.")
+            clauses.append(f"emphasizing {joined}")
+        sp = clamp_cosyvoice_speed(speed)
+        if sp > 1.05:
+            clauses.append("at a slightly faster, clear pace")
+        elif sp < 0.95:
+            clauses.append("at a slightly slower pace with natural pauses")
+        sentence = ", ".join(clauses) + "."
+    else:
+        if tone_parts:
+            phrase = "、".join(tone_parts)
+            clauses.append(f"请用{phrase}的语气说话")
         else:
+            clauses.append("请用自然清晰的语气说话")
+        if style_text and not known_style_body:
+            clauses.append(f"表达风格：{style_text}")
+        if words:
             joined = "、".join(words[:8])
-            parts.append(f"重点突出“{joined}”。")
+            clauses.append(f"重点突出“{joined}”")
+        sp = clamp_cosyvoice_speed(speed)
+        if sp > 1.05:
+            clauses.append("语速稍快但清晰")
+        elif sp < 0.95:
+            clauses.append("语速稍慢、停顿自然")
+        sentence = "，".join(clauses) + "。"
 
-    sp = clamp_cosyvoice_speed(speed)
-    if sp > 1.05:
-        parts.append(
-            "Speak slightly faster while staying clear." if is_en else "语速稍快，但要保持清晰。"
-        )
-    elif sp < 0.95:
-        parts.append(
-            "Speak slightly slower with natural pauses." if is_en else "语速稍慢，停顿自然。"
-        )
-
-    return _ensure_prompt_end(" ".join(part for part in parts if part))
+    return _ensure_prompt_end(sentence)
 
 
 __all__ = [

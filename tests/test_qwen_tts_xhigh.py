@@ -648,13 +648,18 @@ def test_req1_req2_emotion_intensity_jp_speed_and_new_aliases(tmp_path: Path) ->
     )
     assert "开心" in s_nan and "略微" not in s_nan and "强烈" not in s_nan
 
-    # JP speed hints with and without emotion
-    assert "やや速め" in build_qwen_emotion_instruct("happy", language="JP", speed=1.3)
-    assert "ゆっくり" in build_qwen_emotion_instruct("happy", language="JP", speed=0.75)
-    assert "やや速め" in build_qwen_emotion_instruct(None, language="JP", speed=1.3)
-    assert "ゆっくり" in build_qwen_emotion_instruct("neutral", language="JP", speed=0.75)
-    assert "语速偏快" in build_qwen_emotion_instruct(None, language="ZH", speed=1.3)
-    assert "at a brisk pace" in build_qwen_emotion_instruct("neutral", language="EN", speed=1.3)
+    # Speed hints are NOT injected into instruct (speed is applied once via DSP time-stretch).
+    assert "やや速め" not in build_qwen_emotion_instruct("happy", language="JP", speed=1.3)
+    assert "ゆっくり" not in build_qwen_emotion_instruct("happy", language="JP", speed=0.75)
+    assert build_qwen_emotion_instruct(None, language="JP", speed=1.3) == ""
+    assert build_qwen_emotion_instruct("neutral", language="JP", speed=0.75) == ""
+    assert build_qwen_emotion_instruct(None, language="ZH", speed=1.3) == ""
+    assert build_qwen_emotion_instruct("neutral", language="EN", speed=1.3) == ""
+
+    # Tightened embarrassed wording avoids slow compounded pauses.
+    s_emb = build_qwen_emotion_instruct("embarrassed", language="ZH", emotion_intensity=0.8)
+    assert "微带犹豫" in s_emb and "略带停顿" not in s_emb
+    assert "富有感染力地" not in s_emb
 
     # New emotion aliases across ZH/EN/JP
     for alias in (

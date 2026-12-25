@@ -233,6 +233,13 @@ def test_all_23_canonical_emotions_exist_across_all_layers() -> None:
         assert en_cosy is not None and en_cosy.endswith(PROMPT_END_MARKER)
         assert COSY_TEMPLATES_ZH[emo] in zh_cosy
         assert COSY_TEMPLATES_EN[emo] in en_cosy
+        zh_body = zh_cosy[: -len(PROMPT_END_MARKER)]
+        en_body = en_cosy[: -len(PROMPT_END_MARKER)]
+        assert zh_body.startswith("请用") and zh_body.endswith("的语气说话。")
+        assert zh_body.count("。") == 1 and " " not in zh_body
+        assert en_body.startswith("Please speak in ") and en_body.endswith(" tone.")
+        assert en_body.count(".") == 1
+        assert "不要" not in zh_body and "without " not in en_body.lower()
 
         zh_qwen = build_qwen_emotion_instruct(emo, language="ZH")
         en_qwen = build_qwen_emotion_instruct(emo, language="EN")

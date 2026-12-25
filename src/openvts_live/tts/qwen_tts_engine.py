@@ -235,7 +235,7 @@ _EMOTION_INSTRUCT_ZH: dict[str, str] = {
     "crying": "带着明显哭腔和哽咽感、声音微颤地说话，保持自然不刻意做作",
     "proud": "得意洋洋、自信满满、带点小骄傲和轻快笑意的语气",
     "tired": "疲惫慵懒、略带困意和有气无力、语速偏慢放松的语气",
-    "embarrassed": "有些尴尬窘迫、略带停顿和干笑掩饰的语气",
+    "embarrassed": "有些尴尬窘迫、微带犹豫和干笑掩饰的语气",
     "tsundere": "带着点傲娇、嘴硬心软、微微赌气又不失可爱的语气",
     "sarcastic": "带着调侃、吐槽和轻微阴阳怪气的戏谑语气，保持自然分寸",
 }
@@ -476,24 +476,6 @@ def _resolve_speaker_name(
     return _DEFAULT_SPEAKER_BY_LANG.get(language, "Vivian")
 
 
-def _speed_hint_for_lang(lang: str, speed: float) -> str:
-    if not math.isfinite(speed):
-        return ""
-    if speed >= 1.25:
-        if lang == "EN":
-            return "at a brisk pace"
-        if lang == "JP":
-            return "やや速めのテンポで話す"
-        return "语速偏快"
-    if speed <= 0.8:
-        if lang == "EN":
-            return "at a slow pace"
-        if lang == "JP":
-            return "ゆっくり落ち着いたテンポで話す"
-        return "语速舒缓"
-    return ""
-
-
 def build_qwen_emotion_instruct(
     emotion: str | None,
     *,
@@ -502,9 +484,14 @@ def build_qwen_emotion_instruct(
     emotion_intensity: float | None = None,
     speaking_style: str | None = None,
 ) -> str:
-    """Convert emotion, intensity, style, speed cadence, or free-form text into instruct."""
+    """Convert emotion, intensity, style, or free-form text into instruct.
+
+    ``speed`` is accepted for signature backward-compatibility only; playback speed
+    is applied once via ``time_stretch_preserving_pitch`` in ``QwenTTSEngine.synthesize``
+    to avoid double-scaling slow/fast rates.
+    """
+    _ = speed
     lang = (language or "ZH").strip().upper()
-    speed_hint = _speed_hint_for_lang(lang, speed)
     sep = ", " if lang == "EN" else ("、" if lang == "JP" else "，")
 
     style_raw = (speaking_style or "").strip()
@@ -520,8 +507,7 @@ def build_qwen_emotion_instruct(
 
     raw = (emotion or "").strip()
     if not raw:
-        parts = [p for p in (style_hint, speed_hint) if p]
-        return sep.join(parts)
+        return style_hint
 
     suffix_intensity: float | None = None
     token = raw
@@ -537,17 +523,14 @@ def build_qwen_emotion_instruct(
 
     canonical = _EMOTION_ALIAS_MAP.get(token.lower()) or _EMOTION_ALIAS_MAP.get(token)
     if canonical is None:
-        # Preserve free-form natural-language instruction directly (append style/speed cues).
+        # Preserve free-form natural-language instruction directly (append style cue).
         parts = [raw]
         if style_hint and style_hint not in raw:
             parts.append(style_hint)
-        if speed_hint and speed_hint not in raw:
-            parts.append(speed_hint)
         return sep.join(parts)
 
     if canonical == "neutral":
-        parts = [p for p in (style_hint, speed_hint) if p]
-        return sep.join(parts)
+        return style_hint
 
     explicit_int = _normalize_intensity(emotion_intensity)
     effective_int = (
@@ -573,9 +556,12 @@ def build_qwen_emotion_instruct(
         if effective_int < 0.45:
             base = f"略微带一点情绪，{base}"
         elif effective_int > 0.78:
-            base = f"非常强烈且富有感染力地，{base}"
+            if canonical == "embarrassed":
+                base = f"明显地，{base}"
+            else:
+                base = f"非常强烈且富有感染力地，{base}"
 
-    parts = [p for p in (base, style_hint, speed_hint) if p]
+    parts = [p for p in (base, style_hint) if p]
     return sep.join(parts)
 
 

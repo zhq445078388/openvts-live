@@ -340,7 +340,8 @@ def test_bridge_cache_zero_shot_vs_instruct2_peak_guard_and_unload(tmp_path: Pat
     )
     assert res3.engine_name == ENGINE_NAME_COSYVOICE2
     assert model.calls[-1]["mode"] == "instruct2"
-    assert "明显" in model.calls[-1]["instruct"]
+    assert "十分开心" in model.calls[-1]["instruct"]
+    assert "不要" not in model.calls[-1]["instruct"]
     assert "稍快" in model.calls[-1]["instruct"]
     assert model.calls[-1]["instruct"].endswith("<|endofprompt|>")
     assert model.calls[-1]["speed"] == pytest.approx(1.2)

@@ -50,6 +50,13 @@ def test_all_canonical_emotions_produce_instruct_prompt(emotion: str) -> None:
     assert prompt.endswith(PROMPT_END_MARKER)
     base = EMOTION_TEMPLATES[emotion]
     assert base is not None and base in prompt
+    # Single-sentence imperative framing, zero leaky negative tails or ASCII spaces.
+    body = prompt[: -len(PROMPT_END_MARKER)]
+    assert body.startswith("请用") and body.endswith("的语气说话。")
+    assert body.count("。") == 1
+    assert " " not in body
+    for forbidden in ("不要夸张", "不要表演化", "情绪表达明显一些", "语气轻微", "保持自然"):
+        assert forbidden not in body
 
 
 def test_neutral_and_empty_return_none() -> None:
@@ -111,14 +118,22 @@ def test_intensity_bucketing_and_clamping() -> None:
     expressive = intensity_hint(0.9)
     assert mild != moderate
     assert moderate != expressive
-    assert "轻微" in mild
-    assert "适中" in moderate
-    assert "明显" in expressive
+    assert mild == "略微"
+    assert moderate == "自然"
+    assert expressive == "十分"
 
     p_low = build_cosyvoice_instruction("happy", intensity=0.1)
+    p_mid = build_cosyvoice_instruction("happy", intensity=0.55)
     p_hi = build_cosyvoice_instruction("happy", intensity=0.95)
-    assert p_low is not None and "轻微" in p_low
-    assert p_hi is not None and "明显" in p_hi
+    assert p_low is not None and p_mid is not None and p_hi is not None
+    assert len({p_low, p_mid, p_hi}) == 3
+    assert "略微" in p_low and "淡淡笑意" in p_low
+    assert "十分开心" in p_hi and "喜悦" in p_hi
+    for p in (p_low, p_mid, p_hi):
+        body = p[: -len(PROMPT_END_MARKER)]
+        assert body.count("。") == 1
+        assert " " not in body
+        assert "不要" not in body
 
 
 def test_speed_clamping_and_hints() -> None:
@@ -139,11 +154,15 @@ def test_emphasis_speaking_style_and_custom_instruction() -> None:
     p_emp = build_cosyvoice_instruction(emphasis=["今天", "特别", "好"])
     assert p_emp is not None
     assert "今天、特别、好" in p_emp
+    assert " " not in p_emp
+    assert p_emp.count("。") == 1
     assert p_emp.endswith(PROMPT_END_MARKER)
 
     p_style = build_cosyvoice_instruction(speaking_style="广播新闻")
     assert p_style is not None
     assert "表达风格：广播新闻。" in p_style
+    assert " " not in p_style
+    assert p_style.count("。") == 1
     assert p_style.endswith(PROMPT_END_MARKER)
 
     p_raw = build_cosyvoice_instruction(instruction="用轻轻耳语的方式朗读")
