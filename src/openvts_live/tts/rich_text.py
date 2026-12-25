@@ -121,6 +121,7 @@ _EMOTION_ALIASES: dict[str, str] = {
     "平静": "calm",
     "冷静": "calm",
     "沉稳": "calm",
+    "从容": "calm",
     "平和": "calm",
     "calm": "calm",
     "友好": "friendly",
@@ -165,18 +166,22 @@ _EMOTION_ALIASES: dict[str, str] = {
     "shy": "shy",
     "强调": "emphasis",
     "认真": "emphasis",
-    "严肃": "emphasis",
-    "serious": "emphasis",
     "emphasis": "emphasis",
+    "严肃": "serious",
+    "庄重": "serious",
+    "郑重": "serious",
+    "serious": "serious",
     "撒娇": "playful",
     "调皮": "playful",
     "俏皮": "playful",
     "playful": "playful",
     "思考": "thinking",
-    "疑问": "thinking",
-    "好奇": "thinking",
-    "questioning": "thinking",
     "thinking": "thinking",
+    "疑问": "questioning",
+    "好奇": "questioning",
+    "疑惑": "questioning",
+    "curious": "questioning",
+    "questioning": "questioning",
 }
 
 _STYLE_ALIASES: dict[str, ExtendedSpeechStyle] = {
@@ -314,6 +319,8 @@ _EMOTION_PROSODY: dict[str, _EmotionProsody] = {
     "emphasis": _EmotionProsody(1.15, 0.94, 0.4, True, None, 0.0),
     "playful": _EmotionProsody(1.06, 1.05, 0.9, False, EmotionName.SMILE, 0.72),
     "thinking": _EmotionProsody(0.96, 0.95, 0.0, False, EmotionName.THINKING, 0.70),
+    "serious": _EmotionProsody(1.08, 0.94, -0.3, True, EmotionName.NEUTRAL, 0.78),
+    "questioning": _EmotionProsody(1.02, 0.98, 0.6, False, EmotionName.THINKING, 0.72),
 }
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "是", "强", "开"})
@@ -483,7 +490,14 @@ def _apply_style_attributes(base: RichTextStyle, body: str) -> tuple[RichTextSty
                 sep = ":" if ":" in val else "："
                 name_part, val_part = val.split(sep, 1)
                 raw_emo_name = name_part.strip()
-                inline_intensity = _clamp_float(val_part, 0.0, 1.0, 0.7)
+                raw_int = val_part.strip()
+                if raw_int:
+                    try:
+                        parsed_num = float(raw_int)
+                        if math.isfinite(parsed_num):
+                            inline_intensity = max(0.0, min(1.0, parsed_num))
+                    except ValueError:
+                        inline_intensity = None
             mapped = _EMOTION_ALIASES.get(raw_emo_name.lower())
             if mapped is not None:
                 emotion = mapped
@@ -492,7 +506,9 @@ def _apply_style_attributes(base: RichTextStyle, body: str) -> tuple[RichTextSty
             elif inline_intensity is not None:
                 emotion_intensity = inline_intensity
         elif key == "emotion_intensity":
-            emotion_intensity = _clamp_float(val, 0.0, 1.0, 0.7)
+            emotion_intensity = _clamp_float(
+                val, 0.0, 1.0, emotion_intensity if emotion_intensity is not None else 0.7
+            )
         elif key == "style":
             mapped_style = _STYLE_ALIASES.get(val.lower())
             if mapped_style is not None:
@@ -1263,8 +1279,8 @@ async def synthesize_rich_text_segments_async(
     plain_text = _strip_stage_parens(
         "".join(seg.text for seg in segments if seg.kind == "text" and seg.text)
     )
-    pass_emotion = _synthesizer_accepts_kwarg(synthesizer, "emotion")
-    pass_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
+    pass_emotion = _synthesizer_accepts_emotion(synthesizer)
+    pass_emotion_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
 
     # First pass: synthesize speech segments so the real synthesizer sample rate is known
     # before materializing any leading pause or paralinguistic buffers.
@@ -1311,7 +1327,7 @@ async def synthesize_rich_text_segments_async(
             seg_emotion = seg.style.emotion or base_emotion
             if seg_emotion:
                 synth_kwargs["emotion"] = seg_emotion
-        if pass_intensity:
+        if pass_emotion_intensity:
             seg_intensity = (
                 seg.style.emotion_intensity
                 if seg.style.emotion_intensity is not None

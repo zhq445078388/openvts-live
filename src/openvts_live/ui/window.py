@@ -341,7 +341,10 @@ class HomePresetsPage(QWidget):
             "border-radius: 6px; padding: 3px 10px; font-size: 12px;"
         )
         cfg = self.repo.load_config()
-        tier_label, tier_tip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(cfg.audio.tts_tier)
+        tier_label, tier_tip = format_tts_tier_badge(eff_tier, cfg.audio.tts_language)
         self.tts_tier_badge.setText(tier_label)
         self.tts_tier_badge.setToolTip(tier_tip)
         self.gallery.add_header_widget(self.tts_tier_badge)
@@ -586,7 +589,10 @@ class HomePresetsPage(QWidget):
 
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
-        tier_label, tier_tip = format_tts_tier_badge(cfg.audio.tts_tier, cfg.audio.tts_language)
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(cfg.audio.tts_tier)
+        tier_label, tier_tip = format_tts_tier_badge(eff_tier, cfg.audio.tts_language)
         self.tts_tier_badge.setText(tier_label)
         self.tts_tier_badge.setToolTip(tier_tip)
 
@@ -1926,13 +1932,25 @@ class OpenVTSMainWindow(FluentWindow):
         if tts_service is not None:
             self.tts_service = tts_service
         else:
+            from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
             from openvts_live.tts.factory import create_tts_engine
             from openvts_live.tts.playback import AudioPlayer
             from openvts_live.tts.service import TTSService as _TTSService
 
             cfg = self.repo.load_config()
+            hw_report = probe_hardware()
+            eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+                cfg.audio.tts_tier, hardware_report=hw_report
+            )
+            if downgraded:
+                logger.warning(
+                    "Startup TTS tier %r downgraded to %r: %s",
+                    cfg.audio.tts_tier,
+                    eff_tier,
+                    downgrade_reason,
+                )
             headless_audio = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
-            engine = create_tts_engine(cfg.audio)
+            engine = create_tts_engine(cfg.audio, hardware_report=hw_report)
             player = AudioPlayer(
                 device=cfg.audio.output_device or None,
                 headless=headless_audio,
@@ -1941,7 +1959,7 @@ class OpenVTSMainWindow(FluentWindow):
                 synthesizer=engine,
                 player=player,
                 subtitle_broadcaster=self.subtitle_broadcaster,
-                tts_tier=cfg.audio.tts_tier,
+                tts_tier=eff_tier,
             )
         if self.vts_controller is not None:
             self.tts_service.set_lipsync_callback(self.vts_controller.set_lipsync_level_sync)
@@ -2033,6 +2051,11 @@ class OpenVTSMainWindow(FluentWindow):
             str(getattr(audio_cfg, "tts_language", "ZH") or "ZH"),
             round(float(getattr(audio_cfg, "tts_speed_multiplier", 1.0)), 3),
             str(getattr(audio_cfg, "tts_runtime_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_qwen_model_mode", "auto") or "auto"),
+            str(getattr(audio_cfg, "tts_qwen_speaker", "") or ""),
+            str(getattr(audio_cfg, "tts_qwen_model_id", "") or ""),
+            str(getattr(audio_cfg, "tts_qwen_base_model_id", "") or ""),
             pp_tuple,
         )
 
@@ -2218,14 +2241,22 @@ class OpenVTSMainWindow(FluentWindow):
             with contextlib.suppress(Exception):
                 reload_fn()
 
-    def _rebuild_tts_engine_for_config(self, audio_cfg: object) -> None:
+    def _rebuild_tts_engine_for_config(
+        self,
+        audio_cfg: object,
+        *,
+        hardware_report: dict[str, object] | None = None,
+    ) -> None:
         if self.tts_service is None:
             return
         import threading
 
         from openvts_live.tts.factory import create_tts_engine
 
-        new_engine = create_tts_engine(audio_cfg)  # type: ignore[arg-type]
+        new_engine = create_tts_engine(
+            audio_cfg,  # type: ignore[arg-type]
+            hardware_report=hardware_report,
+        )
         replace_fn = getattr(self.tts_service, "replace_synthesizer", None)
         if callable(replace_fn):
             replace_fn(new_engine, async_close=True)
@@ -2270,16 +2301,31 @@ class OpenVTSMainWindow(FluentWindow):
             if prev_sig is not None and new_sig != prev_sig:
                 self._tts_engine_signature = new_sig
                 tts_engine_changed = True
+        eff_tier: str | None = None
         if audio_cfg is not None and self.tts_service is not None:
+            from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
+            hw_report = probe_hardware()
+            raw_tier = str(getattr(audio_cfg, "tts_tier", "low") or "low")
+            eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+                raw_tier, hardware_report=hw_report
+            )
+            if downgraded:
+                logger.warning(
+                    "Settings-saved TTS tier %r downgraded to %r: %s",
+                    raw_tier,
+                    eff_tier,
+                    downgrade_reason,
+                )
             dev = getattr(audio_cfg, "output_device", "") or None
             player = getattr(self.tts_service, "_player", None)
             if player is not None and hasattr(player, "set_device"):
                 player.set_device(dev)
             if tts_engine_changed:
-                self._rebuild_tts_engine_for_config(audio_cfg)
+                self._rebuild_tts_engine_for_config(audio_cfg, hardware_report=hw_report)
             set_tier_fn = getattr(self.tts_service, "set_tts_tier", None)
             if callable(set_tier_fn):
-                set_tier_fn(getattr(audio_cfg, "tts_tier", "low"))
+                set_tier_fn(eff_tier)
         self.home_page.on_config_updated(cfg)
         if hasattr(self.home_page, "_refresh_tts_tier_badge"):
             self.home_page._refresh_tts_tier_badge()
@@ -2289,7 +2335,9 @@ class OpenVTSMainWindow(FluentWindow):
         if orchestrator_active and audio_cfg is not None:
             refresh_caps = getattr(orchestrator, "refresh_tts_capabilities", None)
             if callable(refresh_caps):
-                refresh_caps(getattr(audio_cfg, "tts_tier", "low"))
+                refresh_caps(
+                    eff_tier if eff_tier is not None else getattr(audio_cfg, "tts_tier", "low")
+                )
         if tts_dir_changed and not tts_engine_changed and not orchestrator_active:
             self._reload_tts_engine()
         self.home_page.refresh_voice_pack_state(reload_models=tts_dir_changed)
@@ -2395,8 +2443,21 @@ def launch_desktop_app(
         vbridger_auto_create_missing=cfg.vts.vbridger_auto_create_missing,
     )
 
+    from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
     headless_audio = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
-    tts_engine = create_tts_engine(cfg.audio)
+    hw_report = probe_hardware()
+    eff_startup_tier, dg_startup, rsn_startup = resolve_allowed_tts_tier(
+        cfg.audio.tts_tier, hardware_report=hw_report
+    )
+    if dg_startup:
+        logger.warning(
+            "App launch TTS tier %r downgraded to %r: %s",
+            cfg.audio.tts_tier,
+            eff_startup_tier,
+            rsn_startup,
+        )
+    tts_engine = create_tts_engine(cfg.audio, hardware_report=hw_report)
     audio_player = AudioPlayer(
         device=cfg.audio.output_device or None,
         headless=headless_audio,
@@ -2413,7 +2474,7 @@ def launch_desktop_app(
         synthesizer=tts_engine,
         player=audio_player,
         subtitle_broadcaster=subtitle_broadcaster,
-        tts_tier=cfg.audio.tts_tier,
+        tts_tier=eff_startup_tier,
     )
     tts_service.set_lipsync_callback(vts_controller.set_lipsync_level_sync)
 

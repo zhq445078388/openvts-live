@@ -383,6 +383,14 @@ class TTSService:
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
+        synth_close = getattr(self._synthesizer, "close", None)
+        if callable(synth_close):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(synth_close), timeout=5.0)
+            except TimeoutError:
+                logger.warning("Timed out waiting for TTS synthesizer close()")
+            except Exception:
+                logger.exception("Error while closing TTS synthesizer")
         await asyncio.to_thread(self.join_pending_disposes)
 
     def _resolve_future(self, fut: asyncio.Future[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -580,6 +588,10 @@ class TTSService:
         synth_task = self._synth_task
         if synth_task is not None and not synth_task.done():
             synth_task.cancel()
+            cancel_fn = getattr(self._synthesizer, "cancel_inflight", None)
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
         _wake_chunk_queue(self._active_chunk_queue)
         self._cancel_active_cue_tasks()
 
@@ -665,6 +677,8 @@ class TTSService:
     def _synthesizer_supports_emotion(self) -> bool:
         return self._synthesizer_supports_kwarg("emotion")
 
+    def _synthesizer_supports_emotion_intensity(self) -> bool:
+        return self._synthesizer_supports_kwarg("emotion_intensity")
     async def _synthesize_chunk(
         self,
         chunk_segs: list[RichTextSegment],
@@ -706,9 +720,7 @@ class TTSService:
         }
         if req.emotion and self._synthesizer_supports_kwarg("emotion"):
             synth_kwargs["emotion"] = req.emotion
-        if req.emotion_intensity is not None and self._synthesizer_supports_kwarg(
-            "emotion_intensity"
-        ):
+        if req.emotion_intensity is not None and self._synthesizer_supports_emotion_intensity():
             synth_kwargs["emotion_intensity"] = req.emotion_intensity
         audio = await active_synth.synthesize_async(spoken_plain, **synth_kwargs)
         samples = audio.samples

@@ -517,6 +517,7 @@ class StubTTSBackend:
         self.queue_size: int = 0
         self.last_text: str | None = None
         self.last_emotion: str | None = None
+        self.last_emotion_intensity: float | None = None
         self.last_voice: str | None = None
         self.last_speed: float = 1.0
         self.last_speech_style: SpeechStyle = "normal"
@@ -540,6 +541,7 @@ class StubTTSBackend:
             self.queue_size = 0
         self.last_text = text
         self.last_emotion = emotion
+        self.last_emotion_intensity = emotion_intensity
         self.last_voice = voice
         self.last_speed = speed
         self.last_speech_style = resolved_style
@@ -557,6 +559,8 @@ class StubTTSBackend:
             "wait_done": wait_done,
             "speech_style": resolved_style,
         }
+        if emotion_intensity is not None:
+            record["emotion_intensity"] = max(0.0, min(1.0, float(emotion_intensity)))
         self.utterances.append(record)
         return record
 
@@ -576,6 +580,7 @@ class StubTTSBackend:
             "queue_size": self.queue_size,
             "last_text": self.last_text,
             "last_emotion": self.last_emotion,
+            "last_emotion_intensity": self.last_emotion_intensity,
             "last_voice": self.last_voice,
             "last_speed": self.last_speed,
             "last_speech_style": self.last_speech_style,

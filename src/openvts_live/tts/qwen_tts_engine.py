@@ -1,0 +1,1379 @@
+"""Ultra-high (``xhigh``) tier TTS engine backed by Qwen3-TTS 1.7B via isolated sidecar worker.
+
+Runs ``Qwen3-TTS-12Hz-1.7B-CustomVoice`` (native ``instruct`` emotion control,
+9 built-in speakers) and ``Qwen3-TTS-12Hz-1.7B-Base`` (zero-shot ICL & x-vector
+voice cloning plus weighted multi-track x-vector blending) inside a dedicated
+isolated Python venv subprocess so ``transformers==4.57.3`` / ``qwen-tts==0.1.1``
+never conflict with the host interpreter's dependencies.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import contextlib
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import weakref
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from openvts_live.tts.engine import (
+    ENGINE_NAME_FALLBACK,
+    SynthesizedAudio,
+    _clamp_speed,
+    _clamp_speed_multiplier,
+)
+from openvts_live.tts.gpu_runtime import (
+    detect_torch_gpu_runtime,
+    format_gpu_backend_label,
+    normalize_device_preference,
+)
+from openvts_live.tts.pitch import (
+    shift_pitch_formant_preserving,
+    time_stretch_preserving_pitch,
+)
+from openvts_live.tts.postprocess import (
+    normalize_postprocess_options,
+    postprocess_audio,
+)
+from openvts_live.tts.voicemixer_engine import _read_wav_file
+
+logger = logging.getLogger(__name__)
+
+ENGINE_NAME_QWEN3_TTS = "qwen3-tts-1.7b"
+QWEN_READY_STAMP_FILENAME = ".qwen_tts_ready.json"
+DEFAULT_QWEN_CUSTOM_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+DEFAULT_QWEN_BASE_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+NOT_READY_MESSAGE = "超高档语音引擎（Qwen3-TTS 1.7B）尚未安装"
+SUPPORTED_LANGUAGES: tuple[str, ...] = ("ZH", "EN", "JP")
+VALID_MODEL_MODES: tuple[str, ...] = ("auto", "custom_voice", "base")
+DEFAULT_EMOTION_INTENSITY = 0.7
+
+QWEN_CUSTOM_SPEAKERS: dict[str, dict[str, str]] = {
+    "Vivian": {
+        "lang": "ZH",
+        "gender": "female",
+        "desc": "Bright, slightly edgy young female voice",
+    },
+    "Serena": {"lang": "ZH", "gender": "female", "desc": "Warm, gentle young female voice"},
+    "Uncle_Fu": {"lang": "ZH", "gender": "male", "desc": "Seasoned, mellow low male voice"},
+    "Dylan": {"lang": "ZH", "gender": "male", "desc": "Youthful Beijing male voice"},
+    "Eric": {"lang": "ZH", "gender": "male", "desc": "Lively Chengdu male voice"},
+    "Ryan": {"lang": "EN", "gender": "male", "desc": "Dynamic male voice with clear rhythm"},
+    "Aiden": {"lang": "EN", "gender": "male", "desc": "Sunny American male voice"},
+    "Ono_Anna": {"lang": "JP", "gender": "female", "desc": "Playful Japanese female voice"},
+    "Sohee": {
+        "lang": "EN",
+        "gender": "female",
+        "desc": "Warm expressive Korean/multilingual female voice",
+    },
+}
+
+_DEFAULT_SPEAKER_BY_LANG: dict[str, str] = {
+    "ZH": "Vivian",
+    "EN": "Ryan",
+    "JP": "Ono_Anna",
+}
+
+_EMOTION_ALIAS_MAP: dict[str, str] = {
+    "neutral": "neutral",
+    "normal": "neutral",
+    "正常": "neutral",
+    "平静": "neutral",
+    "happy": "happy",
+    "smile": "happy",
+    "开心": "happy",
+    "高兴": "happy",
+    "愉快": "happy",
+    "微笑": "happy",
+    "excited": "excited",
+    "兴奋": "excited",
+    "活泼": "excited",
+    "激动": "excited",
+    "元气": "excited",
+    "gentle": "gentle",
+    "温柔": "gentle",
+    "轻柔": "gentle",
+    "体贴": "gentle",
+    "sad": "sad",
+    "委屈": "sad",
+    "难过": "sad",
+    "伤心": "sad",
+    "失落": "sad",
+    "surprised": "surprised",
+    "惊讶": "surprised",
+    "吃惊": "surprised",
+    "震惊": "surprised",
+    "angry": "angry",
+    "生气": "angry",
+    "愤怒": "angry",
+    "不满": "angry",
+    "shy": "shy",
+    "害羞": "shy",
+    "羞涩": "shy",
+    "不好意思": "shy",
+    "emphasis": "emphasis",
+    "强调": "emphasis",
+    "认真": "emphasis",
+    "playful": "playful",
+    "撒娇": "playful",
+    "调皮": "playful",
+    "俏皮": "playful",
+    "thinking": "thinking",
+    "思考": "thinking",
+    "friendly": "friendly",
+    "友好": "friendly",
+    "亲切": "friendly",
+    "热情": "friendly",
+    "calm": "calm",
+    "冷静": "calm",
+    "沉稳": "calm",
+    "从容": "calm",
+    "serious": "serious",
+    "严肃": "serious",
+    "庄重": "serious",
+    "郑重": "serious",
+    "questioning": "questioning",
+    "curious": "questioning",
+    "疑问": "questioning",
+    "好奇": "questioning",
+    "疑惑": "questioning",
+}
+
+_EMOTION_INSTRUCT_ZH: dict[str, str] = {
+    "happy": "用开心愉快、带着笑意的语气说话",
+    "excited": "用非常兴奋、元气满满、活泼热烈的语气说话",
+    "gentle": "用温柔轻柔、温暖体贴的语气说话",
+    "sad": "用委屈难过、低落轻声的语气说话",
+    "surprised": "用惊讶吃惊、语气上扬的语气说话",
+    "angry": "用生气愤怒、语气坚定锐利的语气说话",
+    "shy": "用害羞羞涩、略带犹豫轻声的语气说话",
+    "emphasis": "用认真强调、吐字清晰有力的语气说话",
+    "playful": "用调皮俏皮、略带撒娇笑意的语气说话",
+    "thinking": "用若有所思、缓慢思考的语气说话",
+    "friendly": "用友好亲切、热情自然、让人如沐春风的语气说话",
+    "calm": "用冷静沉稳、从容不迫、安定清晰的语气说话",
+    "serious": "用严肃庄重、郑重认真的语气说话",
+    "questioning": "用带着疑问和好奇、句尾微微上扬的语气说话",
+}
+
+_EMOTION_INSTRUCT_EN: dict[str, str] = {
+    "happy": "Speak happily with a bright, smiling tone",
+    "excited": "Speak with high excitement, energy, and enthusiasm",
+    "gentle": "Speak gently in a warm, soft, and caring tone",
+    "sad": "Speak sadly with a low, sorrowful, and fragile tone",
+    "surprised": "Speak in surprise with raised pitch and amazement",
+    "angry": "Speak angrily with a sharp, firm, and intense tone",
+    "shy": "Speak shyly in a soft, hesitant, bashful tone",
+    "emphasis": "Speak seriously with clear emphasis and conviction",
+    "playful": "Speak playfully in a teasing, cheerful, charming tone",
+    "thinking": "Speak thoughtfully in a calm, pondering tone",
+    "friendly": "Speak warmly in a friendly, welcoming, approachable tone",
+    "calm": "Speak calmly in a steady, composed, reassuring tone",
+    "serious": "Speak seriously in a solemn, earnest, dignified tone",
+    "questioning": "Speak curiously with a questioning tone and rising inflection",
+}
+
+_EMOTION_INSTRUCT_JP: dict[str, str] = {
+    "happy": "嬉しそうで明るく笑顔のトーンで話してください",
+    "excited": "とても興奮して元気いっぱいのテンションで話してください",
+    "gentle": "優しく穏やかで温かいトーンで話してください",
+    "sad": "悲しそうで少し落ち込んだ弱々しいトーンで話してください",
+    "surprised": "驚いた様子でトーンを上げて話してください",
+    "angry": "怒った様子で強く鋭いトーンで話してください",
+    "shy": "恥ずかしそうで少し控えめなトーンで話してください",
+    "emphasis": "真剣に強調してハッキリと力強く話してください",
+    "playful": "茶目っ気があって可愛らしくからかうように話してください",
+    "thinking": "考え込むようにゆっくり落ち着いたトーンで話してください",
+    "friendly": "親しみやすく温かい、フレンドリーなトーンで話してください",
+    "calm": "冷静で落ち着いており、余裕のあるトーンで話してください",
+    "serious": "真剣で重みのある、丁寧で厳粛なトーンで話してください",
+    "questioning": "疑問や好奇心を込めて、語尾を軽く上げて話してください",
+}
+
+_INTENSITY_RE = re.compile(r"^\s*([^\s:：]+)\s*[:：]\s*([^\s]+)\s*$")
+_ACTIVE_CLIENTS: weakref.WeakSet[SubprocessQwenWorkerClient] = weakref.WeakSet()
+_ATEXIT_REGISTERED = False
+
+
+class _WorkerStructuredError(RuntimeError):
+    """Raised when the worker returned a valid JSON ``ok: false`` error (do not restart)."""
+
+
+class _WorkerCancelledError(RuntimeError):
+    """Raised when an in-flight worker request was explicitly cancelled/aborted."""
+
+
+def _ensure_atexit_cleanup() -> None:
+    global _ATEXIT_REGISTERED
+    if _ATEXIT_REGISTERED:
+        return
+    _ATEXIT_REGISTERED = True
+
+    def _cleanup_all() -> None:
+        for client in list(_ACTIVE_CLIENTS):
+            with contextlib.suppress(Exception):
+                client.close()
+
+    atexit.register(_cleanup_all)
+
+
+def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None:
+        return
+    with contextlib.suppress(OSError):
+        if proc.stdin is not None:
+            proc.stdin.close()
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2.0)
+
+
+def _normalize_language(language: str | None) -> str:
+    code = (language or "ZH").strip().upper()
+    if code not in SUPPORTED_LANGUAGES:
+        raise ValueError(
+            f"Unsupported Qwen3-TTS output language {language!r}; "
+            f"expected one of {SUPPORTED_LANGUAGES}"
+        )
+    return code
+
+
+def _normalize_model_mode(mode: str | None) -> str:
+    raw = (mode or "auto").strip().lower()
+    return raw if raw in VALID_MODEL_MODES else "auto"
+
+
+def _normalize_intensity(value: float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(0.0, min(1.0, num))
+
+
+def _match_qwen_speaker(name: str | None) -> str | None:
+    raw = (name or "").strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    cleaned = raw[5:] if lower.startswith(("qwen_", "qwen:")) else raw
+    for spk in QWEN_CUSTOM_SPEAKERS:
+        if spk.lower() == lower or spk.lower() == cleaned.lower():
+            return spk
+    return None
+
+
+def _resolve_speaker_name(
+    name: str | None,
+    language: str,
+    *,
+    voice_profile: Any | None = None,
+    configured_speaker: str = "",
+) -> str:
+    """Resolve the best Qwen CustomVoice speaker from override, VoicePack, or language."""
+    # 1. Explicit per-call voice override matching a known Qwen speaker.
+    matched = _match_qwen_speaker(name)
+    if matched is not None:
+        return matched
+
+    # 2. Explicit configured speaker (non-empty setting) wins over pack heuristic.
+    cfg_matched = _match_qwen_speaker(configured_speaker)
+    if cfg_matched is not None:
+        return cfg_matched
+
+    # 3. Map built-in VoicePack gender/tracks/name to a matching Qwen speaker.
+    if voice_profile is not None:
+        raw_gender = str(getattr(voice_profile, "gender", "") or "").strip().lower()
+        pack_name = str(getattr(voice_profile, "name", "") or "").lower()
+        dominant_lang = language
+        best_weight = -1.0
+        for track in list(getattr(voice_profile, "tracks", None) or ()):
+            src_type = str(getattr(track, "source_type", "") or "").strip().lower()
+            if src_type not in ("builtin", "voicetracksourcetype.builtin"):
+                continue
+            vid = str(getattr(track, "voice_id", "") or "").lower()
+            try:
+                w = float(getattr(track, "weight", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(w) or w <= best_weight:
+                continue
+            if "melo_jp" in vid or vid.startswith("jp"):
+                dominant_lang = "JP"
+                best_weight = w
+            elif "melo_en" in vid or vid.startswith("en"):
+                dominant_lang = "EN"
+                best_weight = w
+            elif "melo_zh" in vid or vid.startswith("zh"):
+                dominant_lang = "ZH"
+                best_weight = w
+
+        is_male = "male" in raw_gender and "female" not in raw_gender
+        is_female = "female" in raw_gender
+        if not is_male and not is_female:
+            if any(tok in pack_name for tok in ("男声", "男", "male")):
+                is_male = True
+            elif any(tok in pack_name for tok in ("女声", "女", "female")):
+                is_female = True
+
+        energetic = any(
+            tok in pack_name for tok in ("热血", "开黑", "活力", "元气", "少年", "sunny")
+        )
+        gentle = any(tok in pack_name for tok in ("温柔", "慵懒", "夜聊", "轻柔", "gentle", "warm"))
+        if is_male:
+            if dominant_lang == "EN":
+                return "Aiden" if energetic else "Ryan"
+            if dominant_lang == "JP":
+                return "Ryan"
+            return "Dylan" if energetic else "Uncle_Fu"
+        if is_female:
+            if dominant_lang == "JP":
+                return "Ono_Anna"
+            if dominant_lang == "EN":
+                return "Sohee"
+            return "Serena" if gentle else "Vivian"
+        return _DEFAULT_SPEAKER_BY_LANG.get(dominant_lang, "Vivian")
+
+    return _DEFAULT_SPEAKER_BY_LANG.get(language, "Vivian")
+
+
+def _speed_hint_for_lang(lang: str, speed: float) -> str:
+    if not math.isfinite(speed):
+        return ""
+    if speed >= 1.25:
+        if lang == "EN":
+            return "at a brisk pace"
+        if lang == "JP":
+            return "やや速めのテンポで話す"
+        return "语速偏快"
+    if speed <= 0.8:
+        if lang == "EN":
+            return "at a slow pace"
+        if lang == "JP":
+            return "ゆっくり落ち着いたテンポで話す"
+        return "语速舒缓"
+    return ""
+
+
+def build_qwen_emotion_instruct(
+    emotion: str | None,
+    *,
+    language: str = "ZH",
+    speed: float = 1.0,
+    emotion_intensity: float | None = None,
+) -> str:
+    """Convert emotion, intensity, speed cadence, or free-form text into Qwen3 instruct."""
+    lang = (language or "ZH").strip().upper()
+    speed_hint = _speed_hint_for_lang(lang, speed)
+    raw = (emotion or "").strip()
+    if not raw:
+        return speed_hint
+
+    suffix_intensity: float | None = None
+    token = raw
+    match = _INTENSITY_RE.match(raw)
+    if match:
+        token = match.group(1).strip()
+        try:
+            parsed_suffix = float(match.group(2).strip())
+            if math.isfinite(parsed_suffix):
+                suffix_intensity = max(0.0, min(1.0, parsed_suffix))
+        except ValueError:
+            suffix_intensity = None
+
+    canonical = _EMOTION_ALIAS_MAP.get(token.lower()) or _EMOTION_ALIAS_MAP.get(token)
+    if canonical is None:
+        # Preserve free-form natural-language instruction directly (append speed cue if needed).
+        if speed_hint and speed_hint not in raw:
+            sep = ", " if lang == "EN" else ("、" if lang == "JP" else "，")
+            return f"{raw}{sep}{speed_hint}"
+        return raw
+
+    if canonical == "neutral":
+        return speed_hint
+
+    explicit_int = _normalize_intensity(emotion_intensity)
+    effective_int = (
+        explicit_int
+        if explicit_int is not None
+        else (suffix_intensity if suffix_intensity is not None else DEFAULT_EMOTION_INTENSITY)
+    )
+
+    if lang == "EN":
+        base = _EMOTION_INSTRUCT_EN.get(canonical, "")
+        if effective_int < 0.45:
+            base = f"Slightly and subtly, {base[0].lower()}{base[1:]}"
+        elif effective_int > 0.78:
+            base = f"Strongly and vividly, {base[0].lower()}{base[1:]}"
+        if speed_hint:
+            base = f"{base}, {speed_hint}"
+        return base
+
+    if lang == "JP":
+        base = _EMOTION_INSTRUCT_JP.get(canonical, "")
+        if effective_int < 0.45:
+            base = f"少し控えめに、{base}"
+        elif effective_int > 0.78:
+            base = f"とても感情を込めて、{base}"
+        if speed_hint:
+            base = f"{base}、{speed_hint}"
+        return base
+
+    base = _EMOTION_INSTRUCT_ZH.get(canonical, "")
+    if effective_int < 0.45:
+        base = f"略微带一点情绪，{base}"
+    elif effective_int > 0.78:
+        base = f"非常强烈且富有感染力地，{base}"
+    if speed_hint:
+        base = f"{base}，{speed_hint}"
+    return base
+
+
+def _resolve_venv_python(venv_dir: Path) -> Path:
+    win_py = venv_dir / "Scripts" / "python.exe"
+    if win_py.is_file():
+        return win_py
+    posix_py = venv_dir / "bin" / "python"
+    if posix_py.is_file():
+        return posix_py
+    return win_py
+
+
+def _discover_sidecar_transcript(audio_path: Path) -> str:
+    """Auto-discover adjacent ``<stem>.txt`` or ``reference.txt`` sidecar transcript."""
+    candidates = [audio_path.with_suffix(".txt")]
+    if audio_path.stem.lower() == "reference":
+        candidates.append(audio_path.parent / "reference.txt")
+    for cand in candidates:
+        if cand.is_file():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                text = cand.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+    return ""
+
+
+def _read_ready_stamp(venv_dir: Path) -> dict[str, Any] | None:
+    stamp_path = venv_dir / QWEN_READY_STAMP_FILENAME
+    if not stamp_path.is_file():
+        return None
+    try:
+        data = json.loads(stamp_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def qwen_tts_runtime_status(
+    runtime_dir: str | Path = "./data/tts_runtime",
+    venv_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return read-only readiness status for the isolated Qwen3-TTS 1.7B venv."""
+    resolved_venv = (
+        Path(venv_dir).expanduser()
+        if venv_dir and str(venv_dir).strip()
+        else Path(runtime_dir).expanduser() / "qwen_tts_venv"
+    )
+    stamp = _read_ready_stamp(resolved_venv)
+    py_exe = (
+        Path(str(stamp.get("python_exe")))
+        if (stamp and stamp.get("python_exe"))
+        else _resolve_venv_python(resolved_venv)
+    )
+    ready = bool(stamp and stamp.get("ready") and py_exe.is_file())
+    return {
+        "ready": ready,
+        "venv_dir": str(resolved_venv),
+        "python_exe": str(py_exe),
+        "qwen_tts_version": str(stamp.get("qwen_tts_version") or "") if stamp else "",
+        "transformers_version": str(stamp.get("transformers_version") or "") if stamp else "",
+        "gpu_backend": str(stamp.get("gpu_backend") or "") if stamp else "",
+        "gpu_name": str(stamp.get("gpu_name") or "") if stamp else "",
+        "hf_endpoint": str(stamp.get("hf_endpoint") or "") if stamp else "",
+    }
+
+
+def _worker_script_path() -> Path:
+    return Path(__file__).resolve().with_name("qwen_tts_worker.py")
+
+
+class SubprocessQwenWorkerClient:
+    """Thread-safe JSON-lines client owning a single isolated Qwen3-TTS worker subprocess."""
+
+    def __init__(
+        self,
+        python_exe: Path,
+        *,
+        device: str = "gpu",
+        custom_model_id: str = "",
+        base_model_id: str = "",
+        hf_endpoint: str = "",
+        hf_cache_dir: str | Path | None = None,
+        worker_script: Path | None = None,
+        request_timeout_sec: float = 60.0,
+        load_timeout_sec: float = 300.0,
+    ) -> None:
+        self._python_exe = Path(python_exe)
+        self._device = device
+        self._custom_model_id = custom_model_id
+        self._base_model_id = base_model_id
+        self._hf_endpoint = hf_endpoint
+        self._hf_cache_dir = Path(hf_cache_dir) if hf_cache_dir else None
+        self._worker_script = worker_script or _worker_script_path()
+        self._request_timeout_sec = float(request_timeout_sec)
+        self._load_timeout_sec = float(load_timeout_sec)
+        self._lock = threading.RLock()
+        self._proc_lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._proc_holder: list[subprocess.Popen[str] | None] = [None]
+        self._stderr_thread: threading.Thread | None = None
+        self._loaded_modes: set[str] = set()
+        self._in_flight: bool = False
+        self._cancelled_event = threading.Event()
+        self._closed = False
+        _ensure_atexit_cleanup()
+        _ACTIVE_CLIENTS.add(self)
+        holder = self._proc_holder
+        self._finalizer = weakref.finalize(self, _finalize_holder, holder)
+
+    @staticmethod
+    def _drain_stderr(stream: Any) -> None:
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                cleaned = line.rstrip()
+                if cleaned:
+                    logger.debug("[qwen-worker] %s", cleaned)
+        except Exception:
+            pass
+
+    def _start_locked(self) -> subprocess.Popen[str]:
+        with self._proc_lock:
+            if self._closed:
+                raise RuntimeError("Qwen3-TTS worker client is closed")
+            if self._cancelled_event.is_set():
+                raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        # Constructor > non-empty env > default precedence
+        if self._device:
+            env["OPENVTS_QWEN_DEVICE"] = self._device
+        elif not env.get("OPENVTS_QWEN_DEVICE", "").strip():
+            env["OPENVTS_QWEN_DEVICE"] = "gpu"
+        if self._custom_model_id:
+            env["OPENVTS_QWEN_CUSTOM_MODEL_ID"] = self._custom_model_id
+        elif not env.get("OPENVTS_QWEN_CUSTOM_MODEL_ID", "").strip():
+            env.pop("OPENVTS_QWEN_CUSTOM_MODEL_ID", None)
+        if self._base_model_id:
+            env["OPENVTS_QWEN_BASE_MODEL_ID"] = self._base_model_id
+        elif not env.get("OPENVTS_QWEN_BASE_MODEL_ID", "").strip():
+            env.pop("OPENVTS_QWEN_BASE_MODEL_ID", None)
+        if self._hf_endpoint and not env.get("HF_ENDPOINT", "").strip():
+            env["HF_ENDPOINT"] = self._hf_endpoint
+        if self._hf_cache_dir is not None:
+            env["HF_HOME"] = str(self._hf_cache_dir)
+
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+            "env": env,
+        }
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            kwargs["creationflags"] = create_no_window
+
+        cmd = [str(self._python_exe), str(self._worker_script)]
+        proc = subprocess.Popen(cmd, **kwargs)
+        kill_now = False
+        closed_now = False
+        with self._proc_lock:
+            if self._cancelled_event.is_set() or self._closed:
+                kill_now = True
+                closed_now = self._closed
+            else:
+                self._proc = proc
+                self._proc_holder[0] = proc
+                self._loaded_modes.clear()
+        if kill_now:
+            _terminate_proc(proc)
+            if closed_now:
+                raise RuntimeError("Qwen3-TTS worker client is closed")
+            raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+        self._stderr_thread = threading.Thread(
+            target=SubprocessQwenWorkerClient._drain_stderr,
+            args=(proc.stderr,),
+            daemon=True,
+            name="qwen-tts-worker-stderr",
+        )
+        self._stderr_thread.start()
+        return proc
+
+    def is_alive(self) -> bool:
+        with self._proc_lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def cancel_inflight(self) -> None:
+        """Immediately abort an in-flight request without killing an idle warm worker."""
+        with self._proc_lock:
+            if not self._in_flight:
+                return
+            self._cancelled_event.set()
+            proc = self._proc
+            self._proc = None
+            self._proc_holder[0] = None
+            self._loaded_modes.clear()
+        _terminate_proc(proc)
+
+    def _effective_timeout(self, msg: dict[str, Any], override: float | None) -> float:
+        if override is not None:
+            return float(override)
+        if msg.get("cmd") == "synthesize":
+            mode = str(msg.get("mode") or "custom_voice").strip().lower()
+            model_key = "base" if mode == "voice_clone" else "custom_voice"
+            if model_key not in self._loaded_modes:
+                return self._load_timeout_sec
+        return self._request_timeout_sec
+
+    def request(
+        self, payload: dict[str, Any], *, timeout_sec: float | None = None
+    ) -> dict[str, Any]:
+        req_id = str(payload.get("id") or uuid.uuid4().hex)
+        msg = dict(payload)
+        msg["id"] = req_id
+
+        with self._lock:
+            with self._proc_lock:
+                self._cancelled_event.clear()
+                self._in_flight = True
+            try:
+                timeout = self._effective_timeout(msg, timeout_sec)
+                proc = self._start_locked()
+                assert proc.stdin is not None and proc.stdout is not None
+                if self._cancelled_event.is_set():
+                    self._kill_locked()
+                    raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                try:
+                    proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+                except OSError as exc:
+                    self._kill_locked()
+                    if self._cancelled_event.is_set():
+                        raise _WorkerCancelledError("Qwen3-TTS request cancelled") from exc
+                    raise RuntimeError(f"Failed writing to Qwen3-TTS worker: {exc}") from exc
+
+                result_holder: list[str] = []
+                error_holder: list[BaseException] = []
+
+                def _read_line() -> None:
+                    try:
+                        assert proc.stdout is not None
+                        result_holder.append(proc.stdout.readline())
+                    except BaseException as exc:
+                        error_holder.append(exc)
+
+                reader = threading.Thread(target=_read_line, daemon=True)
+                reader.start()
+                deadline = time.monotonic() + timeout
+                while reader.is_alive():
+                    if self._cancelled_event.is_set():
+                        self._kill_locked()
+                        raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    reader.join(timeout=min(0.05, remaining))
+                if self._cancelled_event.is_set():
+                    self._kill_locked()
+                    raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                if reader.is_alive():
+                    self._kill_locked()
+                    raise TimeoutError(f"Qwen3-TTS worker timed out after {timeout:.1f}s")
+                if error_holder:
+                    self._kill_locked()
+                    raise RuntimeError(f"Qwen3-TTS worker read error: {error_holder[0]}")
+                raw_line = result_holder[0] if result_holder else ""
+                if not raw_line:
+                    rc = proc.poll()
+                    self._kill_locked()
+                    if self._cancelled_event.is_set():
+                        raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                    raise RuntimeError(f"Qwen3-TTS worker exited unexpectedly (returncode={rc})")
+                try:
+                    resp = json.loads(raw_line)
+                except json.JSONDecodeError as exc:
+                    self._kill_locked()
+                    raise RuntimeError(
+                        f"Malformed JSON from Qwen3-TTS worker: {raw_line[:200]!r}"
+                    ) from exc
+                if not isinstance(resp, dict):
+                    self._kill_locked()
+                    raise RuntimeError("Qwen3-TTS worker returned non-object JSON")
+                resp_id = resp.get("id")
+                if resp_id is not None and str(resp_id) != req_id:
+                    self._kill_locked()
+                    raise RuntimeError(
+                        f"Qwen3-TTS worker protocol desync: expected id={req_id!r}, got {resp_id!r}"
+                    )
+                if msg.get("cmd") == "synthesize":
+                    if resp.get("custom_model_loaded"):
+                        self._loaded_modes.add("custom_voice")
+                    elif "custom_model_loaded" in resp:
+                        self._loaded_modes.discard("custom_voice")
+                    if resp.get("base_model_loaded"):
+                        self._loaded_modes.add("base")
+                    elif "base_model_loaded" in resp:
+                        self._loaded_modes.discard("base")
+                elif msg.get("cmd") == "unload" and resp.get("ok"):
+                    if not resp.get("custom_model_loaded"):
+                        self._loaded_modes.discard("custom_voice")
+                    if not resp.get("base_model_loaded"):
+                        self._loaded_modes.discard("base")
+                return resp
+            finally:
+                with self._proc_lock:
+                    self._in_flight = False
+
+    def _kill_locked(self) -> None:
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+            self._proc_holder[0] = None
+            self._loaded_modes.clear()
+        _terminate_proc(proc)
+
+    def restart(self) -> None:
+        self._cancelled_event.set()
+        with self._lock:
+            self._kill_locked()
+            self._cancelled_event.clear()
+            self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        self._cancelled_event.set()
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                if proc.stdin is not None:
+                    proc.stdin.write(
+                        json.dumps({"id": "shutdown", "cmd": "shutdown"}) + "\n"
+                    )
+                    proc.stdin.flush()
+                proc.wait(timeout=2.0)
+        with self._proc_lock:
+            proc_to_kill = self._proc
+            self._proc = None
+            self._proc_holder[0] = None
+            self._loaded_modes.clear()
+        _terminate_proc(proc_to_kill)
+        if hasattr(self, "_finalizer"):
+            self._finalizer.detach()
+        _ACTIVE_CLIENTS.discard(self)
+
+
+def _finalize_holder(holder: list[subprocess.Popen[str] | None]) -> None:
+    proc = holder[0]
+    holder[0] = None
+    _terminate_proc(proc)
+
+
+def _finalize_engine_client(client_holder: list[Any]) -> None:
+    client = client_holder[0]
+    client_holder[0] = None
+    if client is not None and hasattr(client, "close"):
+        with contextlib.suppress(Exception):
+            client.close()
+
+
+class QwenTTSEngine:
+    """Host-side ``TTSSynthesizer`` adapter for Qwen3-TTS 1.7B (``xhigh`` tier)."""
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: str | Path = "./data/tts_runtime",
+        venv_dir: str | Path | None = None,
+        language: str = "ZH",
+        device: str = "gpu",
+        fallback_to_cpu: bool = True,
+        postprocess_options: Mapping[str, Any] | None = None,
+        speed_multiplier: float = 1.0,
+        model_mode: str = "auto",
+        speaker: str = "",
+        custom_model_id: str = "",
+        base_model_id: str = "",
+        hf_cache_dir: str | Path | None = None,
+        default_sample_rate: int = 24000,
+        worker_client: Any | None = None,
+    ) -> None:
+        self.runtime_dir = Path(runtime_dir).expanduser()
+        self.venv_dir = (
+            Path(venv_dir).expanduser()
+            if venv_dir and str(venv_dir).strip()
+            else self.runtime_dir / "qwen_tts_venv"
+        )
+        self.language = _normalize_language(language)
+        self._requested_device = normalize_device_preference(device)
+        if self._requested_device == "auto":
+            self._requested_device = "gpu"
+        self.fallback_to_cpu = bool(fallback_to_cpu)
+        self.postprocess_options = normalize_postprocess_options(postprocess_options)
+        self.speed_multiplier = _clamp_speed_multiplier(speed_multiplier)
+        self.model_mode = _normalize_model_mode(model_mode)
+        self.configured_speaker = (speaker or "").strip()
+        self.speaker = (
+            _match_qwen_speaker(self.configured_speaker)
+            or _DEFAULT_SPEAKER_BY_LANG.get(self.language, "Vivian")
+        )
+        # Preserve explicit env override when caller leaves model IDs empty.
+        env_custom = os.environ.get("OPENVTS_QWEN_CUSTOM_MODEL_ID", "").strip()
+        env_base = os.environ.get("OPENVTS_QWEN_BASE_MODEL_ID", "").strip()
+        self.custom_model_id = (
+            (custom_model_id or "").strip() or env_custom or DEFAULT_QWEN_CUSTOM_MODEL_ID
+        )
+        self.base_model_id = (
+            (base_model_id or "").strip() or env_base or DEFAULT_QWEN_BASE_MODEL_ID
+        )
+        self.hf_cache_dir = Path(hf_cache_dir).expanduser() if hf_cache_dir else None
+        self.default_sample_rate = max(8000, int(default_sample_rate))
+
+        self._injected_client = worker_client
+        self._worker_client: Any | None = worker_client
+        self._client_holder: list[Any] = [None]
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._in_flight_synth: int = 0
+        self._closed = False
+        self._cancelled = False
+        self._cancel_requested = False
+        self._last_worker_info: dict[str, Any] | None = None
+        self._active_device: str | None = None
+        self._finalizer = weakref.finalize(self, _finalize_engine_client, self._client_holder)
+
+    @property
+    def requested_device(self) -> str:
+        return self._requested_device
+
+    @property
+    def active_device(self) -> str:
+        if self._active_device:
+            return self._active_device
+        if self._requested_device == "cpu":
+            return "cpu"
+        stamp = _read_ready_stamp(self.venv_dir)
+        if stamp:
+            backend = str(stamp.get("gpu_backend") or "").strip().lower()
+            if backend in ("cuda", "rocm"):
+                idx = "0"
+                if ":" in self._requested_device:
+                    cand = self._requested_device.split(":", 1)[1]
+                    if cand.isdigit():
+                        idx = cand
+                return f"cuda:{idx}"
+            if backend == "cpu":
+                return "cpu"
+        rt = detect_torch_gpu_runtime()
+        if rt.available:
+            return rt.device
+        return "cpu" if self.fallback_to_cpu else self._requested_device
+
+    def is_real_model_ready(self) -> bool:
+        if self._injected_client is not None:
+            return True
+        return bool(qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)["ready"])
+
+    def _ensure_client_locked(self) -> Any:
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("Qwen3-TTS engine is closed")
+            if self._worker_client is not None:
+                return self._worker_client
+
+        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)
+        if not status["ready"]:
+            raise RuntimeError(NOT_READY_MESSAGE)
+        client = SubprocessQwenWorkerClient(
+            Path(status["python_exe"]),
+            device=self._requested_device,
+            custom_model_id=self.custom_model_id,
+            base_model_id=self.base_model_id,
+            hf_endpoint=status["hf_endpoint"],
+            hf_cache_dir=self.hf_cache_dir,
+        )
+        close_now = False
+        with self._state_lock:
+            if self._closed:
+                close_now = True
+            else:
+                self._worker_client = client
+                self._client_holder[0] = client
+        if close_now:
+            with contextlib.suppress(Exception):
+                client.close()
+            raise RuntimeError("Qwen3-TTS engine is closed")
+        return client
+
+    def _extract_file_tracks(self, voice_profile: Any | None) -> list[dict[str, Any]]:
+        if voice_profile is None:
+            return []
+        raw_tracks = list(getattr(voice_profile, "tracks", None) or ())
+        result: list[dict[str, Any]] = []
+        for track in raw_tracks:
+            try:
+                raw_weight = float(getattr(track, "weight", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(raw_weight) or raw_weight <= 0.0:
+                continue
+            src_type = str(getattr(track, "source_type", "") or "").strip().lower()
+            if src_type not in ("files", "voicetracksourcetype.files"):
+                continue
+            file_paths = list(getattr(track, "file_paths", None) or ())
+            valid_paths = [Path(p) for p in file_paths if p and Path(p).is_file()]
+            if not valid_paths:
+                continue
+            per_file_w = raw_weight / float(len(valid_paths))
+            # Support VoiceTrack.reference_text (canonical) and legacy ref_text alias.
+            track_ref_text = str(
+                getattr(track, "reference_text", None)
+                or getattr(track, "ref_text", None)
+                or ""
+            ).strip()
+            for fp in valid_paths:
+                ref_text = track_ref_text or _discover_sidecar_transcript(fp)
+                result.append(
+                    {
+                        "path": str(fp),
+                        "weight": per_file_w,
+                        "ref_text": ref_text,
+                    }
+                )
+        return result
+
+    def _route_request(
+        self,
+        voice_profile: Any | None,
+        voice_id: str | None,
+    ) -> tuple[str, str, list[dict[str, Any]], bool]:
+        """Return ``(mode, speaker, tracks, base_fallback_to_custom)``."""
+        file_tracks = self._extract_file_tracks(voice_profile)
+        requested_speaker = _resolve_speaker_name(
+            voice_id,
+            self.language,
+            voice_profile=voice_profile,
+            configured_speaker=self.configured_speaker,
+        )
+
+        if self.model_mode == "custom_voice":
+            return "custom_voice", requested_speaker, [], False
+        if self.model_mode == "base":
+            if file_tracks:
+                return "voice_clone", requested_speaker, file_tracks, False
+            return "custom_voice", requested_speaker, [], True
+        if file_tracks:
+            return "voice_clone", requested_speaker, file_tracks, False
+        return "custom_voice", requested_speaker, [], False
+
+    def _fallback_result(self, text: str, voice_id: str, reason: str) -> SynthesizedAudio:
+        return SynthesizedAudio(
+            samples=np.zeros(0, dtype=np.float32),
+            sample_rate=self.default_sample_rate,
+            duration_sec=0.0,
+            voice_id=voice_id,
+            text=text,
+            engine_name=ENGINE_NAME_FALLBACK,
+            blend_applied=False,
+            blend_fallback_reason="",
+            synthesis_mode_detail=reason,
+        )
+
+    def cancel_inflight(self) -> None:
+        """Abort any in-flight synthesis immediately without killing an idle warm worker."""
+        with self._state_lock:
+            if self._in_flight_synth <= 0:
+                return
+            self._cancelled = True
+            self._cancel_requested = True
+            client = self._worker_client
+        if client is not None and hasattr(client, "cancel_inflight"):
+            with contextlib.suppress(Exception):
+                client.cancel_inflight()
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+        speed: float = 1.0,
+        pitch_shift: float = 0.0,
+        emotion: str | None = None,
+        emotion_intensity: float | None = None,
+    ) -> SynthesizedAudio:
+        cleaned = (text or "").strip()
+        resolved_voice_id = (
+            str(getattr(voice_profile, "id", "") or "")
+            if voice_profile is not None
+            else str(voice_id or self.speaker)
+        )
+        if not cleaned:
+            engine_name = (
+                ENGINE_NAME_QWEN3_TTS if self.is_real_model_ready() else ENGINE_NAME_FALLBACK
+            )
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self.default_sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=text or "",
+                engine_name=engine_name,
+            )
+
+        if not self.is_real_model_ready():
+            return self._fallback_result(text, resolved_voice_id, NOT_READY_MESSAGE)
+
+        effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
+        mode, speaker, tracks, base_fallback = self._route_request(voice_profile, voice_id)
+        instruct = (
+            build_qwen_emotion_instruct(
+                emotion,
+                language=self.language,
+                speed=effective_speed,
+                emotion_intensity=emotion_intensity,
+            )
+            if mode == "custom_voice"
+            else ""
+        )
+
+        with self._lock:
+            with self._state_lock:
+                self._cancelled = False
+                self._cancel_requested = False
+                if self._closed:
+                    return self._fallback_result(
+                        text, resolved_voice_id, "语音引擎已关闭，本次合成已取消"
+                    )
+                self._in_flight_synth += 1
+
+            fd, tmp_wav_str = tempfile.mkstemp(prefix="openvts_qwen_out_", suffix=".wav")
+            os.close(fd)
+            tmp_wav = Path(tmp_wav_str)
+            try:
+                req: dict[str, Any] = {
+                    "cmd": "synthesize",
+                    "mode": mode,
+                    "text": cleaned,
+                    "language": self.language,
+                    "speaker": speaker,
+                    "instruct": instruct,
+                    "tracks": tracks,
+                    "model_id": (
+                        self.base_model_id if mode == "voice_clone" else self.custom_model_id
+                    ),
+                    "output_path": str(tmp_wav),
+                }
+
+                resp: dict[str, Any] | None = None
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        client = self._ensure_client_locked()
+                        with self._state_lock:
+                            cancelled_now = self._cancel_requested or self._closed
+                        if cancelled_now:
+                            raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                        resp = client.request(req)
+                        if not resp.get("ok"):
+                            raise _WorkerStructuredError(
+                                str(resp.get("error") or "Worker synthesis failed")
+                            )
+                        break
+                    except _WorkerStructuredError as exc:
+                        # Valid JSON ok:false (e.g. corrupt audio / bad params): never restart!
+                        last_exc = exc
+                        resp = None
+                        break
+                    except (_WorkerCancelledError, TimeoutError) as exc:
+                        # Never retry after explicit cancellation or timeout.
+                        last_exc = exc
+                        resp = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        resp = None
+                        with self._state_lock:
+                            active_client = self._worker_client
+                            is_cancelled = self._cancelled
+                            is_closed = self._closed
+                        if (
+                            attempt == 0
+                            and not is_cancelled
+                            and not is_closed
+                            and self._injected_client is None
+                            and active_client is not None
+                            and hasattr(active_client, "restart")
+                        ):
+                            logger.warning(
+                                "Qwen3-TTS worker transport failed (%s); restarting once...", exc
+                            )
+                            with contextlib.suppress(Exception):
+                                active_client.restart()
+                            continue
+                        break
+
+                if resp is None or not resp.get("ok"):
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        f"Qwen3-TTS 合成失败：{last_exc}",
+                    )
+
+                wav_path = Path(str(resp.get("wav_path") or tmp_wav))
+                samples, sample_rate = _read_wav_file(wav_path)
+                if wav_path != tmp_wav and wav_path.is_file():
+                    with contextlib.suppress(OSError):
+                        wav_path.unlink()
+
+                if samples.size == 0 or not np.all(np.isfinite(samples)):
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        "Qwen3-TTS 返回了空音频或非法采样值",
+                    )
+
+                self._last_worker_info = dict(resp)
+                worker_dev = str(resp.get("device") or "")
+                if worker_dev:
+                    self._active_device = worker_dev
+            except Exception as exc:
+                return self._fallback_result(
+                    text,
+                    resolved_voice_id,
+                    f"Qwen3-TTS 音频读取失败：{exc}",
+                )
+            finally:
+                with self._state_lock:
+                    self._in_flight_synth = max(0, self._in_flight_synth - 1)
+                if tmp_wav.is_file():
+                    with contextlib.suppress(OSError):
+                        tmp_wav.unlink()
+
+        if samples.size > 0 and abs(effective_speed - 1.0) >= 0.02:
+            samples = time_stretch_preserving_pitch(samples, sample_rate, effective_speed)
+        if samples.size > 0 and abs(float(pitch_shift)) >= 1e-3:
+            samples = shift_pitch_formant_preserving(samples, sample_rate, float(pitch_shift))
+        if samples.size > 0 and any(self.postprocess_options.values()):
+            samples, _stats = postprocess_audio(samples, sample_rate, self.postprocess_options)
+
+        samples = np.ascontiguousarray(
+            np.clip(np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0),
+            dtype=np.float32,
+        )
+        if samples.size == 0 or float(np.max(np.abs(samples))) < 1e-7:
+            return self._fallback_result(
+                text,
+                resolved_voice_id,
+                "Qwen3-TTS 合成结果为空或全静音",
+            )
+
+        duration_sec = float(samples.size) / float(sample_rate) if sample_rate > 0 else 0.0
+        blend_applied = mode == "voice_clone" and len(tracks) > 1
+        actual_speaker = str(resp.get("speaker") or speaker)
+        clone_mode = str(resp.get("clone_mode") or "")
+        cache_hit = bool(resp.get("cache_hit", False))
+        backend = str(resp.get("backend") or "cpu")
+        backend_label = format_gpu_backend_label(backend)
+
+        if mode == "custom_voice":
+            emo_note = "原生情绪指令" if instruct else "默认语气"
+            mode_detail = (
+                f"Qwen3-TTS 1.7B CustomVoice（{self.language}，{backend_label}，"
+                f"{actual_speaker}，{emo_note}）"
+            )
+            if base_fallback:
+                mode_detail += "（未提供参考音频，已回退 CustomVoice）"
+        else:
+            clone_label = (
+                f"{len(tracks)} 轨融合 x-vector"
+                if blend_applied
+                else ("ICL 零样本克隆" if clone_mode == "icl" else "x-vector 零样本克隆")
+            )
+            cache_note = "，命中缓存" if cache_hit else ""
+            emo_note = (
+                "，情绪由韵律/VTS 协同表达（Base 克隆模式不直接支持原生情绪指令）"
+                if (emotion or "").strip()
+                else ""
+            )
+            mode_detail = (
+                f"Qwen3-TTS 1.7B Base（{self.language}，{backend_label}，"
+                f"{clone_label}{cache_note}{emo_note}）"
+            )
+
+        return SynthesizedAudio(
+            samples=samples,
+            sample_rate=sample_rate,
+            duration_sec=duration_sec,
+            voice_id=resolved_voice_id,
+            text=text,
+            engine_name=ENGINE_NAME_QWEN3_TTS,
+            blend_applied=blend_applied,
+            blend_fallback_reason="",
+            synthesis_mode_detail=mode_detail,
+        )
+
+    async def synthesize_async(
+        self,
+        text: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+        speed: float = 1.0,
+        pitch_shift: float = 0.0,
+        emotion: str | None = None,
+        emotion_intensity: float | None = None,
+    ) -> SynthesizedAudio:
+        """Non-blocking wrapper around ``synthesize`` using ``asyncio.to_thread``."""
+        return await asyncio.to_thread(
+            self.synthesize,
+            text,
+            voice_profile=voice_profile,
+            voice_id=voice_id,
+            speed=speed,
+            pitch_shift=pitch_shift,
+            emotion=emotion,
+            emotion_intensity=emotion_intensity,
+        )
+
+    def set_language(self, language: str) -> str:
+        normalized = _normalize_language(language)
+        with self._lock:
+            self.language = normalized
+            if not self.configured_speaker:
+                self.speaker = _DEFAULT_SPEAKER_BY_LANG.get(normalized, "Vivian")
+        return normalized
+
+    def set_postprocess_options(self, options: Mapping[str, Any] | None) -> dict[str, bool]:
+        normalized = normalize_postprocess_options(options)
+        with self._lock:
+            self.postprocess_options = normalized
+        return dict(normalized)
+
+    def switch_device(self, device: str, *, fallback_to_cpu: bool = True) -> dict[str, Any]:
+        normalized = normalize_device_preference(device)
+        if normalized == "auto":
+            normalized = "gpu"
+        self.cancel_inflight()
+        with self._lock:
+            self._requested_device = normalized
+            self.fallback_to_cpu = bool(fallback_to_cpu)
+            self._active_device = None
+            old_client = None
+            with self._state_lock:
+                if self._worker_client is not None and self._injected_client is None:
+                    old_client = self._worker_client
+                    self._worker_client = None
+                    self._client_holder[0] = None
+            if old_client is not None:
+                with contextlib.suppress(Exception):
+                    old_client.close()
+        return self.device_info()
+
+    def device_info(self) -> dict[str, Any]:
+        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)
+        return {
+            "engine": ENGINE_NAME_QWEN3_TTS,
+            "requested_device": self._requested_device,
+            "active_device": self.active_device,
+            "ready": status["ready"] or self._injected_client is not None,
+            "venv_dir": status["venv_dir"],
+            "python_exe": status["python_exe"],
+            "gpu_backend": status["gpu_backend"],
+            "gpu_name": status["gpu_name"],
+            "model_mode": self.model_mode,
+            "speaker": self.speaker,
+            "custom_model_id": self.custom_model_id,
+            "base_model_id": self.base_model_id,
+            "last_worker_info": self._last_worker_info,
+        }
+
+    def reload(self) -> bool:
+        self.cancel_inflight()
+        with self._lock:
+            old_client = None
+            with self._state_lock:
+                self._closed = False
+                self._cancelled = False
+                self._cancel_requested = False
+                self._active_device = None
+                self._last_worker_info = None
+                if self._worker_client is not None and self._injected_client is None:
+                    old_client = self._worker_client
+                    self._worker_client = None
+                    self._client_holder[0] = None
+            if old_client is not None:
+                with contextlib.suppress(Exception):
+                    old_client.close()
+        return self.is_real_model_ready()
+
+    def close(self) -> None:
+        with self._state_lock:
+            self._closed = True
+            self._cancelled = True
+            client = self._worker_client
+            self._worker_client = None
+            self._client_holder[0] = None
+        if client is not None and hasattr(client, "close"):
+            with contextlib.suppress(Exception):
+                client.close()
+        if hasattr(self, "_finalizer"):
+            self._finalizer.detach()
+
+
+__all__ = [
+    "DEFAULT_EMOTION_INTENSITY",
+    "DEFAULT_QWEN_BASE_MODEL_ID",
+    "DEFAULT_QWEN_CUSTOM_MODEL_ID",
+    "ENGINE_NAME_QWEN3_TTS",
+    "NOT_READY_MESSAGE",
+    "QWEN_CUSTOM_SPEAKERS",
+    "QWEN_READY_STAMP_FILENAME",
+    "QwenTTSEngine",
+    "SubprocessQwenWorkerClient",
+    "build_qwen_emotion_instruct",
+    "qwen_tts_runtime_status",
+]

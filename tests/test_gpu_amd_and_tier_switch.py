@@ -318,6 +318,7 @@ def test_clear_melo_bert_caches_and_engine_switch_device(monkeypatch: pytest.Mon
 def test_factory_maps_low_to_cpu_and_medium_to_gpu_with_device_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("OPENVTS_IGNORE_HARDWARE_TIER_GATE", "1")
     cfg = AppConfig()
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
 
@@ -830,7 +831,7 @@ def test_hardware_honest_recommendations_and_badge_fallback() -> None:
         cpu_cores=8,
         ram_mb=16 * 1024,
     )
-    assert "DirectML" in text_rx6000 and "回退" in text_rx6000
+    assert "RDNA 3+" in text_rx6000 and "低档" in text_rx6000
 
     _, text_arc = hw.recommend_voice_tier(
         {
@@ -843,7 +844,7 @@ def test_hardware_honest_recommendations_and_badge_fallback() -> None:
         cpu_cores=8,
         ram_mb=16 * 1024,
     )
-    assert "DirectML" in text_arc and "回退" in text_arc
+    assert "Intel" in text_arc and "低档" in text_arc
     assert gb > 0
 
     label_unknown, _ = format_tts_tier_badge("medium", "ZH")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -588,7 +589,13 @@ def _register_tts_tools(
         if resolved_caps.supports_native_emotion and args.get("emotion_intensity") is not None:
             from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
 
-            speak_kwargs["emotion_intensity"] = clamp_emotion_intensity(args["emotion_intensity"])
+            val = clamp_emotion_intensity(args["emotion_intensity"])
+            with contextlib.suppress(TypeError, ValueError):
+                params = inspect.signature(tts.speak).parameters
+                if "emotion_intensity" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    speak_kwargs["emotion_intensity"] = val
         return await tts.speak(**speak_kwargs)
 
     properties: dict[str, Any] = {

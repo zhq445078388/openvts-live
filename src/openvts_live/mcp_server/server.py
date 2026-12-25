@@ -330,65 +330,136 @@ def create_mcp_server(
     # TTS Tools (3)
     # ------------------------------------------------------------------
 
-    @server.tool(
-        name="tts_speak",
-        description=build_tts_speak_tool_description(tts_caps),
-    )
-    async def tts_speak(
-        text: Annotated[
-            str,
-            Field(description=param_desc("tts_speak", "text")),
-        ],
-        emotion: Annotated[
-            str | None,
-            Field(description=param_desc("tts_speak", "emotion")),
-        ] = None,
-        emotion_intensity: Annotated[
-            float | None,
-            Field(
-                ge=0.0,
-                le=1.0,
-                description=param_desc("tts_speak", "emotion_intensity"),
-            ),
-        ] = None,
-        voice: Annotated[
-            str | None,
-            Field(description=param_desc("tts_speak", "voice")),
-        ] = None,
-        speed: Annotated[
-            float,
-            Field(
-                ge=0.5,
-                le=2.0,
-                description=param_desc("tts_speak", "speed"),
-            ),
-        ] = 1.0,
-        interrupt: Annotated[
-            bool,
-            Field(description=param_desc("tts_speak", "interrupt")),
-        ] = False,
-        wait_done: Annotated[
-            bool,
-            Field(description=param_desc("tts_speak", "wait_done")),
-        ] = False,
-        speech_style: Annotated[
-            SpeechStyle,
-            Field(description=param_desc("tts_speak", "speech_style")),
-        ] = "normal",
+    async def _invoke_tts_speak(
+        *,
+        text: str,
+        voice: str | None,
+        speed: float,
+        interrupt: bool,
+        wait_done: bool,
+        speech_style: SpeechStyle,
+        emotion: str | None = None,
+        emotion_intensity: float | None = None,
     ) -> dict[str, Any]:
         cleaned = _require_non_empty(text, "text")
         speak_kwargs: dict[str, Any] = {
             "text": cleaned,
-            "emotion": emotion,
+            "emotion": emotion if tts_caps.supports_native_emotion else None,
             "voice": voice,
             "speed": speed,
             "interrupt": interrupt,
             "wait_done": wait_done,
             "speech_style": speech_style,
         }
-        if emotion_intensity is not None:
-            speak_kwargs["emotion_intensity"] = emotion_intensity
+        if tts_caps.supports_native_emotion and emotion_intensity is not None:
+            from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
+
+            speak_kwargs["emotion_intensity"] = clamp_emotion_intensity(emotion_intensity)
         return await tts.speak(**speak_kwargs)
+
+    if tts_caps.supports_native_emotion:
+
+        @server.tool(
+            name="tts_speak",
+            description=build_tts_speak_tool_description(tts_caps),
+        )
+        async def tts_speak(
+            text: Annotated[
+                str,
+                Field(description=param_desc("tts_speak", "text")),
+            ],
+            emotion: Annotated[
+                str | None,
+                Field(description=param_desc("tts_speak", "emotion")),
+            ] = None,
+            voice: Annotated[
+                str | None,
+                Field(description=param_desc("tts_speak", "voice")),
+            ] = None,
+            speed: Annotated[
+                float,
+                Field(
+                    ge=0.5,
+                    le=2.0,
+                    description=param_desc("tts_speak", "speed"),
+                ),
+            ] = 1.0,
+            interrupt: Annotated[
+                bool,
+                Field(description=param_desc("tts_speak", "interrupt")),
+            ] = False,
+            wait_done: Annotated[
+                bool,
+                Field(description=param_desc("tts_speak", "wait_done")),
+            ] = False,
+            speech_style: Annotated[
+                SpeechStyle,
+                Field(description=param_desc("tts_speak", "speech_style")),
+            ] = "normal",
+            emotion_intensity: Annotated[
+                float | None,
+                Field(
+                    ge=0.0,
+                    le=1.0,
+                    description=param_desc("tts_speak", "emotion_intensity"),
+                ),
+            ] = None,
+        ) -> dict[str, Any]:
+            return await _invoke_tts_speak(
+                text=text,
+                emotion=emotion,
+                voice=voice,
+                speed=speed,
+                interrupt=interrupt,
+                wait_done=wait_done,
+                speech_style=speech_style,
+                emotion_intensity=emotion_intensity,
+            )
+
+    else:
+
+        @server.tool(
+            name="tts_speak",
+            description=build_tts_speak_tool_description(tts_caps),
+        )
+        async def tts_speak(
+            text: Annotated[
+                str,
+                Field(description=param_desc("tts_speak", "text")),
+            ],
+            voice: Annotated[
+                str | None,
+                Field(description=param_desc("tts_speak", "voice")),
+            ] = None,
+            speed: Annotated[
+                float,
+                Field(
+                    ge=0.5,
+                    le=2.0,
+                    description=param_desc("tts_speak", "speed"),
+                ),
+            ] = 1.0,
+            interrupt: Annotated[
+                bool,
+                Field(description=param_desc("tts_speak", "interrupt")),
+            ] = False,
+            wait_done: Annotated[
+                bool,
+                Field(description=param_desc("tts_speak", "wait_done")),
+            ] = False,
+            speech_style: Annotated[
+                SpeechStyle,
+                Field(description=param_desc("tts_speak", "speech_style")),
+            ] = "normal",
+        ) -> dict[str, Any]:
+            return await _invoke_tts_speak(
+                text=text,
+                voice=voice,
+                speed=speed,
+                interrupt=interrupt,
+                wait_done=wait_done,
+                speech_style=speech_style,
+            )
 
     @server.tool(
         name="tts_stop",

@@ -481,7 +481,8 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "emotion_intensity": {
                 "description": (
                     "Optional native emotion intensity 0.0-1.0 (default 0.7; <0.4 subtle, "
-                    "0.4-0.75 moderate, >=0.75 expressive) for high-tier CosyVoice2."
+                    "0.4-0.75 moderate, >=0.75 expressive) for native-emotion tiers "
+                    "(high CosyVoice2 / xhigh Qwen3-TTS)."
                 ),
                 "minimum": 0.0,
                 "maximum": 1.0,

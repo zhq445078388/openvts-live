@@ -1,4 +1,4 @@
-"""OpenVTS-Live unified 3-tier TTS subsystem (default low tier: OpenVoice V2 + MeloTTS)."""
+"""OpenVTS-Live unified 4-tier TTS subsystem (default low tier: OpenVoice V2 + MeloTTS)."""
 
 from openvts_live.tts.capabilities import (
     TTS_CAPABILITIES,
@@ -39,13 +39,22 @@ from openvts_live.tts.gpu_runtime import (
     suggest_amd_rocm_arch,
 )
 from openvts_live.tts.lipsync import LipSyncAnalyzer, LipSyncFrame
-from openvts_live.tts.pitch import shift_pitch_formant_preserving
+from openvts_live.tts.pitch import (
+    shift_pitch_formant_preserving,
+    time_stretch_preserving_pitch,
+)
 from openvts_live.tts.playback import AudioOutputDevice, AudioPlayer, list_output_devices
 from openvts_live.tts.postprocess import (
     DEFAULT_POSTPROCESS_OPTIONS,
     STAGE_ORDER,
     normalize_postprocess_options,
     postprocess_audio,
+)
+from openvts_live.tts.qwen_tts_engine import (
+    ENGINE_NAME_QWEN3_TTS,
+    QWEN_CUSTOM_SPEAKERS,
+    QwenTTSEngine,
+    build_qwen_emotion_instruct,
 )
 from openvts_live.tts.rich_text import (
     RichTextSegment,
@@ -85,12 +94,15 @@ __all__ = [
     "ENGINE_NAME_COSYVOICE2",
     "ENGINE_NAME_FALLBACK",
     "ENGINE_NAME_OPENVOICE_MELO",
+    "ENGINE_NAME_QWEN3_TTS",
     "GPUBackend",
     "GPUDeviceEntry",
     "GPUVendor",
     "LipSyncAnalyzer",
     "LipSyncFrame",
     "OpenVoiceMixerTTSEngine",
+    "QWEN_CUSTOM_SPEAKERS",
+    "QwenTTSEngine",
     "ResolvedDevice",
     "RichTextSegment",
     "RichTextStyle",
@@ -115,6 +127,7 @@ __all__ = [
     "apply_soft_limiter",
     "apply_speech_style",
     "build_cosyvoice_instruction",
+    "build_qwen_emotion_instruct",
     "build_tts_speak_tool_description",
     "clear_melo_bert_device_caches",
     "clear_torch_gpu_cache",
@@ -141,4 +154,5 @@ __all__ = [
     "strip_rich_text",
     "suggest_amd_rocm_arch",
     "synthesize_rich_text_async",
+    "time_stretch_preserving_pitch",
 ]
