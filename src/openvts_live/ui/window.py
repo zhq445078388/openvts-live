@@ -38,6 +38,7 @@ from openvts_live.logging_setup import (
     configure_logging,
     get_logger,
     install_runtime_crash_diagnostics,
+    is_logging_configured,
 )
 from openvts_live.models.assets import (
     CharacterPreset,
@@ -2468,7 +2469,8 @@ def launch_desktop_app(
     """Launch the native Windows 11 Fluent desktop shell with ``qasync`` and ``VTSController``."""
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     resolved_dir = data_dir if data_dir is not None else base_dir
-    configure_logging()
+    if not is_logging_configured():
+        configure_logging()
     install_runtime_crash_diagnostics(Path(resolved_dir) / "logs")
 
     import qasync

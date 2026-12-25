@@ -11,6 +11,7 @@ import faulthandler
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import traceback
@@ -25,6 +26,39 @@ _CRASH_DIAG_HANDLES: dict[str, TextIO] = {}
 _CRASH_DIAG_FILE_HANDLER: logging.FileHandler | None = None
 _CRASH_DIAG_HOOKS_INSTALLED = False
 _CRASH_DIAG_RESULT: dict[str, Path | None] = {"app_log": None, "crash_log": None}
+_LOGGING_CONFIGURED = False
+
+_LOG_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+"), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-[REDACTED]"),
+    (
+        re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[:=]\s*[\"']?)[^\s\"',;&]+"),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _is_same_log_stream(stream: TextIO | None, target_log: Path | None) -> bool:
+    """Return True if ``stream`` already points at ``target_log``."""
+    if stream is None or target_log is None:
+        return False
+    stdio_fp = _CRASH_DIAG_HANDLES.get("stdio_log")
+    if stdio_fp is not None and stream is stdio_fp:
+        return True
+    name = getattr(stream, "name", None)
+    if not isinstance(name, (str, Path)) or not str(name):
+        return False
+    try:
+        return Path(name).resolve() == target_log.resolve()
+    except OSError:
+        return False
+
+
+def _has_dynamic_stderr_handler(logger: logging.Logger) -> bool:
+    return any(
+        isinstance(handler, _DynamicStderrHandler) and handler._explicit_stream is None
+        for handler in logger.handlers
+    )
 
 
 class _DynamicStderrHandler(logging.StreamHandler[TextIO]):
@@ -35,7 +69,15 @@ class _DynamicStderrHandler(logging.StreamHandler[TextIO]):
         super().__init__(stream=explicit_stream if explicit_stream is not None else sys.stderr)
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.stream = self._explicit_stream if self._explicit_stream is not None else sys.stderr
+        stream = self._explicit_stream if self._explicit_stream is not None else sys.stderr
+        if (
+            self._explicit_stream is None
+            and _CRASH_DIAG_FILE_HANDLER is not None
+            and _CRASH_DIAG_FILE_HANDLER in logging.getLogger(PACKAGE_LOGGER_NAME).handlers
+            and _is_same_log_stream(stream, _CRASH_DIAG_RESULT.get("app_log"))
+        ):
+            return
+        self.stream = stream
         super().emit(record)
 
 
@@ -64,8 +106,13 @@ class _TextLogFormatter(logging.Formatter):
         )
 
 
+def is_logging_configured() -> bool:
+    """Return True if ``configure_logging()`` has already configured ``openvts_live``."""
+    return _LOGGING_CONFIGURED
+
+
 def configure_logging(
-    level: str | int = "INFO",
+    level: str | int | None = "INFO",
     *,
     json_format: bool = False,
     stream: TextIO | None = None,
@@ -75,11 +122,18 @@ def configure_logging(
     Passing ``stream=sys.stdout`` is explicitly rejected so MCP ``stdio``
     cannot be accidentally corrupted.
     """
-    if stream is sys.stdout:
+    global _LOGGING_CONFIGURED
+
+    if (
+        stream is not None
+        and stream is sys.stdout
+        and stream is not _CRASH_DIAG_HANDLES.get("stdio_log")
+    ):
         raise ValueError("Refusing to attach OpenVTS-Live logs to sys.stdout; use sys.stderr.")
 
+    resolved_level: str | int = "INFO" if level is None else level
     logger = logging.getLogger(PACKAGE_LOGGER_NAME)
-    logger.setLevel(level)
+    logger.setLevel(resolved_level)
     logger.propagate = False
 
     # Replace existing handlers to keep repeated configuration idempotent.
@@ -87,20 +141,25 @@ def configure_logging(
         logger.removeHandler(existing)
 
     handler = _DynamicStderrHandler(explicit_stream=stream)
-    handler.setLevel(level)
+    handler.setLevel(resolved_level)
     handler.setFormatter(_JsonLogFormatter() if json_format else _TextLogFormatter())
     logger.addHandler(handler)
+    _LOGGING_CONFIGURED = True
     return logger
 
 
 def _redact_log_text(text: str) -> str:
-    """Redact potential API keys / secrets from crash tracebacks when available."""
+    """Redact potential API keys / secrets from crash tracebacks with local regex fallback."""
+    sanitized = text
     try:
         from openvts_live.llm.sniffer import redact_secret  # noqa: PLC0415
 
-        return redact_secret(text)
+        sanitized = redact_secret(sanitized)
     except Exception:
-        return text
+        pass
+    for pattern, repl in _LOG_SECRET_PATTERNS:
+        sanitized = pattern.sub(repl, sanitized)
+    return sanitized
 
 
 def _open_append_utf8(path: Path, *, line_buffered: bool = False) -> TextIO | None:
@@ -155,37 +214,51 @@ def install_runtime_crash_diagnostics(
                     sys.stderr = stream_fp
 
         # 2. Optionally attach UTF-8 FileHandler for openvts_live logs.
+        # Avoid attaching a duplicate FileHandler when sys.stderr already points at
+        # app.log and a dynamic stderr handler is already writing to it.
         app_log_ok: Path | None = None
         if attach_file_handler:
             logger = logging.getLogger(PACKAGE_LOGGER_NAME)
-            need_new_handler = (
-                _CRASH_DIAG_FILE_HANDLER is None
-                or _CRASH_DIAG_FILE_HANDLER not in logger.handlers
-                or Path(getattr(_CRASH_DIAG_FILE_HANDLER, "baseFilename", ""))
-                != app_log_path.resolve()
-            )
-            if need_new_handler:
+            stderr_covers_app_log = _is_same_log_stream(
+                sys.stderr, app_log_path
+            ) and _has_dynamic_stderr_handler(logger)
+            if stderr_covers_app_log:
                 if _CRASH_DIAG_FILE_HANDLER is not None:
                     with contextlib.suppress(Exception):
                         logger.removeHandler(_CRASH_DIAG_FILE_HANDLER)
                     with contextlib.suppress(Exception):
                         _CRASH_DIAG_FILE_HANDLER.close()
                     _CRASH_DIAG_FILE_HANDLER = None
-                try:
-                    fh = logging.FileHandler(
-                        app_log_path,
-                        mode="a",
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    fh.setFormatter(_TextLogFormatter())
-                    logger.addHandler(fh)
-                    _CRASH_DIAG_FILE_HANDLER = fh
-                    app_log_ok = app_log_path
-                except OSError:
-                    app_log_ok = None
-            else:
                 app_log_ok = app_log_path
+            else:
+                need_new_handler = (
+                    _CRASH_DIAG_FILE_HANDLER is None
+                    or _CRASH_DIAG_FILE_HANDLER not in logger.handlers
+                    or Path(getattr(_CRASH_DIAG_FILE_HANDLER, "baseFilename", ""))
+                    != app_log_path.resolve()
+                )
+                if need_new_handler:
+                    if _CRASH_DIAG_FILE_HANDLER is not None:
+                        with contextlib.suppress(Exception):
+                            logger.removeHandler(_CRASH_DIAG_FILE_HANDLER)
+                        with contextlib.suppress(Exception):
+                            _CRASH_DIAG_FILE_HANDLER.close()
+                        _CRASH_DIAG_FILE_HANDLER = None
+                    try:
+                        fh = logging.FileHandler(
+                            app_log_path,
+                            mode="a",
+                            encoding="utf-8",
+                            errors="replace",
+                        )
+                        fh.setFormatter(_TextLogFormatter())
+                        logger.addHandler(fh)
+                        _CRASH_DIAG_FILE_HANDLER = fh
+                        app_log_ok = app_log_path
+                    except OSError:
+                        app_log_ok = None
+                else:
+                    app_log_ok = app_log_path
         elif app_log_path.exists():
             app_log_ok = app_log_path
 
@@ -230,12 +303,21 @@ def install_runtime_crash_diagnostics(
                     if target_log is not None:
                         with target_log.open("a", encoding="utf-8", errors="replace") as fp:
                             fp.write(entry)
+                    if sys.stderr is not None and not _is_same_log_stream(
+                        sys.stderr, target_log
+                    ):
+                        with contextlib.suppress(Exception):
+                            sys.stderr.write(entry)
+                            sys.stderr.flush()
                 except Exception:
                     pass
 
             def _sys_excepthook(exc_type, exc_value, exc_tb) -> None:
                 _log_uncaught("sys.excepthook", exc_type, exc_value, exc_tb)
-                prev_sys_hook(exc_type, exc_value, exc_tb)
+                if prev_sys_hook is not sys.__excepthook__ and not _is_same_log_stream(
+                    sys.stderr, _CRASH_DIAG_RESULT.get("app_log")
+                ):
+                    prev_sys_hook(exc_type, exc_value, exc_tb)
 
             def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
                 thread_name = args.thread.name if args.thread is not None else "unknown"
@@ -245,7 +327,11 @@ def install_runtime_crash_diagnostics(
                     args.exc_value,
                     args.exc_traceback,
                 )
-                prev_thread_hook(args)
+                if (
+                    prev_thread_hook is not threading.__excepthook__
+                    and not _is_same_log_stream(sys.stderr, _CRASH_DIAG_RESULT.get("app_log"))
+                ):
+                    prev_thread_hook(args)
 
             sys.excepthook = _sys_excepthook
             threading.excepthook = _thread_excepthook
@@ -270,4 +356,5 @@ __all__ = [
     "configure_logging",
     "get_logger",
     "install_runtime_crash_diagnostics",
+    "is_logging_configured",
 ]

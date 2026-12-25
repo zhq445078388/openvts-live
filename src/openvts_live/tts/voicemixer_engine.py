@@ -408,11 +408,18 @@ def _sync_hf_endpoint_modules(endpoint: str) -> None:
             mod.HUGGINGFACE_CO_URL_TEMPLATE = url_template  # type: ignore[attr-defined]
 
     hf_api_mod = sys.modules.get("huggingface_hub.hf_api")
+    if hf_api_mod is None:
+        hf_root = sys.modules.get("huggingface_hub")
+        hf_api_mod = getattr(hf_root, "hf_api", None) if hf_root is not None else None
     if hf_api_mod is not None:
         if hasattr(hf_api_mod, "ENDPOINT"):
             hf_api_mod.ENDPOINT = clean  # type: ignore[attr-defined]
         if hasattr(hf_api_mod, "_api"):
             hf_api_mod._api = None  # type: ignore[attr-defined]
+        api_inst = getattr(hf_api_mod, "api", None)
+        if api_inst is not None and hasattr(api_inst, "endpoint"):
+            with contextlib.suppress(AttributeError, TypeError):
+                api_inst.endpoint = clean
         hf_api_cls = getattr(hf_api_mod, "HfApi", None)
         if hf_api_cls is not None and hasattr(hf_api_cls, "endpoint"):
             with contextlib.suppress(AttributeError, TypeError):

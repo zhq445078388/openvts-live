@@ -1051,9 +1051,11 @@ print('UniDic installed to', dicdir)
         'https://huggingface.co'
     }
     $hfEndpoints += $primaryHf
-    $altHf = if ($primaryHf -match 'hf-mirror\.com') { 'https://huggingface.co' } else { 'https://hf-mirror.com' }
-    if ($hfEndpoints -notcontains $altHf) {
-        $hfEndpoints += $altHf
+    if (-not $hasPreExistingHfEndpoint -and $MirrorMode -ne 'global') {
+        $altHf = if ($primaryHf -match 'hf-mirror\.com') { 'https://huggingface.co' } else { 'https://hf-mirror.com' }
+        if ($hfEndpoints -notcontains $altHf) {
+            $hfEndpoints += $altHf
+        }
     }
     $prewarmCode = @'
 import os
@@ -1101,7 +1103,11 @@ print("PREWARM_OK", flush=True)
                 $prewarmOk = $true
                 break
             }
-            Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError)); trying fallback endpoint..."
+            if ($ep -ne $hfEndpoints[-1]) {
+                Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError)); trying fallback endpoint..."
+            } else {
+                Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError))."
+            }
         }
     } finally {
         if ($null -eq $prevEtagTimeout) { Remove-Item Env:HF_HUB_ETAG_TIMEOUT -ErrorAction SilentlyContinue } else { $env:HF_HUB_ETAG_TIMEOUT = $prevEtagTimeout }

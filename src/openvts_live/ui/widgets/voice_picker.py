@@ -12,7 +12,7 @@ from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any
 
-from PySide6.QtCore import QRectF, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QDialog,
@@ -124,11 +124,18 @@ def _has_cached_melotts_chinese(runtime_dir: str | Path | None) -> bool:
     return False
 
 
-class _VoicePreviewWorker(QThread):
-    """Non-blocking, interruptible worker thread for short voice mixer previews."""
+class _VoicePreviewWorker(QObject):
+    """Non-blocking, interruptible daemon-thread worker for short voice mixer previews.
+
+    Uses a Python daemon ``threading.Thread`` instead of ``QThread`` so that if the
+    user closes the app while a network download or native C call is still blocked
+    past the drain timeout, process shutdown never hits Qt's
+    ``QThread: Destroyed while thread is still running`` abort (``0xC0000409``).
+    """
 
     finished_preview = Signal(bool, str)
     status_changed = Signal(str)
+    finished = Signal()
 
     def __init__(
         self,
@@ -164,8 +171,48 @@ class _VoicePreviewWorker(QThread):
         self._preview_text = preview_text
         self._stop_requested = threading.Event()
         self._state_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._player: Any | None = None
+
+    def start(self) -> None:
+        """Start the preview worker on a background daemon thread."""
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_requested.clear()
+            thread = threading.Thread(
+                target=self._run_wrapper,
+                name="openvts-voice-preview",
+                daemon=True,
+            )
+            self._thread = thread
+        thread.start()
+
+    def isRunning(self) -> bool:  # noqa: N802
+        """Return True while the backing daemon thread is alive."""
+        with self._state_lock:
+            thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    def wait(self, timeout_ms: int = -1) -> bool:
+        """Wait up to ``timeout_ms`` ms (or indefinitely if negative) for exit."""
+        with self._state_lock:
+            thread = self._thread
+        if thread is None or not thread.is_alive():
+            return True
+        if thread is threading.current_thread():
+            return False
+        timeout_s: float | None = None if timeout_ms < 0 else max(0.0, timeout_ms / 1000.0)
+        thread.join(timeout=timeout_s)
+        return not thread.is_alive()
+
+    def _run_wrapper(self) -> None:
+        try:
+            self.run()
+        finally:
+            with contextlib.suppress(RuntimeError):
+                self.finished.emit()
 
     def request_stop(self) -> None:
         """Request immediate cancellation of synthesis/playback."""
@@ -235,6 +282,9 @@ class _VoicePreviewWorker(QThread):
                 speed=self._speed,
                 pitch_shift=self._pitch_shift,
             )
+            if self._stop_requested.is_set():
+                self.finished_preview.emit(False, "试听已取消")
+                return
             if not self._headless and (
                 audio.engine_name == ENGINE_NAME_FALLBACK or audio.samples.size == 0
             ):
