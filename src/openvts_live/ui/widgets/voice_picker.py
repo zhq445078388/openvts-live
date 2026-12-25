@@ -63,6 +63,7 @@ from openvts_live.ui.theme import (
 )
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.voice_install_dialog import (
     VOICE_TIER_NAMES_ZH,
     prompt_and_install_voice_engine,
@@ -379,14 +380,16 @@ class _VoicePreviewWorker(QObject):
             else:
                 logger.warning("Voice preview missing dependency: %s", exc)
                 if not self._headless:
-                    self.install_needed.emit(active_tier, f"缺少语音运行依赖：{exc}")
-                self.finished_preview.emit(False, f"试听失败：{exc}")
+                    self.install_needed.emit(
+                        active_tier, "缺少运行组件，请先安装或修复语音组件。"
+                    )
+                self.finished_preview.emit(False, f"试听失败：{friendly_error_zh(exc)}")
         except Exception as exc:
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
             else:
                 logger.warning("Voice preview failed: %s", exc)
-                self.finished_preview.emit(False, f"试听失败：{exc}")
+                self.finished_preview.emit(False, f"试听失败：{friendly_error_zh(exc)}")
         finally:
             if engine is not None and owns_engine:
                 with contextlib.suppress(Exception):
@@ -494,7 +497,7 @@ class TrackVoicePickerDialog(QDialog):
         b_layout.addLayout(lang_row)
 
         self.search_input = QLineEdit(builtin_tab)
-        self.search_input.setPlaceholderText("搜索内置音色，例如：中文、日语、美式、EN-US")
+        self.search_input.setPlaceholderText("搜索内置音色，例如：中文、日语、美式英语")
         self.search_input.textChanged.connect(self._refresh_catalog)
         b_layout.addWidget(self.search_input)
 
@@ -561,7 +564,10 @@ class TrackVoicePickerDialog(QDialog):
             query=self.search_input.text(),
         )
         for entry in entries:
-            item = QListWidgetItem(f"{entry.name}  ({entry.id})  —  {entry.description}")
+            item = QListWidgetItem(
+                f"{entry.name}  —  {entry.description.replace('（MeloTTS ', '（')}"
+            )
+            item.setToolTip(f"内部编号：{entry.id}")
             item.setData(256, entry)
             self.voice_list.addItem(item)
         if entries:
@@ -611,7 +617,7 @@ class TrackVoicePickerDialog(QDialog):
             "source_type": VoiceTrackSourceType.BUILTIN,
             "voice_id": self._selected_entry.id,
             "file_paths": [],
-            "label": f"{self._selected_entry.name} ({self._selected_entry.id})",
+            "label": self._selected_entry.name,
         }
         self.accept()
 
@@ -684,6 +690,7 @@ class VoiceMixerDialog(QDialog):
         self._active_preview_style: SpeechStyle | None = None
         self._speech_style: SpeechStyle = "normal"
         self._install_retry_attempted = False
+        self._last_install_needed: tuple[str, str] | None = None
         self._pending_install_needed: tuple[str, str] | None = None
         self.saved_pack: VoicePack | None = None
         self._editing_id: str | None = initial_pack.id if initial_pack is not None else None
@@ -708,7 +715,7 @@ class VoiceMixerDialog(QDialog):
     def _resolve_track_label(track: VoiceTrack) -> str:
         if track.source_type == VoiceTrackSourceType.BUILTIN and track.voice_id:
             entry = get_voicemixer_preset(track.voice_id)
-            return f"{entry.name} ({entry.id})" if entry else track.voice_id
+            return entry.name if entry else track.voice_id
         if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
             first = Path(track.file_paths[0]).name
             return (
@@ -796,7 +803,12 @@ class VoiceMixerDialog(QDialog):
         self.preview_status_label = QLabel("", self)
         self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         add_row.addWidget(self.preview_status_label)
+        self.install_engine_btn = PushButton("安装 / 修复语音组件", self)
+        self.install_engine_btn.setToolTip("说话声音组件还没装好，点这里直接安装（不用打开设置）")
+        self.install_engine_btn.clicked.connect(self._on_inline_install_clicked)
+        add_row.addWidget(self.install_engine_btn)
         root.addLayout(add_row)
+        self._refresh_install_engine_btn()
 
         preview_row = QHBoxLayout()
         preview_row.setSpacing(8)
@@ -1074,6 +1086,56 @@ class VoiceMixerDialog(QDialog):
         if worker is not None and worker is not self._preview_worker:
             return
         self._pending_install_needed = (normalize_tts_tier(tier), str(reason or ""))
+        self._last_install_needed = self._pending_install_needed
+        self.install_engine_btn.setVisible(True)
+
+    def _engine_runtime_ready(self) -> bool:
+        """Best-effort readiness of the configured tier's voice runtime (no model load)."""
+        try:
+            cfg = self.repo.load_config()
+            tier = normalize_tts_tier(getattr(cfg.audio, "tts_tier", "low"))
+            runtime_dir = str(getattr(cfg.audio, "tts_runtime_dir", "") or "")
+            if tier == "xhigh":
+                from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+                venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip()
+                return bool(qwen_tts_runtime_status(runtime_dir, venv or None).get("ready"))
+            from openvts_live.storage.model_downloader import voicelab_runtime_status
+
+            st = voicelab_runtime_status(runtime_dir)
+            if tier == "high":
+                return bool(st.get("ready") and st.get("cosyvoice_ready"))
+            return bool(st.get("ready"))
+        except Exception:
+            logger.debug("Voice runtime readiness probe failed", exc_info=True)
+            return True
+
+    def _refresh_install_engine_btn(self) -> None:
+        needs_install = self._last_install_needed is not None or not self._engine_runtime_ready()
+        self.install_engine_btn.setVisible(needs_install)
+
+    def _on_inline_install_clicked(self) -> None:
+        cfg = self.repo.load_config()
+        if self._last_install_needed is not None:
+            tier, reason = self._last_install_needed
+        else:
+            tier = normalize_tts_tier(getattr(cfg.audio, "tts_tier", "low"))
+            reason = ""
+        install_ok, install_msg = prompt_and_install_voice_engine(
+            self,
+            tier=tier,
+            runtime_dir=cfg.audio.tts_runtime_dir,
+            reason=reason,
+            qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
+        )
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        if install_ok:
+            self._last_install_needed = None
+            self._install_retry_attempted = False
+            self.preview_status_label.setText("语音组件安装完成，可以点击试听了。")
+        elif install_msg:
+            self.preview_status_label.setText(install_msg)
+        self._refresh_install_engine_btn()
 
     def _on_preview_finished(
         self,
@@ -1107,6 +1169,8 @@ class VoiceMixerDialog(QDialog):
                 ).strip(),
             )
             if install_ok:
+                self._last_install_needed = None
+                self._refresh_install_engine_btn()
                 self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
                 self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
                 self._on_preview(retry_style, _is_retry=True)
@@ -1115,8 +1179,9 @@ class VoiceMixerDialog(QDialog):
             self.preview_status_label.setText(
                 install_msg
                 if install_msg and "失败" in install_msg
-                else "已取消安装；可随时点击试听或前往「设置 → 声音与弹幕」安装。"
+                else "已取消安装。需要时点右侧「安装 / 修复语音组件」即可。"
             )
+            self.install_engine_btn.setVisible(True)
             return
         if message.startswith("⚠"):
             self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
@@ -1235,19 +1300,20 @@ class VoicePickerWidget(QWidget):
         top_row.addWidget(self.create_btn)
         layout.addLayout(top_row)
 
-        # Built-in quick pair: ♀ 女声 / ♂ 男声
+        # Built-in quick pair (ids kept for compatibility): builtin_female = Chinese,
+        # builtin_male = Japanese; both are female voices, so label by language.
         base_label = QLabel("基础声线", card)
         base_label.setStyleSheet(MUTED_TEXT_STYLE)
         layout.addWidget(base_label)
 
         base_row = QHBoxLayout()
-        self.female_card_btn = PushButton("♀ 女声 · 基础女声", card)
+        self.female_card_btn = PushButton("中文女声（默认）", card)
         self.female_card_btn.setCheckable(True)
         self.female_card_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
         self.female_card_btn.clicked.connect(lambda: self.select_voice("builtin_female"))
         base_row.addWidget(self.female_card_btn)
 
-        self.male_card_btn = PushButton("♂ 男声 · 基础男声", card)
+        self.male_card_btn = PushButton("日语女声", card)
         self.male_card_btn.setCheckable(True)
         self.male_card_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
         self.male_card_btn.clicked.connect(lambda: self.select_voice("builtin_male"))

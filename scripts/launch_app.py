@@ -1319,6 +1319,29 @@ def _format_pip_dl_line(line: str) -> str | None:
     return None
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate proc and any descendant processes holding inherited pipes open."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                **_subprocess_extra_kwargs(),
+            )
+    else:
+        with contextlib.suppress(Exception):
+            import signal
+
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        if proc.poll() is None:
+            proc.kill()
+
+
 def _run_streaming_pip(
     command: list[str],
     *,
@@ -1329,6 +1352,9 @@ def _run_streaming_pip(
     """Run pip with live line-by-line stdout streaming and timeout enforcement."""
     child_env = os.environ.copy()
     child_env["PYTHONUNBUFFERED"] = "1"
+    extra_kwargs = _subprocess_extra_kwargs()
+    if os.name != "nt":
+        extra_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         command,
         cwd=cwd,
@@ -1339,29 +1365,47 @@ def _run_streaming_pip(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
-        **_subprocess_extra_kwargs(),
+        **extra_kwargs,
     )
     lines: list[str] = []
     timed_out = threading.Event()
 
     def _on_timeout() -> None:
         timed_out.set()
+        _kill_process_tree(proc)
         with contextlib.suppress(Exception):
-            proc.kill()
+            if proc.stdout is not None:
+                proc.stdout.close()
 
-    timer = threading.Timer(max(1.0, float(timeout)), _on_timeout)
+    timer = threading.Timer(max(0.05, float(timeout)), _on_timeout)
     timer.daemon = True
     timer.start()
     try:
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            lines.append(raw_line)
-            status_line = _format_pip_dl_line(raw_line)
-            if status_line is not None:
-                say(status_line)
-        proc.wait()
+        try:
+            for raw_line in proc.stdout:
+                lines.append(raw_line)
+                status_line = _format_pip_dl_line(raw_line)
+                if status_line is not None:
+                    say(status_line)
+        except (OSError, ValueError):
+            if not timed_out.is_set():
+                raise
+        proc.wait(timeout=5 if timed_out.is_set() else None)
+    except BaseException:
+        _kill_process_tree(proc)
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        raise
     finally:
         timer.cancel()
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
         with contextlib.suppress(Exception):
             if proc.stdout is not None:
                 proc.stdout.close()

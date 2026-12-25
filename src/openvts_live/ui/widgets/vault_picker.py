@@ -27,6 +27,7 @@ from openvts_live.ui.theme import (
     WARNING_BANNER_STYLE,
     make_card,
 )
+from openvts_live.ui.widgets.friendly_errors import friendly_name_error_zh
 
 STAGED_VAULT_ID = "__staged_vault__"
 
@@ -118,7 +119,7 @@ class LongTermVaultPickerWidget(QWidget):
 
         name_row = QHBoxLayout()
         self.name_input = QLineEdit(self.create_panel)
-        self.name_input.setPlaceholderText("输入记忆库名称，例如：star_memory")
+        self.name_input.setPlaceholderText("输入记忆库名称，例如：小星的粉丝记忆")
         self.name_input.textChanged.connect(self._on_name_changed)
         name_row.addWidget(self.name_input, 1)
 
@@ -325,7 +326,8 @@ class LongTermVaultPickerWidget(QWidget):
             vault_key = normalize_vault_key(raw)
         except ValueError as exc:
             self._clear_conflict()
-            self.validation_label.setText(f"名称不可用：{exc}")
+            self.validation_label.setText(friendly_name_error_zh(exc))
+            self.validation_label.setToolTip(str(exc))
             self.validation_label.setVisible(True)
             self.create_confirm_btn.setEnabled(False)
             return
@@ -351,6 +353,27 @@ class LongTermVaultPickerWidget(QWidget):
         self.refresh()
         self.select_vault(target)
 
+    def has_pending_create(self) -> bool:
+        """True when 「新建空白记忆库」 is chosen (typed name or not, nothing created yet)."""
+        return bool(self._allow_create and self.create_radio.isChecked())
+
+    def commit_pending_create(self) -> bool:
+        """Create the typed new vault (same path as 「创建并使用」).
+
+        Returns True when a vault was created and selected; False when the name is
+        empty/invalid/conflicting (the inline validation explains why).
+        """
+        if not self.name_input.text().strip():
+            self.validation_label.setText("请先输入新记忆库的名称，或切回「挂载已有记忆库」。")
+            self.validation_label.setVisible(True)
+            return False
+        before = self._selected_vault_id
+        self._validate_new_name()
+        if not self.create_confirm_btn.isEnabled():
+            return False
+        self._on_create_confirm()
+        return bool(self._selected_vault_id) and self._selected_vault_id != before
+
     def _on_create_confirm(self) -> None:
         raw = self.name_input.text().strip()
         desc = self.desc_input.text().strip()
@@ -360,7 +383,8 @@ class LongTermVaultPickerWidget(QWidget):
             self._show_conflict(exc.existing_filename, exc.suggested_name, exc.vault_key)
             return
         except ValueError as exc:
-            self.validation_label.setText(f"名称不可用：{exc}")
+            self.validation_label.setText(friendly_name_error_zh(exc))
+            self.validation_label.setToolTip(str(exc))
             self.validation_label.setVisible(True)
             self.create_confirm_btn.setEnabled(False)
             return

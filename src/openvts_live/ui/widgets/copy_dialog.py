@@ -23,6 +23,7 @@ from openvts_live.ui.theme import (
     WARNING_BANNER_STYLE,
     make_card,
 )
+from openvts_live.ui.widgets.friendly_errors import friendly_name_error_zh
 
 _KIND_LABELS: dict[str, str] = {
     "preset": "预设",
@@ -195,7 +196,7 @@ class CopyAssetDialog(QDialog):
             try:
                 conflict = self.repo.vault_name_conflict(cleaned)
             except ValueError as exc:
-                return f"名称不可用：{exc}"
+                return friendly_name_error_zh(exc)
             if conflict is not None:
                 existing_filename, suggested = conflict
                 return (

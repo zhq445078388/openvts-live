@@ -48,6 +48,7 @@ from openvts_live.ui.theme import (
     TITLE_TEXT_STYLE,
     make_card,
 )
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.mini_wizards import WizardChoiceStep
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
 from openvts_live.ui.widgets.vault_picker import STAGED_VAULT_ID, LongTermVaultPickerWidget
@@ -638,8 +639,32 @@ class PresetWizardWidget(QWidget):
             return
         self._go_to_step(self._current_step - 1)
 
+    def _autosave_typed_persona(self) -> bool:
+        """Save a persona typed into the embedded editor instead of silently dropping it.
+
+        Returns False only when saving failed (the user stays on this step).
+        """
+        if self.persona_editor_scroll.isHidden():
+            return True
+        if not self.persona_editor.name_edit.text().strip():
+            return True
+        try:
+            # Emits persona_saved -> _on_new_persona_saved selects the new persona.
+            self.persona_editor._on_save()
+        except Exception as exc:
+            InfoBar.error(
+                title="人设没能保存",
+                content=friendly_error_zh(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return False
+        return True
+
     def _on_next(self) -> None:
         if self._current_step == 1:
+            if not self._autosave_typed_persona():
+                return
             if not self._selected_persona_id:
                 InfoBar.warning(
                     title="请选择人设",
@@ -652,6 +677,19 @@ class PresetWizardWidget(QWidget):
             return
 
         if self._current_step == 2:
+            # Typed a new blank vault but didn't press 「创建并使用」: create it now
+            # instead of linking the preset to another character's memory library.
+            if (
+                self.vault_picker.has_pending_create()
+                and not self.vault_picker.commit_pending_create()
+            ):
+                InfoBar.warning(
+                    title="新记忆库还没建好",
+                    content="请检查记忆库名称，或切回「挂载已有记忆库」。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                return
             selected_vault = self.vault_picker.selected_vault_id()
             if not selected_vault:
                 InfoBar.warning(
@@ -955,13 +993,9 @@ class PresetWizardWidget(QWidget):
         self._staged_import = None
         self.vault_picker.clear_staged_vault()
         self.voice_picker.clear_staged_voice()
+        # The host page hides this wizard on preset_saved and shows the
+        # confirmation (with 「立即开播」) on the visible home page instead.
         self.preset_saved.emit(preset)
-        InfoBar.success(
-            title="已保存",
-            content=f"预设「{preset.name}」已创建。",
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
 
 
 __all__ = ["PresetWizardWidget"]

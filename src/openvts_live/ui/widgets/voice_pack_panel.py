@@ -449,6 +449,16 @@ class VoicePackPanel(QWidget):
         self._update_spacer()
         self.download_finished.emit(False)
 
+    def is_download_running(self) -> bool:
+        """Return True while a model download worker is still active."""
+        worker = self._worker
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
     def shutdown_worker(self, *, wait_ms: int = 1500) -> None:
         """Cooperatively cancel any running download (used when a dialog closes)."""
         worker = self._worker

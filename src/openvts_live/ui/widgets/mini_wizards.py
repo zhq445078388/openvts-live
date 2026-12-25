@@ -1191,7 +1191,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         layout.addWidget(self.description_edit)
 
         tip = QLabel(
-            "建议使用简洁的英文或数字名称，不同记忆库之间相互隔离、互不覆盖。",
+            "起一个好认的名字即可（中文也可以）；不同记忆库之间相互隔离、互不覆盖。",
             card,
         )
         tip.setStyleSheet(MUTED_TEXT_STYLE)

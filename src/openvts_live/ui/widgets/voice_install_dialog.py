@@ -44,6 +44,27 @@ VOICE_TIER_NAMES_ZH: dict[str, str] = {
     "xhigh": "超高档语音",
 }
 
+# UI-only plain-language tier names shared by Settings and the main-page switchers.
+# ``TTS_CAPABILITIES[...].label_zh`` stays untouched for contract tests; the raw
+# model names appear only in the secondary tooltip line (see ``tier_friendly_tooltip``).
+TIER_FRIENDLY_ZH: dict[str, str] = {
+    "low": "标准 · 任何电脑都能用（默认）",
+    "medium": "中档 · 用显卡（GPU）加速，回复更快",
+    "high": "高档 · 声音更有感情（需要独立显卡 · CosyVoice2）",
+    "xhigh": "超高档 · 最自然，可模仿声音（需要 12 GB 显存显卡）",
+}
+
+
+def tier_friendly_tooltip(tier_key: str) -> str:
+    """Plain-Chinese tier description with the technical engine name on a second line."""
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES
+
+    friendly = TIER_FRIENDLY_ZH.get(tier_key, tier_key)
+    caps = TTS_CAPABILITIES.get(tier_key)  # type: ignore[call-overload]
+    tech = str(getattr(caps, "label_zh", "") or "")
+    return f"{friendly}\n技术细节：{tech}" if tech else friendly
+
+
 _TIER_DESCRIPTIONS_ZH: dict[str, str] = {
     "low": (
         "即将下载并安装低档语音引擎（纯 CPU，含多语种词典与声音权重，首次需联网下载）。\n\n"
@@ -74,6 +95,8 @@ _VOICELAB_ERROR_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _PROGRESS_RE = re.compile(r"\[PROGRESS\]\s*(\d+)%\s*(.*)")
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+INSTALL_RETRY_HINT_ZH = "下载遇到问题，正在自动重试…"
 _DL_KV_RE = re.compile(r"(\w+)=([^\s]+)")
 
 
@@ -178,6 +201,44 @@ def format_download_progress_line(line: str) -> tuple[int | None, str] | None:
     return pct, text
 
 
+def friendly_install_stage_text(stage: str) -> str:
+    """Map a raw ``[STAGE]`` line to plain Chinese; CJK lines pass through unchanged.
+
+    Raw English lines (pip/uv/mirror chatter) are bucketed into a friendly label;
+    the original text is still kept in ``install.log`` by the bootstrap script.
+    """
+    text = str(stage or "").strip()
+    if not text or _CJK_RE.search(text):
+        return text
+    low = text.lower()
+    if any(k in low for k in ("fail", "error", "retry", "timeout")):
+        return INSTALL_RETRY_HINT_ZH
+    if any(k in low for k in ("download", "model", "weight", "checkpoint", "mirror", "hf=")):
+        return "正在下载声音模型…"
+    if any(k in low for k in ("verify", "check", "validat", "smoke", "import test")):
+        return "正在检查安装…"
+    return "正在准备环境…"
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str] | None) -> None:
+    """Kill an installer subprocess and its children (``taskkill /T`` on Windows)."""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+
 def build_voice_install_confirm_copy(tier: str, *, reason: str = "") -> tuple[str, str]:
     """Build user-friendly confirmation dialog title and body for any voice tier."""
     norm = normalize_tts_tier(tier)
@@ -256,22 +317,18 @@ class VoiceEngineInstallWorker(QThread):
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
-        proc = self._proc
-        if proc is None or proc.poll() is not None:
-            return
-        if os.name == "nt":
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
+        _terminate_process_tree(self._proc)
+
+    def _emit_cancelled(self) -> None:
+        self.completed.emit(
+            {
+                "success": False,
+                "cancelled": True,
+                "tier": self._tier,
+                "message_zh": "安装已取消",
+                "status": {},
+            }
+        )
 
     def _resolve_script(self) -> Path | None:
         if self._script_resolver is not None:
@@ -351,6 +408,9 @@ class VoiceEngineInstallWorker(QThread):
         )
 
     def run(self) -> None:
+        if self._cancel_event.is_set():
+            self._emit_cancelled()
+            return
         script = self._resolve_script()
         if script is None:
             tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
@@ -376,9 +436,20 @@ class VoiceEngineInstallWorker(QThread):
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if self._cancel_event.is_set():
+            # Cancel arrived while resolving the script/python: never spawn the installer.
+            self._emit_cancelled()
+            return
         try:
             proc = subprocess.Popen(cmd, **kwargs)
             self._proc = proc
+            if self._cancel_event.is_set():
+                # request_cancel() may have run before self._proc was assigned.
+                _terminate_process_tree(proc)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=5)
+                self._emit_cancelled()
+                return
             assert proc.stdout is not None
             last_error = ""
             recent_lines: list[str] = []
@@ -401,9 +472,12 @@ class VoiceEngineInstallWorker(QThread):
                     err_text = line.removeprefix("[ERROR]").strip()
                     if err_text and not _is_voicelab_noise_line(err_text):
                         last_error = err_text
-                        self.progress.emit(0, last_error)
+                        # Keep the bar where it was: errors are often recoverable retries.
+                        self.progress.emit(-1, INSTALL_RETRY_HINT_ZH)
                 elif line.startswith("[STAGE]"):
-                    self.progress.emit(-1, line.removeprefix("[STAGE]").strip())
+                    stage = friendly_install_stage_text(line.removeprefix("[STAGE]").strip())
+                    if stage:
+                        self.progress.emit(-1, stage)
             code = proc.wait()
             status = self._check_status()
             ok, msg = self._evaluate_result(
@@ -422,12 +496,15 @@ class VoiceEngineInstallWorker(QThread):
                 }
             )
         except Exception as exc:
+            from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
+
             self.completed.emit(
                 {
                     "success": False,
                     "cancelled": self._cancel_event.is_set(),
                     "tier": self._tier,
-                    "message_zh": f"安装启动失败：{exc}",
+                    "message_zh": f"安装没能开始：{friendly_error_zh(exc)}",
+                    "raw_error": str(exc),
                     "status": self._check_status(),
                 }
             )
@@ -484,11 +561,54 @@ class VoiceInstallProgressDialog(QDialog):
         root.addWidget(self.progress_bar)
 
         btn_row = QHBoxLayout()
+        self.open_log_btn = PushButton("打开日志文件夹", self)
+        self.open_log_btn.setToolTip("打开安装日志所在的文件夹，方便发给开发者排查")
+        self.open_log_btn.clicked.connect(self._on_open_log_clicked)
+        self.open_log_btn.setVisible(False)
+        btn_row.addWidget(self.open_log_btn)
         btn_row.addStretch(1)
+        self.retry_btn = PushButton("重试", self)
+        self.retry_btn.clicked.connect(self.retry_install)
+        self.retry_btn.setVisible(False)
+        btn_row.addWidget(self.retry_btn)
         self.cancel_btn = PushButton("取消安装", self)
         self.cancel_btn.clicked.connect(self._on_action_btn_clicked)
         btn_row.addWidget(self.cancel_btn)
         root.addLayout(btn_row)
+
+    def retry_install(self) -> None:
+        """Restart a failed install in place (keeps the dialog and the last progress)."""
+        if not self._finished or self.install_ok:
+            return
+        self._started = False
+        self._finished = False
+        self._cancel_event = threading.Event()
+        self.install_ok = False
+        self.install_message = ""
+        self.retry_btn.setVisible(False)
+        self.open_log_btn.setVisible(False)
+        self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.status_label.setToolTip("")
+        self.status_label.setText("正在重新尝试安装，请稍候…")
+        self.cancel_btn.setText("取消安装")
+        self.cancel_btn.setEnabled(True)
+        self.start_install()
+
+    def _log_dir(self) -> Path | None:
+        rt = str(self._runtime_dir or "").strip()
+        if not rt:
+            return None
+        path = Path(rt)
+        return path if path.is_dir() else None
+
+    def _on_open_log_clicked(self) -> None:
+        log_dir = self._log_dir()
+        if log_dir is None:
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
 
     def start_install(self) -> None:
         if self._started:
@@ -568,8 +688,14 @@ class VoiceInstallProgressDialog(QDialog):
             self.reject()
             return
 
+        # Keep the last reached percentage so the user sees how far it got.
         self.status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
         self.status_label.setText(msg)
+        raw_err = str(data.get("raw_error") or "")
+        if raw_err:
+            self.status_label.setToolTip(raw_err)
+        self.retry_btn.setVisible(True)
+        self.open_log_btn.setVisible(self._log_dir() is not None)
         self.cancel_btn.setText("关闭")
         self.cancel_btn.setEnabled(True)
 
@@ -637,6 +763,7 @@ def prompt_and_install_voice_engine(
 
 
 __all__ = [
+    "TIER_FRIENDLY_ZH",
     "VOICE_TIER_NAMES_ZH",
     "VoiceEngineInstallWorker",
     "VoiceInstallProgressDialog",
@@ -645,5 +772,7 @@ __all__ = [
     "_is_voicelab_noise_line",
     "build_voice_install_confirm_copy",
     "format_download_progress_line",
+    "friendly_install_stage_text",
     "prompt_and_install_voice_engine",
+    "tier_friendly_tooltip",
 ]

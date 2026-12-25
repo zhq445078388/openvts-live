@@ -203,6 +203,65 @@ def test_open_vts_launcher_cs_handles_dl_and_pip_dl() -> None:
     assert "正在下载依赖 {0}（{1}）..." in cs
     assert "正在下载 {0}：{1} / {2}（{3}）" in cs
     assert "progressRuntime.Indeterminate = false;" in cs
+    assert r"([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)" in cs
+    assert "MapMaintenanceDownloadProgress(" in cs
+    assert "20.0 + (clamped * 35.0 / 100.0)" in cs
+    assert "60.0 + (clamped * 18.0 / 100.0)" in cs
+    assert "82.0 + (clamped * 14.0 / 100.0)" in cs
+    assert 'btnClose.Text = showPrompt ? "退出程序" : "关闭";' in cs
+    assert "稍后再说" not in cs
+    assert "打开日志目录查看详情" in cs
+    assert "pipDownloadCount = 0;\n            maintenanceStage = 0;" in cs or (
+        "pipDownloadCount = 0;\r\n            maintenanceStage = 0;" in cs
+    )
+
+
+def test_bootstrap_qwen_tts_gpu_torch_and_resilient_uv_fallback() -> None:
+    raw = (SCRIPTS / "bootstrap_qwen_tts.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+
+    assert "function Get-DetectedGpuHardware" in text
+    assert "nvidia-smi" in text
+    assert "https://download.pytorch.org/whl/cu124" in text
+    assert "https://download.pytorch.org/whl/cu126" in text
+    assert "https://download.pytorch.org/whl/cu128" in text
+    assert "https://stable.repo.amd.com/rocm/whl-next/" in text
+    assert "https://repo.amd.com/rocm/whl-multi-arch/" in text
+    assert "torch[device-$rocmArch]" in text
+    assert "$usePipOnly = [bool]$useSystemSite -or ($installedTorchAccel -eq 'rocm')" in text
+
+    assert "function Test-UrlReachable" in text
+    assert "function Get-OrderedCandidates" in text
+    fn_start = text.index("function Install-PortableUv")
+    fn_end = text.index("$PinnedTransformers =", fn_start)
+    uv_fn = text[fn_start:fn_end]
+    loop_pos = uv_fn.index("foreach ($url in $urls)")
+    extract_pos = uv_fn.index("[System.IO.Compression.ZipFile]::ExtractToDirectory")
+    validate_pos = uv_fn.index("Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe'")
+    assert loop_pos < extract_pos < validate_pos
+
+
+def test_run_streaming_pip_timeout_kills_child_tree_promptly() -> None:
+    import time
+
+    mod = _load_launch_app()
+    snippet = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'])\n"
+        "print('Collecting hanging-pkg>=1.0', flush=True)\n"
+        "time.sleep(15)\n"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_streaming_pip(
+            [sys.executable, "-c", snippet],
+            cwd=str(ROOT),
+            timeout=0.5,
+            say=lambda _line: None,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5, f"_run_streaming_pip took too long to abort on timeout: {elapsed:.2f}s"
 
 
 def test_configure_voicelab_env_sets_nltk_proxy_flag_and_path(

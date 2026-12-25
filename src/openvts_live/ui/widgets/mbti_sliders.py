@@ -304,7 +304,7 @@ class MBTISlidersWidget(QWidget):
         self.template_combo = _TemplateComboBox(card)
         self.template_combo.setMinimumWidth(148)
         self.template_combo.setFixedHeight(30)
-        self.template_combo.addItem("快速套用预设...")
+        self.template_combo.addItem("套用性格模板…")
         for name, _ in MBTI_TEMPLATES:
             self.template_combo.addItem(name)
         self.template_combo.setStyleSheet(

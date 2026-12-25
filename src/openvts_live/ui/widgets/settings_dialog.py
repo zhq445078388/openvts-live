@@ -57,6 +57,7 @@ from openvts_live.ui.theme import CHECKABLE_BUTTON_STYLE, MUTED_TEXT_STYLE, make
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
 from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.preflight_panel import (
     llm_connection_signature,
     record_llm_probe_result,
@@ -64,6 +65,8 @@ from openvts_live.ui.widgets.preflight_panel import (
 )
 from openvts_live.ui.widgets.voice_install_dialog import (
     _ACTIVE_VOICE_INSTALL_WORKERS,
+    TIER_FRIENDLY_ZH,
+    VOICE_TIER_NAMES_ZH,
     VoiceEngineInstallWorker,
     _format_voicelab_install_error,
     _is_voicelab_noise_line,
@@ -74,6 +77,17 @@ from openvts_live.ui.widgets.voice_pack_panel import (
     READY_BADGE_STYLE,
     VoicePackPanel,
 )
+
+_REPAIR_BADGE_SUFFIX = "文件不完整，点「重新检查 / 修复」即可"
+
+
+def _set_hint(label: Any, text: str, tooltip: str = "") -> None:
+    """Set a plain-Chinese hint; technical detail goes into the tooltip when supported."""
+    label.setText(text)
+    set_tip = getattr(label, "setToolTip", None)
+    if callable(set_tip):
+        set_tip(tooltip)
+
 
 _PROTOCOL_LABELS: tuple[tuple[LLMProtocol, str], ...] = (
     (LLMProtocol.OPENAI_CHAT, "OpenAI Chat 兼容"),
@@ -226,7 +240,7 @@ class _PingWorker(QThread):
             result = PingResult(
                 ok=False,
                 normalized_url=safe_url,
-                message=f"测试失败：{safe_err}",
+                message=f"测试失败：{friendly_error_zh(safe_err)}",
                 error_detail=safe_err,
             )
         if not self._cancelled:
@@ -326,6 +340,7 @@ class SettingsDialog(QDialog):
         self._save_after_ping = False
         self._pending_ping: dict[str, Any] | None = None
         self._voicelab_worker: _VoiceLabInstallWorker | None = None
+        self._install_interrupt_confirmed = False
         self._audio_worker: _AudioDevicesWorker | None = None
         self._output_devices: list[Any] | None = None
         self._input_devices: list[Any] | None = None
@@ -476,8 +491,10 @@ class SettingsDialog(QDialog):
 
         self.api_key_edit = QLineEdit(conn_card)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("填入 API Key（本地 Ollama 可留空）")
-        form.addRow("API Key", self.api_key_edit)
+        self.api_key_edit.setPlaceholderText(
+            "在服务商官网的「API Keys」页面创建后粘贴到这里（本机模型可留空）"
+        )
+        form.addRow("密钥（API Key）", self.api_key_edit)
 
         self.chat_model_combo = QComboBox(conn_card)
         self.chat_model_combo.setEditable(True)
@@ -761,12 +778,11 @@ class SettingsDialog(QDialog):
         self.tts_tier_combo = QComboBox(tts_card)
         for tier_key in TTS_TIER_ORDER:
             caps = TTS_CAPABILITIES[tier_key]
-            if tier_key == "low":
-                self.tts_tier_combo.addItem(f"{caps.label_zh}（默认）", tier_key)
-            elif caps.implemented:
-                self.tts_tier_combo.addItem(caps.label_zh, tier_key)
+            friendly = TIER_FRIENDLY_ZH.get(tier_key, caps.label_zh)
+            if caps.implemented or tier_key == "low":
+                self.tts_tier_combo.addItem(friendly, tier_key)
             else:
-                self.tts_tier_combo.addItem(f"{caps.label_zh}（即将推出）", tier_key)
+                self.tts_tier_combo.addItem(f"{friendly}（即将推出）", tier_key)
         self._apply_hardware_tier_gate()
         self.tts_tier_combo.currentIndexChanged.connect(self._on_tts_tier_changed)
         tts_form.addRow("语音档位", self.tts_tier_combo)
@@ -1072,9 +1088,12 @@ class SettingsDialog(QDialog):
         else:
             restrictions = dict(hw_report.get("tier_restrictions") or {})
             if restrictions:
-                summary_parts = [f"{t}：{msg}" for t, msg in restrictions.items()]
+                summary_parts = [
+                    f"「{VOICE_TIER_NAMES_ZH.get(str(t), str(t))}」：{msg}"
+                    for t, msg in restrictions.items()
+                ]
                 self.tts_tier_notice_label.setText(
-                    "部分高档位因硬件显存限制已禁用：" + "；".join(summary_parts)
+                    "你的显卡暂时用不了这些档位：" + "；".join(summary_parts)
                 )
                 self.tts_tier_notice_label.setVisible(True)
             else:
@@ -1126,14 +1145,16 @@ class SettingsDialog(QDialog):
         for idx, tier_key in enumerate(TTS_TIER_ORDER):
             caps = TTS_CAPABILITIES[tier_key]
             allowed = tier_key in allowed_tiers
+            friendly = TIER_FRIENDLY_ZH.get(tier_key, caps.label_zh)
+            tech_tip = f"技术细节：{caps.label_zh}"
             if tier_key == "low":
-                label = f"{caps.label_zh}（默认）"
+                label = friendly
             elif not caps.implemented:
-                label = f"{caps.label_zh}（即将推出）"
+                label = f"{friendly}（即将推出）"
             elif not allowed:
-                label = f"{caps.label_zh}（硬件受限）"
+                label = f"{friendly}（硬件受限）"
             else:
-                label = caps.label_zh
+                label = friendly
             self.tts_tier_combo.setItemText(idx, label)
             if isinstance(tier_model, QStandardItemModel):
                 item = tier_model.item(idx)
@@ -1147,7 +1168,7 @@ class SettingsDialog(QDialog):
                     elif not caps.implemented:
                         item.setToolTip("该档位将在后续版本开放。")
                     else:
-                        item.setToolTip("")
+                        item.setToolTip(tech_tip)
         return hw_report
 
     def _on_tts_tier_changed(self) -> None:
@@ -1173,9 +1194,10 @@ class SettingsDialog(QDialog):
                 qwen_venv_dir or None,
             )
             if not qwen_status.get("ready"):
-                self.tts_device_status_label.setText(
-                    "超高档语音（Qwen3-TTS 1.7B）尚未安装；"
-                    "点击下方「一键安装超高档语音」即可自动下载并配置。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    "超高档声音还没安装；点下方「一键安装超高档语音」即可自动下载并配置。",
+                    "超高档引擎：Qwen3-TTS 1.7B（独立运行环境）",
                 )
                 return
             ready_text = "Qwen3-TTS 1.7B 独立环境已就绪"
@@ -1183,7 +1205,8 @@ class SettingsDialog(QDialog):
             stamp_gpu_name = str(qwen_status.get("gpu_name") or "").strip()
             if stamp_backend:
                 if stamp_backend == "cpu":
-                    self.tts_device_status_label.setText(
+                    _set_hint(
+                        self.tts_device_status_label,
                         f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                         "Qwen3-TTS 独立环境后端：CPU（未启用 GPU 加速，运行将非常缓慢；"
                         "需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB）。"
@@ -1191,7 +1214,8 @@ class SettingsDialog(QDialog):
                 else:
                     backend_label = format_gpu_backend_label(stamp_backend, "")
                     gpu_name_part = f" · {stamp_gpu_name}" if stamp_gpu_name else ""
-                    self.tts_device_status_label.setText(
+                    _set_hint(
+                        self.tts_device_status_label,
                         f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                         f"Qwen3-TTS 独立环境后端：{backend_label}{gpu_name_part}"
                         "（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB / 标称 12 GB+）"
@@ -1204,12 +1228,14 @@ class SettingsDialog(QDialog):
                     else ""
                 )
                 gpu_desc = f"{backend_label} · {gpu_rt.gpu_name or 'GPU'}{vram_text}"
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                     f"GPU：{gpu_desc}（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB / 标称 12 GB+）"
                 )
             else:
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                     "未检测到 GPU，运行将非常缓慢（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB）。"
                 )
@@ -1229,16 +1255,21 @@ class SettingsDialog(QDialog):
                     runtime=gpu_rt,
                 )
             except ValueError as exc:
-                self.tts_device_status_label.setText(
-                    f"当前推理设备配置无效（{exc}），将自动回退到 CPU 运行。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    "设置里填的显卡设备不对，会先用电脑处理器说话（回退到 CPU，稍慢）。",
+                    f"推理设备配置无效：{exc}",
                 )
                 return
 
             if selected_tier == "high" and resolved.backend == "directml":
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
+                    "你的显卡暂时不能给「高档」声音加速，会先用电脑处理器说话（稍慢）。"
+                    "建议改用「中档」。",
                     "高档 CosyVoice2-0.5B 暂不支持 DirectML"
                     f"（{resolved.gpu_name or resolved.device}），"
-                    "将自动回退到 CPU 运行（建议使用 NVIDIA CUDA 或 AMD ROCm）。"
+                    "建议使用 NVIDIA CUDA 或 AMD ROCm。",
                 )
                 return
 
@@ -1250,25 +1281,30 @@ class SettingsDialog(QDialog):
                     else ""
                 )
                 gpu_desc = f"{backend_label} · {resolved.gpu_name or 'GPU'}{vram_text}"
+                tech = f"推理设备：{gpu_desc}"
                 if selected_tier == "high":
-                    self.tts_device_status_label.setText(
-                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}，自动 FP16）"
-                    )
-                else:
-                    self.tts_device_status_label.setText(
-                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}）"
-                    )
+                    tech += "，自动 FP16"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"显卡加速：已开启（{resolved.gpu_name or '显卡'}）",
+                    tech,
+                )
                 return
 
             if resolved.used_cpu_fallback and gpu_rt.available:
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"当前配置的推理设备（{resolved.requested}）不可用："
                     f"{resolved.fallback_reason}，将自动回退到 CPU 运行。"
                 )
                 return
 
             if resolved.backend == "cpu" and resolved.requested == "cpu":
-                self.tts_device_status_label.setText("当前推理设备：CPU（已手动指定为 cpu）")
+                _set_hint(
+                    self.tts_device_status_label,
+                    "已设置为只用电脑处理器说话（CPU，稍慢）。",
+                    "推理设备已手动指定为 cpu",
+                )
                 return
         elif gpu_rt.available:
             backend_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
@@ -1278,8 +1314,11 @@ class SettingsDialog(QDialog):
                 else ""
             )
             gpu_desc = f"{backend_label} · {gpu_rt.gpu_name or 'GPU'}{vram_text}"
-            self.tts_device_status_label.setText(
-                f"当前推理设备：CPU（已检测到可用 GPU：{gpu_desc}，可切换到中档加速）"
+            _set_hint(
+                self.tts_device_status_label,
+                f"标准档用电脑处理器说话；你的显卡（{gpu_rt.gpu_name or '显卡'}）可用，"
+                "换成「中档」会更快。",
+                f"可用 GPU：{gpu_desc}",
             )
             return
 
@@ -1305,23 +1344,34 @@ class SettingsDialog(QDialog):
                     if hw_vendor == "AMD"
                     else ("NVIDIA CUDA" if hw_vendor == "NVIDIA" else "GPU")
                 )
-                self.tts_device_status_label.setText(
-                    f"检测到独立显卡 {hw_name}，当前环境尚未启用 {accel} 版 PyTorch；"
-                    "点击下方「安装/修复说话声音」可自动配置 GPU，未就绪前将自动回退 CPU。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"显卡加速：还没开启（检测到 {hw_name}），现在会先用电脑处理器说话（稍慢）。"
+                    "点下方安装按钮即可开启。",
+                    f"当前环境尚未启用 {accel} 版 PyTorch；未就绪前自动回退 CPU。",
                 )
             else:
-                self.tts_device_status_label.setText(
-                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，"
-                    "选择中/高档时将自动回退到 CPU 运行。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    "这台电脑没有合适的独立显卡，会用电脑处理器说话（稍慢）。"
+                    "建议使用「标准」档。",
+                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，中/高档将自动回退到 CPU。",
                 )
         else:
             if hw_gpu is not None:
                 hw_name = str(hw_gpu.get("name") or "独立显卡")
-                self.tts_device_status_label.setText(
-                    f"当前推理设备：CPU（检测到独立显卡 {hw_name}，可切换到中档启用 GPU 加速）"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"标准档用电脑处理器说话；检测到独立显卡 {hw_name}，"
+                    "换成「中档」可开启显卡加速。",
+                    "推理设备：CPU（低档默认）",
                 )
             else:
-                self.tts_device_status_label.setText("当前推理设备：CPU（低档默认）")
+                _set_hint(
+                    self.tts_device_status_label,
+                    "标准档：用电脑处理器说话，任何电脑都能用。",
+                    "推理设备：CPU（低档默认）",
+                )
 
     def _refresh_voicelab_status(self, runtime_dir: str | None = None) -> dict[str, Any]:
         target = (
@@ -1360,7 +1410,9 @@ class SettingsDialog(QDialog):
         if selected_tier == "medium":
             if not ready:
                 if missing_deps:
-                    self.voicelab_status_badge.setText("说话声音 · 中档语音：依赖缺失，请修复")
+                    self.voicelab_status_badge.setText(
+                        f"说话声音 · 中档语音：{_REPAIR_BADGE_SUFFIX}"
+                    )
                     self.voicelab_install_btn.setText("重新检查 / 修复")
                 else:
                     self.voicelab_status_badge.setText("说话声音 · 中档语音：尚未安装")
@@ -1377,7 +1429,9 @@ class SettingsDialog(QDialog):
         elif selected_tier == "high":
             if not ready or not cosy_ready:
                 if not ready and missing_deps:
-                    self.voicelab_status_badge.setText("说话声音 · 高档语音：依赖缺失，请修复")
+                    self.voicelab_status_badge.setText(
+                        f"说话声音 · 高档语音：{_REPAIR_BADGE_SUFFIX}"
+                    )
                     self.voicelab_install_btn.setText("重新检查 / 修复")
                 else:
                     self.voicelab_status_badge.setText("说话声音 · 高档语音：尚未安装")
@@ -1397,7 +1451,7 @@ class SettingsDialog(QDialog):
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             elif missing_deps:
-                self.voicelab_status_badge.setText("说话声音 · 低档语音：依赖缺失，请修复")
+                self.voicelab_status_badge.setText(f"说话声音 · 低档语音：{_REPAIR_BADGE_SUFFIX}")
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
@@ -1491,12 +1545,22 @@ class SettingsDialog(QDialog):
             done_msg = str(data.get("message_zh") or "语音引擎已就绪，保存设置后立即生效。")
             self.voicelab_progress_label.setText(done_msg)
             self.voice_pack_changed.emit(True)
-            InfoBar.success(
-                title="安装完成",
-                content=done_msg,
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
+            status = data.get("status") if isinstance(data.get("status"), dict) else {}
+            tier = str(data.get("tier") or "")
+            if tier in ("medium", "high") and not bool(status.get("gpu_available")):
+                InfoBar.warning(
+                    title="已安装，但还没用上显卡加速",
+                    content="现在会先用电脑处理器说话（稍慢）。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            else:
+                InfoBar.success(
+                    title="安装完成",
+                    content=done_msg,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
         else:
             msg = "已取消安装。" if data.get("cancelled") else str(
                 data.get("message_zh") or "安装失败，请检查网络后重试。"
@@ -1662,7 +1726,40 @@ class SettingsDialog(QDialog):
                 worker.setParent(None)
                 _ACTIVE_PING_WORKERS.add(worker)
 
+    def _has_running_install(self) -> bool:
+        worker = self._voicelab_worker
+        if worker is not None:
+            with contextlib.suppress(RuntimeError):
+                if worker.isRunning():
+                    return True
+        panel_running = getattr(self.voice_pack_panel, "is_download_running", None)
+        return bool(callable(panel_running) and panel_running())
+
+    def _confirm_close_during_install(self) -> bool:
+        """Ask before a close/save would cancel a running multi-GB voice download.
+
+        Returns True when closing may proceed. Only prompts once per close attempt
+        and only for a visible dialog (programmatic teardown never blocks).
+        """
+        if self._install_interrupt_confirmed:
+            return True
+        if not self.isVisible() or not self._has_running_install():
+            return True
+        ok = ask_confirm(
+            self,
+            "语音组件还在下载",
+            "语音组件正在下载安装中，确定中断并关闭吗？\n"
+            "现在关闭会中断下载，已下载的部分可能需要重来。",
+            confirm_text="中断并关闭",
+            cancel_text="继续下载",
+        )
+        if ok:
+            self._install_interrupt_confirmed = True
+        return ok
+
     def done(self, result: int) -> None:
+        if not self._confirm_close_during_install():
+            return
         self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
@@ -1675,6 +1772,9 @@ class SettingsDialog(QDialog):
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._confirm_close_during_install():
+            event.ignore()
+            return
         self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
@@ -1743,11 +1843,14 @@ class SettingsDialog(QDialog):
 
         if save_after:
             if changed_mid_ping:
+                # Dialog stays open: a later close must ask about the install again.
+                self._install_interrupt_confirmed = False
                 self.open_tab(TAB_LLM)
                 return
             if result.ok or self._confirm_save_despite_ping_failure(result.message):
                 self._commit_save()
             else:
+                self._install_interrupt_confirmed = False
                 self.open_tab(TAB_LLM)
 
     def _confirm_save_despite_ping_failure(self, message: str) -> bool:
@@ -1870,6 +1973,8 @@ class SettingsDialog(QDialog):
 
     def _on_save(self) -> None:
         if self._save_after_ping:
+            return
+        if not self._confirm_close_during_install():
             return
         if self._current_llm_signature() == self._initial_llm_sig:
             self._commit_save()

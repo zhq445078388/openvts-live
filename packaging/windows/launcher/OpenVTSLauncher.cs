@@ -1537,11 +1537,23 @@ namespace OpenVTS.Launcher
                     ExitCode = exitCode;
                     if (!options.HasSmokeExitMs && exitCode != 0)
                     {
-                        MessageBox.Show(
-                            "OpenVTS-Live 未能正常启动。\n请查看日志：data\\logs\\launch.log",
+                        DialogResult choice = MessageBox.Show(
+                            "OpenVTS-Live 未能正常启动。\n请查看日志：data\\logs\\launch.log\n可点击「是」打开日志目录查看详情，或重新运行启动器检查运行环境。",
                             "OpenVTS-Live 启动失败",
-                            MessageBoxButtons.OK,
+                            MessageBoxButtons.YesNo,
                             MessageBoxIcon.Error);
+                        if (choice == DialogResult.Yes)
+                        {
+                            try
+                            {
+                                string logDir = Path.Combine(layout.DataDir, "logs");
+                                if (Directory.Exists(logDir))
+                                {
+                                    Process.Start("explorer.exe", logDir);
+                                }
+                            }
+                            catch { }
+                        }
                     }
                 }
                 closingByCode = true;
@@ -2551,7 +2563,7 @@ namespace OpenVTS.Launcher
             else
             {
                 btnStartApp.Visible = false;
-                btnClose.Text = showPrompt ? "稍后再说" : "关闭";
+                btnClose.Text = showPrompt ? "退出程序" : "关闭";
                 btnClose.Visible = true;
                 btnClose.Location = new Point(576, buttonY);
                 cancelX = 490;
@@ -3165,6 +3177,8 @@ namespace OpenVTS.Launcher
         private void StartMaintenance(bool runAutoLaunch)
         {
             if (currentTaskKind != null) return;
+            pipDownloadCount = 0;
+            maintenanceStage = 0;
             progressRuntime.Visible = true;
             progressRuntime.Indeterminate = true;
             progressRuntime.Value = 0;
@@ -3212,6 +3226,7 @@ namespace OpenVTS.Launcher
         }
 
         private int pipDownloadCount = 0;
+        private int maintenanceStage = 0;
 
         private static string FormatBytes(long bytes)
         {
@@ -3242,11 +3257,29 @@ namespace OpenVTS.Launcher
             }
             string rest = line.Substring(prefix.Length).Trim();
             kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match m in Regex.Matches(rest, @"([A-Za-z_][A-Za-z0-9_]*)=([^\s]*)"))
+            foreach (Match m in Regex.Matches(rest, @"([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)"))
             {
-                kv[m.Groups[1].Value] = m.Groups[2].Value;
+                kv[m.Groups[1].Value] = m.Groups[2].Value.Trim();
             }
             return kv.Count > 0;
+        }
+
+        private double MapMaintenanceDownloadProgress(string file, int rawPct)
+        {
+            int clamped = Math.Max(0, Math.Min(100, rawPct));
+            if (maintenanceStage == 2 || (file != null && file.IndexOf("python-", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return 20.0 + (clamped * 35.0 / 100.0);
+            }
+            if (maintenanceStage == 3 || (file != null && file.IndexOf("get-pip", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return 60.0 + (clamped * 18.0 / 100.0);
+            }
+            if (maintenanceStage >= 4)
+            {
+                return 82.0 + (clamped * 14.0 / 100.0);
+            }
+            return Math.Max(1.0, Math.Min(99.0, clamped));
         }
 
         private void HandleMaintenanceLine(string line)
@@ -3268,9 +3301,10 @@ namespace OpenVTS.Launcher
                 if (dlKv.ContainsKey("pct")) int.TryParse(dlKv["pct"], NumberStyles.Integer, CultureInfo.InvariantCulture, out pct);
 
                 progressRuntime.Indeterminate = false;
-                if (pct > 0)
+                double mappedPct = MapMaintenanceDownloadProgress(file, pct);
+                if (mappedPct > progressRuntime.Value)
                 {
-                    progressRuntime.Value = Math.Max(1, Math.Min(99, pct));
+                    progressRuntime.Value = mappedPct;
                 }
                 if (total > 0)
                 {
@@ -3325,28 +3359,32 @@ namespace OpenVTS.Launcher
 
             if (trimmed.IndexOf("[1/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 1;
                 pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 15;
+                if (progressRuntime.Value < 15) progressRuntime.Value = 15;
                 lblRuntimeDetail.Text = "正在检查便携版 Python...";
             }
             else if (trimmed.IndexOf("[2/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 2;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 35;
+                if (progressRuntime.Value < 20) progressRuntime.Value = 20;
                 lblRuntimeDetail.Text = "正在下载便携版 Python（自动镜像）...";
             }
             else if (trimmed.IndexOf("[3/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 3;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 60;
+                if (progressRuntime.Value < 60) progressRuntime.Value = 60;
                 lblRuntimeDetail.Text = "正在配置 Python 与 pip...";
             }
             else if (trimmed.IndexOf("[4/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 4;
                 pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 82;
+                if (progressRuntime.Value < 82) progressRuntime.Value = 82;
                 lblRuntimeDetail.Text = "正在安装运行依赖...";
             }
             else if (trimmed.StartsWith("Installing collected packages:", StringComparison.OrdinalIgnoreCase))

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -96,7 +97,9 @@ def format_short_term_pending(pending_bytes: int, max_kb: int) -> str:
 
 
 class _StatusLight(QLabel):
-    """Compact colored status indicator chip."""
+    """Compact colored status indicator chip; clickable when ``click_tip`` is set."""
+
+    clicked = Signal()
 
     _PALETTE = {
         "ok": ("#059669", "#ecfdf5"),
@@ -108,7 +111,28 @@ class _StatusLight(QLabel):
     def __init__(self, label: str, online: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._label = label
+        self._click_tip = ""
         self.set_online(online)
+
+    def set_click_tip(self, tip: str) -> None:
+        """Make the chip clickable and append ``tip`` (e.g. 「点击去设置」) to tooltips."""
+        self._click_tip = str(tip or "")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(self._compose_tooltip(self.toolTip()))
+
+    def _compose_tooltip(self, tooltip: str) -> str:
+        base = str(tooltip or "").strip()
+        tip = self._click_tip
+        if not tip or tip in base:
+            return base
+        return f"{base}\n{tip}" if base else tip
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._click_tip and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def set_state(self, label: str, state: str, *, tooltip: str = "") -> None:
         self._label = label
@@ -118,7 +142,7 @@ class _StatusLight(QLabel):
             f"background-color: {bg}; color: {color}; font-size: 12px; "
             "font-weight: 600; padding: 4px 10px; border-radius: 10px;"
         )
-        self.setToolTip(tooltip)
+        self.setToolTip(self._compose_tooltip(tooltip))
 
     def set_online(self, online: bool) -> None:
         self.set_state(self._label, "ok" if online else "off")
@@ -233,10 +257,17 @@ class RunningViewWidget(QWidget):
         # Keep status_mcp hidden from main status row; external access lives in 高级.
         self.status_mcp = _StatusLight("外部 AI 助手接入", False, self)
         self.status_mcp.setVisible(False)
-        for chip in (self.status_vts, self.status_voice, self.status_llm):
+        for chip, tab, tip in (
+            (self.status_vts, "vts", "点击去 VTube Studio 设置"),
+            (self.status_voice, "voice:tts", "点击去说话声音设置"),
+            (self.status_llm, "llm", "点击去大模型设置"),
+        ):
+            chip.set_click_tip(tip)
+            chip.clicked.connect(lambda t=tab: self.open_settings_requested.emit(t))
             header.addWidget(chip)
 
-        self.back_btn = PushButton("返回预设", self)
+        self.back_btn = PushButton("结束直播", self)
+        self.back_btn.setToolTip("结束本场直播并返回预设列表")
         self.back_btn.clicked.connect(self.back_requested.emit)
         header.addWidget(self.back_btn)
         root.addLayout(header)
@@ -315,7 +346,7 @@ class RunningViewWidget(QWidget):
         sub_label.setStyleSheet(MUTED_TEXT_STYLE)
         sub_layout.addWidget(sub_label)
 
-        self.subtitle_label = QLabel("「你好呀，我已经准备好开播啦。」", sub_card)
+        self.subtitle_label = QLabel("（AI 说的话会显示在这里）", sub_card)
         self.subtitle_label.setWordWrap(True)
         self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.subtitle_label.setStyleSheet(
@@ -382,10 +413,13 @@ class RunningViewWidget(QWidget):
 
         controls_row.addStretch(1)
 
-        self.stop_line_btn = PushButton("停止这句", log_card)
-        self.stop_line_btn.setToolTip("立刻打断当前正在说或正在生成的话")
+        self.stop_line_btn = PushButton("停止这句（Esc）", log_card)
+        self.stop_line_btn.setToolTip("立刻打断当前正在说或正在生成的话（快捷键：Esc）")
         self.stop_line_btn.clicked.connect(self._on_stop_line_clicked)
         controls_row.addWidget(self.stop_line_btn)
+        self.stop_line_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self.stop_line_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.stop_line_shortcut.activated.connect(self._on_stop_line_clicked)
 
         self.pause_ai_btn = PushButton("暂停 AI 回应", log_card)
         self.pause_ai_btn.setCheckable(True)
@@ -628,7 +662,7 @@ class RunningViewWidget(QWidget):
     def _apply_llm_usage(self, calls: int, total_tokens: int) -> None:
         self.llm_usage_label.setText(f"AI 回复：{calls} 次")
         self.llm_usage_label.setToolTip(
-            f"累计模型调用 {calls} 次 · 消耗 {total_tokens:,} Token"
+            f"累计模型调用 {calls} 次 · 累计用量约 {total_tokens:,} Token（按量计费参考）"
         )
 
     def _apply_last_latency(self, seconds: float) -> None:
@@ -684,16 +718,21 @@ class RunningViewWidget(QWidget):
         self.pause_ai_btn.setText("继续 AI" if self._ai_paused else "暂停 AI 回应")
         self.pause_ai_btn.blockSignals(False)
         self.paused_banner.setVisible(self._ai_paused)
-        # While paused, mic/danmaku would feed the AI again, so keep them locked.
-        for btn in (self.mic_toggle_btn, self.danmaku_toggle_btn):
-            btn.setEnabled(not self._ai_paused)
-        if self._ai_paused:
-            paused_tip = "已暂停 AI 回应，点「继续 AI」后再操作。"
-            self.mic_toggle_btn.setToolTip(paused_tip)
-            self.danmaku_toggle_btn.setToolTip(paused_tip)
-        else:
+        self._refresh_paused_toggle_lock()
+
+    def _refresh_paused_toggle_lock(self) -> None:
+        """While paused only OFF->ON is locked; switching OFF is always allowed."""
+        if not self._ai_paused:
+            for btn in (self.mic_toggle_btn, self.danmaku_toggle_btn):
+                btn.setEnabled(True)
             self.mic_toggle_btn.setToolTip("开启后 AI 会听你说话")
             self.danmaku_toggle_btn.setToolTip("连接后弹幕会送给 AI 回应")
+            return
+        paused_tip = "已暂停 AI 回应，点「继续 AI」后再开启。"
+        for btn in (self.mic_toggle_btn, self.danmaku_toggle_btn):
+            is_on = btn.isChecked()
+            btn.setEnabled(is_on)
+            btn.setToolTip("已暂停 AI 回应，现在可以直接关闭。" if is_on else paused_tip)
 
     def _on_pause_ai_toggled(self, checked: bool) -> None:
         if not self._orchestrator_active:
@@ -714,9 +753,11 @@ class RunningViewWidget(QWidget):
         self.mic_toggle_btn.setChecked(active)
         self.mic_toggle_btn.setText("关闭麦克风" if active else "开启麦克风")
         self.mic_toggle_btn.blockSignals(False)
+        self._refresh_paused_toggle_lock()
 
     def _on_mic_toggled(self, checked: bool) -> None:
         self.mic_toggle_btn.setText("关闭麦克风" if checked else "开启麦克风")
+        self._refresh_paused_toggle_lock()
         self.toggle_mic_requested.emit(checked)
 
     def _apply_danmaku_status(self, active: bool, detail: str) -> None:
@@ -725,6 +766,7 @@ class RunningViewWidget(QWidget):
         self.danmaku_toggle_btn.setChecked(active)
         self.danmaku_toggle_btn.setText("断开弹幕" if active else "连接弹幕")
         self.danmaku_toggle_btn.blockSignals(False)
+        self._refresh_paused_toggle_lock()
         cleaned = detail.strip()
         if cleaned:
             self.danmaku_status_label.setText(f"弹幕: {cleaned}")
@@ -733,6 +775,7 @@ class RunningViewWidget(QWidget):
 
     def _on_danmaku_toggled(self, checked: bool) -> None:
         self.danmaku_toggle_btn.setText("断开弹幕" if checked else "连接弹幕")
+        self._refresh_paused_toggle_lock()
         self.toggle_danmaku_requested.emit(checked)
 
     def set_subtitle_text(self, text: str) -> None:
@@ -753,7 +796,7 @@ class RunningViewWidget(QWidget):
             self.status_voice.set_state(
                 "语音：未安装",
                 "warn",
-                tooltip="尚未安装「说话声音」组件，请到「设置 → 声音与弹幕」安装。",
+                tooltip="尚未安装「说话声音」组件，点击这里即可去安装。",
             )
 
     def _apply_voice_state(self, state: str) -> None:
@@ -767,7 +810,7 @@ class RunningViewWidget(QWidget):
             self.status_voice.set_state(
                 "语音：未安装",
                 "warn",
-                tooltip="尚未安装「说话声音」组件，请到「设置 → 声音与弹幕」安装。",
+                tooltip="尚未安装「说话声音」组件，点击这里即可去安装。",
             )
 
     def stop_preset(self) -> None:
@@ -1186,7 +1229,7 @@ class RunningViewWidget(QWidget):
                 parent=self,
             )
         else:
-            self.set_status_hint("当前为离线预览模式，尚未启动记忆整理服务。")
+            self.set_status_hint("还没开播，开播后才能整理记忆。")
 
 
 __all__ = ["RunningViewWidget", "format_short_term_pending", "format_tts_tier_badge"]

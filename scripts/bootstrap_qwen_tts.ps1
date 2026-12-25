@@ -99,6 +99,43 @@ function Invoke-StreamingDownload {
     }
 }
 
+function Test-UrlReachable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [int]$TimeoutSec = 5
+    )
+    $resp = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $true
+        $req.Timeout = [Math]::Max(1, $TimeoutSec) * 1000
+        $req.ReadWriteTimeout = [Math]::Max(1, $TimeoutSec) * 1000
+        $req.UserAgent = 'OpenVTS-Live-Installer/1.0'
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $code = [int]$resp.StatusCode
+        return ($code -ge 200 -and $code -lt 400)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
+function Get-OrderedCandidates {
+    param(
+        [string[]]$Official,
+        [string[]]$China,
+        [string]$Mode
+    )
+    if ($Mode -eq 'cn') { return @($China + $Official) }
+    if ($Mode -eq 'global') { return @($Official + $China) }
+    if ($Official.Count -gt 0 -and (Test-UrlReachable -Url $Official[0] -TimeoutSec 5)) {
+        return @($Official + $China)
+    }
+    return @($China + $Official)
+}
+
 function Install-PortableUv {
     param(
         [Parameter(Mandatory = $true)][string]$RuntimeTargetDir,
@@ -106,43 +143,58 @@ function Install-PortableUv {
     )
     $uvDir = Join-Path $RuntimeTargetDir 'tools\uv'
     $uvExe = Join-Path $uvDir 'uv.exe'
-    if (Test-Path -LiteralPath $uvExe -PathType Leaf) {
+    if ((Test-Path -LiteralPath $uvExe -PathType Leaf) -and ((Get-Item -LiteralPath $uvExe).Length -gt 100000)) {
         Write-Host "[STAGE] Reusing existing portable uv: $uvExe"
         return $uvExe
     }
     $officialUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
     $chinaUrl = 'https://gh-proxy.com/' + $officialUrl
-    $urls = if ($Mode -eq 'global') { @($officialUrl, $chinaUrl) } else { @($chinaUrl, $officialUrl) }
+    $urls = @(Get-OrderedCandidates -Official @($officialUrl) -China @($chinaUrl) -Mode $Mode)
     $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-uv-' + [Guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force -Path $tmpRoot, $uvDir | Out-Null
         $zipPath = Join-Path $tmpRoot 'uv-x86_64-pc-windows-msvc.zip'
-        $downloaded = $false
+        $extractDir = Join-Path $tmpRoot 'extracted'
+        $installed = $false
+        $lastErr = ''
         foreach ($url in $urls) {
             Write-Host "[STAGE] Downloading portable uv.exe from $url"
             try {
                 if (Test-Path -LiteralPath $zipPath) {
                     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
                 }
-                $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label 'uv-x86_64-pc-windows-msvc.zip' -TimeoutSec 180
-                if ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and ((Get-Item -LiteralPath $zipPath).Length -gt 100000)) {
-                    $downloaded = $true
-                    break
+                if (Test-Path -LiteralPath $extractDir) {
+                    Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
                 }
+                $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label 'uv-x86_64-pc-windows-msvc.zip' -TimeoutSec 180
+                if (-not ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and ((Get-Item -LiteralPath $zipPath).Length -gt 100000))) {
+                    $lastErr = "Downloaded uv archive from $url is missing or too small."
+                    Write-Host "[STAGE] $lastErr Trying next mirror..."
+                    continue
+                }
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+                $foundUv = Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe' -Recurse -File | Select-Object -First 1
+                if (-not $foundUv -or $foundUv.Length -le 100000) {
+                    $lastErr = "Downloaded uv archive from $url does not contain a valid uv.exe."
+                    Write-Host "[STAGE] $lastErr Trying next mirror..."
+                    continue
+                }
+                $tmpUvExe = $uvExe + '.tmp.' + $PID
+                if (Test-Path -LiteralPath $tmpUvExe) {
+                    Remove-Item -LiteralPath $tmpUvExe -Force -ErrorAction SilentlyContinue
+                }
+                Copy-Item -LiteralPath $foundUv.FullName -Destination $tmpUvExe -Force
+                Move-Item -LiteralPath $tmpUvExe -Destination $uvExe -Force
+                $installed = $true
+                break
             } catch {
-                Write-Host "[STAGE] Portable uv download failed from $url : $($_.Exception.Message)"
+                $lastErr = $_.Exception.Message
+                Write-Host "[STAGE] Portable uv install failed from $url : $lastErr"
             }
         }
-        if (-not $downloaded) {
-            throw 'Failed to download portable uv-x86_64-pc-windows-msvc.zip from GitHub/mirror.'
+        if (-not $installed) {
+            throw "Failed to download/extract valid portable uv.exe from GitHub/mirror: $lastErr"
         }
-        $extractDir = Join-Path $tmpRoot 'extracted'
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-        $foundUv = Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe' -Recurse -File | Select-Object -First 1
-        if (-not $foundUv) {
-            throw 'Downloaded uv archive does not contain uv.exe.'
-        }
-        Copy-Item -LiteralPath $foundUv.FullName -Destination $uvExe -Force
         Write-Host "[STAGE] Portable uv installed to $uvExe"
         return $uvExe
     } finally {
@@ -365,6 +417,83 @@ function Test-BackendMatchesDeviceMode {
     }
 }
 
+function Get-DetectedGpuHardware {
+    $result = [ordered]@{
+        vendor     = 'CPU'
+        name       = ''
+        rocm_arch  = ''
+        has_nvidia = $false
+        has_amd    = $false
+    }
+    $controllers = @()
+    try {
+        $controllers = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+    } catch {
+        try {
+            $controllers = @(Get-WmiObject -ClassName Win32_VideoController -ErrorAction Stop)
+        } catch {
+            $controllers = @()
+        }
+    }
+    foreach ($gpu in $controllers) {
+        $name = [string]$gpu.Name
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        $lower = $name.ToLowerInvariant()
+        if ($lower -match 'microsoft basic|oray|gameviewer|parsec|virtual|vmware|virtualbox|citrix|todesk|spacedesk|indirect display') {
+            continue
+        }
+        $pnp = [string]$gpu.PNPDeviceID
+        if ($pnp -match 'VEN_10DE' -or $lower -match 'nvidia|geforce|\brtx\b|\bgtx\b|quadro|tesla') {
+            $result.has_nvidia = $true
+            if ($result.vendor -eq 'CPU') {
+                $result.vendor = 'NVIDIA'
+                $result.name = $name.Trim()
+            }
+        } elseif (($pnp -match 'VEN_1002' -or $lower -match 'amd|radeon|instinct') -and ($lower -match 'radeon.*\b(rx|pro|ai\s+pro|instinct|vii|w\d{4}|r\d{4})\b' -or $lower -match 'instinct|8060s|8050s')) {
+            $result.has_amd = $true
+            if ($result.vendor -eq 'CPU') {
+                $result.vendor = 'AMD'
+                $result.name = $name.Trim()
+            }
+            if ([string]::IsNullOrWhiteSpace($result.rocm_arch)) {
+                if ($lower -match '\brx\s*9060(?![0-9])') {
+                    $result.rocm_arch = 'gfx1200'
+                } elseif ($lower -match '\b(?:r9700|rx\s*9070|ai\s+pro\s+r9700)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1201'
+                } elseif ($lower -match '\b(?:8060s|8050s|strix\s*halo|ryzen\s+ai\s+max)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1151'
+                } elseif ($lower -match '\b(?:rx\s*7900|w7900|w7800)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1100'
+                } elseif ($lower -match '\b(?:rx\s*7800|rx\s*7700|w7700)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1101'
+                } elseif ($lower -match '\b(?:rx\s*7600|w7600|w7500)(?![0-9])') {
+                    $result.rocm_arch = 'gfx1102'
+                }
+            }
+        }
+    }
+    if (-not $result.has_nvidia) {
+        $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($nvsmi) {
+            $smiRes = Invoke-NativeSafe -FilePath $nvsmi.Source -Arguments @('--query-gpu=name', '--format=csv,noheader') -CaptureOnly
+            if ($smiRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($smiRes.Stdout)) {
+                $gpuLine = @($smiRes.Stdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -First 1
+                if ($gpuLine) {
+                    $result.has_nvidia = $true
+                    if ($result.vendor -eq 'CPU') {
+                        $result.vendor = 'NVIDIA'
+                        $result.name = $gpuLine.Trim()
+                    }
+                }
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_ROCM_ARCH)) {
+        $result.rocm_arch = $env:OPENVTS_ROCM_ARCH.Trim()
+    }
+    return $result
+}
+
 function Find-VenvCapablePython {
     $candidates = New-Object System.Collections.Generic.List[string]
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
@@ -412,18 +541,7 @@ function Resolve-MirrorSettings {
             HfEndpoint = 'https://hf-mirror.com'
         }
     }
-    $hfOfficialOk = $false
-    try {
-        $req = [System.Net.WebRequest]::Create('https://huggingface.co')
-        $req.Method = 'HEAD'
-        $req.Timeout = 4000
-        $resp = $req.GetResponse()
-        $resp.Close()
-        $hfOfficialOk = $true
-    } catch {
-        $hfOfficialOk = $false
-    }
-    if ($hfOfficialOk) {
+    if (Test-UrlReachable -Url 'https://huggingface.co' -TimeoutSec 4) {
         return [pscustomobject]@{
             PipIndex   = 'https://pypi.org/simple'
             HfEndpoint = 'https://huggingface.co'
@@ -645,40 +763,135 @@ $packages = @(
     'onnxruntime'
 )
 
-# If NOT reusing system torch + torchaudio, explicitly install matching torch + torchaudio first (P1-3).
+# If NOT reusing system torch + torchaudio, detect GPU hardware and install matching torch + torchaudio first (P1-3).
+$installedTorchAccel = 'system'
 if (-not $useSystemSite) {
-    $torchPkgs = @('torch', 'torchaudio')
-    $torchIndexArgs = @()
+    $hwGpu = Get-DetectedGpuHardware
+    $targetAccel = 'cpu'
     if ($DeviceMode -eq 'cuda') {
-        $torchIndexArgs = @('--index-url', 'https://download.pytorch.org/whl/cu124')
-    } elseif ($DeviceMode -eq 'cpu') {
-        $torchIndexArgs = @('--index-url', 'https://download.pytorch.org/whl/cpu')
+        $targetAccel = 'cuda'
     } elseif ($DeviceMode -eq 'rocm') {
-        throw "Requested -DeviceMode 'rocm' requires a base Python with matching AMD ROCm torch + torchaudio installed (detected torch=$($baseInfo.has_torch), torchaudio=$($baseInfo.has_torchaudio), backend=$($baseInfo.backend))."
-    } else {
-        $torchIndexArgs = $pipArgsBase
+        $targetAccel = 'rocm'
+    } elseif ($DeviceMode -eq 'gpu') {
+        if ($hwGpu.has_nvidia) { $targetAccel = 'cuda' }
+        elseif ($hwGpu.has_amd) { $targetAccel = 'rocm' }
+        else { throw "Requested -DeviceMode 'gpu' but no supported NVIDIA or AMD GPU was detected." }
+    } elseif ($DeviceMode -eq 'auto') {
+        if ($hwGpu.has_nvidia) { $targetAccel = 'cuda' }
+        elseif ($hwGpu.has_amd -and -not [string]::IsNullOrWhiteSpace($hwGpu.rocm_arch)) { $targetAccel = 'rocm' }
+        else { $targetAccel = 'cpu' }
     }
-    Write-Host "[PROGRESS] 50% 正在安装 PyTorch 与 torchaudio（$DeviceMode）..."
-    Write-Host "[STAGE] Installing torch + torchaudio into clean venv ($DeviceMode) via $($mirror.PipIndex)"
-    Write-Host "[qwen-tts] Installing torch + torchaudio into clean venv ($DeviceMode)..."
+
     $useUv = -not [string]::IsNullOrWhiteSpace($uvExePath)
-    if ($useUv) {
-        $resT = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $torchIndexArgs + $torchPkgs)
-    } else {
-        $resT = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install') + $torchIndexArgs + $torchPkgs)
+    $torchInstalledOk = $false
+    $lastTorchErr = ''
+
+    function Install-TorchFromIndex {
+        param(
+            [string]$IndexUrl,
+            [string[]]$Pkgs,
+            [switch]$AllowExtraPypi
+        )
+        $idxArgs = @('--index-url', $IndexUrl)
+        if ($AllowExtraPypi -and $IndexUrl -ne 'https://pypi.org/simple') {
+            $idxArgs += @('--extra-index-url', 'https://pypi.org/simple')
+        }
+        if ($useUv) {
+            $r = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $idxArgs + $Pkgs)
+            if ($r.ExitCode -eq 0) { return $r }
+            Write-Host "[qwen-tts] uv pip install torch failed via $IndexUrl; retrying with python -m pip..."
+        }
+        return (Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input') + $idxArgs + $Pkgs))
     }
-    if ($resT.ExitCode -ne 0) {
-        throw "Failed installing torch + torchaudio (exit $($resT.ExitCode)): $($resT.Stderr)"
+
+    Write-Host "[PROGRESS] 50% 正在安装 PyTorch 与 torchaudio（$targetAccel）..."
+    Write-Host "[qwen-tts] Installing torch + torchaudio into clean venv (target=$targetAccel, requested=$DeviceMode, gpu=$($hwGpu.name))..."
+
+    if ($targetAccel -eq 'cuda') {
+        $cudaIndexes = @(
+            'https://download.pytorch.org/whl/cu124',
+            'https://download.pytorch.org/whl/cu126',
+            'https://download.pytorch.org/whl/cu128'
+        )
+        foreach ($cidx in $cudaIndexes) {
+            Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
+            $resT = Install-TorchFromIndex -IndexUrl $cidx -Pkgs @('torch', 'torchaudio')
+            if ($resT.ExitCode -eq 0) {
+                $torchInstalledOk = $true
+                break
+            }
+            $lastTorchErr = $resT.Stderr
+            Write-Host "[STAGE] CUDA index $cidx failed (exit $($resT.ExitCode)), trying next..."
+        }
+        if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
+            Write-Host '[STAGE] CUDA PyTorch install failed in auto mode; falling back to CPU PyTorch.'
+            $targetAccel = 'cpu'
+        }
+    } elseif ($targetAccel -eq 'rocm') {
+        $rocmArch = [string]$hwGpu.rocm_arch
+        if ([string]::IsNullOrWhiteSpace($rocmArch)) {
+            $msg = "AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override."
+            if ($DeviceMode -in @('rocm', 'gpu')) {
+                throw "Requested -DeviceMode '$DeviceMode' failed: $msg"
+            }
+            Write-Host "[STAGE] $msg Falling back to CPU PyTorch."
+            $targetAccel = 'cpu'
+        } else {
+            $rocmIndexes = @(
+                'https://stable.repo.amd.com/rocm/whl-next/',
+                'https://repo.amd.com/rocm/whl-multi-arch/'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_ROCM_INDEX)) {
+                $rocmIndexes = @($env:OPENVTS_ROCM_INDEX.Trim()) + $rocmIndexes
+            }
+            $torchSpec = "torch[device-$rocmArch]"
+            foreach ($ridx in $rocmIndexes) {
+                Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
+                $resT = Install-TorchFromIndex -IndexUrl $ridx -Pkgs @($torchSpec, 'torchaudio')
+                if ($resT.ExitCode -eq 0) {
+                    $torchInstalledOk = $true
+                    break
+                }
+                $lastTorchErr = $resT.Stderr
+                Write-Host "[STAGE] ROCm index $ridx failed (exit $($resT.ExitCode)), trying next..."
+            }
+            if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
+                Write-Host "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed in auto mode; falling back to CPU PyTorch."
+                $targetAccel = 'cpu'
+            }
+        }
     }
+
+    if (-not $torchInstalledOk -and $targetAccel -eq 'cpu') {
+        $cpuIndexes = @(
+            'https://download.pytorch.org/whl/cpu',
+            $mirror.PipIndex
+        ) | Select-Object -Unique
+        foreach ($cpuIdx in $cpuIndexes) {
+            Write-Host "[STAGE] Installing CPU PyTorch via $cpuIdx"
+            $resT = Install-TorchFromIndex -IndexUrl $cpuIdx -Pkgs @('torch', 'torchaudio') -AllowExtraPypi
+            if ($resT.ExitCode -eq 0) {
+                $torchInstalledOk = $true
+                break
+            }
+            $lastTorchErr = $resT.Stderr
+            Write-Host "[STAGE] CPU index $cpuIdx failed (exit $($resT.ExitCode)), trying next..."
+        }
+    }
+
+    if (-not $torchInstalledOk) {
+        throw "Failed installing torch + torchaudio ($targetAccel / requested=$DeviceMode): $lastTorchErr"
+    }
+    $installedTorchAccel = $targetAccel
 }
 
 Write-Host '[PROGRESS] 70% 正在安装 Qwen3-TTS 依赖包...'
 Write-Host "[STAGE] Installing pinned dependencies via $($mirror.PipIndex)"
 Write-Host '[qwen-tts] Installing pinned runtime dependencies into isolated venv...'
 # Note: uv pip install ignores --system-site-packages when resolving transitive deps (pulling CPU
-# torch for accelerate). When reusing system GPU PyTorch, always use python -m pip so existing
-# CUDA/ROCm torch, torchaudio, and numpy in system site-packages are preserved without shadowing.
-$usePipOnly = [bool]$useSystemSite
+# torch for accelerate). When reusing system GPU PyTorch or AMD ROCm wheels, always use python -m pip
+# so existing CUDA/ROCm torch, torchaudio, and numpy are preserved without shadowing.
+$usePipOnly = [bool]$useSystemSite -or ($installedTorchAccel -eq 'rocm')
 if (-not [string]::IsNullOrWhiteSpace($uvExePath) -and -not $usePipOnly) {
     $res = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $pipArgsBase + $packages)
     if ($res.ExitCode -ne 0) {

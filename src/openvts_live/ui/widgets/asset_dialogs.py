@@ -69,6 +69,7 @@ from openvts_live.ui.theme import (
 )
 from openvts_live.ui.widgets.confirm import ask_confirm
 from openvts_live.ui.widgets.copy_dialog import CopyAssetDialog
+from openvts_live.ui.widgets.friendly_errors import friendly_name_error_zh
 from openvts_live.ui.widgets.mini_wizards import (
     PersonaMiniWizardDialog,
     VaultMiniWizardDialog,
@@ -927,7 +928,7 @@ class VaultWizardDialog(VaultMiniWizardDialog):
         try:
             conflict = self.repo.vault_name_conflict(raw)
         except ValueError as exc:
-            self.set_name_conflict(f"名称不可用：{exc}")
+            self.set_name_conflict(friendly_name_error_zh(exc))
             return
         if conflict is None:
             self.set_name_conflict(None)
@@ -1369,6 +1370,15 @@ class VaultInspectorDialog(QDialog):
         current = self.facts_list.currentItem()
         if current is None:
             return
+        # Only a visible dialog can be clicked by a user; programmatic calls skip the prompt.
+        if self.isVisible() and not ask_confirm(
+            self,
+            "删除这条记忆？",
+            "删除后无法恢复。",
+            confirm_text="删除",
+            cancel_text="取消",
+        ):
+            return
         self.repo.delete_vault_fact(self.vault_id, int(current.data(256)))
         self._refresh_vault_details()
         self.changed.emit()
@@ -1376,6 +1386,15 @@ class VaultInspectorDialog(QDialog):
     def _on_delete_viewer(self) -> None:
         current = self.viewers_list.currentItem()
         if current is None:
+            return
+        # Only a visible dialog can be clicked by a user; programmatic calls skip the prompt.
+        if self.isVisible() and not ask_confirm(
+            self,
+            "删除这位观众的档案？",
+            "这位观众的昵称和备注会被删除，删除后无法恢复。",
+            confirm_text="删除",
+            cancel_text="取消",
+        ):
             return
         platform = str(current.data(256))
         user_id = str(current.data(257))

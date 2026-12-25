@@ -70,6 +70,7 @@ from openvts_live.ui.widgets.card_gallery import (
     AssetCardWidget,
     CardGalleryWidget,
 )
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.model_adapter_page import ModelAdapterPage
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
 from openvts_live.ui.widgets.preflight_panel import (
@@ -85,7 +86,10 @@ from openvts_live.ui.widgets.settings_dialog import (
     SettingsDialog,
     drain_active_settings_workers,
 )
-from openvts_live.ui.widgets.voice_install_dialog import prompt_and_install_voice_engine
+from openvts_live.ui.widgets.voice_install_dialog import (
+    prompt_and_install_voice_engine,
+    tier_friendly_tooltip,
+)
 from openvts_live.ui.widgets.voice_pack_panel import drain_active_model_workers
 from openvts_live.ui.widgets.voice_picker import VoicePickerWidget
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
@@ -100,12 +104,34 @@ if TYPE_CHECKING:
 logger = get_logger("ui.window")
 
 _ACTIVE_VOICE_RELOAD_WORKERS: set[_VoiceReloadWorker] = set()
+# "low" reads 「标准」 so the combo matches the 「声音：标准 · 中文」 badge next to it.
 _MAIN_TIER_SHORT_LABELS: dict[str, str] = {
-    "low": "低档",
+    "low": "标准",
     "medium": "中档",
     "high": "高档",
     "xhigh": "超高档",
 }
+
+
+def resolve_initial_desktop_config(
+    repo: AssetRepository,
+    hardware_report: Any | None,
+) -> tuple[Any, bool]:
+    """Load ``config.yaml``; on a fresh install persist the hardware-recommended tier.
+
+    Returns ``(config, was_fresh)``. Must run before any TTS engine is built so the
+    initial synthesizer, the saved config and the UI all agree on the same tier.
+    Existing configs are never modified.
+    """
+    was_fresh = not repo.config_path.exists()
+    cfg = repo.load_config()
+    if was_fresh and isinstance(hardware_report, dict):
+        rec_tier = str(hardware_report.get("recommended_tier") or "").strip().lower()
+        current = str(cfg.audio.tts_tier or "low").strip().lower()
+        if rec_tier in ("low", "medium", "high", "xhigh") and rec_tier != current:
+            cfg.audio.tts_tier = rec_tier  # type: ignore[assignment]
+            repo.save_config(cfg)
+    return cfg, was_fresh
 
 
 def _populate_main_tts_tier_combo(
@@ -141,7 +167,7 @@ def _populate_main_tts_tier_combo(
                 enabled = False
             else:
                 label = short
-                tip = caps.label_zh
+                tip = tier_friendly_tooltip(tier_key)
                 enabled = True
             combo.addItem(label, tier_key)
             if isinstance(model, QStandardItemModel):
@@ -415,7 +441,7 @@ class HomePresetsPage(QWidget):
             subtitle="管理主播预设：人设、记忆库与声线的组合。点击卡片查看详情，点击「启动」进入直播面板。",
             empty_hint=(
                 "还没有创建主播预设。点击下方「创建新预设」卡片，"
-                "选择全新建立或导入 .preset.yaml。"
+                "可以全新建立，或导入别人分享给你的预设文件。"
             ),
             parent=self,
         )
@@ -500,9 +526,9 @@ class HomePresetsPage(QWidget):
             persona = self.repo.get_persona(preset.persona_id)
             voice = self.repo.get_voice_pack(preset.voice_pack_id)
             vault = self.repo.get_long_term_vault(preset.long_term_vault_id)
-            persona_name = persona.name if persona else f"（未找到）{preset.persona_id}"
-            voice_name = voice.name if voice else f"（未找到）{preset.voice_pack_id}"
-            vault_name = vault.filename if vault else f"（未找到）{preset.long_term_vault_id}"
+            persona_name = persona.name if persona else "（已删除，请重新选择）"
+            voice_name = voice.name if voice else "（已删除，请重新选择）"
+            vault_name = vault.filename if vault else "（已删除，请重新选择）"
             pitch_text = f"{preset.pitch_shift:+.1f} 半音" if preset.pitch_shift else "0.0 半音"
             if preset.is_builtin and preset.id == active_id:
                 status_badge = "内置 · 已启用"
@@ -587,7 +613,7 @@ class HomePresetsPage(QWidget):
         if preset.is_builtin:
             InfoBar.warning(
                 title="无法删除",
-                content="内置预设为只读，无法删除。",
+                content="内置预设不能删除，但可以编辑或恢复默认。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -935,9 +961,10 @@ class HomePresetsPage(QWidget):
                 logger.warning("Failed to handle user message: %s", exc)
                 if self._orchestrator is not orch:
                     return
-                self.running_view.set_llm_status("failed", str(exc))
+                friendly = friendly_error_zh(exc)
+                self.running_view.set_llm_status("failed", friendly)
                 self.running_view.set_status_hint(
-                    f"回复失败：{exc}",
+                    f"回复失败：{friendly}",
                     action_text="检查大模型",
                     action_tab="llm",
                 )
@@ -945,7 +972,7 @@ class HomePresetsPage(QWidget):
         if not self._schedule_task(_send):
             if self._orchestrator is not orch:
                 return
-            self.running_view.set_status_hint("当前尚未启动事件循环，暂无法发送在线对话。")
+            self.running_view.set_status_hint("程序还在准备中，请稍等几秒再试；一直这样请重启软件。")
 
     def _on_stop_line_requested(self) -> None:
         orch = self._orchestrator
@@ -1076,6 +1103,9 @@ class HomePresetsPage(QWidget):
             # Paused: keep the mic off so nothing feeds the AI.
             self.running_view.set_mic_active(False)
             return
+        if not enabled and self._ai_desired_paused:
+            # User switched the mic OFF while paused: don't auto-restore it on resume.
+            self._paused_resume_mic = False
 
         async def _toggle() -> None:
             async with self._get_pause_lock():
@@ -1117,7 +1147,7 @@ class HomePresetsPage(QWidget):
 
         if not self._schedule_task(_toggle):
             self.running_view.set_mic_active(False)
-            self.running_view.set_status_hint("语音功能需在桌面运行模式中启用。")
+            self.running_view.set_status_hint("程序还在准备中，请稍等几秒再试；一直这样请重启软件。")
 
     async def _connect_danmaku_async(self, orch: LiveSessionOrchestrator) -> None:
         if getattr(self, "_ai_desired_paused", False):
@@ -1189,6 +1219,9 @@ class HomePresetsPage(QWidget):
         if enabled and getattr(self, "_ai_desired_paused", False):
             self.running_view.set_danmaku_status(False, "已暂停")
             return
+        if not enabled and getattr(self, "_ai_desired_paused", False):
+            # User disconnected danmaku while paused: don't auto-reconnect on resume.
+            self._paused_resume_danmaku = False
 
         async def _toggle() -> None:
             async def _apply_toggle() -> None:
@@ -1214,12 +1247,12 @@ class HomePresetsPage(QWidget):
 
         if not self._schedule_task(_toggle):
             self.running_view.set_danmaku_status(False, "未启动")
-            self.running_view.set_status_hint("弹幕接入需在桌面运行模式中启用。")
+            self.running_view.set_status_hint("程序还在准备中，请稍等几秒再试；一直这样请重启软件。")
 
     def _on_consolidate_requested(self, preset_id: str) -> None:
         orch = self._orchestrator
         if orch is None:
-            self.running_view.set_status_hint("当前为离线预览模式，尚未启动记忆整理服务。")
+            self.running_view.set_status_hint("还没开播，开播后才能整理记忆。")
             return
         preset = self.repo.get_preset(preset_id) or orch.preset
 
@@ -1453,9 +1486,27 @@ class HomePresetsPage(QWidget):
                 task.cancel()
 
     def _on_wizard_saved(self, preset: CharacterPreset) -> None:
-        del preset
         self.show_home()
         self.library_changed.emit()
+        bar = InfoBar.success(
+            title="已保存",
+            content=f"预设「{preset.name}」已创建。",
+            duration=8000,
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+        add_widget = getattr(bar, "addWidget", None)
+        if callable(add_widget):
+            go_live_btn = PushButton("立即开播", bar)
+            go_live_btn.clicked.connect(lambda _=False, p=preset: self._go_live_from_toast(p, bar))
+            add_widget(go_live_btn)
+            self._last_saved_go_live_btn = go_live_btn
+
+    def _go_live_from_toast(self, preset: CharacterPreset, bar: object) -> None:
+        if _is_qt_alive(bar):
+            with contextlib.suppress(RuntimeError):
+                bar.close()  # type: ignore[attr-defined]
+        self.open_running(preset)
 
     def _on_delete_preset(self, preset_id: str) -> None:
         self._request_delete_preset(preset_id)
@@ -1494,7 +1545,7 @@ class PersonaLibraryPage(QWidget):
             title="人设库",
             subtitle="管理角色人设与性格设定。支持手动编辑，也可以复制提示词交给 AI 助手协助。",
             empty_hint=(
-                "还没有创建人设。点击下方「创建新人设」卡片，选择全新建立或导入 .role.yaml。"
+                "还没有创建人设。点击下方「创建新人设」卡片，全新建立或导入别人分享的人设文件。"
             ),
             parent=self,
         )
@@ -1621,7 +1672,7 @@ class PersonaLibraryPage(QWidget):
         if persona.is_builtin:
             InfoBar.warning(
                 title="无法删除",
-                content="内置人设为只读，无法删除。",
+                content="内置人设不能删除，但可以编辑或恢复默认。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1870,7 +1921,7 @@ class VoiceLibraryPage(QWidget):
         if pack.is_builtin:
             InfoBar.warning(
                 title="无法删除",
-                content="内置声线为只读，无法删除。",
+                content="内置声线不能删除，但可以编辑或恢复默认。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -2037,7 +2088,7 @@ class VaultLibraryPage(QWidget):
         if meta.is_builtin:
             InfoBar.warning(
                 title="无法删除",
-                content="内置记忆库为只读，无法删除。",
+                content="内置记忆库不能删除。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -2112,31 +2163,27 @@ class OpenVTSMainWindow(FluentWindow):
         self._reconnect_tasks: set[asyncio.Task[object]] = set()
         self._syncing_tts_tier = False
         self._open_settings_dialog: SettingsDialog | None = None
+        self._open_preflight_dialog: PreflightDialog | None = None
 
         from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
 
-        was_fresh_config = not self.repo.config_path.exists()
-        initial_cfg = self.repo.load_config()
         hw_report = (
             self._hardware_report
             if self._hardware_report is not None
             else probe_hardware()
         )
         self._hardware_report = hw_report
-        if was_fresh_config:
-            rec_tier = str(hw_report.get("recommended_tier") or "").strip().lower()
-            if (
-                rec_tier in ("low", "medium", "high", "xhigh")
-                and rec_tier != str(initial_cfg.audio.tts_tier or "low").strip().lower()
-            ):
-                initial_cfg.audio.tts_tier = rec_tier  # type: ignore[assignment]
-                self.repo.save_config(initial_cfg)
+        initial_cfg, was_fresh_config = resolve_initial_desktop_config(self.repo, hw_report)
 
         self._tts_models_dir = str(initial_cfg.audio.tts_runtime_dir)
         self._tts_engine_signature = self._build_tts_engine_signature(initial_cfg.audio)
         self._owns_tts = tts_service is None
         if tts_service is not None:
             self.tts_service = tts_service
+            if was_fresh_config:
+                # Direct callers may pass a service prebuilt for the default tier
+                # before the fresh-install upgrade; keep engine/config/UI in sync.
+                self._align_prebuilt_tts_service_tier(initial_cfg.audio, hw_report)
         else:
             from openvts_live.tts.factory import create_tts_engine
             from openvts_live.tts.playback import AudioPlayer
@@ -2223,6 +2270,50 @@ class OpenVTSMainWindow(FluentWindow):
         )
 
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
+
+    def _align_prebuilt_tts_service_tier(
+        self,
+        audio_cfg: Any,
+        hw_report: Any | None,
+    ) -> None:
+        """Rebuild an externally passed TTSService whose tier disagrees with ``audio_cfg``.
+
+        Rebuilds when the service reports a different effective tier, or when its
+        tier is unknown but it already holds a synthesizer (built for a stale config).
+        """
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        service = self.tts_service
+        if service is None:
+            return
+        target_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            str(getattr(audio_cfg, "tts_tier", "low") or "low"),
+            hardware_report=hw_report,
+        )
+        caps = getattr(service, "_tts_capabilities", None)
+        current_tier = str(getattr(caps, "tier", "") or "") if caps is not None else ""
+        has_synth = getattr(service, "_synthesizer", None) is not None
+        if current_tier == target_tier:
+            return
+        if not current_tier and not has_synth:
+            # Nothing built yet: only sync capability metadata.
+            set_tier_fn = getattr(service, "set_tts_tier", None)
+            if callable(set_tier_fn):
+                set_tier_fn(target_tier)
+            return
+        logger.info(
+            "Fresh install upgraded TTS tier to %r; rebuilding prebuilt %r synthesizer.",
+            target_tier,
+            current_tier or "unknown",
+        )
+        try:
+            self._rebuild_tts_engine_for_config(audio_cfg, hardware_report=hw_report)
+        except Exception:
+            logger.exception("Failed to rebuild TTS engine for fresh-install tier %r", target_tier)
+            return
+        set_tier_fn = getattr(service, "set_tts_tier", None)
+        if callable(set_tier_fn):
+            set_tier_fn(target_tier)
 
     def _refresh_all_libraries(self) -> None:
         self.home_page.refresh_presets()
@@ -2357,7 +2448,7 @@ class OpenVTSMainWindow(FluentWindow):
             qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
             if qst.get("ready"):
                 return True, ""
-            return False, "超高档语音（Qwen3-TTS 1.7B）尚未安装或未就绪。"
+            return False, "超高档声音还没安装好，现在安装吗？"
         from openvts_live.storage.model_downloader import voicelab_runtime_status
 
         st = voicelab_runtime_status(runtime_dir)
@@ -2367,16 +2458,16 @@ class OpenVTSMainWindow(FluentWindow):
         if tier == "high":
             if vl_ready and cosy_ready:
                 return True, ""
-            return False, "高档语音（CosyVoice2）尚未安装或未就绪。"
+            return False, "高档声音还没安装好，现在安装吗？"
         if tier == "medium":
             if not vl_ready:
-                return False, "中档语音组件尚未安装或未就绪。"
+                return False, "中档声音还没安装好，现在安装吗？"
             if not gpu_ready:
-                return False, "中档语音尚未启用显卡加速组件。"
+                return False, "中档声音还没开启显卡加速，现在安装加速组件吗？"
             return True, ""
         if vl_ready:
             return True, ""
-        return False, "低档语音组件尚未安装或未就绪。"
+        return False, "标准声音还没安装好，现在安装吗？"
 
     def switch_tts_tier_from_main_ui(self, tier: str) -> str:
         """Persist, hot-switch, and synchronize the voice tier from main-page selectors."""
@@ -2467,10 +2558,27 @@ class OpenVTSMainWindow(FluentWindow):
             lambda tab: self.open_settings_dialog(tab=tab)
         )
         dialog.reconnect_vts_requested.connect(lambda: self._schedule_vts_reconnect(dialog))
+        self._open_preflight_dialog = dialog
         if exec_dialog:
-            dialog.exec()
-            dialog.deleteLater()
+            try:
+                dialog.exec()
+            finally:
+                if self._open_preflight_dialog is dialog:
+                    self._open_preflight_dialog = None
+                dialog.deleteLater()
         return dialog
+
+    def _on_vts_connection_changed(self, connected: bool) -> None:
+        """Update the live view and auto-recheck an open preflight once VTS connects."""
+        self.home_page.running_view.set_vts_connected(connected)
+        if not connected:
+            return
+        dialog = getattr(self, "_open_preflight_dialog", None)
+        if dialog is None or not _is_qt_alive(dialog):
+            return
+        with contextlib.suppress(RuntimeError):
+            if dialog.isVisible():
+                dialog.panel.recheck()
 
     def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
         if is_preflight_dismissed(self.repo):
@@ -2523,7 +2631,7 @@ class OpenVTSMainWindow(FluentWindow):
             parent = dialog if _is_qt_alive(dialog) else self
             InfoBar.warning(
                 title="无法重连",
-                content="请在桌面运行模式中连接 VTube Studio。",
+                content="程序还在准备中，请稍等几秒再点「重新连接」；一直这样请重启软件。",
                 position=InfoBarPosition.TOP,
                 parent=parent,
             )
@@ -2548,7 +2656,8 @@ class OpenVTSMainWindow(FluentWindow):
             elif status == "connecting":
                 InfoBar.info(
                     title="正在等待 VTube Studio 授权",
-                    content="正在等待 VTube Studio 授权，请在 VTS 弹窗里点「允许」。",
+                    content="请切到 VTube Studio 点「允许」（30 秒内有效）；"
+                    "没看到弹窗就再点一次「重新连接」。",
                     position=InfoBarPosition.TOP,
                     parent=toast_parent,
                 )
@@ -2776,9 +2885,14 @@ def launch_desktop_app(
     setTheme(Theme.LIGHT)
     setThemeColor("#0067c0")
 
+    from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
     repo = AssetRepository(base_dir=resolved_dir)
     ensure_builtin_assets(repo)
-    cfg = repo.load_config()
+    hw_report = probe_hardware()
+    # Resolve the fresh-install recommended tier BEFORE building the TTS engine so the
+    # initial synthesizer matches the tier saved to config.yaml and shown in the UI.
+    cfg, _was_fresh = resolve_initial_desktop_config(repo, hw_report)
     if vts_profile in ("ios", "vbridger"):
         cfg.vts.tracking_profile = vts_profile  # type: ignore[assignment]
     vts_client = VTSClient(config=cfg.vts) if connect_vts else None
@@ -2790,10 +2904,7 @@ def launch_desktop_app(
         vbridger_auto_create_missing=cfg.vts.vbridger_auto_create_missing,
     )
 
-    from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
-
     headless_audio = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
-    hw_report = probe_hardware()
     eff_startup_tier, dg_startup, rsn_startup = resolve_allowed_tts_tier(
         cfg.audio.tts_tier, hardware_report=hw_report
     )
@@ -2837,15 +2948,14 @@ def launch_desktop_app(
     )
     if app_icon is not None:
         window.setWindowIcon(app_icon)
-    vts_controller.set_on_connection_change(
-        lambda connected: window.home_page.running_view.set_vts_connected(connected)
-    )
+    vts_controller.set_on_connection_change(window._on_vts_connection_changed)
 
     def _on_vts_inject_error(err: str | None) -> None:
         rv = window.home_page.running_view
         if err:
+            logger.warning("VTS parameter injection failed: %s", err)
             rv.set_status_hint(
-                f"VTS 参数发送失败：{err}",
+                "VTS 参数发送失败：形象动作没能同步到 VTube Studio（可能已断开）",
                 action_text="去检查 VTS",
                 action_tab="vts",
             )

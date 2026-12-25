@@ -241,19 +241,22 @@ def _extract_error_detail(response: httpx.Response, *, api_key: str = "") -> str
 
 def _format_http_error(status_code: int, detail: str, model: str) -> str:
     if status_code in (401, 403):
-        return f"测试消息发送失败：{status_code} 鉴权失败，请检查 API Key"
+        return f"测试消息发送失败：{status_code} 鉴权失败，密钥不对或已过期，请重新复制粘贴"
     if status_code == 404:
         lower_detail = detail.lower()
         if "model" in lower_detail:
-            return f"测试消息发送失败：404 模型或路径不匹配，请检查模型 ID（{model}）与 Base URL"
-        return "测试消息发送失败：404 模型或路径不匹配，请检查 Base URL 与模型 ID"
+            return (
+                "测试消息发送失败：404 模型或路径不匹配，"
+                f"找不到对话模型「{model}」，请从下拉框里选一个，或检查接口地址"
+            )
+        return "测试消息发送失败：404 模型或路径不匹配，请检查接口地址与对话模型"
     if status_code in (400, 422):
         suffix = f"：{detail}" if detail else ""
         return f"测试消息发送失败：{status_code} 请求参数错误{suffix}"
     if status_code == 429:
-        return "测试消息发送失败：429 请求过于频繁或额度不足"
+        return "测试消息发送失败：429 额度用完或请求太频繁，请稍后再试或到服务商官网充值"
     if status_code >= 500:
-        return f"测试消息发送失败：{status_code} 服务端错误，请稍后重试"
+        return f"测试消息发送失败：{status_code} 服务商那边暂时出错了，请稍后重试"
     suffix = f"：{detail}" if detail else ""
     return f"测试消息发送失败：HTTP {status_code}{suffix}"
 
@@ -305,14 +308,14 @@ async def sniff_and_ping_llm(
         return PingResult(
             ok=False,
             normalized_url="",
-            message="测试消息发送失败：Base URL 不能为空",
+            message="测试消息发送失败：接口地址不能为空",
         )
     if not model.strip():
         return PingResult(
             ok=False,
             normalized_url=redact_secret(normalized_url, api_key),
             adjustment_note=adjust_note,
-            message="测试消息发送失败：模型 ID 不能为空",
+            message="测试消息发送失败：对话模型不能为空",
         )
 
     candidates = _candidate_base_urls(normalized_url, protocol)
@@ -336,7 +339,7 @@ async def sniff_and_ping_llm(
                     normalized_url=redact_secret(cand_base, api_key),
                     request_url=safe_req_url,
                     adjustment_note=combined_note,
-                    message="测试消息发送失败：请求超时，请检查网络或端点地址",
+                    message="测试消息发送失败：请求超时，请检查网络或接口地址",
                     error_detail=safe_err,
                 )
             except httpx.RequestError as exc:
@@ -346,7 +349,7 @@ async def sniff_and_ping_llm(
                     normalized_url=redact_secret(cand_base, api_key),
                     request_url=safe_req_url,
                     adjustment_note=combined_note,
-                    message=f"测试消息发送失败：网络连接失败：{safe_err}",
+                    message="测试消息发送失败：连不上服务器，请检查网络或接口地址",
                     error_detail=safe_err,
                 )
 
