@@ -1,6 +1,12 @@
 OpenVTS-Live 更新日志
 ====================
 
+v0.5.1（2026-12-25）
+--------------------
+- 修复全新 Windows 环境下点击「安装说话声音」在 65% 处因 PowerShell 5.1 截断异常而报错 `Traceback (most recent call last):` 导致安装失败的问题；
+- 升级日语词典（UniDic 526 MB）下载逻辑：优先支持断点续传与自动重试，减少弱网断流卡死；
+- 安装日志完整写入 `data\tts_runtime\install.log`，失败时直接展示真正出错原因与日志位置，取消安装可立即清理子进程。
+
 v0.5.0（2026-12-25）
 --------------------
 - 新增中档 GPU 加速语音合成（OpenVoice V2 + MeloTTS），同时支持 NVIDIA CUDA 与 AMD ROCm（含 Windows RDNA 3/4 显卡），并保留原低档纯 CPU 模式，可在设置页自由切换与自动回退 CPU。

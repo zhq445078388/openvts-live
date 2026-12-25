@@ -25,7 +25,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 ## Quick Start for Users (Windows)
 
-> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.5.0.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
+> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.5.1.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
 
 1. **Install or unzip**: Run `OpenVTS-Live-Setup-<version>.exe` (per-user install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, no administrator prompt) or extract `OpenVTS-Live-<version>-win64-portable.zip`. The release folder contains strictly 4 root items: `OpenVTS-Live.exe`, `data\`, `skills\`, `runtime\`.
 2. **Launch**: Double-click `OpenVTS-Live.exe`. The release ships a self-contained portable Python 3.11.9 runtime under `runtime\python\` — no system Python, no `venv`, and no manual model or dependency setup are required. When official download endpoints are slow or blocked (for models/updates), the launcher automatically probes and falls back to mainland China mirrors (control with `OPENVTS_MIRROR_MODE=cn|auto|global`, default `auto`).
@@ -248,8 +248,8 @@ python scripts\build_windows_release.py
 The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). It produces:
 
 - `OpenVTS-Live/` — strictly 4 root items: `OpenVTS-Live.exe`, empty `data/`, `skills/`, `runtime/`
-- `OpenVTS-Live-0.5.0-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.5.0.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, upgrade locks existing install dir and keeps `data/`, uninstall keeps `data/` by default and supports `/S` + `/DELETEUSERDATA`)
+- `OpenVTS-Live-0.5.1-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.5.1.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, upgrade locks existing install dir and keeps `data/`, uninstall keeps `data/` by default and supports `/S` + `/DELETEUSERDATA`)
 - `release_manifest.json` and `SHA256SUMS.txt`
 
 Useful flags: `--output-dir`, `--build-dir`, `--python-source`, `--makensis <path>`, `--skip-installer`, `--skip-zip`, `--skip-smoke`, `--skip-gui-smoke`, `--no-trim`. The build finishes with eight smoke checks: `root_4_items`, `probe_ready`, `check`, `model_status`, `gui_smoke`, `layout_manage`, `layout_prompt`, `data_clean`.
