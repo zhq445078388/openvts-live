@@ -179,6 +179,59 @@ function Get-OrderedCandidates {
     return @($China + $Official)
 }
 
+function Invoke-StreamingDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [int]$TimeoutSec = 180
+    )
+    $safeLabel = ([System.IO.Path]::GetFileName($Label) -replace '\s+', '_')
+    if ([string]::IsNullOrWhiteSpace($safeLabel)) { $safeLabel = 'download.bin' }
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $true
+    $req.Timeout = [Math]::Max(15, $TimeoutSec) * 1000
+    $req.ReadWriteTimeout = [Math]::Max(30, $TimeoutSec) * 1000
+    $req.UserAgent = 'OpenVTS-Live-Installer/1.0'
+    $resp = $null
+    $respStream = $null
+    $fileStream = $null
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $contentLen = [int64]$resp.ContentLength
+        $totalBytes = if ($contentLen -gt 0) { $contentLen } else { [int64]0 }
+        $respStream = $resp.GetResponseStream()
+        $fileStream = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        $received = [int64]0
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastEmitMs = [int64]-1000
+        while (($read = $respStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $fileStream.Write($buffer, 0, $read)
+            $received += $read
+            $elapsedMs = $sw.ElapsedMilliseconds
+            if (($elapsedMs - $lastEmitMs) -ge 200) {
+                $lastEmitMs = $elapsedMs
+                $speedBps = if ($elapsedMs -gt 0) { [int64](($received * 1000.0) / $elapsedMs) } else { [int64]0 }
+                $pct = if ($totalBytes -gt 0) { [int][Math]::Min(99, [Math]::Floor(($received * 100.0) / $totalBytes)) } else { 0 }
+                Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" -f $safeLabel, $received, $totalBytes, $speedBps, $pct)
+            }
+        }
+        $fileStream.Flush()
+        $sw.Stop()
+        $finalMs = [Math]::Max(1, $sw.ElapsedMilliseconds)
+        $finalSpeed = [int64](($received * 1000.0) / $finalMs)
+        $finalTotal = if ($totalBytes -gt 0) { $totalBytes } else { $received }
+        Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct=100" -f $safeLabel, $received, $finalTotal, $finalSpeed)
+        return $true
+    } finally {
+        if ($null -ne $fileStream) { $fileStream.Dispose() }
+        if ($null -ne $respStream) { $respStream.Dispose() }
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
 function Invoke-DownloadWithFallback {
     param(
         [string[]]$Urls,
@@ -195,7 +248,7 @@ function Invoke-DownloadWithFallback {
             if (Test-Path -LiteralPath $Destination) {
                 Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
             }
-            Invoke-WebRequest -Uri $url -OutFile $Destination -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+            $null = Invoke-StreamingDownload -Url $url -Destination $Destination -Label $Label -TimeoutSec $TimeoutSec
             if ((Test-Path -LiteralPath $Destination) -and ((Get-Item -LiteralPath $Destination).Length -gt 1000)) {
                 return $true
             }
@@ -288,7 +341,7 @@ function Install-PortablePython {
             if (Test-Path -LiteralPath $zipPath) {
                 Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
             }
-            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
+            $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label 'python-3.11.9-embed-amd64.zip' -TimeoutSec 180
             if (Test-ValidPythonZip -ZipPath $zipPath) {
                 $downloaded = $true
                 break
@@ -430,7 +483,7 @@ function Ensure-Pip {
         Write-Host "正在安装 pip（下载源：$safeIndex）..."
         Write-BootstrapLog "Bootstrapping pip with index $safeIndex"
         try {
-            & $PythonExe $getPipFile --no-warn-script-location --index-url $index
+            & $PythonExe $getPipFile --no-warn-script-location --progress-bar off --index-url $index
             if ($LASTEXITCODE -eq 0 -and (Test-PipAvailable)) {
                 $installed = $true
                 break
@@ -480,7 +533,7 @@ try {
     }
     if ($BundledWheel) {
         Write-Host '正在写入内置应用组件...'
-        & $PythonExe -m pip install --disable-pip-version-check --no-input --no-index --no-deps --force-reinstall $BundledWheel.FullName
+        & $PythonExe -m pip install --disable-pip-version-check --no-input --progress-bar off --no-index --no-deps --force-reinstall $BundledWheel.FullName
         if ($LASTEXITCODE -ne 0) {
             throw '内置应用组件安装失败，请查看日志：data\logs\launch.log'
         }
@@ -496,6 +549,7 @@ try {
     if (-not (Test-Path -LiteralPath $LaunchApp)) {
         throw '缺少 scripts\launch_app.py，无法继续安装运行依赖。'
     }
+    $env:PYTHONUNBUFFERED = '1'
     & $PythonExe $LaunchApp --maintain
     if ($LASTEXITCODE -ne 0) {
         throw ('运行依赖安装/维护失败（退出码 {0}）。请查看日志：data\logs\launch.log' -f $LASTEXITCODE)

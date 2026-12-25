@@ -260,8 +260,9 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
     assert len(set(nav_texts)) == 5
     assert win.stackedWidget.count() == 5
 
-    # Home header exposes ZipVoiceToggleBar + search box; other library headers search box only.
-    from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit
+    # Home header exposes tier badge + tier switcher + preflight + search box;
+    # Voice header exposes tier switcher + search box; other library headers search box only.
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLabel, QLineEdit
 
     for page in (win.home_page, win.persona_page, win.voice_page, win.vault_page):
         header_widgets = [
@@ -269,11 +270,16 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
             for index in range(page.gallery.header_actions_layout.count())
         ]
         if page is win.home_page:
-            assert len(header_widgets) == 3
+            assert len(header_widgets) == 4
             assert isinstance(header_widgets[0], QLabel)
-            assert isinstance(header_widgets[1], QAbstractButton)
-            assert header_widgets[1].text() == "开播前检查"
-            assert isinstance(header_widgets[2], QLineEdit)
+            assert isinstance(header_widgets[1], QComboBox)
+            assert isinstance(header_widgets[2], QAbstractButton)
+            assert header_widgets[2].text() == "开播前检查"
+            assert isinstance(header_widgets[3], QLineEdit)
+        elif page is win.voice_page:
+            assert len(header_widgets) == 2
+            assert isinstance(header_widgets[0], QComboBox)
+            assert isinstance(header_widgets[1], QLineEdit)
         else:
             assert len(header_widgets) == 1
             assert isinstance(header_widgets[0], QLineEdit)

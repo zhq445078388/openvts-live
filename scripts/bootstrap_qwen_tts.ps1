@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   OpenVTS-Live isolated venv installer for xhigh tier: Qwen3-TTS 1.7B.
@@ -35,10 +35,122 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
 } catch { }
+
+function Invoke-StreamingDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [int]$TimeoutSec = 300
+    )
+    $safeLabel = ([System.IO.Path]::GetFileName($Label) -replace '\s+', '_')
+    if ([string]::IsNullOrWhiteSpace($safeLabel)) { $safeLabel = 'download.bin' }
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $true
+    $req.Timeout = [Math]::Max(15, $TimeoutSec) * 1000
+    $req.ReadWriteTimeout = [Math]::Max(30, $TimeoutSec) * 1000
+    $req.UserAgent = 'OpenVTS-Live-Installer/1.0'
+    $resp = $null
+    $respStream = $null
+    $fileStream = $null
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $contentLen = [int64]$resp.ContentLength
+        $totalBytes = if ($contentLen -gt 0) { $contentLen } else { [int64]0 }
+        $respStream = $resp.GetResponseStream()
+        $fileStream = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        $received = [int64]0
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastEmitMs = [int64]-1000
+        while (($read = $respStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $fileStream.Write($buffer, 0, $read)
+            $received += $read
+            $elapsedMs = $sw.ElapsedMilliseconds
+            if (($elapsedMs - $lastEmitMs) -ge 200) {
+                $lastEmitMs = $elapsedMs
+                $speedBps = if ($elapsedMs -gt 0) { [int64](($received * 1000.0) / $elapsedMs) } else { [int64]0 }
+                $pct = if ($totalBytes -gt 0) { [int][Math]::Min(99, [Math]::Floor(($received * 100.0) / $totalBytes)) } else { 0 }
+                Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" -f $safeLabel, $received, $totalBytes, $speedBps, $pct)
+            }
+        }
+        $fileStream.Flush()
+        $sw.Stop()
+        $finalMs = [Math]::Max(1, $sw.ElapsedMilliseconds)
+        $finalSpeed = [int64](($received * 1000.0) / $finalMs)
+        $finalTotal = if ($totalBytes -gt 0) { $totalBytes } else { $received }
+        Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct=100" -f $safeLabel, $received, $finalTotal, $finalSpeed)
+        return $true
+    } finally {
+        if ($null -ne $fileStream) { $fileStream.Dispose() }
+        if ($null -ne $respStream) { $respStream.Dispose() }
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
+function Install-PortableUv {
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeTargetDir,
+        [Parameter(Mandatory = $true)][string]$Mode
+    )
+    $uvDir = Join-Path $RuntimeTargetDir 'tools\uv'
+    $uvExe = Join-Path $uvDir 'uv.exe'
+    if (Test-Path -LiteralPath $uvExe -PathType Leaf) {
+        Write-Host "[STAGE] Reusing existing portable uv: $uvExe"
+        return $uvExe
+    }
+    $officialUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
+    $chinaUrl = 'https://gh-proxy.com/' + $officialUrl
+    $urls = if ($Mode -eq 'global') { @($officialUrl, $chinaUrl) } else { @($chinaUrl, $officialUrl) }
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-uv-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force -Path $tmpRoot, $uvDir | Out-Null
+        $zipPath = Join-Path $tmpRoot 'uv-x86_64-pc-windows-msvc.zip'
+        $downloaded = $false
+        foreach ($url in $urls) {
+            Write-Host "[STAGE] Downloading portable uv.exe from $url"
+            try {
+                if (Test-Path -LiteralPath $zipPath) {
+                    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                }
+                $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label 'uv-x86_64-pc-windows-msvc.zip' -TimeoutSec 180
+                if ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and ((Get-Item -LiteralPath $zipPath).Length -gt 100000)) {
+                    $downloaded = $true
+                    break
+                }
+            } catch {
+                Write-Host "[STAGE] Portable uv download failed from $url : $($_.Exception.Message)"
+            }
+        }
+        if (-not $downloaded) {
+            throw 'Failed to download portable uv-x86_64-pc-windows-msvc.zip from GitHub/mirror.'
+        }
+        $extractDir = Join-Path $tmpRoot 'extracted'
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+        $foundUv = Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe' -Recurse -File | Select-Object -First 1
+        if (-not $foundUv) {
+            throw 'Downloaded uv archive does not contain uv.exe.'
+        }
+        Copy-Item -LiteralPath $foundUv.FullName -Destination $uvExe -Force
+        Write-Host "[STAGE] Portable uv installed to $uvExe"
+        return $uvExe
+    } finally {
+        if (Test-Path -LiteralPath $tmpRoot) {
+            Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 
 $PinnedTransformers = 'transformers==4.57.3'
 $PinnedTransformersVer = '4.57.3'
@@ -437,7 +549,9 @@ if (-not $useSystemSite -and $DeviceMode -in @('rocm', 'cuda', 'gpu') -and $base
     }
 }
 
+Write-Host '[PROGRESS] 5% 正在探测基础 Python 环境与镜像源...'
 $mirror = Resolve-MirrorSettings -Mode $MirrorMode
+Write-Host "[STAGE] Mirror: pip=$($mirror.PipIndex) hf=$($mirror.HfEndpoint)"
 Write-Host "[qwen-tts] TargetDir: $TargetDir"
 Write-Host "[qwen-tts] BasePython: $BasePython ($pyVersion, has_venv=$($baseInfo.has_venv))"
 Write-Host "[qwen-tts] Base Torch: $($baseInfo.torch_version) torchaudio=$($baseInfo.has_torchaudio) backend=$($baseInfo.backend) gpu=$($baseInfo.gpu_name)"
@@ -465,6 +579,8 @@ if (Test-Path -LiteralPath $VenvPython) {
     }
 }
 
+$uvExePath = if ($uvCmd) { $uvCmd.Source } else { '' }
+Write-Host '[PROGRESS] 15% 正在准备 Qwen3-TTS 隔离运行环境...'
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     if ([bool]$baseInfo.has_venv) {
         $venvArgs = @('-m', 'venv')
@@ -502,7 +618,14 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
                 throw "Failed to create venv with $altPy (exit $($res.ExitCode)): $($res.Stderr)"
             }
         } else {
-            throw "Base Python ($BasePython) lacks 'venv'/'ensurepip' (e.g. embedded Windows Python), and neither 'uv' nor a full Python 3.11+ installation was found. Please install full Python 3.11+ or uv and pass -PythonExe."
+            Write-Host '[PROGRESS] 30% 正在自动下载便携版 uv 工具...'
+            $uvExePath = Install-PortableUv -RuntimeTargetDir $TargetDir -Mode $MirrorMode
+            $useSystemSite = $false
+            Write-Host "[STAGE] Creating isolated Python 3.11 venv via portable uv ($uvExePath)..."
+            $res = Invoke-NativeSafe -FilePath $uvExePath -Arguments @('venv', '--python', '3.11', '--seed', $VenvDir)
+            if ($res.ExitCode -ne 0) {
+                throw "Failed to create venv via portable uv at $VenvDir (exit $($res.ExitCode)): $($res.Stderr)"
+            }
         }
     }
 }
@@ -535,10 +658,12 @@ if (-not $useSystemSite) {
     } else {
         $torchIndexArgs = $pipArgsBase
     }
+    Write-Host "[PROGRESS] 50% 正在安装 PyTorch 与 torchaudio（$DeviceMode）..."
+    Write-Host "[STAGE] Installing torch + torchaudio into clean venv ($DeviceMode) via $($mirror.PipIndex)"
     Write-Host "[qwen-tts] Installing torch + torchaudio into clean venv ($DeviceMode)..."
-    $useUv = ($null -ne $uvCmd)
+    $useUv = -not [string]::IsNullOrWhiteSpace($uvExePath)
     if ($useUv) {
-        $resT = Invoke-NativeSafe -FilePath $uvCmd.Source -Arguments (@('pip', 'install', '--python', $VenvPython) + $torchIndexArgs + $torchPkgs)
+        $resT = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $torchIndexArgs + $torchPkgs)
     } else {
         $resT = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install') + $torchIndexArgs + $torchPkgs)
     }
@@ -547,13 +672,15 @@ if (-not $useSystemSite) {
     }
 }
 
+Write-Host '[PROGRESS] 70% 正在安装 Qwen3-TTS 依赖包...'
+Write-Host "[STAGE] Installing pinned dependencies via $($mirror.PipIndex)"
 Write-Host '[qwen-tts] Installing pinned runtime dependencies into isolated venv...'
 # Note: uv pip install ignores --system-site-packages when resolving transitive deps (pulling CPU
 # torch for accelerate). When reusing system GPU PyTorch, always use python -m pip so existing
 # CUDA/ROCm torch, torchaudio, and numpy in system site-packages are preserved without shadowing.
 $usePipOnly = [bool]$useSystemSite
-if ($uvCmd -and -not $usePipOnly) {
-    $res = Invoke-NativeSafe -FilePath $uvCmd.Source -Arguments (@('pip', 'install', '--python', $VenvPython) + $pipArgsBase + $packages)
+if (-not [string]::IsNullOrWhiteSpace($uvExePath) -and -not $usePipOnly) {
+    $res = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $pipArgsBase + $packages)
     if ($res.ExitCode -ne 0) {
         Write-Host '[qwen-tts] uv pip install failed; falling back to python -m pip...'
         $res = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--upgrade-strategy', 'only-if-needed') + $pipArgsBase + $packages)
@@ -561,7 +688,8 @@ if ($uvCmd -and -not $usePipOnly) {
             throw "Failed installing Qwen3-TTS dependencies (exit $($res.ExitCode)): $($res.Stderr)"
         }
     }
-    $resQwen = Invoke-NativeSafe -FilePath $uvCmd.Source -Arguments (@('pip', 'install', '--python', $VenvPython, '--no-deps') + $pipArgsBase + @($PinnedQwenTTS))
+    Write-Host '[PROGRESS] 85% 正在安装 qwen-tts 核心包...'
+    $resQwen = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython, '--no-deps') + $pipArgsBase + @($PinnedQwenTTS))
     if ($resQwen.ExitCode -ne 0) {
         $resQwen = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--no-deps') + $pipArgsBase + @($PinnedQwenTTS))
         if ($resQwen.ExitCode -ne 0) {
@@ -573,20 +701,22 @@ if ($uvCmd -and -not $usePipOnly) {
     if ($res.ExitCode -ne 0) {
         throw "Failed installing Qwen3-TTS dependencies (exit $($res.ExitCode)): $($res.Stderr)"
     }
+    Write-Host '[PROGRESS] 85% 正在安装 qwen-tts 核心包...'
     $resQwen = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--no-deps') + $pipArgsBase + @($PinnedQwenTTS))
     if ($resQwen.ExitCode -ne 0) {
         throw "Failed installing $PinnedQwenTTS (exit $($resQwen.ExitCode)): $($resQwen.Stderr)"
     }
 }
 
+Write-Host '[PROGRESS] 95% 正在验证 Qwen3-TTS 隔离环境导入...'
 # Verify isolated venv imports cleanly (incl. torchaudio.compliance.kaldi & pinned versions).
 $verifyProbe = Probe-VenvDeps -PyExe $VenvPython
 if (-not $verifyProbe.Ok) {
     Write-Host "[qwen-tts] Initial import check failed: $($verifyProbe.Stderr)"
     Write-Host '[qwen-tts] Ensuring sox/safetensors/huggingface_hub/pyyaml/scipy/tokenizers are present...'
     $extraDeps = @('sox', 'safetensors', 'huggingface_hub', 'pyyaml', 'scipy', 'tokenizers')
-    if ($uvCmd -and -not $usePipOnly) {
-        $null = Invoke-NativeSafe -FilePath $uvCmd.Source -Arguments (@('pip', 'install', '--python', $VenvPython) + $pipArgsBase + $extraDeps)
+    if (-not [string]::IsNullOrWhiteSpace($uvExePath) -and -not $usePipOnly) {
+        $null = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $pipArgsBase + $extraDeps)
     } else {
         $null = Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--upgrade-strategy', 'only-if-needed') + $pipArgsBase + $extraDeps)
     }
@@ -628,5 +758,6 @@ $stamp = [ordered]@{
 $tmpStamp = "$StampPath.tmp.$PID"
 [System.IO.File]::WriteAllText($tmpStamp, ($stamp | ConvertTo-Json -Depth 4), $Utf8NoBom)
 Move-Item -LiteralPath $tmpStamp -Destination $StampPath -Force
+Write-Host '[PROGRESS] 100% Qwen3-TTS 隔离环境已就绪。'
 Write-Host "[qwen-tts] Ready stamp written to $StampPath"
 Write-Output ($stamp | ConvertTo-Json -Compress)

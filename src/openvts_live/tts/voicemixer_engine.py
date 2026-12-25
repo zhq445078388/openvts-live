@@ -518,6 +518,14 @@ def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     os.environ["VOICELAB_CACHE_DIR"] = str(dirs["cache"])
     os.environ["HF_HOME"] = str(dirs["hf_cache"])
     os.environ["NLTK_DATA"] = str(dirs["nltk_data"])
+    os.environ.setdefault("NLTK_ALLOW_PROXIED_URLOPEN", "1")
+    nltk_mod = sys.modules.get("nltk")
+    if nltk_mod is not None:
+        nltk_data = getattr(nltk_mod, "data", None)
+        nltk_paths = getattr(nltk_data, "path", None)
+        nltk_dir_str = str(dirs["nltk_data"])
+        if isinstance(nltk_paths, list) and nltk_dir_str not in nltk_paths:
+            nltk_paths.insert(0, nltk_dir_str)
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
@@ -913,6 +921,133 @@ class OpenVoiceMixerTTSEngine:
         self._preset_ready_cache.add(preset.id)
         return preset.id
 
+    @staticmethod
+    def _write_pcm16_mono_wav(dest_wav: Path, samples: np.ndarray, sample_rate: int) -> None:
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim == 2:
+            arr = arr.mean(axis=1, dtype=np.float32)
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        arr = np.clip(arr, -1.0, 1.0)
+        if arr.size == 0:
+            raise ValueError("Decoded audio contains zero samples")
+        pcm16 = (arr * 32767.0).astype("<i2")
+        with wave.open(str(dest_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sample_rate))
+            wf.writeframes(pcm16.tobytes())
+
+    @staticmethod
+    def _resample_linear_mono(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+        if orig_sr == target_sr or samples.size == 0:
+            return samples
+        out_len = max(1, int(round(samples.size * float(target_sr) / float(orig_sr))))
+        x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
+        return np.interp(x_new, x_old, samples).astype(np.float32)
+
+    @classmethod
+    def _transcode_audio_to_wav(
+        cls,
+        source_path: Path,
+        dest_wav: Path,
+        target_sr: int = 24000,
+    ) -> Path:
+        """Decode non-WAV reference audio (e.g. .m4a/.mp3/.ogg) to mono 24 kHz PCM .wav."""
+        errors: list[str] = []
+
+        # 1. PyAV (handles .m4a/AAC/MP3/OGG/FLAC/WebM without system ffmpeg.exe)
+        try:
+            import av  # noqa: PLC0415
+
+            with av.open(str(source_path)) as container:
+                audio_streams = [s for s in container.streams if s.type == "audio"]
+                if not audio_streams:
+                    raise ValueError("No audio stream found")
+                stream = audio_streams[0]
+                resampler = av.audio.resampler.AudioResampler(
+                    format="s16",
+                    layout="mono",
+                    rate=target_sr,
+                )
+                chunks: list[bytes] = []
+                for frame in container.decode(stream):
+                    out_frames = resampler.resample(frame)
+                    if out_frames is None:
+                        continue
+                    if not isinstance(out_frames, list):
+                        out_frames = [out_frames]
+                    for out_frame in out_frames:
+                        arr = out_frame.to_ndarray()
+                        chunks.append(np.asarray(arr, dtype="<i2").tobytes())
+                tail = resampler.resample(None)
+                if tail is not None:
+                    if not isinstance(tail, list):
+                        tail = [tail]
+                    for out_frame in tail:
+                        arr = out_frame.to_ndarray()
+                        chunks.append(np.asarray(arr, dtype="<i2").tobytes())
+                pcm_bytes = b"".join(chunks)
+                if not pcm_bytes:
+                    raise ValueError("PyAV decoded zero audio frames")
+                with wave.open(str(dest_wav), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(target_sr)
+                    wf.writeframes(pcm_bytes)
+                return dest_wav
+        except Exception as exc:
+            errors.append(f"av: {exc}")
+
+        # 2. soundfile
+        try:
+            import soundfile as sf  # noqa: PLC0415
+
+            data, sr = sf.read(str(source_path), dtype="float32", always_2d=False)
+            arr = np.asarray(data, dtype=np.float32)
+            if arr.ndim == 2:
+                arr = arr.mean(axis=1, dtype=np.float32)
+            arr = cls._resample_linear_mono(arr, int(sr), target_sr)
+            cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
+            return dest_wav
+        except Exception as exc:
+            errors.append(f"soundfile: {exc}")
+
+        # 3. torchaudio
+        try:
+            import torchaudio  # noqa: PLC0415
+
+            wav_tensor, sr = torchaudio.load(str(source_path))
+            if wav_tensor.ndim == 2 and wav_tensor.shape[0] > 1:
+                wav_tensor = wav_tensor.mean(dim=0, keepdim=True)
+            if int(sr) != target_sr:
+                wav_tensor = torchaudio.functional.resample(wav_tensor, int(sr), target_sr)
+            arr = wav_tensor.detach().cpu().numpy().reshape(-1).astype(np.float32)
+            cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
+            return dest_wav
+        except Exception as exc:
+            errors.append(f"torchaudio: {exc}")
+
+        # 4. librosa
+        try:
+            import librosa  # noqa: PLC0415
+
+            arr, _sr = librosa.load(str(source_path), sr=target_sr, mono=True)
+            cls._write_pcm16_mono_wav(dest_wav, np.asarray(arr, dtype=np.float32), target_sr)
+            return dest_wav
+        except Exception as exc:
+            errors.append(f"librosa: {exc}")
+
+        with contextlib.suppress(OSError):
+            dest_wav.unlink(missing_ok=True)
+        suffix = source_path.suffix or "未知格式"
+        detail = "; ".join(errors)
+        raise RuntimeError(
+            f"无法解码参考音频文件（{suffix}）：{source_path.name}。"
+            "请将该音频转换为 .wav 格式后重试，或到「设置 → 声音与弹幕」点击「重新检查 / 修复」。"
+            f"（解码详情：{detail}）"
+        )
+
     def _register_file_recording(self, storage_mod: Any, file_path: Path) -> str:
         if not file_path.is_file():
             raise FileNotFoundError(f"Reference audio file not found: {file_path}")
@@ -923,13 +1058,28 @@ class OpenVoiceMixerTTSEngine:
 
         speaker_id = f"f_{checksum[:12]}"
         if not storage_mod.list_recordings(speaker_id):
-            storage_mod.add_recording(
-                speaker_id,
-                file_path,
-                original_filename=file_path.name,
-                source="upload",
-                move=False,
-            )
+            if file_path.suffix.lower() != ".wav":
+                tmp_dir = Path(tempfile.mkdtemp(prefix="openvts-transcode-"))
+                try:
+                    transcoded = tmp_dir / f"{file_path.stem}.wav"
+                    self._transcode_audio_to_wav(file_path, transcoded, target_sr=24000)
+                    storage_mod.add_recording(
+                        speaker_id,
+                        transcoded,
+                        original_filename=f"{file_path.stem}.wav",
+                        source="upload",
+                        move=True,
+                    )
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            else:
+                storage_mod.add_recording(
+                    speaker_id,
+                    file_path,
+                    original_filename=file_path.name,
+                    source="upload",
+                    move=False,
+                )
         self._file_sha_to_speaker[checksum] = speaker_id
         return speaker_id
 

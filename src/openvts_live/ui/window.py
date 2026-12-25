@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QLabel,
     QLineEdit,
@@ -50,6 +51,8 @@ from openvts_live.models.assets import (
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
 from openvts_live.storage.repository import AssetRepository, BuiltinAssetError
+from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
+from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.asset_dialogs import (
     PersonaEditDialog,
     PersonaWizardDialog,
@@ -82,6 +85,7 @@ from openvts_live.ui.widgets.settings_dialog import (
     SettingsDialog,
     drain_active_settings_workers,
 )
+from openvts_live.ui.widgets.voice_install_dialog import prompt_and_install_voice_engine
 from openvts_live.ui.widgets.voice_pack_panel import drain_active_model_workers
 from openvts_live.ui.widgets.voice_picker import VoicePickerWidget
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
@@ -96,6 +100,83 @@ if TYPE_CHECKING:
 logger = get_logger("ui.window")
 
 _ACTIVE_VOICE_RELOAD_WORKERS: set[_VoiceReloadWorker] = set()
+_MAIN_TIER_SHORT_LABELS: dict[str, str] = {
+    "low": "低档",
+    "medium": "中档",
+    "high": "高档",
+    "xhigh": "超高档",
+}
+
+
+def _populate_main_tts_tier_combo(
+    combo: QComboBox,
+    *,
+    hardware_report: dict[str, Any] | None = None,
+    current_tier: str = "low",
+) -> None:
+    """Populate a compact tier switcher respecting hardware allow-lists."""
+    allowed_tiers: set[str] | None = None
+    restrictions: dict[str, str] = {}
+    if isinstance(hardware_report, dict):
+        raw_allowed = hardware_report.get("allowed_tiers")
+        if raw_allowed:
+            allowed_tiers = {str(t).strip().lower() for t in raw_allowed}
+        restrictions = dict(hardware_report.get("tier_restrictions") or {})
+
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        model = combo.model()
+        for idx, tier_key in enumerate(TTS_TIER_ORDER):
+            caps = TTS_CAPABILITIES[tier_key]
+            short = _MAIN_TIER_SHORT_LABELS.get(tier_key, tier_key)
+            allowed = True if allowed_tiers is None else (tier_key in allowed_tiers)
+            if not caps.implemented:
+                label = f"{short}（即将推出）"
+                tip = "该档位将在后续版本开放。"
+                enabled = False
+            elif not allowed:
+                label = f"{short}（受限）"
+                tip = restrictions.get(tier_key, "当前硬件不满足该语音档位要求。")
+                enabled = False
+            else:
+                label = short
+                tip = caps.label_zh
+                enabled = True
+            combo.addItem(label, tier_key)
+            if isinstance(model, QStandardItemModel):
+                item = model.item(idx)
+                if item is not None:
+                    item.setEnabled(enabled)
+                    item.setToolTip(tip)
+        norm = str(current_tier or "low").strip().lower()
+        target_idx = combo.findData(norm)
+        if target_idx < 0:
+            target_idx = combo.findData("low")
+        if target_idx >= 0:
+            combo.setCurrentIndex(target_idx)
+    finally:
+        combo.blockSignals(False)
+
+
+def _create_main_tts_tier_combo(
+    parent: QWidget,
+    *,
+    hardware_report: dict[str, Any] | None = None,
+    current_tier: str = "low",
+) -> QComboBox:
+    combo = QComboBox(parent)
+    combo.setMinimumHeight(32)
+    combo.setMinimumWidth(116)
+    combo.setToolTip("直接切换说话声音档位（无需打开设置）")
+    _populate_main_tts_tier_combo(
+        combo,
+        hardware_report=hardware_report,
+        current_tier=current_tier,
+    )
+    return combo
+
+
 _ROUTINE_STOP_STATUSES = frozenset({"麦克风已关闭", "弹幕已断开", "弹幕已停止"})
 # Finish reasons that represent a real LLM completion (OpenAI/Anthropic/Gemini/agent loop).
 _LLM_OK_FINISH_REASONS = frozenset(
@@ -288,6 +369,7 @@ class HomePresetsPage(QWidget):
     library_changed = Signal()
     open_settings_requested = Signal(str)
     open_preflight_requested = Signal()
+    tts_tier_changed = Signal(str)
 
     def __init__(
         self,
@@ -297,6 +379,7 @@ class HomePresetsPage(QWidget):
         vts_controller: VTSController | None = None,
         tts_service: TTSService | None = None,
         memory_service: MemoryService | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("presets_page")
@@ -305,6 +388,7 @@ class HomePresetsPage(QWidget):
         self._tts_service = tts_service
         self._external_memory_service = memory_service
         self._memory_service: MemoryService | None = memory_service
+        self._hardware_report = hardware_report
         self._owns_memory = False
         self._orchestrator: LiveSessionOrchestrator | None = None
         self._reload_worker: _VoiceReloadWorker | None = None
@@ -349,11 +433,21 @@ class HomePresetsPage(QWidget):
         cfg = self.repo.load_config()
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
-        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(cfg.audio.tts_tier)
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            cfg.audio.tts_tier,
+            hardware_report=self._hardware_report,
+        )
         tier_label, tier_tip = format_tts_tier_badge(eff_tier, cfg.audio.tts_language)
         self.tts_tier_badge.setText(tier_label)
         self.tts_tier_badge.setToolTip(tier_tip)
         self.gallery.add_header_widget(self.tts_tier_badge)
+        self.tts_tier_combo = _create_main_tts_tier_combo(
+            self.gallery,
+            hardware_report=self._hardware_report,
+            current_tier=eff_tier,
+        )
+        self.tts_tier_combo.currentIndexChanged.connect(self._on_main_tts_tier_combo_changed)
+        self.gallery.add_header_widget(self.tts_tier_combo)
         self.preflight_btn = PushButton("开播前检查", self.gallery)
         self.preflight_btn.clicked.connect(self.open_preflight_requested.emit)
         self.gallery.add_header_widget(self.preflight_btn)
@@ -593,14 +687,37 @@ class HomePresetsPage(QWidget):
         self._teardown_orchestrator()
         self.running_view.stop_preset()
 
+    def _on_main_tts_tier_combo_changed(self) -> None:
+        tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        self.tts_tier_changed.emit(tier)
+
+    def set_tts_tier_selection(
+        self,
+        tier: str,
+        *,
+        hardware_report: Any | None = None,
+    ) -> None:
+        if hardware_report is not None:
+            self._hardware_report = hardware_report
+        _populate_main_tts_tier_combo(
+            self.tts_tier_combo,
+            hardware_report=self._hardware_report,
+            current_tier=tier,
+        )
+        cfg = self.repo.load_config()
+        tier_label, tier_tip = format_tts_tier_badge(tier, cfg.audio.tts_language)
+        self.tts_tier_badge.setText(tier_label)
+        self.tts_tier_badge.setToolTip(tier_tip)
+
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
-        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(cfg.audio.tts_tier)
-        tier_label, tier_tip = format_tts_tier_badge(eff_tier, cfg.audio.tts_language)
-        self.tts_tier_badge.setText(tier_label)
-        self.tts_tier_badge.setToolTip(tier_tip)
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            cfg.audio.tts_tier,
+            hardware_report=self._hardware_report,
+        )
+        self.set_tts_tier_selection(eff_tier, hardware_report=self._hardware_report)
 
     def show_home(self, *, confirm: bool = False) -> None:
         if self.stack.currentWidget() is self.running_view:
@@ -1548,6 +1665,7 @@ class VoiceLibraryPage(QWidget):
 
     library_changed = Signal()
     voice_pack_updated = Signal(object)
+    tts_tier_changed = Signal(str)
 
     def __init__(
         self,
@@ -1579,6 +1697,21 @@ class VoiceLibraryPage(QWidget):
         )
         self.gallery.setStyleSheet("CardGalleryWidget { background-color: #f8fafc; }")
 
+        cfg = self.repo.load_config()
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            cfg.audio.tts_tier,
+            hardware_report=self._hardware_report,
+        )
+        self.tts_tier_combo = _create_main_tts_tier_combo(
+            self.gallery,
+            hardware_report=self._hardware_report,
+            current_tier=eff_tier,
+        )
+        self.tts_tier_combo.currentIndexChanged.connect(self._on_main_tts_tier_combo_changed)
+        self.gallery.add_header_widget(self.tts_tier_combo)
+
         self.search_input = QLineEdit(self.gallery)
         self.search_input.setPlaceholderText("搜索声音名称、音色或声线...")
         self.search_input.setClearButtonEnabled(True)
@@ -1605,6 +1738,24 @@ class VoiceLibraryPage(QWidget):
             hardware_report=self._hardware_report,
         )
         self.voice_picker.setVisible(False)
+
+    def _on_main_tts_tier_combo_changed(self) -> None:
+        tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        self.tts_tier_changed.emit(tier)
+
+    def set_tts_tier_selection(
+        self,
+        tier: str,
+        *,
+        hardware_report: Any | None = None,
+    ) -> None:
+        if hardware_report is not None:
+            self._hardware_report = hardware_report
+        _populate_main_tts_tier_combo(
+            self.tts_tier_combo,
+            hardware_report=self._hardware_report,
+            current_tier=tier,
+        )
 
     def refresh(self) -> None:
         packs = self.repo.list_voice_packs()
@@ -1952,31 +2103,46 @@ class OpenVTSMainWindow(FluentWindow):
         hardware_report: Any | None = None,
     ) -> None:
         super().__init__()
+        install_global_wheel_guard(QApplication.instance())
         self.repo = repo or AssetRepository()
         self.vts_controller = vts_controller
         self.subtitle_broadcaster = subtitle_broadcaster
         self.memory_service = memory_service
         self._hardware_report = hardware_report
         self._reconnect_tasks: set[asyncio.Task[object]] = set()
+        self._syncing_tts_tier = False
+        self._open_settings_dialog: SettingsDialog | None = None
+
+        from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
+        was_fresh_config = not self.repo.config_path.exists()
         initial_cfg = self.repo.load_config()
+        hw_report = (
+            self._hardware_report
+            if self._hardware_report is not None
+            else probe_hardware()
+        )
+        self._hardware_report = hw_report
+        if was_fresh_config:
+            rec_tier = str(hw_report.get("recommended_tier") or "").strip().lower()
+            if (
+                rec_tier in ("low", "medium", "high", "xhigh")
+                and rec_tier != str(initial_cfg.audio.tts_tier or "low").strip().lower()
+            ):
+                initial_cfg.audio.tts_tier = rec_tier  # type: ignore[assignment]
+                self.repo.save_config(initial_cfg)
+
         self._tts_models_dir = str(initial_cfg.audio.tts_runtime_dir)
         self._tts_engine_signature = self._build_tts_engine_signature(initial_cfg.audio)
         self._owns_tts = tts_service is None
         if tts_service is not None:
             self.tts_service = tts_service
         else:
-            from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
             from openvts_live.tts.factory import create_tts_engine
             from openvts_live.tts.playback import AudioPlayer
             from openvts_live.tts.service import TTSService as _TTSService
 
-            cfg = self.repo.load_config()
-            hw_report = (
-                self._hardware_report
-                if self._hardware_report is not None
-                else probe_hardware()
-            )
-            self._hardware_report = hw_report
+            cfg = initial_cfg
             eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
                 cfg.audio.tts_tier, hardware_report=hw_report
             )
@@ -2011,7 +2177,9 @@ class OpenVTSMainWindow(FluentWindow):
             vts_controller=self.vts_controller,
             tts_service=self.tts_service,
             memory_service=self.memory_service,
+            hardware_report=self._hardware_report,
         )
+        self.home_page.tts_tier_changed.connect(self.switch_tts_tier_from_main_ui)
         self.persona_page = PersonaLibraryPage(self.repo, self)
         self.persona_page.persona_updated.connect(self._on_persona_updated)
         self.voice_page = VoiceLibraryPage(
@@ -2021,6 +2189,7 @@ class OpenVTSMainWindow(FluentWindow):
             hardware_report=self._hardware_report,
         )
         self.voice_page.voice_pack_updated.connect(self._on_voice_pack_updated)
+        self.voice_page.tts_tier_changed.connect(self.switch_tts_tier_from_main_ui)
         self.vault_page = VaultLibraryPage(self.repo, self)
         self.model_adapter_page = ModelAdapterPage(
             self.repo,
@@ -2157,6 +2326,106 @@ class OpenVTSMainWindow(FluentWindow):
             speaker_name=str(getattr(active_preset, "name", "")),
         )
 
+    def _is_headless_mode(self) -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+
+    def _sync_main_tier_combos(self, tier: str) -> None:
+        self.home_page.set_tts_tier_selection(tier, hardware_report=self._hardware_report)
+        self.voice_page.set_tts_tier_selection(tier, hardware_report=self._hardware_report)
+        dlg = self._open_settings_dialog
+        if dlg is not None and _is_qt_alive(dlg):
+            combo = getattr(dlg, "tts_tier_combo", None)
+            if combo is not None:
+                idx = combo.findData(tier)
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+                    refresh_hint = getattr(dlg, "_refresh_tts_device_hint", None)
+                    refresh_status = getattr(dlg, "_refresh_voicelab_status", None)
+                    if callable(refresh_hint):
+                        refresh_hint()
+                    if callable(refresh_status):
+                        refresh_status()
+
+    def _is_tier_runtime_ready(self, tier: str, audio_cfg: Any) -> tuple[bool, str]:
+        runtime_dir = str(getattr(audio_cfg, "tts_runtime_dir", "") or "")
+        if tier == "xhigh":
+            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+            venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
+            qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+            if qst.get("ready"):
+                return True, ""
+            return False, "超高档语音（Qwen3-TTS 1.7B）尚未安装或未就绪。"
+        from openvts_live.storage.model_downloader import voicelab_runtime_status
+
+        st = voicelab_runtime_status(runtime_dir)
+        vl_ready = bool(st.get("ready"))
+        gpu_ready = bool(st.get("gpu_available"))
+        cosy_ready = bool(st.get("cosyvoice_ready"))
+        if tier == "high":
+            if vl_ready and cosy_ready:
+                return True, ""
+            return False, "高档语音（CosyVoice2）尚未安装或未就绪。"
+        if tier == "medium":
+            if not vl_ready:
+                return False, "中档语音组件尚未安装或未就绪。"
+            if not gpu_ready:
+                return False, "中档语音尚未启用显卡加速组件。"
+            return True, ""
+        if vl_ready:
+            return True, ""
+        return False, "低档语音组件尚未安装或未就绪。"
+
+    def switch_tts_tier_from_main_ui(self, tier: str) -> str:
+        """Persist, hot-switch, and synchronize the voice tier from main-page selectors."""
+        if self._syncing_tts_tier:
+            return str(self.repo.load_config().audio.tts_tier or "low")
+        self._syncing_tts_tier = True
+        try:
+            from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+            eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+                tier,
+                hardware_report=self._hardware_report,
+            )
+            self._sync_main_tier_combos(eff_tier)
+            if downgraded and downgrade_reason:
+                InfoBar.warning(
+                    title="硬件不支持该档位",
+                    content=downgrade_reason,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+
+            cfg = self.repo.load_config()
+            cfg.audio.tts_tier = eff_tier  # type: ignore[assignment]
+            self.repo.save_config(cfg)
+            self._on_settings_saved(cfg)
+
+            if not self._is_headless_mode():
+                ready, reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
+                if not ready:
+                    ok, _msg = prompt_and_install_voice_engine(
+                        self,
+                        tier=eff_tier,
+                        runtime_dir=cfg.audio.tts_runtime_dir,
+                        reason=reason,
+                        qwen_venv_dir=str(
+                            getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""
+                        ).strip(),
+                    )
+                    if ok:
+                        self._rebuild_tts_engine_for_config(
+                            cfg.audio,
+                            hardware_report=self._hardware_report,
+                        )
+                        self.home_page.refresh_voice_pack_state(reload_models=True)
+            return eff_tier
+        finally:
+            self._syncing_tts_tier = False
+
     def open_settings_dialog(
         self,
         *,
@@ -2175,12 +2444,17 @@ class OpenVTSMainWindow(FluentWindow):
             initial_tab=tab,
             initial_focus=focus,
         )
+        self._open_settings_dialog = dialog
         dialog.config_saved.connect(self._on_settings_saved)
         dialog.voice_pack_changed.connect(self._on_settings_voice_pack_changed)
         dialog.llm_probe_changed.connect(self._on_settings_llm_probe_changed)
         if exec_dialog:
-            dialog.exec()
-            dialog.deleteLater()
+            try:
+                dialog.exec()
+            finally:
+                if self._open_settings_dialog is dialog:
+                    self._open_settings_dialog = None
+                dialog.deleteLater()
         return dialog
 
     def open_preflight_dialog(self, *, exec_dialog: bool = True) -> PreflightDialog:
@@ -2382,6 +2656,11 @@ class OpenVTSMainWindow(FluentWindow):
             set_tier_fn = getattr(self.tts_service, "set_tts_tier", None)
             if callable(set_tier_fn):
                 set_tier_fn(eff_tier)
+        if audio_cfg is not None:
+            saved_tier = eff_tier if eff_tier is not None else str(
+                getattr(audio_cfg, "tts_tier", "low") or "low"
+            )
+            self._sync_main_tier_combos(saved_tier)
         self.home_page.on_config_updated(cfg)
         if hasattr(self.home_page, "_refresh_tts_tier_badge"):
             self.home_page._refresh_tts_tier_badge()
@@ -2486,6 +2765,7 @@ def launch_desktop_app(
     app = QApplication.instance()
     if app is None:
         app = QApplication(sys.argv)
+    install_global_wheel_guard(app)
     icon_path = resolve_app_icon_path()
     app_icon: QIcon | None = None
     if icon_path is not None:

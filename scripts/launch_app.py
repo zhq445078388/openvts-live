@@ -1252,6 +1252,8 @@ def build_pip_install_command(
             "install",
             "--disable-pip-version-check",
             "--no-input",
+            "--progress-bar",
+            "off",
             "--index-url",
             str(index_url),
             *requirements,
@@ -1264,6 +1266,8 @@ def build_pip_install_command(
         "install",
         "--disable-pip-version-check",
         "--no-input",
+        "--progress-bar",
+        "off",
         "--index-url",
         str(index_url),
         "-e",
@@ -1289,6 +1293,83 @@ def build_maintain_commands(
     ]
 
 
+_PIP_DOWNLOADING_RE = re.compile(
+    r"^\s*Downloading\s+(?P<target>\S+)(?:\s+\((?P<size>[^)]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def _format_pip_dl_line(line: str) -> str | None:
+    """Convert a raw pip output line into a concise live status marker."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    match = _PIP_DOWNLOADING_RE.match(stripped)
+    if match:
+        raw_target = match.group("target").split("?", 1)[0].split("#", 1)[0]
+        fname = raw_target.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or raw_target
+        size_str = (match.group("size") or "").strip()
+        if size_str:
+            return f"[PIP_DL] file={fname} size={size_str}"
+        return f"[PIP_DL] file={fname} size="
+    if stripped.startswith("Collecting "):
+        return stripped[:120]
+    if stripped.startswith("Installing collected packages:"):
+        return stripped[:160]
+    return None
+
+
+def _run_streaming_pip(
+    command: list[str],
+    *,
+    cwd: str,
+    timeout: float,
+    say: Callable[[str], None],
+) -> tuple[int, str]:
+    """Run pip with live line-by-line stdout streaming and timeout enforcement."""
+    child_env = os.environ.copy()
+    child_env["PYTHONUNBUFFERED"] = "1"
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **_subprocess_extra_kwargs(),
+    )
+    lines: list[str] = []
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        with contextlib.suppress(Exception):
+            proc.kill()
+
+    timer = threading.Timer(max(1.0, float(timeout)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            lines.append(raw_line)
+            status_line = _format_pip_dl_line(raw_line)
+            if status_line is not None:
+                say(status_line)
+        proc.wait()
+    finally:
+        timer.cancel()
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(command, timeout, output="".join(lines))
+    return int(proc.returncode or 0), "".join(lines)
+
+
 def run_pip_install_with_fallback(
     *,
     python_executable: str | Path | None = None,
@@ -1296,7 +1377,7 @@ def run_pip_install_with_fallback(
     mirror_mode: str | None = None,
     explicit_index: str | None = None,
     probe_fn: Callable[[str], bool] | None = None,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     emit: Callable[[str], None] | None = None,
     timeout: float = 1800.0,
     stamp_path: str | Path | None = None,
@@ -1332,27 +1413,38 @@ def run_pip_install_with_fallback(
         )
         say(f"正在准备运行依赖（下载源 {position}/{len(indexes)}：{index}）...")
         try:
-            result = run_fn(
-                command,
-                cwd=str(ROOT),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                **_subprocess_extra_kwargs(),
-            )
+            if run_fn is not None:
+                result = run_fn(
+                    command,
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    **_subprocess_extra_kwargs(),
+                )
+                rc = int(getattr(result, "returncode", 1))
+                output_text = str(
+                    getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""
+                )
+            else:
+                rc, output_text = _run_streaming_pip(
+                    command,
+                    cwd=str(ROOT),
+                    timeout=timeout,
+                    say=say,
+                )
         except Exception as exc:
             errors.append(f"{index}: {exc}")
             say("该下载源不可用，正在尝试备用镜像...")
             continue
-        if int(getattr(result, "returncode", 1)) == 0:
+        if rc == 0:
             selected_index = index
             succeeded = True
             break
-        stderr_text = str(getattr(result, "stderr", "") or getattr(result, "stdout", "") or "")
-        tail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else ""
-        errors.append(f"{index}: exit={getattr(result, 'returncode', '?')} {tail}".strip())
+        tail = output_text.strip().splitlines()[-1] if output_text.strip() else ""
+        errors.append(f"{index}: exit={rc} {tail}".strip())
         say("当前镜像下载失败，正在尝试下一个镜像...")
     if not succeeded:
         summary = " | ".join(errors[-3:]) if errors else "未知网络错误"

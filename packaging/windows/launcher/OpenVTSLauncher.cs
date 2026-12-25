@@ -3211,12 +3211,121 @@ namespace OpenVTS.Launcher
                 delegate(string line) { HandleMaintenanceLine(line); });
         }
 
+        private int pipDownloadCount = 0;
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes < 0) bytes = 0;
+            if (bytes >= 1048576L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB", bytes / 1048576.0);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} KB", bytes / 1024.0);
+        }
+
+        private static string FormatSpeed(long bytesPerSec)
+        {
+            if (bytesPerSec < 0) bytesPerSec = 0;
+            if (bytesPerSec >= 1048576L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB/s", bytesPerSec / 1048576.0);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} KB/s", bytesPerSec / 1024.0);
+        }
+
+        private static bool TryParseKvLine(string line, string prefix, out Dictionary<string, string> kv)
+        {
+            kv = null;
+            if (string.IsNullOrEmpty(line) || !line.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            string rest = line.Substring(prefix.Length).Trim();
+            kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in Regex.Matches(rest, @"([A-Za-z_][A-Za-z0-9_]*)=([^\s]*)"))
+            {
+                kv[m.Groups[1].Value] = m.Groups[2].Value;
+            }
+            return kv.Count > 0;
+        }
+
         private void HandleMaintenanceLine(string line)
         {
             if (string.IsNullOrEmpty(line)) return;
             string trimmed = line.Trim();
+
+            Dictionary<string, string> dlKv;
+            if (TryParseKvLine(trimmed, "[DL] ", out dlKv))
+            {
+                string file = dlKv.ContainsKey("file") ? dlKv["file"] : "运行组件";
+                long received = 0;
+                long total = 0;
+                long speedBps = 0;
+                int pct = 0;
+                if (dlKv.ContainsKey("received")) long.TryParse(dlKv["received"], NumberStyles.Integer, CultureInfo.InvariantCulture, out received);
+                if (dlKv.ContainsKey("total")) long.TryParse(dlKv["total"], NumberStyles.Integer, CultureInfo.InvariantCulture, out total);
+                if (dlKv.ContainsKey("speed_bps")) long.TryParse(dlKv["speed_bps"], NumberStyles.Integer, CultureInfo.InvariantCulture, out speedBps);
+                if (dlKv.ContainsKey("pct")) int.TryParse(dlKv["pct"], NumberStyles.Integer, CultureInfo.InvariantCulture, out pct);
+
+                progressRuntime.Indeterminate = false;
+                if (pct > 0)
+                {
+                    progressRuntime.Value = Math.Max(1, Math.Min(99, pct));
+                }
+                if (total > 0)
+                {
+                    lblRuntimeDetail.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "正在下载 {0}：{1} / {2}（{3}）",
+                        file, FormatBytes(received), FormatBytes(total), FormatSpeed(speedBps));
+                }
+                else
+                {
+                    lblRuntimeDetail.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "正在下载 {0}：{1}（{2}）",
+                        file, FormatBytes(received), FormatSpeed(speedBps));
+                }
+                return;
+            }
+
+            Dictionary<string, string> pipKv;
+            if (TryParseKvLine(trimmed, "[PIP_DL] ", out pipKv))
+            {
+                string file = pipKv.ContainsKey("file") ? pipKv["file"] : "依赖包";
+                string size = pipKv.ContainsKey("size") ? pipKv["size"] : "";
+                pipDownloadCount++;
+                progressRuntime.Indeterminate = false;
+                double nextVal = Math.Min(96, 82 + Math.Min(14, pipDownloadCount));
+                if (nextVal > progressRuntime.Value) progressRuntime.Value = nextVal;
+                lblRuntimeDetail.Text = !string.IsNullOrEmpty(size)
+                    ? string.Format(CultureInfo.InvariantCulture, "正在下载依赖 {0}（{1}）...", file, size)
+                    : string.Format(CultureInfo.InvariantCulture, "正在下载依赖 {0}...", file);
+                return;
+            }
+
+            Match rawPipDl = Regex.Match(trimmed, @"^Downloading\s+(\S+)(?:\s+\(([^)]+)\))?", RegexOptions.IgnoreCase);
+            if (rawPipDl.Success)
+            {
+                string rawTarget = rawPipDl.Groups[1].Value;
+                int qIdx = rawTarget.IndexOf('?');
+                if (qIdx >= 0) rawTarget = rawTarget.Substring(0, qIdx);
+                string file = Path.GetFileName(rawTarget.Replace('/', '\\'));
+                if (string.IsNullOrEmpty(file)) file = rawTarget;
+                string size = rawPipDl.Groups[2].Success ? rawPipDl.Groups[2].Value.Trim() : "";
+                pipDownloadCount++;
+                progressRuntime.Indeterminate = false;
+                double nextVal = Math.Min(96, 82 + Math.Min(14, pipDownloadCount));
+                if (nextVal > progressRuntime.Value) progressRuntime.Value = nextVal;
+                lblRuntimeDetail.Text = !string.IsNullOrEmpty(size)
+                    ? string.Format(CultureInfo.InvariantCulture, "正在下载依赖 {0}（{1}）...", file, size)
+                    : string.Format(CultureInfo.InvariantCulture, "正在下载依赖 {0}...", file);
+                return;
+            }
+
             if (trimmed.IndexOf("[1/4]", StringComparison.Ordinal) >= 0)
             {
+                pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
                 progressRuntime.Value = 15;
                 lblRuntimeDetail.Text = "正在检查便携版 Python...";
@@ -3235,11 +3344,18 @@ namespace OpenVTS.Launcher
             }
             else if (trimmed.IndexOf("[4/4]", StringComparison.Ordinal) >= 0)
             {
+                pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
                 progressRuntime.Value = 82;
                 lblRuntimeDetail.Text = "正在安装运行依赖...";
             }
-            else if (trimmed.IndexOf("下载源", StringComparison.Ordinal) >= 0 || trimmed.IndexOf("pip", StringComparison.OrdinalIgnoreCase) >= 0)
+            else if (trimmed.StartsWith("Installing collected packages:", StringComparison.OrdinalIgnoreCase))
+            {
+                progressRuntime.Indeterminate = false;
+                if (progressRuntime.Value < 96) progressRuntime.Value = 96;
+                lblRuntimeDetail.Text = Theme.Truncate(trimmed, 64);
+            }
+            else if (trimmed.IndexOf("下载源", StringComparison.Ordinal) >= 0 || trimmed.IndexOf("pip", StringComparison.OrdinalIgnoreCase) >= 0 || trimmed.StartsWith("Collecting ", StringComparison.OrdinalIgnoreCase))
             {
                 lblRuntimeDetail.Text = Theme.Truncate(trimmed, 64);
             }

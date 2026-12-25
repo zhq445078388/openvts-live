@@ -47,6 +47,7 @@ from openvts_live.storage.voicemixer_catalog import (
     filter_voicemixer_presets,
     get_voicemixer_preset,
 )
+from openvts_live.tts.capabilities import normalize_tts_tier
 from openvts_live.tts.speech_style import (
     SPEECH_STYLES,
     SpeechStyle,
@@ -60,7 +61,12 @@ from openvts_live.ui.theme import (
     TRACK_PALETTE,
     make_card,
 )
+from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.voice_install_dialog import (
+    VOICE_TIER_NAMES_ZH,
+    prompt_and_install_voice_engine,
+)
 
 logger = get_logger("ui.voice_picker")
 
@@ -135,6 +141,7 @@ class _VoicePreviewWorker(QObject):
 
     finished_preview = Signal(bool, str)
     status_changed = Signal(str)
+    install_needed = Signal(str, str)
     finished = Signal()
 
     def __init__(
@@ -229,10 +236,42 @@ class _VoicePreviewWorker(QObject):
         with contextlib.suppress(RuntimeError):
             asyncio.create_task(player.stop(fade_ms=0))
 
+    def _resolve_active_tier(self, engine: Any | None = None) -> str:
+        if self._audio_config is not None:
+            raw = getattr(self._audio_config, "tts_tier", None)
+            if raw:
+                return normalize_tts_tier(str(raw))
+        if engine is not None:
+            cls_name = type(engine).__name__.lower()
+            if "qwen" in cls_name:
+                return "xhigh"
+            if "cosy" in cls_name:
+                return "high"
+        return "low"
+
+    @staticmethod
+    def _looks_like_missing_runtime_dep(detail: str) -> bool:
+        low = str(detail or "").lower()
+        markers = (
+            "modulenotfounderror",
+            "no module named",
+            "importerror",
+            "未安装",
+            "尚未安装",
+            "未就绪",
+            "缺少",
+            "缺失",
+            "not installed",
+            "not ready",
+            "missing",
+        )
+        return any(m in low for m in markers)
+
     def run(self) -> None:
         loop: asyncio.AbstractEventLoop | None = None
         engine: Any | None = None
         owns_engine = False
+        active_tier = self._resolve_active_tier()
         try:
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
@@ -261,11 +300,12 @@ class _VoicePreviewWorker(QObject):
                     speed_multiplier=self._speed_multiplier,
                 )
                 owns_engine = True
+            active_tier = self._resolve_active_tier(engine)
             if not self._headless and not engine.is_real_model_ready():
-                self.finished_preview.emit(
-                    False,
-                    "「说话声音」组件尚未安装，请先到「设置 → 声音与弹幕」安装。",
-                )
+                tier_label = VOICE_TIER_NAMES_ZH.get(active_tier, "说话声音")
+                reason = f"「{tier_label}」组件尚未安装或未就绪。"
+                self.install_needed.emit(active_tier, reason)
+                self.finished_preview.emit(False, reason)
                 return
 
             if (
@@ -291,11 +331,13 @@ class _VoicePreviewWorker(QObject):
             if not self._headless and (
                 audio.engine_name == ENGINE_NAME_FALLBACK or audio.samples.size == 0
             ):
-                self.finished_preview.emit(
-                    False,
+                detail = (
                     audio.synthesis_mode_detail
-                    or "语音模型未能正常加载，请检查语音运行时是否完整。",
+                    or "语音模型未能正常加载，请检查语音运行时是否完整。"
                 )
+                if self._looks_like_missing_runtime_dep(detail):
+                    self.install_needed.emit(active_tier, detail)
+                self.finished_preview.emit(False, detail)
                 return
             samples = audio.samples
             if self._speech_style != "normal":
@@ -331,6 +373,14 @@ class _VoicePreviewWorker(QObject):
                     self.finished_preview.emit(True, f"试听完成（{mode_detail}）")
                 else:
                     self.finished_preview.emit(True, "试听完成")
+        except (ModuleNotFoundError, ImportError) as exc:
+            if self._stop_requested.is_set():
+                self.finished_preview.emit(False, "试听已取消")
+            else:
+                logger.warning("Voice preview missing dependency: %s", exc)
+                if not self._headless:
+                    self.install_needed.emit(active_tier, f"缺少语音运行依赖：{exc}")
+                self.finished_preview.emit(False, f"试听失败：{exc}")
         except Exception as exc:
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
@@ -625,6 +675,7 @@ class VoiceMixerDialog(QDialog):
         hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
+        install_global_wheel_guard()
         self.repo = repo
         self._data_dir = Path(data_dir) if data_dir is not None else self.repo.base_dir
         self._synthesizer_provider = synthesizer_provider
@@ -632,6 +683,8 @@ class VoiceMixerDialog(QDialog):
         self._preview_worker: _VoicePreviewWorker | None = None
         self._active_preview_style: SpeechStyle | None = None
         self._speech_style: SpeechStyle = "normal"
+        self._install_retry_attempted = False
+        self._pending_install_needed: tuple[str, str] | None = None
         self.saved_pack: VoicePack | None = None
         self._editing_id: str | None = initial_pack.id if initial_pack is not None else None
         self._existing_gender: VoiceGender | None = (
@@ -930,9 +983,20 @@ class VoiceMixerDialog(QDialog):
             tracks=model_tracks,
         )
 
-    def _on_preview(self, speech_style: SpeechStyle = "normal") -> None:
+    def _is_headless_mode(self) -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+
+    def _on_preview(
+        self,
+        speech_style: SpeechStyle = "normal",
+        *,
+        _is_retry: bool = False,
+    ) -> None:
         target_style = normalize_speech_style(speech_style)
         is_running = self._preview_worker is not None and self._preview_worker.isRunning()
+        if not _is_retry:
+            self._install_retry_attempted = False
+        self._pending_install_needed = None
         if is_running and self._active_preview_style == target_style:
             self._stop_preview_worker()
             self.preview_status_label.setText("试听已取消")
@@ -949,7 +1013,7 @@ class VoiceMixerDialog(QDialog):
             return
 
         cfg = self.repo.load_config()
-        headless = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        headless = self._is_headless_mode()
         self._speech_style = target_style
         self._reset_preview_buttons()
         self._active_preview_style = target_style
@@ -979,6 +1043,13 @@ class VoiceMixerDialog(QDialog):
             status_sig.connect(
                 lambda message, w=worker: self._on_preview_status(message, w)
             )
+        install_sig = getattr(worker, "install_needed", None)
+        if install_sig is not None:
+            install_sig.connect(
+                lambda tier, reason, w=worker: self._on_preview_install_needed(
+                    tier, reason, w
+                )
+            )
         worker.finished_preview.connect(
             lambda ok, message, w=worker: self._on_preview_finished(ok, message, w)
         )
@@ -994,6 +1065,16 @@ class VoiceMixerDialog(QDialog):
             return
         self.preview_status_label.setText(message)
 
+    def _on_preview_install_needed(
+        self,
+        tier: str,
+        reason: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self._pending_install_needed = (normalize_tts_tier(tier), str(reason or ""))
+
     def _on_preview_finished(
         self,
         ok: bool,
@@ -1003,8 +1084,40 @@ class VoiceMixerDialog(QDialog):
         del ok
         if worker is not None and worker is not self._preview_worker:
             return
+        retry_style = self._active_preview_style or self._speech_style
+        pending_install = self._pending_install_needed
+        self._pending_install_needed = None
         self._preview_worker = None
         self._reset_preview_buttons()
+        if (
+            pending_install is not None
+            and not self._install_retry_attempted
+            and not self._is_headless_mode()
+        ):
+            tier, reason = pending_install
+            self._install_retry_attempted = True
+            cfg = self.repo.load_config()
+            install_ok, install_msg = prompt_and_install_voice_engine(
+                self,
+                tier=tier,
+                runtime_dir=cfg.audio.tts_runtime_dir,
+                reason=reason,
+                qwen_venv_dir=str(
+                    getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""
+                ).strip(),
+            )
+            if install_ok:
+                self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+                self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
+                self._on_preview(retry_style, _is_retry=True)
+                return
+            self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setText(
+                install_msg
+                if install_msg and "失败" in install_msg
+                else "已取消安装；可随时点击试听或前往「设置 → 声音与弹幕」安装。"
+            )
+            return
         if message.startswith("⚠"):
             self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
         else:
@@ -1014,6 +1127,7 @@ class VoiceMixerDialog(QDialog):
     def _stop_preview_worker(self) -> None:
         worker = self._preview_worker
         self._preview_worker = None
+        self._pending_install_needed = None
         self._reset_preview_buttons()
         if worker is None:
             return
@@ -1021,6 +1135,10 @@ class VoiceMixerDialog(QDialog):
         if status_sig is not None:
             with contextlib.suppress(RuntimeError, TypeError):
                 status_sig.disconnect()
+        install_sig = getattr(worker, "install_needed", None)
+        if install_sig is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                install_sig.disconnect()
         with contextlib.suppress(RuntimeError, TypeError):
             worker.finished_preview.disconnect()
         worker.request_stop()

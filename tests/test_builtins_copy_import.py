@@ -1147,7 +1147,7 @@ def test_copy_asset_dialog_validation_checkboxes_and_deep_copy_wiring(
         assert all(card.delete_btn.isHidden() for card in builtin_cards)
         assert all(card.primary_text == "启动" for card in builtin_cards)
 
-        from PySide6.QtWidgets import QLabel
+        from PySide6.QtWidgets import QComboBox, QLabel
 
         for page in (win.home_page, win.persona_page, win.voice_page, win.vault_page):
             header_widgets = [
@@ -1155,10 +1155,17 @@ def test_copy_asset_dialog_validation_checkboxes_and_deep_copy_wiring(
                 for index in range(page.gallery.header_actions_layout.count())
             ]
             if page is win.home_page:
-                assert len(header_widgets) == 3
+                assert len(header_widgets) == 4
                 assert isinstance(header_widgets[0], QLabel)
-                assert header_widgets[1] is page.preflight_btn
-                assert header_widgets[2] is page.search_input
+                assert isinstance(header_widgets[1], QComboBox)
+                assert header_widgets[1] is page.tts_tier_combo
+                assert header_widgets[2] is page.preflight_btn
+                assert header_widgets[3] is page.search_input
+            elif page is win.voice_page:
+                assert len(header_widgets) == 2
+                assert isinstance(header_widgets[0], QComboBox)
+                assert header_widgets[0] is page.tts_tier_combo
+                assert header_widgets[1] is page.search_input
             else:
                 assert len(header_widgets) == 1
                 assert header_widgets[0] is page.search_input

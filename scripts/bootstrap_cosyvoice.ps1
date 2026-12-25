@@ -111,6 +111,59 @@ function Invoke-PipWithFallback {
     throw "Failed to install $Label"
 }
 
+function Invoke-StreamingDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [int]$TimeoutSec = 300
+    )
+    $safeLabel = ([System.IO.Path]::GetFileName($Label) -replace '\s+', '_')
+    if ([string]::IsNullOrWhiteSpace($safeLabel)) { $safeLabel = 'download.bin' }
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $true
+    $req.Timeout = [Math]::Max(15, $TimeoutSec) * 1000
+    $req.ReadWriteTimeout = [Math]::Max(30, $TimeoutSec) * 1000
+    $req.UserAgent = 'OpenVTS-Live-Installer/1.0'
+    $resp = $null
+    $respStream = $null
+    $fileStream = $null
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $contentLen = [int64]$resp.ContentLength
+        $totalBytes = if ($contentLen -gt 0) { $contentLen } else { [int64]0 }
+        $respStream = $resp.GetResponseStream()
+        $fileStream = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        $received = [int64]0
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastEmitMs = [int64]-1000
+        while (($read = $respStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $fileStream.Write($buffer, 0, $read)
+            $received += $read
+            $elapsedMs = $sw.ElapsedMilliseconds
+            if (($elapsedMs - $lastEmitMs) -ge 200) {
+                $lastEmitMs = $elapsedMs
+                $speedBps = if ($elapsedMs -gt 0) { [int64](($received * 1000.0) / $elapsedMs) } else { [int64]0 }
+                $pct = if ($totalBytes -gt 0) { [int][Math]::Min(99, [Math]::Floor(($received * 100.0) / $totalBytes)) } else { 0 }
+                Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" -f $safeLabel, $received, $totalBytes, $speedBps, $pct)
+            }
+        }
+        $fileStream.Flush()
+        $sw.Stop()
+        $finalMs = [Math]::Max(1, $sw.ElapsedMilliseconds)
+        $finalSpeed = [int64](($received * 1000.0) / $finalMs)
+        $finalTotal = if ($totalBytes -gt 0) { $totalBytes } else { $received }
+        Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct=100" -f $safeLabel, $received, $finalTotal, $finalSpeed)
+        return $true
+    } finally {
+        if ($null -ne $fileStream) { $fileStream.Dispose() }
+        if ($null -ne $respStream) { $respStream.Dispose() }
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
 function Install-ZipArchive {
     param(
         [string]$Repo,
@@ -135,10 +188,14 @@ function Install-ZipArchive {
     try {
         $zipPath = Join-Path $tmpRoot 'archive.zip'
         $downloaded = $false
+        $dlLabel = "$Label-$($Commit.Substring(0, [Math]::Min(8, $Commit.Length))).zip"
         foreach ($url in $urls) {
             Write-Host "[STAGE] Downloading $Label from $url"
             try {
-                Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -TimeoutSec 300 -ErrorAction Stop
+                if (Test-Path -LiteralPath $zipPath) {
+                    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+                }
+                $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label $dlLabel -TimeoutSec 300
                 $downloaded = $true
                 break
             } catch {

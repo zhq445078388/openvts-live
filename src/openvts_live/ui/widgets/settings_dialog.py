@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import os
 import re
-import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -55,12 +54,20 @@ from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
 from openvts_live.tts.playback import list_output_devices
 from openvts_live.tts.postprocess import DEFAULT_POSTPROCESS_OPTIONS, STAGE_ORDER
 from openvts_live.ui.theme import CHECKABLE_BUTTON_STYLE, MUTED_TEXT_STYLE, make_card
+from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
 from openvts_live.ui.widgets.confirm import ask_confirm
 from openvts_live.ui.widgets.preflight_panel import (
     llm_connection_signature,
     record_llm_probe_result,
     shorten_error_reason,
+)
+from openvts_live.ui.widgets.voice_install_dialog import (
+    _ACTIVE_VOICE_INSTALL_WORKERS,
+    VoiceEngineInstallWorker,
+    _format_voicelab_install_error,
+    _is_voicelab_noise_line,
+    build_voice_install_confirm_copy,
 )
 from openvts_live.ui.widgets.voice_pack_panel import (
     MISSING_BADGE_STYLE,
@@ -130,74 +137,8 @@ _TAB_NAME_TO_INDEX: dict[str, int] = {
 
 # Retain unparented QThread workers until finished to avoid Qt abort on early close.
 _ACTIVE_PING_WORKERS: set[_PingWorker] = set()
-_ACTIVE_VOICELAB_WORKERS: set[_VoiceLabInstallWorker] = set()
+_ACTIVE_VOICELAB_WORKERS: set[VoiceEngineInstallWorker] = _ACTIVE_VOICE_INSTALL_WORKERS
 _ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
-
-
-_TRACEBACK_HEADER_RE = re.compile(r"^traceback \(most recent call last\):?$", re.IGNORECASE)
-_REMOTE_EXCEPTION_RE = re.compile(
-    r"^system\.management\.automation\.remoteexception$", re.IGNORECASE
-)
-_VOICELAB_ERROR_LINE_RE = re.compile(
-    r"^(?:ERROR:|CRITICAL:|FATAL:|[A-Za-z_][\w.]*(?:Error|Exception):)",
-    re.IGNORECASE,
-)
-
-
-def _is_voicelab_noise_line(text: str) -> bool:
-    s = text.strip()
-    if not s:
-        return True
-    if _TRACEBACK_HEADER_RE.match(s) or _REMOTE_EXCEPTION_RE.match(s):
-        return True
-    return s.startswith(("During handling of the above", "The above exception"))
-
-
-def _format_voicelab_install_error(
-    lines: list[str],
-    *,
-    last_error: str,
-    exit_code: int,
-    runtime_dir: str,
-) -> str:
-    """Extract an actionable failure summary without stopping at 'Traceback (...):'."""
-    def _clean(raw: str) -> str:
-        s = raw.strip()
-        if s.startswith("[ERROR]"):
-            s = s.removeprefix("[ERROR]").strip()
-        return s
-
-    chosen = _clean(last_error)
-    if _is_voicelab_noise_line(chosen):
-        chosen = ""
-        # Prefer explicit exception / pip ERROR lines from the bottom up.
-        for raw in reversed(lines):
-            cand = _clean(raw)
-            if _is_voicelab_noise_line(cand):
-                continue
-            if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
-                continue
-            if _VOICELAB_ERROR_LINE_RE.match(cand):
-                chosen = cand
-                break
-        if not chosen:
-            for raw in reversed(lines):
-                cand = _clean(raw)
-                if _is_voicelab_noise_line(cand):
-                    continue
-                if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
-                    continue
-                chosen = cand
-                break
-    if not chosen:
-        chosen = f"退出码 {exit_code}"
-
-    rt = str(runtime_dir or "").strip()
-    if rt and "install.log" not in chosen.lower():
-        log_path = Path(rt) / "install.log"
-        if log_path.is_file():
-            chosen = f"{chosen}（详看日志：{log_path}）"
-    return f"安装失败：{chosen}"
 
 
 def _resolve_bootstrap_voicelab_script() -> Path | None:
@@ -206,9 +147,14 @@ def _resolve_bootstrap_voicelab_script() -> Path | None:
     return resolve_bootstrap_voicelab_script()
 
 
-class _VoiceLabInstallWorker(QThread):
-    progress = Signal(int, str)
-    completed = Signal(object)
+def _resolve_bootstrap_qwen_tts_script() -> Path | None:
+    from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
+
+    return resolve_bootstrap_qwen_tts_script()
+
+
+class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
+    """Backward-compatible wrapper resolving bootstrap scripts through module hooks."""
 
     def __init__(
         self,
@@ -216,145 +162,27 @@ class _VoiceLabInstallWorker(QThread):
         runtime_dir: str,
         python_exe: str,
         cancel_event: threading.Event,
+        tier: str | None = None,
         device_mode: str = "auto",
         with_cosyvoice: bool = False,
+        qwen_venv_dir: str = "",
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._runtime_dir = runtime_dir
-        self._python_exe = python_exe
-        self._cancel_event = cancel_event
-        self._device_mode = (
-            device_mode
-            if device_mode in ("auto", "cpu", "gpu", "cuda", "rocm")
-            else "auto"
+        super().__init__(
+            runtime_dir=runtime_dir,
+            python_exe=python_exe,
+            cancel_event=cancel_event,
+            tier=tier,
+            device_mode=device_mode,
+            with_cosyvoice=with_cosyvoice,
+            qwen_venv_dir=qwen_venv_dir,
+            script_resolver=lambda t: (
+                _resolve_bootstrap_qwen_tts_script()
+                if t == "xhigh"
+                else _resolve_bootstrap_voicelab_script()
+            ),
+            parent=parent,
         )
-        self._with_cosyvoice = bool(with_cosyvoice)
-        self._proc: subprocess.Popen[str] | None = None
-
-    def request_cancel(self) -> None:
-        self._cancel_event.set()
-        proc = self._proc
-        if proc is None or proc.poll() is not None:
-            return
-        if os.name == "nt":
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-
-    def _build_command(self, script: Path, python_exe: str) -> list[str]:
-        shell = "powershell.exe" if os.name == "nt" else "pwsh"
-        cmd = [
-            shell,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-TargetDir",
-            self._runtime_dir,
-            "-PythonExe",
-            python_exe,
-            "-DeviceMode",
-            self._device_mode,
-            "-MirrorMode",
-            "auto",
-        ]
-        if self._with_cosyvoice:
-            cmd.append("-WithCosyVoice")
-        return cmd
-
-    def run(self) -> None:
-        script = _resolve_bootstrap_voicelab_script()
-        if script is None:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "message_zh": "未找到安装脚本 scripts/bootstrap_voicelab.ps1。",
-                    "status": voicelab_runtime_status(self._runtime_dir),
-                }
-            )
-            return
-        from openvts_live.storage.runtime_paths import resolve_console_python_exe
-
-        python_exe = resolve_console_python_exe(self._python_exe)
-        cmd = self._build_command(script, python_exe)
-        kwargs: dict[str, Any] = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(cmd, **kwargs)
-            self._proc = proc
-            assert proc.stdout is not None
-            last_error = ""
-            recent_lines: list[str] = []
-            pct_re = re.compile(r"\[PROGRESS\]\s*(\d+)%\s*(.*)")
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                recent_lines.append(line)
-                if len(recent_lines) > 120:
-                    recent_lines.pop(0)
-                match = pct_re.match(line)
-                if match:
-                    self.progress.emit(int(match.group(1)), match.group(2).strip())
-                elif line.startswith("[ERROR]"):
-                    err_text = line.removeprefix("[ERROR]").strip()
-                    if err_text and not _is_voicelab_noise_line(err_text):
-                        last_error = err_text
-                        self.progress.emit(0, last_error)
-                elif line.startswith("[STAGE]"):
-                    self.progress.emit(-1, line.removeprefix("[STAGE]").strip())
-            code = proc.wait()
-            status = voicelab_runtime_status(self._runtime_dir)
-            if self._cancel_event.is_set():
-                msg = "已取消安装。"
-                ok = False
-            elif code == 0 and status.get("ready"):
-                msg = "内置语音引擎已就绪！"
-                ok = True
-            else:
-                msg = _format_voicelab_install_error(
-                    recent_lines,
-                    last_error=last_error,
-                    exit_code=code,
-                    runtime_dir=self._runtime_dir,
-                )
-                ok = False
-            self.completed.emit(
-                {
-                    "success": ok,
-                    "cancelled": self._cancel_event.is_set(),
-                    "message_zh": msg,
-                    "status": status,
-                }
-            )
-        except Exception as exc:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": self._cancel_event.is_set(),
-                    "message_zh": f"安装启动失败：{exc}",
-                    "status": voicelab_runtime_status(self._runtime_dir),
-                }
-            )
 
 
 class _PingWorker(QThread):
@@ -485,6 +313,7 @@ class SettingsDialog(QDialog):
         initial_focus: str | None = None,
     ) -> None:
         super().__init__(parent)
+        install_global_wheel_guard()
         self.repo = repo
         self._config: AppConfig = (
             initial_config.model_copy(deep=True)
@@ -1323,6 +1152,7 @@ class SettingsDialog(QDialog):
 
     def _on_tts_tier_changed(self) -> None:
         self._refresh_tts_device_hint()
+        self._refresh_voicelab_status()
 
     def _refresh_tts_device_hint(self) -> None:
         from openvts_live.storage.hardware import probe_hardware
@@ -1335,7 +1165,6 @@ class SettingsDialog(QDialog):
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
         gpu_rt = detect_torch_gpu_runtime()
         if selected_tier == "xhigh":
-            from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
             from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
             qwen_venv_dir = str(getattr(self._config.audio, "tts_qwen_venv_dir", "") or "").strip()
@@ -1343,18 +1172,16 @@ class SettingsDialog(QDialog):
                 self._config.audio.tts_runtime_dir,
                 qwen_venv_dir or None,
             )
-            script_path = resolve_bootstrap_qwen_tts_script()
-            script_hint = (
-                str(script_path) if script_path is not None else "scripts/bootstrap_qwen_tts.ps1"
-            )
-            ready_text = (
-                "Qwen3-TTS 1.7B 独立环境已就绪"
-                if qwen_status["ready"]
-                else f"Qwen3-TTS 1.7B 独立环境尚未安装（请运行 {script_hint}）"
-            )
+            if not qwen_status.get("ready"):
+                self.tts_device_status_label.setText(
+                    "超高档语音（Qwen3-TTS 1.7B）尚未安装；"
+                    "点击下方「一键安装超高档语音」即可自动下载并配置。"
+                )
+                return
+            ready_text = "Qwen3-TTS 1.7B 独立环境已就绪"
             stamp_backend = str(qwen_status.get("gpu_backend") or "").strip().lower()
             stamp_gpu_name = str(qwen_status.get("gpu_name") or "").strip()
-            if qwen_status["ready"] and stamp_backend:
+            if stamp_backend:
                 if stamp_backend == "cpu":
                     self.tts_device_status_label.setText(
                         f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
@@ -1500,56 +1327,100 @@ class SettingsDialog(QDialog):
         target = (
             runtime_dir if runtime_dir is not None else self._config.audio.tts_runtime_dir
         )
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        if selected_tier == "xhigh":
+            try:
+                from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+                qwen_venv_dir = str(
+                    getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
+                ).strip()
+                qwen_status = qwen_tts_runtime_status(target, qwen_venv_dir or None)
+            except Exception:
+                qwen_status = {"ready": False}
+            if qwen_status.get("ready"):
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：尚未安装")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("一键安装超高档语音")
+            return qwen_status
+
         try:
             status = voicelab_runtime_status(target)
         except Exception:
             status = {"ready": False}
         ready = bool(status.get("ready"))
-        if ready:
-            self.voicelab_status_badge.setText("说话声音：已就绪")
-            self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
-            self.voicelab_install_btn.setText("重新检查 / 修复")
-        elif status.get("missing_deps"):
-            self.voicelab_status_badge.setText("说话声音：依赖缺失，请修复")
-            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-            self.voicelab_install_btn.setText("重新检查 / 修复")
+        gpu_ready = bool(status.get("gpu_available"))
+        cosy_ready = bool(status.get("cosyvoice_ready"))
+        missing_deps = bool(status.get("missing_deps"))
+
+        if selected_tier == "medium":
+            if not ready:
+                if missing_deps:
+                    self.voicelab_status_badge.setText("说话声音 · 中档语音：依赖缺失，请修复")
+                    self.voicelab_install_btn.setText("重新检查 / 修复")
+                else:
+                    self.voicelab_status_badge.setText("说话声音 · 中档语音：尚未安装")
+                    self.voicelab_install_btn.setText("安装中档语音")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            elif not gpu_ready:
+                self.voicelab_status_badge.setText("说话声音 · 中档语音：未启用显卡加速")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装显卡加速组件")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 中档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+        elif selected_tier == "high":
+            if not ready or not cosy_ready:
+                if not ready and missing_deps:
+                    self.voicelab_status_badge.setText("说话声音 · 高档语音：依赖缺失，请修复")
+                    self.voicelab_install_btn.setText("重新检查 / 修复")
+                else:
+                    self.voicelab_status_badge.setText("说话声音 · 高档语音：尚未安装")
+                    self.voicelab_install_btn.setText("安装高档语音")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            elif not gpu_ready:
+                self.voicelab_status_badge.setText("说话声音 · 高档语音：未启用显卡加速")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装显卡加速组件")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 高档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
         else:
-            self.voicelab_status_badge.setText("说话声音：尚未安装")
-            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-            self.voicelab_install_btn.setText("安装说话声音")
+            if ready:
+                self.voicelab_status_badge.setText("说话声音 · 低档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            elif missing_deps:
+                self.voicelab_status_badge.setText("说话声音 · 低档语音：依赖缺失，请修复")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 低档语音：尚未安装")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装低档语音")
         return status
 
     def _on_voicelab_install_clicked(self) -> None:
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        if selected_tier == "xhigh":
-            from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
-
-            script_path = resolve_bootstrap_qwen_tts_script()
-            script_hint = (
-                str(script_path) if script_path is not None else "scripts/bootstrap_qwen_tts.ps1"
-            )
-            QMessageBox.information(
-                self,
-                "超高档引擎需使用独立安装脚本",
-                "超高档 Qwen3-TTS 1.7B 使用独立 venv，避免影响内置 Python 依赖。\n\n"
-                f"请在 PowerShell 中运行：\n{script_hint}",
-            )
-            return
+        title, body = build_voice_install_confirm_copy(selected_tier)
         confirmed = ask_confirm(
             self,
-            "安装内置语音引擎",
-            "即将下载并安装内置语音引擎（含多语种词典与声音权重，文件较大，请保持联网）。\n\n"
-            "许可声明：内置语音权重（OpenVoice V2）仅限个人非商用。\n"
-            "如需商业直播或商用分发，请取消。\n\n"
-            "确定要开始安装或检查吗？",
+            title,
+            body,
             confirm_text="同意并安装",
             cancel_text="取消",
         )
         if not confirmed:
             return
-        self._start_voicelab_install()
+        self._start_voicelab_install(tier=selected_tier)
 
-    def _start_voicelab_install(self) -> None:
+    def _start_voicelab_install(self, *, tier: str | None = None) -> None:
         self._stop_voicelab_worker()
         cancel_event = threading.Event()
         self.voicelab_install_btn.setEnabled(False)
@@ -1565,14 +1436,20 @@ class SettingsDialog(QDialog):
         runtime_dir = (
             str(Path(raw_rt).expanduser().resolve()) if raw_rt else raw_rt
         )
-        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        device_mode = "gpu" if selected_tier in ("medium", "high") else "cpu"
+        selected_tier = (
+            str(tier).strip().lower()
+            if tier is not None
+            else str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        )
+        qwen_venv_dir = str(
+            getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
+        ).strip()
         worker = _VoiceLabInstallWorker(
             runtime_dir=runtime_dir,
             python_exe=resolve_console_python_exe(sys.executable),
             cancel_event=cancel_event,
-            device_mode=device_mode,
-            with_cosyvoice=(selected_tier == "high"),
+            tier=selected_tier,
+            qwen_venv_dir=qwen_venv_dir,
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)
@@ -1608,16 +1485,15 @@ class SettingsDialog(QDialog):
             from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
 
             refresh_voicelab_import_paths(self._config.audio.tts_runtime_dir)
-        status = self._refresh_voicelab_status()
+        self._refresh_voicelab_status()
         self._refresh_tts_device_hint()
-        if data.get("success") or status.get("ready"):
-            self.voicelab_progress_label.setText(
-                "语音引擎已就绪，保存设置后立即生效。"
-            )
+        if data.get("success"):
+            done_msg = str(data.get("message_zh") or "语音引擎已就绪，保存设置后立即生效。")
+            self.voicelab_progress_label.setText(done_msg)
             self.voice_pack_changed.emit(True)
             InfoBar.success(
                 title="安装完成",
-                content="内置语音引擎已就绪。",
+                content=done_msg,
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -2040,5 +1916,7 @@ __all__ = [
     "TAB_VOICE",
     "TAB_VTS",
     "SettingsDialog",
+    "_format_voicelab_install_error",
+    "_is_voicelab_noise_line",
     "drain_active_settings_workers",
 ]

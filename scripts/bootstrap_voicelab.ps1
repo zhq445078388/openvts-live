@@ -40,6 +40,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -350,6 +351,88 @@ function Test-CheckpointFileValid {
     return $true
 }
 
+function Invoke-StreamingDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [int]$TimeoutSec = 300,
+        [switch]$Resume
+    )
+    $safeLabel = ([System.IO.Path]::GetFileName($Label) -replace '\s+', '_')
+    if ([string]::IsNullOrWhiteSpace($safeLabel)) { $safeLabel = 'download.bin' }
+    $existingBytes = [int64]0
+    if ($Resume -and (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        try { $existingBytes = [int64](Get-Item -LiteralPath $Destination).Length } catch { $existingBytes = [int64]0 }
+    }
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = 'GET'
+    $req.AllowAutoRedirect = $true
+    $req.Timeout = [Math]::Max(15, $TimeoutSec) * 1000
+    $req.ReadWriteTimeout = [Math]::Max(30, $TimeoutSec) * 1000
+    $req.UserAgent = 'OpenVTS-Live-Installer/1.0'
+    if ($existingBytes -gt 0) {
+        $req.AddRange($existingBytes)
+    }
+    $resp = $null
+    $respStream = $null
+    $fileStream = $null
+    try {
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        } catch [System.Net.WebException] {
+            $errResp = $_.Exception.Response
+            if ($Resume -and $existingBytes -gt 0 -and $null -ne $errResp -and [int]$errResp.StatusCode -eq 416) {
+                $errResp.Close()
+                Write-Host ("[DL] file={0} received={1} total={2} speed_bps=0 pct=100" -f $safeLabel, $existingBytes, $existingBytes)
+                return $true
+            }
+            throw
+        }
+        $statusCode = [int]$resp.StatusCode
+        if ($statusCode -eq 206 -and $existingBytes -gt 0) {
+            $contentLen = [int64]$resp.ContentLength
+            $totalBytes = if ($contentLen -gt 0) { $existingBytes + $contentLen } else { [int64]0 }
+            $received = $existingBytes
+            $fileMode = [System.IO.FileMode]::Append
+        } else {
+            $contentLen = [int64]$resp.ContentLength
+            $totalBytes = if ($contentLen -gt 0) { $contentLen } else { [int64]0 }
+            $received = [int64]0
+            $fileMode = [System.IO.FileMode]::Create
+        }
+        $respStream = $resp.GetResponseStream()
+        $fileStream = New-Object System.IO.FileStream($Destination, $fileMode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $buffer = New-Object byte[] 65536
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastEmitMs = [int64]-1000
+        $sessionBytes = [int64]0
+        while (($read = $respStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $fileStream.Write($buffer, 0, $read)
+            $received += $read
+            $sessionBytes += $read
+            $elapsedMs = $sw.ElapsedMilliseconds
+            if (($elapsedMs - $lastEmitMs) -ge 200) {
+                $lastEmitMs = $elapsedMs
+                $speedBps = if ($elapsedMs -gt 0) { [int64](($sessionBytes * 1000.0) / $elapsedMs) } else { [int64]0 }
+                $pct = if ($totalBytes -gt 0) { [int][Math]::Min(99, [Math]::Floor(($received * 100.0) / $totalBytes)) } else { 0 }
+                Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" -f $safeLabel, $received, $totalBytes, $speedBps, $pct)
+            }
+        }
+        $fileStream.Flush()
+        $sw.Stop()
+        $finalMs = [Math]::Max(1, $sw.ElapsedMilliseconds)
+        $finalSpeed = [int64](($sessionBytes * 1000.0) / $finalMs)
+        $finalTotal = if ($totalBytes -gt 0) { $totalBytes } else { $received }
+        Write-Host ("[DL] file={0} received={1} total={2} speed_bps={3} pct=100" -f $safeLabel, $received, $finalTotal, $finalSpeed)
+        return $true
+    } finally {
+        if ($null -ne $fileStream) { $fileStream.Dispose() }
+        if ($null -ne $respStream) { $respStream.Dispose() }
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
 function Invoke-DownloadWithFallback {
     param(
         [string[]]$Urls,
@@ -371,7 +454,7 @@ function Invoke-DownloadWithFallback {
             if (Test-Path -LiteralPath $tmpDest) {
                 Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
             }
-            Invoke-WebRequest -Uri $url -OutFile $tmpDest -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+            $null = Invoke-StreamingDownload -Url $url -Destination $tmpDest -Label $Label -TimeoutSec $TimeoutSec
             if (Test-CheckpointFileValid -Path $tmpDest -MinBytes $MinBytes -RequireTorchMagic:$RequireTorchMagic) {
                 if (Test-Path -LiteralPath $Destination) {
                     Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
@@ -843,6 +926,12 @@ try {
     $deps = @(
         'numpy==1.26.4',
         'scipy==1.11.4',
+        'numba==0.64.0',
+        'llvmlite==0.46.0',
+        'protobuf>=4.25.0,<5.0.0',
+        'googleapis-common-protos==1.75.0',
+        'google-api-core==2.30.0',
+        'av>=12.0.0',
         'transformers==4.51.3',
         'tokenizers==0.21.4',
         'huggingface-hub==0.36.2',
@@ -936,16 +1025,32 @@ try {
     if (-not (Test-UnidicReady -PythonPath $ResolvedPy)) {
         $unidicOk = $false
         $unidicErr = ''
-        $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
-        if ($curlCmd) {
-            # Deterministic path under SrcCacheDir so cancelling and retrying resumes via curl -C -.
-            $unidicZip = Join-Path $SrcCacheDir 'unidic-3.1.0.zip.part'
-            $unidicUrl = 'https://cotonoha-dic.s3-ap-northeast-1.amazonaws.com/unidic-3.1.0.zip'
-            $unidicVer = '3.1.0+2021-08-31'
-            Write-Step '[STAGE] Downloading UniDic dictionary (~526 MB, resumable)...'
-            $curlRes = Invoke-NativeCommand -FilePath $curlCmd.Source -Arguments @('-sSL', '--fail', '--retry', '5', '--retry-all-errors', '--retry-delay', '2', '--speed-limit', '65536', '--speed-time', '15', '-C', '-', '-o', $unidicZip, $unidicUrl)
-            if ($curlRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $unidicZip -PathType Leaf)) {
-                $installUnidicCode = @'
+        $unidicZip = Join-Path $SrcCacheDir 'unidic-3.1.0.zip.part'
+        $unidicUrl = 'https://cotonoha-dic.s3-ap-northeast-1.amazonaws.com/unidic-3.1.0.zip'
+        $unidicVer = '3.1.0+2021-08-31'
+        $unidicDlOk = $false
+        Write-Step '[STAGE] Downloading UniDic dictionary (~526 MB, resumable streaming)...'
+        try {
+            $unidicDlOk = [bool](Invoke-StreamingDownload -Url $unidicUrl -Destination $unidicZip -Label 'unidic-3.1.0.zip' -TimeoutSec 1800 -Resume)
+        } catch {
+            $unidicErr = $_.Exception.Message
+            Write-Step "[STAGE] Streaming UniDic download failed ($unidicErr); trying curl.exe resume fallback..."
+        }
+        if (-not $unidicDlOk) {
+            $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+            if ($curlCmd) {
+                Write-Step '[STAGE] Downloading UniDic dictionary (~526 MB, resumable via curl.exe)...'
+                $curlRes = Invoke-NativeCommand -FilePath $curlCmd.Source -Arguments @('-sSL', '--fail', '--retry', '5', '--retry-all-errors', '--retry-delay', '2', '--speed-limit', '65536', '--speed-time', '15', '-C', '-', '-o', $unidicZip, $unidicUrl)
+                if ($curlRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $unidicZip -PathType Leaf)) {
+                    $unidicDlOk = $true
+                } else {
+                    $unidicErr = $curlRes.RootError
+                    Write-Step "[STAGE] Resumable UniDic download failed ($unidicErr); falling back to python -m unidic download..."
+                }
+            }
+        }
+        if ($unidicDlOk -and (Test-Path -LiteralPath $unidicZip -PathType Leaf)) {
+            $installUnidicCode = @'
 import os, shutil, sys, zipfile, unidic
 zip_path, version = sys.argv[1], sys.argv[2]
 cdir = os.path.dirname(os.path.abspath(unidic.__file__))
@@ -964,23 +1069,19 @@ with open(os.path.join(dicdir, 'mecabrc'), 'w', encoding='utf-8') as mf:
     mf.write('# This is a dummy file.')
 print('UniDic installed to', dicdir)
 '@
-                $unidicBytes = [System.Text.Encoding]::UTF8.GetBytes($installUnidicCode)
-                $unidicB64 = [Convert]::ToBase64String($unidicBytes)
-                $extractRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import base64; exec(base64.b64decode('$unidicB64').decode('utf-8'))", $unidicZip, $unidicVer)
-                if ($extractRes.ExitCode -eq 0 -and (Test-UnidicReady -PythonPath $ResolvedPy)) {
-                    $unidicOk = $true
-                    Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
-                } else {
-                    $unidicErr = if (-not [string]::IsNullOrWhiteSpace($extractRes.RootError)) {
-                        $extractRes.RootError
-                    } else {
-                        'Extracted UniDic dictionary is missing dicdir/sys.dic'
-                    }
-                    Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
-                }
+            $unidicBytes = [System.Text.Encoding]::UTF8.GetBytes($installUnidicCode)
+            $unidicB64 = [Convert]::ToBase64String($unidicBytes)
+            $extractRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import base64; exec(base64.b64decode('$unidicB64').decode('utf-8'))", $unidicZip, $unidicVer)
+            if ($extractRes.ExitCode -eq 0 -and (Test-UnidicReady -PythonPath $ResolvedPy)) {
+                $unidicOk = $true
+                Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
             } else {
-                $unidicErr = $curlRes.RootError
-                Write-Step "[STAGE] Resumable UniDic download failed ($unidicErr); falling back to python -m unidic download..."
+                $unidicErr = if (-not [string]::IsNullOrWhiteSpace($extractRes.RootError)) {
+                    $extractRes.RootError
+                } else {
+                    'Extracted UniDic dictionary is missing dicdir/sys.dic'
+                }
+                Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
             }
         }
         if (-not $unidicOk) {
@@ -1119,7 +1220,9 @@ print("PREWARM_OK", flush=True)
     }
 
     Write-Step '[PROGRESS] 96% Verifying imports and writing ready stamp...'
-    $verifyRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import torch, numpy, librosa, transformers, openvoice, melo; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)")
+    $env:NLTK_DATA = $NltkDataDir
+    $env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
+    $verifyRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import torch, numpy, librosa, transformers, openvoice.api, melo.api; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)")
     if ($verifyRes.ExitCode -ne 0) {
         $detail = if (-not [string]::IsNullOrWhiteSpace($verifyRes.RootError)) { ": $($verifyRes.RootError)" } else { '' }
         throw "Unified Python OpenVoice V2 + MeloTTS import self-check failed$detail"
