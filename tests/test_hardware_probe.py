@@ -46,7 +46,7 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
             cpu_cores=8,
             ram_mb=32768,
         )
-        assert report["recommended_tier"] == "high"
+        assert report["recommended_tier"] == "medium"
         best = report["best_gpu"]
         assert best is not None
         assert best["dedicated_vram_mb"] == vram_gb * 1024
@@ -55,6 +55,10 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
         assert best["is_virtual_filtered"] is False
         assert f"{vram_gb:.1f} GB" in report["recommendation_text"]
         assert "OpenVoice V2" in report["recommendation_text"]
+        if "AMD" in name:
+            assert "AMD ROCm" in report["recommendation_text"]
+        else:
+            assert "NVIDIA CUDA" in report["recommendation_text"]
         assert "http://" not in report["recommendation_text"]
         assert "https://" not in report["recommendation_text"]
 
@@ -159,7 +163,7 @@ def test_dual_gpu_laptop_picks_rtx_4060_and_dedupes_luid() -> None:
     assert report["best_gpu"]["vendor"] == "NVIDIA"
     assert report["best_gpu"]["dedicated_vram_mb"] == 8192
     assert report["best_gpu"]["is_discrete"] is True
-    assert report["recommended_tier"] == "high"
+    assert report["recommended_tier"] == "medium"
 
 
 def test_intel_and_amd_igpu_classification() -> None:
@@ -189,7 +193,7 @@ def test_intel_and_amd_igpu_classification() -> None:
         ram_mb=16384,
     )
     assert report_arc["best_gpu"]["is_discrete"] is True
-    assert report_arc["recommended_tier"] == "high"
+    assert report_arc["recommended_tier"] == "medium"
 
     report_amd_apu = hw.probe_hardware(
         adapters=[

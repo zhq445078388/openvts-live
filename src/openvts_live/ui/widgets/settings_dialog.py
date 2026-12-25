@@ -150,12 +150,18 @@ class _VoiceLabInstallWorker(QThread):
         runtime_dir: str,
         python_exe: str,
         cancel_event: threading.Event,
+        device_mode: str = "auto",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._runtime_dir = runtime_dir
         self._python_exe = python_exe
         self._cancel_event = cancel_event
+        self._device_mode = (
+            device_mode
+            if device_mode in ("auto", "cpu", "gpu", "cuda", "rocm")
+            else "auto"
+        )
         self._proc: subprocess.Popen[str] | None = None
 
     def request_cancel(self) -> None:
@@ -192,6 +198,8 @@ class _VoiceLabInstallWorker(QThread):
             self._runtime_dir,
             "-PythonExe",
             python_exe,
+            "-DeviceMode",
+            self._device_mode,
             "-MirrorMode",
             "auto",
         ]
@@ -829,13 +837,21 @@ class SettingsDialog(QDialog):
             caps = TTS_CAPABILITIES[tier_key]
             if tier_key == "low":
                 self.tts_tier_combo.addItem(f"{caps.label_zh}（默认）", tier_key)
+            elif caps.implemented:
+                self.tts_tier_combo.addItem(caps.label_zh, tier_key)
             else:
                 self.tts_tier_combo.addItem(f"{caps.label_zh}（即将推出）", tier_key)
                 if isinstance(tier_model, QStandardItemModel):
                     item = tier_model.item(idx)
                     if item is not None:
                         item.setEnabled(False)
+        self.tts_tier_combo.currentIndexChanged.connect(self._on_tts_tier_changed)
         tts_form.addRow("语音档位", self.tts_tier_combo)
+
+        self.tts_device_status_label = QLabel("", tts_card)
+        self.tts_device_status_label.setWordWrap(True)
+        self.tts_device_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        tts_form.addRow("", self.tts_device_status_label)
 
         self.tts_tier_notice_label = QLabel("", tts_card)
         self.tts_tier_notice_label.setWordWrap(True)
@@ -1120,16 +1136,18 @@ class SettingsDialog(QDialog):
         self._set_danmaku_position_ui(str(getattr(dm, "danmaku_position", "top_right")))
 
         raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
-        if raw_tier in ("medium", "high"):
+        tier_caps = TTS_CAPABILITIES.get(raw_tier)  # type: ignore[arg-type]
+        if tier_caps is not None and tier_caps.implemented:
+            self._set_combo_data(self.tts_tier_combo, raw_tier)
+            self.tts_tier_notice_label.clear()
+            self.tts_tier_notice_label.setVisible(False)
+        else:
             self._set_combo_data(self.tts_tier_combo, "low")
             self.tts_tier_notice_label.setText(
                 "原配置选择了暂未开放的档位，已自动切回标准档（保存后生效）。"
             )
             self.tts_tier_notice_label.setVisible(True)
-        else:
-            self._set_combo_data(self.tts_tier_combo, "low")
-            self.tts_tier_notice_label.clear()
-            self.tts_tier_notice_label.setVisible(False)
+        self._refresh_tts_device_hint()
         self._set_combo_data(
             self.tts_language_combo, str(getattr(cfg.audio, "tts_language", "ZH"))
         )
@@ -1161,6 +1179,114 @@ class SettingsDialog(QDialog):
             set_fn = getattr(ctrl, "set_attention_gaze", None)
             if callable(set_fn):
                 set_fn(pos_key)
+
+    def _on_tts_tier_changed(self) -> None:
+        self._refresh_tts_device_hint()
+
+    def _refresh_tts_device_hint(self) -> None:
+        from openvts_live.storage.hardware import probe_hardware
+        from openvts_live.tts.gpu_runtime import (
+            detect_torch_gpu_runtime,
+            format_gpu_backend_label,
+            resolve_inference_device,
+        )
+
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        gpu_rt = detect_torch_gpu_runtime()
+        if selected_tier == "medium":
+            cfg_dev = str(getattr(self._config.audio, "tts_device", "auto") or "auto").strip()
+            env_dev = os.environ.get("VOICELAB_DEVICE", "").strip()
+            configured_device = (
+                cfg_dev
+                if cfg_dev.lower() not in ("", "auto", "自动")
+                else (env_dev if env_dev else "gpu")
+            )
+            try:
+                resolved = resolve_inference_device(
+                    configured_device,
+                    fallback_to_cpu=True,
+                    runtime=gpu_rt,
+                )
+            except ValueError as exc:
+                self.tts_device_status_label.setText(
+                    f"当前推理设备配置无效（{exc}），将自动回退到 CPU 运行。"
+                )
+                return
+
+            if not resolved.used_cpu_fallback and resolved.backend != "cpu":
+                backend_label = format_gpu_backend_label(resolved.backend, resolved.vendor)
+                vram_text = (
+                    f"（{gpu_rt.vram_total_mb / 1024.0:.1f} GB 显存）"
+                    if gpu_rt.vram_total_mb
+                    else ""
+                )
+                gpu_desc = f"{backend_label} · {resolved.gpu_name or 'GPU'}{vram_text}"
+                self.tts_device_status_label.setText(
+                    f"当前推理设备：GPU 加速已就绪（{gpu_desc}）"
+                )
+                return
+
+            if resolved.used_cpu_fallback and gpu_rt.available:
+                self.tts_device_status_label.setText(
+                    f"当前配置的推理设备（{resolved.requested}）不可用："
+                    f"{resolved.fallback_reason}，将自动回退到 CPU 运行。"
+                )
+                return
+
+            if resolved.backend == "cpu" and resolved.requested == "cpu":
+                self.tts_device_status_label.setText("当前推理设备：CPU（已手动指定为 cpu）")
+                return
+        elif gpu_rt.available:
+            backend_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
+            vram_text = (
+                f"（{gpu_rt.vram_total_mb / 1024.0:.1f} GB 显存）"
+                if gpu_rt.vram_total_mb
+                else ""
+            )
+            gpu_desc = f"{backend_label} · {gpu_rt.gpu_name or 'GPU'}{vram_text}"
+            self.tts_device_status_label.setText(
+                f"当前推理设备：CPU（已检测到可用 GPU：{gpu_desc}，可切换到中档加速）"
+            )
+            return
+
+        hw_gpu: dict[str, Any] | None = None
+        try:
+            hw_report = probe_hardware()
+            cand = hw_report.get("best_gpu")
+            if (
+                isinstance(cand, dict)
+                and cand.get("is_discrete")
+                and not cand.get("is_virtual_filtered")
+            ):
+                hw_gpu = cand
+        except Exception:
+            hw_gpu = None
+
+        if selected_tier == "medium":
+            if hw_gpu is not None:
+                hw_name = str(hw_gpu.get("name") or "独立显卡")
+                hw_vendor = str(hw_gpu.get("vendor") or "")
+                accel = (
+                    "AMD ROCm"
+                    if hw_vendor == "AMD"
+                    else ("NVIDIA CUDA" if hw_vendor == "NVIDIA" else "GPU")
+                )
+                self.tts_device_status_label.setText(
+                    f"检测到独立显卡 {hw_name}，当前环境尚未启用 {accel} 版 PyTorch；"
+                    "点击下方「安装/修复说话声音」可自动配置 GPU，未就绪前将自动回退 CPU。"
+                )
+            else:
+                self.tts_device_status_label.setText(
+                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，选择中档时将自动回退到 CPU 运行。"
+                )
+        else:
+            if hw_gpu is not None:
+                hw_name = str(hw_gpu.get("name") or "独立显卡")
+                self.tts_device_status_label.setText(
+                    f"当前推理设备：CPU（检测到独立显卡 {hw_name}，可切换到中档启用 GPU 加速）"
+                )
+            else:
+                self.tts_device_status_label.setText("当前推理设备：CPU（低档默认）")
 
     def _refresh_voicelab_status(self, runtime_dir: str | None = None) -> dict[str, Any]:
         target = (
@@ -1212,10 +1338,13 @@ class SettingsDialog(QDialog):
         runtime_dir = (
             str(Path(raw_rt).expanduser().resolve()) if raw_rt else raw_rt
         )
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        device_mode = "gpu" if selected_tier == "medium" else "cpu"
         worker = _VoiceLabInstallWorker(
             runtime_dir=runtime_dir,
             python_exe=resolve_console_python_exe(sys.executable),
             cancel_event=cancel_event,
+            device_mode=device_mode,
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)
@@ -1244,7 +1373,11 @@ class SettingsDialog(QDialog):
         self.voicelab_install_btn.setEnabled(True)
         self.voicelab_cancel_btn.setVisible(False)
         self.voicelab_progress_bar.setVisible(False)
+        from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
+
+        invalidate_gpu_runtime_cache()
         status = self._refresh_voicelab_status()
+        self._refresh_tts_device_hint()
         if data.get("success") or status.get("ready"):
             self.voicelab_progress_label.setText(
                 "语音引擎已就绪，保存设置后立即生效。"
@@ -1572,7 +1705,12 @@ class SettingsDialog(QDialog):
         cfg.audio.barge_in_enabled = self.barge_in_checkbox.isChecked()
         cfg.audio.subtitle_port = self.subtitle_port_spin.value()
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        cfg.audio.tts_tier = selected_tier if selected_tier == "low" else "low"  # type: ignore[assignment]
+        selected_caps = TTS_CAPABILITIES.get(selected_tier)  # type: ignore[arg-type]
+        cfg.audio.tts_tier = (
+            selected_tier
+            if (selected_caps is not None and selected_caps.implemented)
+            else "low"
+        )  # type: ignore[assignment]
         cfg.audio.tts_language = str(self.tts_language_combo.currentData() or "ZH")  # type: ignore[assignment]
         cfg.audio.tts_speed_multiplier = round(float(self.tts_speed_mult_spin.value()), 2)
         cfg.audio.tts_postprocess = {

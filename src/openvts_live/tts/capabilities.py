@@ -1,10 +1,10 @@
 """Single-source capability table for the 3-tier TTS architecture (low / medium / high).
 
-Only the ``low`` tier (OpenVoice V2 + MeloTTS, unified Python 3.11.9 in-process)
-is currently implemented. ``medium`` and ``high`` are forward-looking stubs that
-safely fall back to ``low`` at runtime. ``high`` assumes full legacy/advanced
-capabilities so LLM schemas, prompts, and streaming unlock automatically once a
-high-tier engine is wired in.
+- ``low``: OpenVoice V2 + MeloTTS on CPU (unified Python 3.11 in-process).
+- ``medium``: OpenVoice V2 + MeloTTS on GPU (NVIDIA CUDA / AMD ROCm / DirectML,
+  in-process with safe CPU fallback and low-latency sentence streaming).
+- ``high``: Forward-looking stub with full native emotion capabilities that
+  safely falls back at runtime until a high-tier engine is wired in.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ class TTSCapabilities:
 TTS_CAPABILITIES: dict[TTSTier, TTSCapabilities] = {
     "low": TTSCapabilities(
         tier="low",
-        label_zh="低档 · OpenVoice V2 + MeloTTS",
+        label_zh="低档 · OpenVoice V2 + MeloTTS（CPU）",
         implemented=True,
         supports_native_emotion=False,
         supports_inline_emotion_tag=False,
@@ -53,8 +53,8 @@ TTS_CAPABILITIES: dict[TTSTier, TTSCapabilities] = {
     ),
     "medium": TTSCapabilities(
         tier="medium",
-        label_zh="中档（暂未接入）",
-        implemented=False,
+        label_zh="中档 · OpenVoice V2 + MeloTTS（GPU 加速）",
+        implemented=True,
         supports_native_emotion=False,
         supports_inline_emotion_tag=False,
         supports_streaming=True,
@@ -110,7 +110,7 @@ def format_tts_prompt_guidance(caps: TTSCapabilities) -> str:
         )
     else:
         lines.append(
-            "当前低档语音引擎不支持原生情感合成；请优先用文字措辞、句内 <表情=.../>、"
+            "当前语音引擎不支持原生情感合成；请优先用文字措辞、句内 <表情=.../>、"
             "<动作=.../> 与音量/速度/音调/停顿等韵律标签表达情绪"
             "（需要持续保持时再用 vts_set_emotion）。"
         )

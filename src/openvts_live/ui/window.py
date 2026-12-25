@@ -2028,6 +2028,7 @@ class OpenVTSMainWindow(FluentWindow):
         )
         return (
             str(getattr(audio_cfg, "tts_tier", "low") or "low"),
+            str(getattr(audio_cfg, "tts_device", "auto") or "auto"),
             str(getattr(audio_cfg, "tts_language", "ZH") or "ZH"),
             round(float(getattr(audio_cfg, "tts_speed_multiplier", 1.0)), 3),
             str(getattr(audio_cfg, "tts_runtime_dir", "") or ""),

@@ -16,6 +16,7 @@ change.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -36,6 +37,27 @@ def _embedding_cache_path(speaker: str, file_checksum: str) -> Path:
     return d / f"{file_checksum}.pt"
 
 
+def _safe_torch_load(path: Path | str, map_location: Any) -> Any:
+    """Load a cached PyTorch embedding safely (prefers weights_only=True)."""
+    import pickle
+    import torch
+
+    base_kwargs: dict[str, Any] = {"map_location": map_location}
+    supports_weights_only = False
+    try:
+        supports_weights_only = "weights_only" in inspect.signature(torch.load).parameters
+    except (TypeError, ValueError):
+        supports_weights_only = False
+
+    if supports_weights_only:
+        try:
+            return torch.load(path, weights_only=True, **base_kwargs)
+        except (pickle.UnpicklingError, RuntimeError):
+            # Compatibility fallback for legacy pickled embedding caches.
+            return torch.load(path, weights_only=False, **base_kwargs)
+    return torch.load(path, **base_kwargs)
+
+
 def get_file_embedding(converter: Any, speaker: str, file_path: Path):
     """Return the cached (or freshly extracted) tone-color embedding for one recording."""
     import torch
@@ -43,10 +65,13 @@ def get_file_embedding(converter: Any, speaker: str, file_path: Path):
     checksum = storage.checksum_file(file_path)
     cache_path = _embedding_cache_path(speaker, checksum)
     if cache_path.exists():
-        return torch.load(cache_path, map_location=converter.device)
+        return _safe_torch_load(cache_path, map_location=converter.device)
 
     se = converter.extract_se([str(file_path)])
-    torch.save(se, cache_path)
+    # Always persist cached embeddings on CPU so GPU <-> CPU switches never
+    # fail when reloading an embedding created on another device.
+    to_save = se.detach().cpu() if hasattr(se, "detach") else se
+    torch.save(to_save, cache_path)
     return se
 
 

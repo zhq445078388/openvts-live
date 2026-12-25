@@ -16,6 +16,20 @@ from openvts_live.tts.engine import (
     SyntheticFallbackTTSEngine,
 )
 from openvts_live.tts.factory import create_tts_engine
+from openvts_live.tts.gpu_runtime import (
+    GPUBackend,
+    GPUDeviceEntry,
+    GPUVendor,
+    ResolvedDevice,
+    TorchGPURuntime,
+    clear_torch_gpu_cache,
+    detect_torch_gpu_runtime,
+    format_gpu_backend_label,
+    normalize_device_preference,
+    resolve_inference_device,
+    rocm_conv_inference_context,
+    suggest_amd_rocm_arch,
+)
 from openvts_live.tts.lipsync import LipSyncAnalyzer, LipSyncFrame
 from openvts_live.tts.pitch import shift_pitch_formant_preserving
 from openvts_live.tts.playback import AudioOutputDevice, AudioPlayer, list_output_devices
@@ -51,6 +65,7 @@ from openvts_live.tts.subtitles import SubtitleBroadcaster, render_obs_subtitle_
 from openvts_live.tts.voicemixer_engine import (
     ENGINE_NAME_OPENVOICE_MELO,
     OpenVoiceMixerTTSEngine,
+    clear_melo_bert_device_caches,
     split_text_for_voicemixer,
 )
 
@@ -60,9 +75,13 @@ __all__ = [
     "DEFAULT_POSTPROCESS_OPTIONS",
     "ENGINE_NAME_FALLBACK",
     "ENGINE_NAME_OPENVOICE_MELO",
+    "GPUBackend",
+    "GPUDeviceEntry",
+    "GPUVendor",
     "LipSyncAnalyzer",
     "LipSyncFrame",
     "OpenVoiceMixerTTSEngine",
+    "ResolvedDevice",
     "RichTextSegment",
     "RichTextStyle",
     "SPEECH_STYLES",
@@ -81,15 +100,21 @@ __all__ = [
     "TTSSynthesizer",
     "TTSTier",
     "TimedStageCue",
+    "TorchGPURuntime",
     "apply_extended_speech_style",
     "apply_soft_limiter",
     "apply_speech_style",
     "build_tts_speak_tool_description",
+    "clear_melo_bert_device_caches",
+    "clear_torch_gpu_cache",
     "create_tts_engine",
+    "detect_torch_gpu_runtime",
+    "format_gpu_backend_label",
     "format_tts_prompt_guidance",
     "get_tts_capabilities",
     "has_rich_text_markup",
     "list_output_devices",
+    "normalize_device_preference",
     "normalize_postprocess_options",
     "normalize_speech_style",
     "normalize_spoken_text",
@@ -97,8 +122,11 @@ __all__ = [
     "parse_rich_text",
     "postprocess_audio",
     "render_obs_subtitle_html",
+    "resolve_inference_device",
+    "rocm_conv_inference_context",
     "shift_pitch_formant_preserving",
     "split_text_for_voicemixer",
     "strip_rich_text",
+    "suggest_amd_rocm_arch",
     "synthesize_rich_text_async",
 ]

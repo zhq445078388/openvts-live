@@ -23,6 +23,7 @@ DXGI_ADAPTER_FLAG_SOFTWARE = 2
 DXGI_ERROR_NOT_FOUND = -2005270526  # 0x887A0002 as signed LONG
 
 DISCRETE_MIN_VRAM_MB = 2048
+MEDIUM_GPU_MIN_VRAM_MB = 4096
 ENHANCED_GPU_MIN_VRAM_MB = 6144
 ZIPVOICE_CPU_MIN_CORES = 4
 ZIPVOICE_CPU_MIN_RAM_MB = 8192
@@ -471,22 +472,55 @@ def recommend_voice_tier(
         best_gpu is not None
         and not best_gpu.get("is_virtual_filtered")
         and bool(best_gpu.get("is_discrete"))
-        and int(best_gpu.get("dedicated_vram_mb") or 0) >= ENHANCED_GPU_MIN_VRAM_MB
+        and int(best_gpu.get("dedicated_vram_mb") or 0) >= MEDIUM_GPU_MIN_VRAM_MB
     ):
         gpu_name = str(best_gpu.get("name") or "独立显卡")
+        vendor = str(best_gpu.get("vendor") or "").strip()
         vram_gb = int(best_gpu.get("dedicated_vram_mb") or 0) / 1024.0
-        text = (
-            f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），硬件已满足高档语音要求。"
-            "当前版本默认使用纯 CPU 低档（OpenVoice V2 + MeloTTS，支持中/英/日三语与多轨混音）；"
-            "中档 / 高档引擎将在后续版本接入。"
-        )
-        return "high", text
+        if vendor == "AMD":
+            from openvts_live.tts.gpu_runtime import suggest_amd_rocm_arch
+
+            rocm_arch = suggest_amd_rocm_arch(gpu_name)
+            if rocm_arch:
+                text = (
+                    f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
+                    "推荐使用中档（OpenVoice V2 + MeloTTS · AMD ROCm GPU 加速，"
+                    "支持中/英/日三语与多轨混音）；"
+                    "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
+                )
+            else:
+                text = (
+                    f"检测到 AMD 独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
+                    "当前型号需手动配置 ROCm 或 DirectML 环境，未配置时将自动回退低档 CPU；"
+                    "推荐使用中档（OpenVoice V2 + MeloTTS，支持中/英/日三语与多轨混音），"
+                    "高档全功能引擎将在后续版本接入。"
+                )
+        elif vendor == "Intel":
+            text = (
+                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
+                "中档可选 GPU 加速（需自行安装 DirectML 环境，否则将自动回退 CPU）；"
+                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
+            )
+        elif vendor == "NVIDIA":
+            text = (
+                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
+                "推荐使用中档（OpenVoice V2 + MeloTTS · NVIDIA CUDA GPU 加速，"
+                "支持中/英/日三语与多轨混音）；"
+                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
+            )
+        else:
+            text = (
+                f"检测到独立显卡 {gpu_name}（约 {vram_gb:.1f} GB 显存），"
+                "推荐使用中档（OpenVoice V2 + MeloTTS · GPU 加速，支持中/英/日三语与多轨混音）；"
+                "也可随时切回低档纯 CPU 运行，高档全功能引擎将在后续版本接入。"
+            )
+        return "medium", text
 
     if cores >= ZIPVOICE_CPU_MIN_CORES and mem_mb >= ZIPVOICE_CPU_MIN_RAM_MB:
         text = (
             f"当前设备为纯 CPU 环境（{cores} 核 / {ram_gb:.0f} GB 内存），"
             "推荐使用默认低档（OpenVoice V2 + MeloTTS，支持中/英/日三语与最多 12 轨融合）；"
-            "中档 / 高档引擎将在后续版本接入。"
+            "有 NVIDIA / AMD 独立显卡的机器可启用中档 GPU 加速，高档引擎将在后续版本接入。"
         )
         return "low", text
 
@@ -544,6 +578,7 @@ __all__ = [
     "DXGI_ADAPTER_FLAG_REMOTE",
     "DXGI_ADAPTER_FLAG_SOFTWARE",
     "ENHANCED_GPU_MIN_VRAM_MB",
+    "MEDIUM_GPU_MIN_VRAM_MB",
     "RawAdapterDescriptor",
     "VENDOR_NAMES",
     "ZIPVOICE_CPU_MIN_CORES",

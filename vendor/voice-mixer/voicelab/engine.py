@@ -10,8 +10,11 @@ actual synthesis is requested.
 from __future__ import annotations
 
 import atexit
+import gc
+import inspect
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -167,6 +170,88 @@ def _stub_unused_cloud_backends():
     _stub("google.auth.exceptions", DefaultCredentialsError=type("DefaultCredentialsError", (Exception,), {}))
 
 
+_MELO_BERT_MODULES: tuple[str, ...] = (
+    "melo.text.chinese_bert",
+    "melo.text.chinese_mix_bert",
+    "melo.text.japanese_bert",
+    "melo.text.english_bert",
+    "melo.text.french_bert",
+    "melo.text.spanish_bert",
+    "melo.text.korean_bert",
+)
+
+
+def clear_melo_bert_caches() -> None:
+    """Drop MeloTTS's module-level BERT caches before changing inference device.
+
+    MeloTTS caches BERT weights in module globals keyed only by model id (not
+    device). Switching between CPU and GPU (NVIDIA CUDA or AMD ROCm) without
+    clearing them triggers "Expected all tensors to be on the same device".
+    """
+    for name in _MELO_BERT_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        models = getattr(module, "models", None)
+        if isinstance(models, dict):
+            models.clear()
+        if hasattr(module, "model"):
+            setattr(module, "model", None)
+
+
+def _safe_torch_load(path: Path | str, map_location: Any) -> Any:
+    """Load a PyTorch checkpoint safely across PyTorch 2.3..2.13+ (prefers weights_only=True)."""
+    import pickle
+    import torch
+
+    base_kwargs: dict[str, Any] = {"map_location": map_location}
+    supports_weights_only = False
+    try:
+        supports_weights_only = "weights_only" in inspect.signature(torch.load).parameters
+    except (TypeError, ValueError):
+        supports_weights_only = False
+
+    if supports_weights_only:
+        try:
+            return torch.load(path, weights_only=True, **base_kwargs)
+        except (pickle.UnpicklingError, RuntimeError):
+            # Compatibility fallback for legacy pickled checkpoints.
+            return torch.load(path, weights_only=False, **base_kwargs)
+    return torch.load(path, **base_kwargs)
+
+
+def _normalize_device_string(device: Optional[str]) -> Optional[str]:
+    if device is None:
+        return None
+    raw = str(device).strip()
+    if not raw:
+        return None
+    lower = raw.lower()
+    if lower in ("auto", "自动"):
+        return None
+    if lower == "cpu":
+        return "cpu"
+    if lower in ("gpu", "cuda", "rocm", "hip"):
+        return "cuda:0"
+    for prefix in ("gpu:", "rocm:", "hip:"):
+        if lower.startswith(prefix):
+            idx = lower[len(prefix) :].strip()
+            if idx.isdigit():
+                return f"cuda:{idx}"
+    if lower.startswith("cuda:"):
+        idx = lower[5:].strip()
+        if idx.isdigit():
+            return f"cuda:{idx}"
+    if lower in ("directml", "dml"):
+        return "privateuseone:0"
+    for prefix in ("directml:", "dml:", "privateuseone:"):
+        if lower.startswith(prefix):
+            idx = lower[len(prefix) :].strip()
+            if idx.isdigit():
+                return f"privateuseone:{idx}"
+    return raw
+
+
 class CheckpointsNotFound(RuntimeError):
     pass
 
@@ -183,7 +268,7 @@ class OpenVoiceEngine:
     to construct."""
 
     def __init__(self, device: Optional[str] = None):
-        self._device = device
+        self._device = _normalize_device_string(device)
         self._converter = None
         self._tts_models: dict[str, Any] = {}
         self._qwen_worker: Optional[_QwenWorkerProcess] = None
@@ -192,8 +277,23 @@ class OpenVoiceEngine:
     def device(self) -> str:
         if self._device is None:
             import torch
-            self._device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            # Covers both NVIDIA CUDA and AMD ROCm/HIP builds of PyTorch.
+            if torch.cuda.is_available():
+                self._device = "cuda:0"
+            else:
+                self._device = "cpu"
         return self._device
+
+    @property
+    def torch_device(self) -> Any:
+        """Return a torch-compatible device object (supports DirectML privateuseone)."""
+        dev = self.device
+        if dev.startswith("privateuseone:"):
+            idx = int(dev.split(":", 1)[1])
+            import torch_directml
+
+            return torch_directml.device(idx)
+        return dev
 
     @property
     def converter(self):
@@ -211,15 +311,22 @@ class OpenVoiceEngine:
                 f"OpenVoice converter checkpoints not found under {config.CONVERTER_DIR}. "
                 "Run scripts/download_checkpoints.sh first."
             )
-        converter = ToneColorConverter(str(config_path), device=self.device)
+        converter = ToneColorConverter(str(config_path), device=self.torch_device)
         converter.load_ckpt(str(ckpt_path))
         return converter
 
     def _tts_model(self, language: str):
         if language not in self._tts_models:
             _stub_unused_cloud_backends()
+            dev_arg: Any = self.device
+            if isinstance(dev_arg, str) and dev_arg.startswith("privateuseone:"):
+                # Import torch_directml to register the privateuseone backend while
+                # passing a string to MeloTTS (which executes `'cuda' in device`).
+                import torch_directml  # noqa: F401
+            else:
+                dev_arg = self.torch_device
             from melo.api import TTS
-            self._tts_models[language] = TTS(language=language, device=self.device)
+            self._tts_models[language] = TTS(language=language, device=dev_arg)
         return self._tts_models[language]
 
     @property
@@ -228,16 +335,29 @@ class OpenVoiceEngine:
             self._qwen_worker = _QwenWorkerProcess(config.QWEN_MODEL_ID, config.QWEN_BASE_MODEL_ID, self.device)
         return self._qwen_worker
 
+    def release_models(self) -> None:
+        """Drop loaded converter, MeloTTS models, BERT caches, and GPU allocator cache."""
+        self._converter = None
+        self._tts_models.clear()
+        clear_melo_bert_caches()
+        try:
+            gc.collect()
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def close(self) -> None:
         if self._qwen_worker is not None:
             self._qwen_worker.close()
             self._qwen_worker = None
+        self.release_models()
 
     def _generate_base_audio_melo(self, text: str, language: str, speed: float,
                                    base_speaker_key: Optional[str], out_path: Path) -> tuple[str, Any]:
         """Returns (resolved_base_speaker_key, source_se) after writing base audio to out_path."""
-        import torch
-
         model = self._tts_model(language)
         resolved_key = base_speaker_key or next(iter(model.hps.data.spk2id.keys()))
         if resolved_key not in model.hps.data.spk2id:
@@ -251,7 +371,7 @@ class OpenVoiceEngine:
         source_se_path = config.BASE_SPEAKER_SE_DIR / f"{se_name}.pth"
         if not source_se_path.exists():
             raise CheckpointsNotFound(f"missing base speaker embedding: {source_se_path}")
-        source_se = torch.load(source_se_path, map_location=self.device)
+        source_se = _safe_torch_load(source_se_path, map_location=self.torch_device)
 
         model.tts_to_file(text, speaker_id, str(out_path), speed=speed)
         return resolved_key, source_se
@@ -411,6 +531,10 @@ class OpenVoiceEngine:
             "base_speaker_key": None if use_native else (base_speaker_key or "auto"),
             "mix": resolved_mix,
             "postprocess": postprocess_options,
+            # CPU and GPU can differ slightly in floating-point output; keep
+            # their cache entries separate so a device switch never serves an
+            # audio file produced on the other device.
+            "device": self.device,
         }
         cache_key = storage.compute_cache_key(canonical_params)
 
@@ -527,6 +651,7 @@ class OpenVoiceEngine:
             "tau": tau,
             "base_speaker_key": base_speaker_key or "auto",
             "mix": resolved_mix,
+            "device": self.device,
         }
         cache_key = storage.compute_cache_key(canonical_params)
 

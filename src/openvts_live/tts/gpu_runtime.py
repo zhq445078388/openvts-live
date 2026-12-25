@@ -1,0 +1,699 @@
+"""Runtime GPU backend detection and device resolution for NVIDIA CUDA and AMD ROCm/DirectML.
+
+Designed to stay completely import-light (``torch`` and ``torch_directml`` are
+only imported lazily inside probe functions) and deterministic under unit tests
+via optional module injection.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import importlib
+import os
+import re
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+GPUBackend = Literal["cuda", "rocm", "directml", "cpu"]
+GPUVendor = Literal["NVIDIA", "AMD", "Intel", "Unknown", "CPU"]
+
+_SENTINEL = object()
+_GPU_RUNTIME_CACHE_LOCK = threading.Lock()
+_CACHED_GPU_RUNTIME: TorchGPURuntime | None = None
+_VIRTUAL_NAME_RE = re.compile(
+    r"microsoft\s+basic\s+render|basic\s+render\s+driver|oray|gameviewer|parsec|vmware|virtualbox|rdp",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GPUDeviceEntry:
+    """Single Torch-addressable GPU device."""
+
+    index: int
+    torch_device: str
+    name: str
+    vendor: GPUVendor
+    backend: GPUBackend
+    vram_total_mb: int | None = None
+    vram_free_mb: int | None = None
+    gcn_arch: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "torch_device": self.torch_device,
+            "name": self.name,
+            "vendor": self.vendor,
+            "backend": self.backend,
+            "vram_total_mb": self.vram_total_mb,
+            "vram_free_mb": self.vram_free_mb,
+            "gcn_arch": self.gcn_arch,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class TorchGPURuntime:
+    """Snapshot of the active Python interpreter's PyTorch GPU capabilities."""
+
+    available: bool
+    backend: GPUBackend
+    vendor: GPUVendor
+    device: str
+    gpu_name: str | None = None
+    device_count: int = 0
+    vram_total_mb: int | None = None
+    vram_free_mb: int | None = None
+    torch_version: str | None = None
+    cuda_version: str | None = None
+    hip_version: str | None = None
+    gcn_arch: str | None = None
+    devices: tuple[GPUDeviceEntry, ...] = field(default_factory=tuple)
+    reason: str = ""
+
+    @property
+    def cuda_available(self) -> bool:
+        return self.available and self.backend == "cuda"
+
+    @property
+    def rocm_available(self) -> bool:
+        return self.available and self.backend == "rocm"
+
+    @property
+    def directml_available(self) -> bool:
+        return self.available and self.backend == "directml"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "backend": self.backend,
+            "vendor": self.vendor,
+            "device": self.device,
+            "gpu_name": self.gpu_name,
+            "device_count": self.device_count,
+            "vram_total_mb": self.vram_total_mb,
+            "vram_free_mb": self.vram_free_mb,
+            "torch_version": self.torch_version,
+            "cuda_version": self.cuda_version,
+            "hip_version": self.hip_version,
+            "gcn_arch": self.gcn_arch,
+            "cuda_available": self.cuda_available,
+            "rocm_available": self.rocm_available,
+            "directml_available": self.directml_available,
+            "devices": [d.to_dict() for d in self.devices],
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedDevice:
+    """Result of resolving a user/tier device preference against runtime GPU availability."""
+
+    requested: str
+    device: str
+    backend: GPUBackend
+    vendor: GPUVendor
+    gpu_name: str | None
+    used_cpu_fallback: bool
+    fallback_reason: str
+    runtime: TorchGPURuntime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requested_device": self.requested,
+            "device": self.device,
+            "backend": self.backend,
+            "vendor": self.vendor,
+            "gpu_name": self.gpu_name,
+            "used_cpu_fallback": self.used_cpu_fallback,
+            "fallback_reason": self.fallback_reason,
+            "gpu_available": self.runtime.available,
+            "cuda_available": self.runtime.cuda_available,
+            "rocm_available": self.runtime.rocm_available,
+            "directml_available": self.runtime.directml_available,
+            "vram_total_mb": self.runtime.vram_total_mb,
+            "vram_free_mb": self.runtime.vram_free_mb,
+            "torch_version": self.runtime.torch_version,
+            "hip_version": self.runtime.hip_version,
+            "cuda_version": self.runtime.cuda_version,
+            "gcn_arch": self.runtime.gcn_arch,
+            "devices": [d.to_dict() for d in self.runtime.devices],
+        }
+
+
+def _infer_vendor_from_name(name: str) -> GPUVendor:
+    lower = (name or "").lower()
+    if any(tok in lower for tok in ("amd", "radeon", "instinct", "gfx")):
+        return "AMD"
+    if any(tok in lower for tok in ("nvidia", "geforce", "rtx", "gtx", "quadro", "tesla")):
+        return "NVIDIA"
+    if any(tok in lower for tok in ("intel", "arc", "iris", "uhd")):
+        return "Intel"
+    return "Unknown"
+
+
+def format_gpu_backend_label(backend: str, vendor: str = "") -> str:
+    """Return a concise human-readable accelerator label."""
+    key = (backend or "cpu").strip().lower()
+    if key == "rocm":
+        return "AMD ROCm"
+    if key == "cuda":
+        return "NVIDIA CUDA"
+    if key == "directml":
+        v = (vendor or "").strip()
+        return f"{v} DirectML" if v and v not in ("Unknown", "CPU") else "DirectML"
+    return "CPU"
+
+
+def suggest_amd_rocm_arch(gpu_name: str) -> str | None:
+    """Map common AMD Radeon/PRO GPU names to their ROCm GFX architecture target."""
+    lower = (gpu_name or "").lower()
+    if not lower or not any(tok in lower for tok in ("amd", "radeon", "instinct")):
+        return None
+    # RDNA 4 Navi 44 (gfx1200) — must match RX 9060 before gfx1201 models.
+    if re.search(r"\brx\s*9060(?![0-9])", lower):
+        return "gfx1200"
+    # RDNA 4 Navi 48 (gfx1201)
+    if re.search(r"\b(?:r9700|rx\s*9070|ai\s+pro\s+r9700)(?![0-9])", lower):
+        return "gfx1201"
+    # Ryzen AI Max / Strix Halo (gfx1151)
+    if re.search(r"\b(?:8060s|8050s|strix\s*halo|ryzen\s+ai\s+max)(?![0-9])", lower):
+        return "gfx1151"
+    # RDNA 3 Navi 31 (gfx1100)
+    if re.search(r"\b(?:rx\s*7900|w7900|w7800)(?![0-9])", lower):
+        return "gfx1100"
+    # RDNA 3 Navi 32 (gfx1101)
+    if re.search(r"\b(?:rx\s*7800|rx\s*7700|w7700)(?![0-9])", lower):
+        return "gfx1101"
+    # RDNA 3 Navi 33 (gfx1102)
+    if re.search(r"\b(?:rx\s*7600|w7600|w7500)(?![0-9])", lower):
+        return "gfx1102"
+    return None
+
+
+def normalize_device_preference(value: str | None) -> str:
+    """Normalize a requested inference device string.
+
+    Accepted forms:
+    - ``auto`` / ``自动`` / ``None`` / empty -> ``"auto"``
+    - ``cpu`` -> ``"cpu"``
+    - ``gpu`` -> ``"gpu"`` (any available CUDA, ROCm, or DirectML GPU)
+    - ``gpu:<logical_idx>`` -> ``"gpu:<logical_idx>"``
+    - ``cuda`` / ``cuda:<idx>`` -> ``"cuda:0"`` / ``"cuda:<idx>"``
+    - ``rocm`` / ``rocm:<idx>`` / ``hip`` / ``hip:<idx>`` -> ``"rocm:0"`` / ``"rocm:<idx>"``
+    - ``directml`` / ``dml`` -> ``"directml"`` (primary surviving DirectML device)
+    - ``directml:<idx>`` / ``dml:<idx>`` / ``privateuseone:<idx>`` -> ``"directml:<idx>"`` (raw)
+    """
+    if value is None:
+        return "auto"
+    raw = str(value).strip()
+    if not raw:
+        return "auto"
+    lower = raw.lower()
+    if lower in ("auto", "自动"):
+        return "auto"
+    if lower == "cpu":
+        return "cpu"
+    if lower == "gpu":
+        return "gpu"
+    if lower in ("cuda",):
+        return "cuda:0"
+    if lower in ("rocm", "hip"):
+        return "rocm:0"
+    if lower in ("directml", "dml"):
+        return "directml"
+
+    for prefix, canonical in (
+        ("gpu:", "gpu"),
+        ("cuda:", "cuda"),
+        ("rocm:", "rocm"),
+        ("hip:", "rocm"),
+        ("directml:", "directml"),
+        ("dml:", "directml"),
+        ("privateuseone:", "directml"),
+    ):
+        if lower.startswith(prefix):
+            idx = lower[len(prefix) :].strip()
+            if idx.isdigit():
+                return f"{canonical}:{int(idx)}"
+            raise ValueError(
+                f"无效的推理设备索引：{value!r}（示例：auto、cpu、gpu、cuda:0、rocm:0）"
+            )
+
+    raise ValueError(
+        f"不支持的推理设备：{value!r}（可选：auto、cpu、gpu、cuda:0、rocm:0、directml:0）"
+    )
+
+
+def _probe_cuda_or_rocm(
+    torch_mod: Any,
+) -> tuple[list[GPUDeviceEntry], GPUBackend | None, str | None, str | None]:
+    version_obj = getattr(torch_mod, "version", None)
+    hip_ver = getattr(version_obj, "hip", None)
+    cuda_ver = getattr(version_obj, "cuda", None)
+    hip_str = str(hip_ver) if hip_ver else None
+    cuda_str = str(cuda_ver) if cuda_ver else None
+
+    cuda_api = getattr(torch_mod, "cuda", None)
+    if cuda_api is None:
+        return [], None, cuda_str, hip_str
+    try:
+        if not bool(cuda_api.is_available()):
+            return [], None, cuda_str, hip_str
+        count = int(cuda_api.device_count())
+    except Exception:
+        return [], None, cuda_str, hip_str
+
+    if count <= 0:
+        return [], None, cuda_str, hip_str
+
+    entries: list[GPUDeviceEntry] = []
+    detected_backend: GPUBackend | None = None
+    for idx in range(count):
+        try:
+            name = str(cuda_api.get_device_name(idx) or f"GPU {idx}").strip()
+        except Exception:
+            name = f"GPU {idx}"
+
+        is_amd = bool(hip_str) or _infer_vendor_from_name(name) == "AMD"
+        backend: GPUBackend = "rocm" if is_amd else "cuda"
+        vendor: GPUVendor = "AMD" if is_amd else _infer_vendor_from_name(name)
+        if vendor == "Unknown":
+            vendor = "AMD" if is_amd else "NVIDIA"
+        if detected_backend is None:
+            detected_backend = backend
+
+        total_mb: int | None = None
+        free_mb: int | None = None
+        gcn_arch: str | None = None
+
+        try:
+            props = cuda_api.get_device_properties(idx)
+            total_bytes = int(getattr(props, "total_memory", 0) or 0)
+            if total_bytes > 0:
+                total_mb = total_bytes // (1024 * 1024)
+            raw_gcn = getattr(props, "gcnArchName", None)
+            if raw_gcn:
+                gcn_arch = str(raw_gcn).split(":", 1)[0].strip() or None
+        except Exception:
+            pass
+
+        try:
+            mem_info = getattr(cuda_api, "mem_get_info", None)
+            if callable(mem_info):
+                free_bytes, total_bytes_mi = mem_info(idx)
+                free_mb = int(free_bytes) // (1024 * 1024)
+                if total_mb is None and int(total_bytes_mi) > 0:
+                    total_mb = int(total_bytes_mi) // (1024 * 1024)
+        except Exception:
+            pass
+
+        entries.append(
+            GPUDeviceEntry(
+                index=idx,
+                torch_device=f"cuda:{idx}",
+                name=name,
+                vendor=vendor,
+                backend=backend,
+                vram_total_mb=total_mb,
+                vram_free_mb=free_mb,
+                gcn_arch=gcn_arch,
+            )
+        )
+
+    return entries, detected_backend, cuda_str, hip_str
+
+
+def _probe_directml(directml_mod: Any) -> list[GPUDeviceEntry]:
+    if directml_mod is None:
+        return []
+    try:
+        if not bool(directml_mod.is_available()):
+            return []
+        count = int(directml_mod.device_count())
+    except Exception:
+        return []
+
+    if count <= 0:
+        return []
+
+    entries: list[GPUDeviceEntry] = []
+    for idx in range(count):
+        try:
+            name = str(directml_mod.device_name(idx) or f"DirectML GPU {idx}").strip()
+        except Exception:
+            name = f"DirectML GPU {idx}"
+        if _VIRTUAL_NAME_RE.search(name):
+            continue
+        vendor = _infer_vendor_from_name(name)
+        entries.append(
+            GPUDeviceEntry(
+                index=idx,
+                torch_device=f"privateuseone:{idx}",
+                name=name,
+                vendor=vendor,
+                backend="directml",
+            )
+        )
+
+    # Prefer AMD / NVIDIA discrete adapters before integrated Intel adapters.
+    priority = {"AMD": 0, "NVIDIA": 0, "Intel": 1, "Unknown": 2, "CPU": 3}
+    entries.sort(key=lambda e: (priority.get(e.vendor, 2), e.index))
+    return entries
+
+
+def invalidate_gpu_runtime_cache() -> None:
+    """Clear the cached process-level PyTorch GPU runtime snapshot."""
+    global _CACHED_GPU_RUNTIME
+    with _GPU_RUNTIME_CACHE_LOCK:
+        _CACHED_GPU_RUNTIME = None
+
+
+def detect_torch_gpu_runtime(
+    *,
+    refresh: bool = False,
+    torch_module: Any = _SENTINEL,
+    directml_module: Any = _SENTINEL,
+) -> TorchGPURuntime:
+    """Inspect PyTorch GPU backends (NVIDIA CUDA, AMD ROCm/HIP, and DirectML fallback)."""
+    global _CACHED_GPU_RUNTIME
+    use_cache = torch_module is _SENTINEL and directml_module is _SENTINEL
+    if use_cache and not refresh:
+        with _GPU_RUNTIME_CACHE_LOCK:
+            if _CACHED_GPU_RUNTIME is not None:
+                return _CACHED_GPU_RUNTIME
+
+    runtime = _detect_torch_gpu_runtime_uncached(
+        torch_module=torch_module,
+        directml_module=directml_module,
+    )
+    if use_cache:
+        with _GPU_RUNTIME_CACHE_LOCK:
+            _CACHED_GPU_RUNTIME = runtime
+    return runtime
+
+
+def _detect_torch_gpu_runtime_uncached(
+    *,
+    torch_module: Any = _SENTINEL,
+    directml_module: Any = _SENTINEL,
+) -> TorchGPURuntime:
+    if torch_module is _SENTINEL:
+        try:
+            torch_mod: Any = importlib.import_module("torch")
+        except Exception:
+            return TorchGPURuntime(
+                available=False,
+                backend="cpu",
+                vendor="CPU",
+                device="cpu",
+                reason="当前环境尚未安装 PyTorch，仅可使用 CPU。",
+            )
+    else:
+        torch_mod = torch_module
+        if torch_mod is None:
+            return TorchGPURuntime(
+                available=False,
+                backend="cpu",
+                vendor="CPU",
+                device="cpu",
+                reason="当前环境尚未安装 PyTorch，仅可使用 CPU。",
+            )
+
+    torch_ver = str(getattr(torch_mod, "__version__", "") or "") or None
+    entries, backend, cuda_str, hip_str = _probe_cuda_or_rocm(torch_mod)
+
+    if entries and backend is not None:
+        primary = entries[0]
+        return TorchGPURuntime(
+            available=True,
+            backend=backend,
+            vendor=primary.vendor,
+            device=primary.torch_device,
+            gpu_name=primary.name,
+            device_count=len(entries),
+            vram_total_mb=primary.vram_total_mb,
+            vram_free_mb=primary.vram_free_mb,
+            torch_version=torch_ver,
+            cuda_version=cuda_str,
+            hip_version=hip_str,
+            gcn_arch=primary.gcn_arch,
+            devices=tuple(entries),
+            reason="",
+        )
+
+    # Secondary fallback: torch-directml (guarded against ABI/DLL mismatches).
+    if directml_module is _SENTINEL:
+        try:
+            dml_mod: Any = importlib.import_module("torch_directml")
+        except Exception:
+            dml_mod = None
+    else:
+        dml_mod = directml_module
+
+    dml_entries = _probe_directml(dml_mod)
+    if dml_entries:
+        primary = dml_entries[0]
+        return TorchGPURuntime(
+            available=True,
+            backend="directml",
+            vendor=primary.vendor,
+            device=primary.torch_device,
+            gpu_name=primary.name,
+            device_count=len(dml_entries),
+            torch_version=torch_ver,
+            cuda_version=cuda_str,
+            hip_version=hip_str,
+            devices=tuple(dml_entries),
+            reason="",
+        )
+
+    if hip_str:
+        reason = f"检测到 ROCm 版 PyTorch（HIP {hip_str}），但未发现可用 AMD GPU。"
+    elif cuda_str:
+        reason = f"检测到 CUDA 版 PyTorch（CUDA {cuda_str}），但未发现可用 NVIDIA GPU。"
+    else:
+        reason = (
+            f"当前 PyTorch（{torch_ver or 'unknown'}）为纯 CPU 版本，"
+            "未启用 NVIDIA CUDA 或 AMD ROCm GPU 加速。"
+        )
+    return TorchGPURuntime(
+        available=False,
+        backend="cpu",
+        vendor="CPU",
+        device="cpu",
+        torch_version=torch_ver,
+        cuda_version=cuda_str,
+        hip_version=hip_str,
+        reason=reason,
+    )
+
+
+def resolve_inference_device(
+    preference: str | None = "auto",
+    *,
+    fallback_to_cpu: bool = True,
+    runtime: TorchGPURuntime | None = None,
+) -> ResolvedDevice:
+    """Resolve ``preference`` into a concrete Torch device with optional safe CPU fallback."""
+    normalized = normalize_device_preference(preference)
+    rt = runtime if runtime is not None else detect_torch_gpu_runtime()
+
+    if normalized == "cpu":
+        return ResolvedDevice(
+            requested=normalized,
+            device="cpu",
+            backend="cpu",
+            vendor="CPU",
+            gpu_name=None,
+            used_cpu_fallback=False,
+            fallback_reason="",
+            runtime=rt,
+        )
+
+    if normalized == "auto":
+        if rt.available:
+            return ResolvedDevice(
+                requested=normalized,
+                device=rt.device,
+                backend=rt.backend,
+                vendor=rt.vendor,
+                gpu_name=rt.gpu_name,
+                used_cpu_fallback=False,
+                fallback_reason="",
+                runtime=rt,
+            )
+        return ResolvedDevice(
+            requested=normalized,
+            device="cpu",
+            backend="cpu",
+            vendor="CPU",
+            gpu_name=None,
+            used_cpu_fallback=False,
+            fallback_reason=rt.reason,
+            runtime=rt,
+        )
+
+    matched: GPUDeviceEntry | None = None
+    error_reason = rt.reason or "当前环境没有可用的 GPU（支持 NVIDIA CUDA 与 AMD ROCm）"
+
+    if normalized == "gpu":
+        if rt.available and rt.devices:
+            matched = rt.devices[0]
+    elif normalized.startswith("gpu:"):
+        req_idx = int(normalized.split(":", 1)[1])
+        # Logical index into surviving prioritized rt.devices (handles filtered virtual adapters).
+        if 0 <= req_idx < len(rt.devices):
+            matched = rt.devices[req_idx]
+        if matched is None and rt.available:
+            error_reason = (
+                f"请求的 GPU 设备 {normalized} 不存在（当前检测到 {rt.device_count} 张卡）"
+            )
+    elif normalized.startswith("cuda:"):
+        req_idx = int(normalized.split(":", 1)[1])
+        # PyTorch ROCm also addresses AMD GPUs via cuda:<index>.
+        matched = next(
+            (d for d in rt.devices if d.backend in ("cuda", "rocm") and d.index == req_idx),
+            None,
+        )
+        if matched is None and rt.available:
+            error_reason = f"请求的设备 {normalized} 不可用（当前后端：{rt.backend}）"
+    elif normalized.startswith("rocm:"):
+        req_idx = int(normalized.split(":", 1)[1])
+        matched = next(
+            (d for d in rt.devices if d.backend == "rocm" and d.index == req_idx),
+            None,
+        )
+        if matched is None:
+            error_reason = (
+                f"请求的 AMD ROCm 设备 {normalized} 不可用；"
+                f"{rt.reason or f'当前后端为 {rt.backend}'}"
+            )
+    elif normalized == "directml":
+        matched = next((d for d in rt.devices if d.backend == "directml"), None)
+        if matched is None:
+            error_reason = "请求的 DirectML 设备不可用。"
+    elif normalized.startswith("directml:"):
+        req_idx = int(normalized.split(":", 1)[1])
+        matched = next(
+            (d for d in rt.devices if d.backend == "directml" and d.index == req_idx),
+            None,
+        )
+        if matched is None:
+            error_reason = f"请求的 DirectML 设备 {normalized} 不可用。"
+
+    if matched is not None:
+        return ResolvedDevice(
+            requested=normalized,
+            device=matched.torch_device,
+            backend=matched.backend,
+            vendor=matched.vendor,
+            gpu_name=matched.name,
+            used_cpu_fallback=False,
+            fallback_reason="",
+            runtime=rt,
+        )
+
+    if fallback_to_cpu:
+        return ResolvedDevice(
+            requested=normalized,
+            device="cpu",
+            backend="cpu",
+            vendor="CPU",
+            gpu_name=None,
+            used_cpu_fallback=True,
+            fallback_reason=error_reason,
+            runtime=rt,
+        )
+
+    raise RuntimeError(
+        f"无法切换到 GPU 推理设备（{normalized}）：{error_reason}。"
+        "请确认已安装匹配的 NVIDIA CUDA 或 AMD ROCm 版 PyTorch 并检查显卡驱动。"
+    )
+
+
+def clear_torch_gpu_cache(*, torch_module: Any = _SENTINEL) -> None:
+    """Run Python GC and release cached GPU allocator memory (CUDA & ROCm)."""
+    gc.collect()
+    try:
+        torch_mod = (
+            importlib.import_module("torch") if torch_module is _SENTINEL else torch_module
+        )
+        if torch_mod is not None:
+            cuda_api = getattr(torch_mod, "cuda", None)
+            if cuda_api is not None and bool(cuda_api.is_available()):
+                cuda_api.empty_cache()
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def rocm_conv_inference_context(
+    backend: str,
+    *,
+    torch_module: Any = _SENTINEL,
+) -> Iterator[None]:
+    """Temporarily disable MIOpen (``torch.backends.cudnn.enabled``) for ROCm conv inference.
+
+    On AMD ROCm (e.g. RDNA4 ``gfx1201``), MIOpen workspace=0 warnings can cause
+    a 17x-46x slowdown on OpenVoice/MeloTTS inference. Set
+    ``OPENVTS_ROCM_USE_MIOPEN=1`` to opt back in to MIOpen.
+    """
+    if (
+        (backend or "").strip().lower() != "rocm"
+        or os.environ.get("OPENVTS_ROCM_USE_MIOPEN", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    ):
+        yield
+        return
+
+    if torch_module is _SENTINEL:
+        try:
+            torch_mod: Any = importlib.import_module("torch")
+        except Exception:
+            yield
+            return
+    else:
+        torch_mod = torch_module
+
+    if torch_mod is None:
+        yield
+        return
+
+    cudnn = getattr(getattr(torch_mod, "backends", None), "cudnn", None)
+    if cudnn is None or not hasattr(cudnn, "enabled"):
+        yield
+        return
+
+    flags_fn = getattr(cudnn, "flags", None)
+    if callable(flags_fn):
+        with flags_fn(enabled=False):
+            yield
+        return
+
+    prev_enabled = cudnn.enabled
+    cudnn.enabled = False
+    try:
+        yield
+    finally:
+        cudnn.enabled = prev_enabled
+
+
+__all__ = [
+    "GPUBackend",
+    "GPUDeviceEntry",
+    "GPUVendor",
+    "ResolvedDevice",
+    "TorchGPURuntime",
+    "clear_torch_gpu_cache",
+    "detect_torch_gpu_runtime",
+    "format_gpu_backend_label",
+    "invalidate_gpu_runtime_cache",
+    "normalize_device_preference",
+    "resolve_inference_device",
+    "rocm_conv_inference_context",
+    "suggest_amd_rocm_arch",
+]

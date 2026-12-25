@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-**本地优先（Local-First）的开源 AI 虚拟主播运行时**，基于 **GNU AGPL-3.0-or-later** 协议发布（见 [LICENSE](LICENSE)）。语音合成、语音识别、口型同步与动作混合都在本机 CPU 上运行，不需要 CUDA、ROCm 或 Vulkan GPU 环境。
+**本地优先（Local-First）的开源 AI 虚拟主播运行时**，基于 **GNU AGPL-3.0-or-later** 协议发布（见 [LICENSE](LICENSE)）。语音合成默认在纯 CPU 上运行（`low` 档），并可选启用 GPU 加速（`medium` 档，支持 **NVIDIA CUDA** 与 **AMD ROCm**，含 Windows RDNA 3/4 显卡）；语音识别、口型同步与动作混合都在本机 CPU 上运行。
 
 OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本地 SQLite 三层记忆、本地语音识别、多平台弹幕调度、VTube Studio 动作控制与 MCP（Model Context Protocol）工具集整合为桌面端与无头（Headless）运行时。
 
@@ -11,7 +11,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 - **本地优先内核**：基于 ONNX（`sherpa-onnx`）、SQLite 与 Python 异步架构，语音合成（TTS）、静音检测（VAD）、语音识别（STT）、口型同步、记忆检索与 60Hz Live2D 参数混合都在 CPU 上运行。
 - **边想边说与更自然的直播表现**：大模型回复边生成边播报，第一句完成即开始说话；主播说完后可以先应一声再回答，并能根据说话语气（如笑声）调整回应；被打断后会记住已经说过的内容；大模型出错时会说一句救场话。待机时的呼吸、眼神和眨眼更接近真人，说话时头部会随节奏轻轻点动。
 - **直播页控制与开播前检查**：直播页支持「停止这句」「暂停 AI 回应」「直接念出」，返回前会先确认；「开播前检查」逐项检查大模型、声音、听音识别、VTube Studio、麦克风与虚拟声卡，并可直接打开对应设置；保存大模型设置前会先测试连接。人设编辑器新增「说话风格」，可填写口头禅、示例对话、不同场合的回应等。
-- **原创多轨道捏声与混音**：低档默认采用 **OpenVoice V2 + MeloTTS**（统一 Python 3.11.9 进程内运行，内置 7 个中/英/日预设音色），支持多轨道权重混合、纯 NumPy 5 阶段音频后处理及共振峰保留变调；中/高档架构已预留，将在后续版本接入。专注创造原创虚拟声线。
+- **原创多轨道捏声与混音**：采用 **OpenVoice V2 + MeloTTS**（统一 Python 3.11.9 进程内运行，内置 7 个中/英/日预设音色），支持多轨道权重混合、纯 NumPy 5 阶段音频后处理及共振峰保留变调。现已启用 2 档：`low`（默认纯 CPU）与 `medium`（GPU 加速，支持 **NVIDIA CUDA** 与 **AMD ROCm**，支持运行时安全切换、CPU/GPU 缓存隔离、多卡指定与自动回退 CPU）；`high` 档仍为规划中。专注创造原创虚拟声线。
  - **可试听的含糊语音效果与动作/表情时长语义**：内置「正常 / 吐舌含糊 / 鼓腮闷声」三种语音效果（吐舌柔和齿音并带轻微漏风含糊、元音保持明亮；鼓腮低通闷声并增强低中频共鸣），说话时会随吐舌/做鬼脸/鼓腮自动匹配，也可在声线编辑与运行页试听；`vts_perform_action` 不传时长时使用各动作的推荐单次时长，传 `duration=0` 持续保持，传正数则播放对应秒数后回正。`vts_set_emotion` 默认使用符合人类常见节奏的自动回正时长（如惊讶 `2.0s`、微笑 `5.0s`；惊讶触发瞬间保留 `0.75s` 张嘴保持后平滑让位给说话口型），并可在人设编辑器中逐项调节。
 - **VTube Studio 双追踪配置与 12 种动作**：默认使用标准 **`ios`** 追踪模式，可无损切换至 **`vbridger`** ARKit 自定义参数模式（完整覆盖 `CheekPuff`、`TongueOut` 等参数），不修改任何原有 `.vtube.json` 或模型配置。内置 12 种程序化动作——身体/头部动作以及 `tongue_out`（吐舌头）、`pout`（嘟嘴）、`cheek_puff`（鼓腮）、`silly_face`（做鬼脸）、`wink`（眨眼）等表情动作——在 `vbridger` 模式下驱动真实 ARKit/VB 参数，在 `ios` 模式下自动过滤 VB 专属参数并保留自然的 Live2D 标准反馈。已通过 VTube Studio `1.35.10` 实机验证。
 - **独立「模型适配」与表情白名单**：按 VTS 模型名单独保存追踪模式、待机睁眼度/嘴部幅度、表情默认时长及 `.exp3.json` / 热键表情列表，创建预设和人设不需要 VTS 在线。可以一键读取当前模型的表情，31 项常见表情会自动匹配（保留手动修改，避开否定词误伤），填写描述后才可启用；只有名单里启用的表情会被触发，并区分「持续开关 / 持续切换 / 单次播放」实时告知大模型当前状态；直播中途切换模型时会自动切换对应设置并弹窗提示。
@@ -25,7 +25,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.4.0.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.5.0.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 1. **安装或解压**：运行 `OpenVTS-Live-Setup-<version>.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`，无需管理员权限），或解压 `OpenVTS-Live-<version>-win64-portable.zip`。发布目录严格只包含 4 个根项目：`OpenVTS-Live.exe`、`data\`、`skills\`、`runtime\`。
 2. **启动软件**：双击 `OpenVTS-Live.exe`。发布包自带完整的便携版 Python 3.11.9 运行环境（位于 `runtime\python\`），不依赖系统 Python、不需要 `venv`，也无需手动准备依赖或模型；如果官方下载源较慢或无法访问（下载模型/检查更新时），会自动探测并切换到国内镜像（可用环境变量 `OPENVTS_MIRROR_MODE=cn|auto|global` 控制，默认 `auto`）。
@@ -247,8 +247,8 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.4.0-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.4.0.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-0.5.0-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.5.0.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。

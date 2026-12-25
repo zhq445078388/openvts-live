@@ -197,6 +197,7 @@ class AudioConfig(BaseModel):
     output_device: str = ""
     input_device: str = ""
     tts_tier: TTSTier = "low"
+    tts_device: str = "auto"
     tts_language: Literal["ZH", "EN", "JP"] = "ZH"
     tts_runtime_dir: str = "./data/tts_runtime"
     tts_postprocess: dict[str, bool] = Field(
@@ -238,6 +239,16 @@ class AudioConfig(BaseModel):
     def _validate_tts_tier(cls, value: object) -> TTSTier:
         raw = str(value if value is not None else "low").strip().lower()
         return raw if raw in ("low", "medium", "high") else "low"  # type: ignore[return-value]
+
+    @field_validator("tts_device", mode="before")
+    @classmethod
+    def _validate_tts_device(cls, value: object) -> str:
+        from openvts_live.tts.gpu_runtime import normalize_device_preference
+
+        try:
+            return normalize_device_preference(str(value) if value is not None else "auto")
+        except ValueError:
+            return "auto"
 
     @field_validator("tts_language", mode="before")
     @classmethod

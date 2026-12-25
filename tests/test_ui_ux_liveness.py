@@ -235,8 +235,9 @@ def test_u2_u7_settings_tabs_and_single_download_routing(tmp_path: Path) -> None
     tier_model = dlg.tts_tier_combo.model()
     assert isinstance(tier_model, QStandardItemModel)
     assert tier_model.item(0).isEnabled() is True
-    assert tier_model.item(1).isEnabled() is False
-    assert "即将推出" in dlg.tts_tier_combo.itemText(1)
+    assert tier_model.item(1).isEnabled() is True
+    assert "GPU" in dlg.tts_tier_combo.itemText(1)
+    assert "即将推出" not in dlg.tts_tier_combo.itemText(1)
     assert tier_model.item(2).isEnabled() is False
     assert "即将推出" in dlg.tts_tier_combo.itemText(2)
     dlg.close()
@@ -937,7 +938,18 @@ def test_fix_p2_1_saved_unavailable_tts_tier_coerced_to_low(tmp_path: Path) -> N
     _app()
     repo = _make_repo(tmp_path)
     cfg = repo.load_config()
+    # Medium (GPU) tier is now implemented and preserved on load/save.
     cfg.audio.tts_tier = "medium"
+    repo.save_config(cfg)
+
+    dlg_med = SettingsDialog(repo)
+    assert dlg_med.tts_tier_combo.currentData() == "medium"
+    assert dlg_med.tts_tier_notice_label.isHidden() is True
+    assert dlg_med.build_config().audio.tts_tier == "medium"
+    dlg_med.close()
+
+    # High tier remains unimplemented and is safely coerced back to low.
+    cfg.audio.tts_tier = "high"
     repo.save_config(cfg)
 
     dlg = SettingsDialog(repo)

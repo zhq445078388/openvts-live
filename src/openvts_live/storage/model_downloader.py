@@ -16,6 +16,7 @@ import concurrent.futures
 import contextlib
 import functools
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -23,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tarfile
 import threading
 import time
@@ -334,12 +336,16 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
     """Return readiness status for the unified Python 3.11 OpenVoice V2 + MeloTTS runtime."""
     root = Path(runtime_dir) if runtime_dir is not None else Path("./data/tts_runtime")
     stamp_path = root / ".voicelab_ready.json"
+    stamp_payload: dict[str, Any] | None = None
     stamp_ready = False
     if stamp_path.is_file():
         try:
-            payload = json.loads(stamp_path.read_text(encoding="utf-8"))
-            stamp_ready = isinstance(payload, dict) and bool(payload.get("ready"))
+            parsed = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                stamp_payload = parsed
+                stamp_ready = bool(parsed.get("ready"))
         except (OSError, json.JSONDecodeError):
+            stamp_payload = None
             stamp_ready = False
     conv_dir = root / "checkpoints" / "converter"
     ses_dir = root / "checkpoints" / "base_speakers" / "ses"
@@ -353,17 +359,64 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
     )
     checkpoints_ready = converter_ok and (zh_ok or jp_ok or en_ok)
     ready = bool(stamp_ready and checkpoints_ready)
+
+    gpu_available = False
+    gpu_backend = "cpu"
+    gpu_name: str | None = None
+    gpu_label = "CPU"
+    try:
+        from openvts_live.tts.gpu_runtime import (
+            detect_torch_gpu_runtime,
+            format_gpu_backend_label,
+        )
+
+        # Avoid triggering a multi-second synchronous `import torch` on the UI thread
+        # when the ready stamp already records GPU probe metadata.
+        stamp_has_gpu = (
+            stamp_payload is not None
+            and "gpu_available" in stamp_payload
+            and "gpu_backend" in stamp_payload
+        )
+        if "torch" not in sys.modules and stamp_has_gpu:
+            assert stamp_payload is not None
+            gpu_available = bool(stamp_payload.get("gpu_available"))
+            gpu_backend = str(stamp_payload.get("gpu_backend") or "cpu").strip().lower()
+            raw_name = str(stamp_payload.get("gpu_name") or "").strip()
+            gpu_name = raw_name or None
+            vendor = (
+                "AMD"
+                if gpu_backend == "rocm"
+                else ("NVIDIA" if gpu_backend == "cuda" else "")
+            )
+            gpu_label = format_gpu_backend_label(gpu_backend, vendor)
+        elif "torch" in sys.modules or importlib.util.find_spec("torch") is not None:
+            gpu_rt = detect_torch_gpu_runtime()
+            gpu_available = bool(gpu_rt.available)
+            gpu_backend = str(gpu_rt.backend)
+            gpu_name = gpu_rt.gpu_name
+            gpu_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
+    except Exception:
+        pass
+
+    if ready and gpu_available:
+        summary_zh = (
+            f"语音引擎（OpenVoice V2 + MeloTTS，支持低档 CPU / 中档 {gpu_label} GPU）已就绪"
+        )
+    elif ready:
+        summary_zh = "低档语音引擎（OpenVoice V2 + MeloTTS，CPU）已就绪"
+    else:
+        summary_zh = "语音引擎（OpenVoice V2 + MeloTTS）尚未安装"
+
     return {
         "runtime_dir": str(root),
         "ready": ready,
         "stamp_ready": stamp_ready,
         "checkpoints_ready": checkpoints_ready,
         "languages_ready": {"ZH": zh_ok, "JP": jp_ok, "EN": en_ok},
-        "summary_zh": (
-            "低档语音引擎（OpenVoice V2 + MeloTTS）已就绪"
-            if ready
-            else "低档语音引擎（OpenVoice V2 + MeloTTS）尚未安装"
-        ),
+        "gpu_available": gpu_available,
+        "gpu_backend": gpu_backend,
+        "gpu_name": gpu_name,
+        "summary_zh": summary_zh,
         "license_notice": (
             "OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may carry "
             "non-commercial restrictions."
