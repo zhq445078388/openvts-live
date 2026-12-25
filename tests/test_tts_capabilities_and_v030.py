@@ -85,8 +85,8 @@ class _ChunkCountSynth:
         return SynthesizedAudio(samples=samples, sample_rate=sr, duration_sec=0.05, text=text)
 
 
-def test_version_is_040() -> None:
-    assert __version__ == "0.4.0"
+def test_version_is_050() -> None:
+    assert __version__ == "0.5.0"
 
 
 def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
@@ -100,7 +100,10 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert low.supports_streaming is False
     assert low.supported_languages == ("ZH", "EN", "JP")
 
-    assert med.implemented is False
+    assert med.implemented is True
+    assert med.supports_streaming is True
+    assert med.supports_native_emotion is False
+    assert med.supports_inline_emotion_tag is False
     assert high.implemented is False
     assert high.supports_native_emotion is True
     assert high.supports_inline_emotion_tag is True
@@ -113,12 +116,23 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert high.supports_zero_shot_clone is True
     assert set(TTS_CAPABILITIES.keys()) == {"low", "medium", "high"}
 
-    # Unimplemented medium/high safely fall back to OpenVoiceMixerTTSEngine (low).
+    # Low tier uses CPU; medium tier uses GPU; unimplemented high safely falls back to low (CPU).
     cfg = AppConfig()
-    cfg.audio.tts_tier = "high"
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
+    cfg.audio.tts_tier = "low"
+    eng_low = create_tts_engine(cfg.audio)
+    assert isinstance(eng_low, OpenVoiceMixerTTSEngine)
+    assert eng_low.requested_device == "cpu"
+
+    cfg.audio.tts_tier = "medium"
+    eng_med = create_tts_engine(cfg.audio)
+    assert isinstance(eng_med, OpenVoiceMixerTTSEngine)
+    assert eng_med.requested_device == "gpu"
+
+    cfg.audio.tts_tier = "high"
     eng = create_tts_engine(cfg.audio)
     assert isinstance(eng, OpenVoiceMixerTTSEngine)
+    assert eng.requested_device == "cpu"
     assert eng.language == "ZH"
 
 
