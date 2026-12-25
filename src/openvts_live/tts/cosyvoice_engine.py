@@ -1534,6 +1534,32 @@ class CosyVoiceTTSEngine:
             synthesis_mode_detail=detail,
         )
 
+    def supports_native_emotion_for(
+        self,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """Return True only when CosyVoice2-0.5B will handle the request natively (ZH/EN)."""
+        _ = (voice_profile, voice_id)
+        return (
+            not self._closed
+            and self.is_real_model_ready()
+            and self.language != "JP"
+        )
+
+    def supports_native_speaking_style_for(
+        self,
+        style: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """Return True only for whisper/breathy when CosyVoice2 native instruct path is active."""
+        if not self.supports_native_emotion_for(voice_profile=voice_profile, voice_id=voice_id):
+            return False
+        return (style or "").strip().lower() in ("whisper", "breathy")
+
     def synthesize(
         self,
         text: str,

@@ -183,3 +183,9 @@ def test_unknown_emotion_graceful_fallback_and_strict_mode(
 
     with pytest.raises(ValueError, match="不支持的情绪"):
         build_cosyvoice_instruction(emotion="totally_unknown_mood", strict=True)
+
+
+def test_en_mild_happy_no_duplicate_modifier() -> None:
+    prompt = build_cosyvoice_instruction("happy", intensity=0.2, language="EN")
+    assert prompt == f"Please speak in a slightly cheerful, warmly smiling tone.{PROMPT_END_MARKER}"
+    assert "slightly lightly" not in prompt

@@ -1352,7 +1352,24 @@ class SettingsDialog(QDialog):
                 if qwen_status["ready"]
                 else f"Qwen3-TTS 1.7B 独立环境尚未安装（请运行 {script_hint}）"
             )
-            if gpu_rt.available:
+            stamp_backend = str(qwen_status.get("gpu_backend") or "").strip().lower()
+            stamp_gpu_name = str(qwen_status.get("gpu_name") or "").strip()
+            if qwen_status["ready"] and stamp_backend:
+                if stamp_backend == "cpu":
+                    self.tts_device_status_label.setText(
+                        f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
+                        "Qwen3-TTS 独立环境后端：CPU（未启用 GPU 加速，运行将非常缓慢；"
+                        "需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB）。"
+                    )
+                else:
+                    backend_label = format_gpu_backend_label(stamp_backend, "")
+                    gpu_name_part = f" · {stamp_gpu_name}" if stamp_gpu_name else ""
+                    self.tts_device_status_label.setText(
+                        f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
+                        f"Qwen3-TTS 独立环境后端：{backend_label}{gpu_name_part}"
+                        "（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB / 标称 12 GB+）"
+                    )
+            elif gpu_rt.available:
                 backend_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
                 vram_text = (
                     f"（{gpu_rt.vram_total_mb / 1024.0:.1f} GB 显存）"

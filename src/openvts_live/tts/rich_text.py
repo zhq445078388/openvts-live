@@ -1323,9 +1323,44 @@ def _synthesizer_accepts_kwarg(synthesizer: Any, kwarg: str) -> bool:
     return False
 
 
+_NATIVE_SPEAKING_STYLES = frozenset({"whisper", "breathy"})
+
+
 def _synthesizer_accepts_emotion(synthesizer: Any) -> bool:
     """Return True if ``synthesizer.synthesize_async`` accepts an ``emotion`` keyword."""
     return _synthesizer_accepts_kwarg(synthesizer, "emotion")
+
+
+def _synthesizer_handles_native_emotion(
+    synthesizer: Any,
+    *,
+    voice_profile: Any | None = None,
+    voice_id: str | None = None,
+) -> bool:
+    """Return True if ``synthesizer`` natively renders emotion for this request route."""
+    hook = getattr(synthesizer, "supports_native_emotion_for", None)
+    if callable(hook):
+        return bool(hook(voice_profile=voice_profile, voice_id=voice_id))
+    return _synthesizer_accepts_emotion(synthesizer)
+
+
+def _synthesizer_handles_native_style(
+    synthesizer: Any,
+    style: str,
+    *,
+    voice_profile: Any | None = None,
+    voice_id: str | None = None,
+) -> bool:
+    """Return True if ``synthesizer`` natively renders ``style`` for this request route."""
+    normalized = (style or "").strip().lower()
+    if normalized not in _NATIVE_SPEAKING_STYLES:
+        return False
+    hook = getattr(synthesizer, "supports_native_speaking_style_for", None)
+    if callable(hook):
+        return bool(hook(normalized, voice_profile=voice_profile, voice_id=voice_id))
+    return _synthesizer_accepts_emotion(synthesizer) and _synthesizer_accepts_kwarg(
+        synthesizer, "speaking_style"
+    )
 
 
 async def synthesize_rich_text_segments_async(
@@ -1349,10 +1384,11 @@ async def synthesize_rich_text_segments_async(
     )
     pass_emotion = _synthesizer_accepts_emotion(synthesizer)
     pass_emotion_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
-    pass_speaking_style = pass_emotion and _synthesizer_accepts_kwarg(
-        synthesizer, "speaking_style"
+    handles_native_emotion = _synthesizer_handles_native_emotion(
+        synthesizer,
+        voice_profile=voice_profile,
+        voice_id=voice_id,
     )
-    native_styles = frozenset({"whisper", "breathy"})
 
     # First pass: synthesize speech segments so the real synthesizer sample rate is known
     # before materializing any leading pause or paralinguistic buffers.
@@ -1387,7 +1423,7 @@ async def synthesize_rich_text_segments_async(
             base_speed=base_speed,
             base_pitch_shift=base_pitch_shift,
             base_speech_style=base_speech_style,
-            apply_emotion_prosody=not pass_emotion,
+            apply_emotion_prosody=not handles_native_emotion,
         )
         synth_kwargs: dict[str, Any] = {
             "voice_profile": voice_profile,
@@ -1407,7 +1443,12 @@ async def synthesize_rich_text_segments_async(
             )
             if seg_intensity is not None:
                 synth_kwargs["emotion_intensity"] = seg_intensity
-        style_handled_natively = pass_speaking_style and seg_style in native_styles
+        style_handled_natively = _synthesizer_handles_native_style(
+            synthesizer,
+            seg_style,
+            voice_profile=voice_profile,
+            voice_id=voice_id,
+        )
         if style_handled_natively:
             synth_kwargs["speaking_style"] = seg_style
         audio = await synthesizer.synthesize_async(spoken, **synth_kwargs)

@@ -835,6 +835,27 @@ class OpenVoiceMixerTTSEngine:
             synthesis_mode_detail=reason,
         )
 
+    def supports_native_emotion_for(
+        self,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """OpenVoice V2 + MeloTTS never renders emotion natively; use rich-text DSP."""
+        _ = (voice_profile, voice_id)
+        return False
+
+    def supports_native_speaking_style_for(
+        self,
+        style: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """OpenVoice V2 + MeloTTS never renders speaking styles natively; use DSP."""
+        _ = (style, voice_profile, voice_id)
+        return False
+
     def synthesize(
         self,
         text: str,

@@ -101,7 +101,7 @@ _EMOTION_BODIES_EN: dict[str, str] = {
 }
 
 _EMOTION_BODIES_EN_MILD: dict[str, str] = {
-    "happy": "lightly cheerful, warmly smiling",
+    "happy": "cheerful, warmly smiling",
 }
 
 _EMOTION_BODIES_EN_STRONG: dict[str, str] = {

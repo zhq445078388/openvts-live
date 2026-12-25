@@ -600,12 +600,19 @@ def _format_tier_recommendation(
                 f"推荐使用超高档（Qwen3-TTS 1.7B · {backend} 加速，支持原生情绪与零样本克隆）；"
                 "也可随时切换中档（OpenVoice V2 + MeloTTS GPU）或低档纯 CPU 运行。"
             )
-        if recommended_tier in ("high", "medium"):
-            tier_label = "高档" if recommended_tier == "high" else "中档"
+        if recommended_tier == "high":
             return (
                 f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
-                f"推荐使用{tier_label}（OpenVoice V2 + MeloTTS · {backend} 加速，"
-                "支持中/英/日三语与多轨混音）；超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+                f"推荐使用高档（CosyVoice2-0.5B + OpenVoice V2 · 原生情感合成，"
+                f"支持中/英双语，{backend} 加速）；"
+                "超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+            )
+        if recommended_tier == "medium":
+            return (
+                f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
+                f"推荐使用中档（OpenVoice V2 + MeloTTS · {backend} 加速，"
+                "支持中/英/日三语与多轨混音）；"
+                "高档需约 4.5 GB+ 显存，超高档需至少 11.0 GB 显存（标称 12 GB+）。"
             )
         return (
             f"检测到显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"

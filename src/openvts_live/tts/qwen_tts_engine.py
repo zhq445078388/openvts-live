@@ -611,16 +611,20 @@ def qwen_tts_runtime_status(
         else Path(runtime_dir).expanduser() / "qwen_tts_venv"
     )
     stamp = _read_ready_stamp(resolved_venv)
-    py_exe = (
-        Path(str(stamp.get("python_exe")))
-        if (stamp and stamp.get("python_exe"))
-        else _resolve_venv_python(resolved_venv)
-    )
-    ready = bool(stamp and stamp.get("ready") and py_exe.is_file())
+    expected_py = _resolve_venv_python(resolved_venv)
+    stamp_py_raw = str(stamp.get("python_exe") or "").strip() if stamp else ""
+    py_exe = Path(stamp_py_raw) if stamp_py_raw else expected_py
+    stamp_py_matches = False
+    if stamp_py_raw:
+        with contextlib.suppress(OSError, ValueError):
+            stamp_py_matches = os.path.normcase(os.path.abspath(stamp_py_raw)) == (
+                os.path.normcase(os.path.abspath(str(expected_py)))
+            )
+    ready = bool(stamp and stamp.get("ready") and stamp_py_matches and expected_py.is_file())
     return {
         "ready": ready,
         "venv_dir": str(resolved_venv),
-        "python_exe": str(py_exe),
+        "python_exe": str(expected_py if stamp_py_matches else py_exe),
         "qwen_tts_version": str(stamp.get("qwen_tts_version") or "") if stamp else "",
         "transformers_version": str(stamp.get("transformers_version") or "") if stamp else "",
         "gpu_backend": str(stamp.get("gpu_backend") or "") if stamp else "",
@@ -1145,6 +1149,30 @@ class QwenTTSEngine:
         if client is not None and hasattr(client, "cancel_inflight"):
             with contextlib.suppress(Exception):
                 client.cancel_inflight()
+
+    def supports_native_emotion_for(
+        self,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """Return True only when this request routes to Qwen3-TTS ``custom_voice``."""
+        if self._closed or not self.is_real_model_ready():
+            return False
+        mode, _, _, _ = self._route_request(voice_profile, voice_id)
+        return mode == "custom_voice"
+
+    def supports_native_speaking_style_for(
+        self,
+        style: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> bool:
+        """Return True only for whisper/breathy when routing to ``custom_voice``."""
+        if not self.supports_native_emotion_for(voice_profile=voice_profile, voice_id=voice_id):
+            return False
+        return (style or "").strip().lower() in ("whisper", "breathy")
 
     def synthesize(
         self,

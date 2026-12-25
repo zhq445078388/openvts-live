@@ -1636,3 +1636,43 @@ def test_round5_p2_2_cli_mcp_and_web_align_effective_tier() -> None:
     assert cli_text.count("hw_report = probe_hardware()") >= 2
     assert cli_text.count("create_tts_engine(audio_cfg, hardware_report=hw_report)") >= 2
     assert cli_text.count("tts_tier=effective_tier") >= 3
+
+
+def test_qwen_runtime_status_rejects_mismatched_stamp_python_exe(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    venv_dir = rt / "qwen_tts_venv"
+    py_exe = venv_dir / "Scripts" / "python.exe"
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"")
+
+    other_py = tmp_path / "other_venv" / "Scripts" / "python.exe"
+    other_py.parent.mkdir(parents=True)
+    other_py.write_bytes(b"")
+
+    (venv_dir / QWEN_READY_STAMP_FILENAME).write_text(
+        json.dumps(
+            {
+                "ready": True,
+                "python_exe": str(other_py),
+                "gpu_backend": "rocm",
+                "gpu_name": "AMD Radeon AI PRO R9700",
+            }
+        ),
+        encoding="utf-8",
+    )
+    status = qwen_tts_runtime_status(rt)
+    assert status["ready"] is False
+
+    # Matching normalized path succeeds.
+    (venv_dir / QWEN_READY_STAMP_FILENAME).write_text(
+        json.dumps(
+            {
+                "ready": True,
+                "python_exe": str(py_exe).upper() if sys.platform == "win32" else str(py_exe),
+                "gpu_backend": "rocm",
+                "gpu_name": "AMD Radeon AI PRO R9700",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert qwen_tts_runtime_status(rt)["ready"] is True

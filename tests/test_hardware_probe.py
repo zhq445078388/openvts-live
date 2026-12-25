@@ -390,3 +390,41 @@ def test_strix_halo_selection_and_cpu_only_and_override(monkeypatch: pytest.Monk
     assert ov_report["tier_restrictions"] == {}
 
 
+def test_recommendation_text_distinguishes_high_and_medium() -> None:
+    high_report = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce RTX 4060",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=8192 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=16384,
+    )
+    assert high_report["recommended_tier"] == "high"
+    high_rec = str(high_report["recommendation_text"])
+    assert "CosyVoice2-0.5B" in high_rec
+    assert "原生情感合成" in high_rec
+    assert "中/英双语" in high_rec
+    assert "MeloTTS" not in high_rec
+    assert "11.0 GB" in high_rec
+
+    med_report = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce RTX 2060",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=4096 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=16384,
+    )
+    assert med_report["recommended_tier"] == "medium"
+    med_rec = str(med_report["recommendation_text"])
+    assert "OpenVoice V2 + MeloTTS" in med_rec
+    assert "中/英/日三语" in med_rec
+    assert "11.0 GB" in med_rec
+
+
