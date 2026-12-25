@@ -518,7 +518,24 @@ def test_rich_text_parses_inline_emotion_intensity_and_propagates_to_service() -
     asyncio.run(_run())
 
 
-def test_config_fp16_and_orchestrator_hot_tier_switch(tmp_path: Path) -> None:
+def test_config_fp16_and_orchestrator_hot_tier_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openvts_live.storage import hardware as hw
+
+    rtx_4060 = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce RTX 4060",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=8192 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=16384,
+    )
+    monkeypatch.setattr(hw, "probe_hardware", lambda **_kw: rtx_4060)
+
     cfg = AppConfig()
     assert cfg.audio.tts_cosyvoice_fp16 is None
     cfg.audio.tts_cosyvoice_fp16 = True

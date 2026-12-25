@@ -180,7 +180,24 @@ async def test_u1_danmaku_no_platform_warns_instead_of_ready(tmp_path: Path) -> 
     page.close()
 
 
-def test_u2_u7_settings_tabs_and_single_download_routing(tmp_path: Path) -> None:
+def test_u2_u7_settings_tabs_and_single_download_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openvts_live.storage import hardware as hw
+
+    rtx_4060 = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce RTX 4060",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=8192 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=16384,
+    )
+    monkeypatch.setattr(hw, "probe_hardware", lambda **_kw: rtx_4060)
+
     _app()
     repo = _make_repo(tmp_path)
 
@@ -935,7 +952,24 @@ def test_fix_p1_5_config_and_reload_preserve_hint_action_button(tmp_path: Path) 
     page.close()
 
 
-def test_fix_p2_1_saved_unavailable_tts_tier_coerced_to_low(tmp_path: Path) -> None:
+def test_fix_p2_1_saved_unavailable_tts_tier_coerced_to_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openvts_live.storage import hardware as hw
+
+    rtx_4070 = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce RTX 4070",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=12288 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=32768,
+    )
+    monkeypatch.setattr(hw, "probe_hardware", lambda **_kw: rtx_4070)
+
     _app()
     repo = _make_repo(tmp_path)
     cfg = repo.load_config()

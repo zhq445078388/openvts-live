@@ -106,7 +106,7 @@ def test_p1_1_install_worker_and_release_staging() -> None:
 
 
 def test_p1_2_instruct2_caches_speaker_tensors_and_refreshes_instruction(tmp_path: Path) -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     ref_wav = tmp_path / "ref.wav"
     sf.write(str(ref_wav), np.sin(np.linspace(0, 100, 24000)).astype(np.float32) * 0.2, 24000)
