@@ -23,6 +23,9 @@ GPUVendor = Literal["NVIDIA", "AMD", "Intel", "Unknown", "CPU"]
 _SENTINEL = object()
 _GPU_RUNTIME_CACHE_LOCK = threading.Lock()
 _CACHED_GPU_RUNTIME: TorchGPURuntime | None = None
+GLOBAL_TTS_ENGINE_LOCK = threading.RLock()
+_SHARED_CUDA_STREAM_LOCK = threading.Lock()
+_SHARED_CUDA_STREAMS: dict[str, Any] = {}
 _VIRTUAL_NAME_RE = re.compile(
     r"microsoft\s+basic\s+render|basic\s+render\s+driver|oray|gameviewer|parsec|vmware|virtualbox|rdp",
     re.IGNORECASE,
@@ -682,7 +685,123 @@ def rocm_conv_inference_context(
         cudnn.enabled = prev_enabled
 
 
+def _parse_cuda_device_index(device: str | None) -> int | None:
+    """Parse a CUDA/ROCm device index (``cuda:N`` / ``rocm:N`` / ``hip:N``), or ``None``."""
+    raw = (device or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("cuda", "rocm", "hip"):
+        return 0
+    for prefix in ("cuda:", "rocm:", "hip:"):
+        if raw.startswith(prefix):
+            idx_str = raw[len(prefix) :].strip()
+            if idx_str.isdigit():
+                return int(idx_str)
+            return None
+    return None
+
+
+@contextlib.contextmanager
+def torch_cuda_device_context(
+    device: str,
+    *,
+    torch_module: Any = _SENTINEL,
+) -> Iterator[None]:
+    """Select the explicit CUDA/ROCm device index for the block and restore afterward.
+
+    Safe no-op on CPU/DirectML or when PyTorch CUDA is unavailable.
+    """
+    idx = _parse_cuda_device_index(device)
+    if idx is None:
+        yield
+        return
+
+    if torch_module is _SENTINEL:
+        try:
+            torch_mod: Any = importlib.import_module("torch")
+        except Exception:
+            yield
+            return
+    else:
+        torch_mod = torch_module
+
+    if torch_mod is None:
+        yield
+        return
+    cuda_api = getattr(torch_mod, "cuda", None)
+    if cuda_api is None or not bool(getattr(cuda_api, "is_available", lambda: False)()):
+        yield
+        return
+
+    current_fn = getattr(cuda_api, "current_device", None)
+    set_fn = getattr(cuda_api, "set_device", None)
+    if callable(current_fn) and callable(set_fn):
+        prev_idx: int | None = None
+        try:
+            prev_idx = int(current_fn())
+        except Exception:
+            prev_idx = None
+        switched = prev_idx is None or prev_idx != idx
+        if switched:
+            set_fn(idx)
+        try:
+            yield
+        finally:
+            if switched and prev_idx is not None:
+                with contextlib.suppress(Exception):
+                    set_fn(prev_idx)
+        return
+
+    device_ctx_fn = getattr(cuda_api, "device", None)
+    if callable(device_ctx_fn):
+        with device_ctx_fn(idx):
+            yield
+        return
+
+    yield
+
+
+def get_shared_cuda_stream_context(device: str, *, torch_module: Any = _SENTINEL) -> Any:
+    """Return a ``torch.cuda.stream(...)`` context backed by a process-global stream.
+
+    Reusing one CUDA/ROCm stream per device prevents per-model stream GEMM
+    workspaces (observed ~76 MB/cycle on AMD RDNA4 ``gfx1201``) from leaking
+    linearly across CosyVoice2 reloads.
+    """
+    if torch_module is _SENTINEL:
+        try:
+            torch_mod: Any = importlib.import_module("torch")
+        except Exception:
+            return contextlib.nullcontext()
+    else:
+        torch_mod = torch_module
+    if torch_mod is None:
+        return contextlib.nullcontext()
+    cuda_api = getattr(torch_mod, "cuda", None)
+    if cuda_api is None or not bool(getattr(cuda_api, "is_available", lambda: False)()):
+        return contextlib.nullcontext()
+    stream_cls = getattr(cuda_api, "Stream", None)
+    stream_ctx_fn = getattr(cuda_api, "stream", None)
+    if stream_cls is None or not callable(stream_ctx_fn):
+        return contextlib.nullcontext()
+
+    key = (device or "cuda:0").strip().lower()
+    if key in ("cuda", "rocm", "hip"):
+        key = "cuda:0"
+    elif key.startswith("rocm:"):
+        key = "cuda:" + key[5:]
+    elif key.startswith("hip:"):
+        key = "cuda:" + key[4:]
+    with _SHARED_CUDA_STREAM_LOCK:
+        stream = _SHARED_CUDA_STREAMS.get(key)
+        if stream is None:
+            stream = stream_cls(torch_mod.device(key))
+            _SHARED_CUDA_STREAMS[key] = stream
+    return stream_ctx_fn(stream)
+
+
 __all__ = [
+    "GLOBAL_TTS_ENGINE_LOCK",
     "GPUBackend",
     "GPUDeviceEntry",
     "GPUVendor",
@@ -691,9 +810,11 @@ __all__ = [
     "clear_torch_gpu_cache",
     "detect_torch_gpu_runtime",
     "format_gpu_backend_label",
+    "get_shared_cuda_stream_context",
     "invalidate_gpu_runtime_cache",
     "normalize_device_preference",
     "resolve_inference_device",
     "rocm_conv_inference_context",
     "suggest_amd_rocm_arch",
+    "torch_cuda_device_context",
 ]

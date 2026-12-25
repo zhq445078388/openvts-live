@@ -48,6 +48,7 @@ from openvts_live.tts.engine import (
     _clamp_speed_multiplier,
 )
 from openvts_live.tts.gpu_runtime import (
+    GLOBAL_TTS_ENGINE_LOCK,
     ResolvedDevice,
     TorchGPURuntime,
     clear_torch_gpu_cache,
@@ -82,7 +83,7 @@ DEFAULT_TAU = 0.3
 
 _STRONG_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
 _SOFT_SPLIT_RE = re.compile(r"(?<=[，、,:：])")
-_GLOBAL_ENGINE_LOCK = threading.RLock()
+_GLOBAL_ENGINE_LOCK = GLOBAL_TTS_ENGINE_LOCK
 _LAST_ACTIVE_TORCH_DEVICE: str | None = None
 _LAST_ACTIVE_ENGINE_ID: int | None = None
 _AUTO_INJECTED_HF_ENDPOINT: str | None = None
@@ -777,8 +778,13 @@ class OpenVoiceMixerTTSEngine:
                     continue
                 src_type = str(getattr(track, "source_type", "")).lower()
                 if src_type in ("files", "voicetracksourcetype.files"):
-                    file_paths = list(getattr(track, "file_paths", None) or ())
-                    valid_paths = [Path(p) for p in file_paths if p and Path(p).is_file()]
+                    file_paths = [p for p in (getattr(track, "file_paths", None) or ()) if p]
+                    valid_paths = [Path(p) for p in file_paths if Path(p).is_file()]
+                    if file_paths and not valid_paths:
+                        missing_str = ", ".join(str(p) for p in file_paths)
+                        raise FileNotFoundError(
+                            f"参考音色文件不存在或无法读取：{missing_str}"
+                        )
                     if not valid_paths:
                         continue
                     per_file_w = raw_weight / float(len(valid_paths))

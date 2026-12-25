@@ -343,6 +343,14 @@ def create_mcp_server(
             str | None,
             Field(description=param_desc("tts_speak", "emotion")),
         ] = None,
+        emotion_intensity: Annotated[
+            float | None,
+            Field(
+                ge=0.0,
+                le=1.0,
+                description=param_desc("tts_speak", "emotion_intensity"),
+            ),
+        ] = None,
         voice: Annotated[
             str | None,
             Field(description=param_desc("tts_speak", "voice")),
@@ -369,15 +377,18 @@ def create_mcp_server(
         ] = "normal",
     ) -> dict[str, Any]:
         cleaned = _require_non_empty(text, "text")
-        return await tts.speak(
-            text=cleaned,
-            emotion=emotion,
-            voice=voice,
-            speed=speed,
-            interrupt=interrupt,
-            wait_done=wait_done,
-            speech_style=speech_style,
-        )
+        speak_kwargs: dict[str, Any] = {
+            "text": cleaned,
+            "emotion": emotion,
+            "voice": voice,
+            "speed": speed,
+            "interrupt": interrupt,
+            "wait_done": wait_done,
+            "speech_style": speech_style,
+        }
+        if emotion_intensity is not None:
+            speak_kwargs["emotion_intensity"] = emotion_intensity
+        return await tts.speak(**speak_kwargs)
 
     @server.tool(
         name="tts_stop",

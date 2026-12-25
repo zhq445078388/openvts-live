@@ -67,15 +67,16 @@ def format_tts_tier_badge(
     caps = get_tts_capabilities(tier)
     tier_key = str(tier or "low").strip().lower()
     lang_code = str(language or "ZH").strip().upper()
-    if tier_key == "medium":
+    if tier_key in ("medium", "high"):
+        prefix = "高档" if tier_key == "high" else "中档"
         if active_device is not None:
             tier_short = (
-                "中档（CPU 回退）"
+                f"{prefix}（CPU 回退）"
                 if str(active_device).strip().lower() == "cpu"
-                else "中档 GPU"
+                else f"{prefix} GPU"
             )
         else:
-            tier_short = _TIER_SHORT_LABELS["medium"]
+            tier_short = _TIER_SHORT_LABELS[tier_key]
     else:
         tier_short = _TIER_SHORT_LABELS.get(tier_key, "标准")
     lang_short = _LANG_SHORT_LABELS.get(lang_code, lang_code)

@@ -26,6 +26,7 @@ from openvts_live.tts.capabilities import (
     format_tts_prompt_guidance,
     get_tts_capabilities,
 )
+from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
 from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.factory import create_tts_engine
 from openvts_live.tts.service import TTSService
@@ -104,7 +105,7 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert med.supports_streaming is True
     assert med.supports_native_emotion is False
     assert med.supports_inline_emotion_tag is False
-    assert high.implemented is False
+    assert high.implemented is True
     assert high.supports_native_emotion is True
     assert high.supports_inline_emotion_tag is True
     assert high.supports_streaming is True
@@ -116,7 +117,7 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert high.supports_zero_shot_clone is True
     assert set(TTS_CAPABILITIES.keys()) == {"low", "medium", "high"}
 
-    # Low tier uses CPU; medium tier uses GPU; unimplemented high safely falls back to low (CPU).
+    # Low tier uses CPU; medium and high tiers target GPU.
     cfg = AppConfig()
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
     cfg.audio.tts_tier = "low"
@@ -131,8 +132,8 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
 
     cfg.audio.tts_tier = "high"
     eng = create_tts_engine(cfg.audio)
-    assert isinstance(eng, OpenVoiceMixerTTSEngine)
-    assert eng.requested_device == "cpu"
+    assert isinstance(eng, CosyVoiceTTSEngine)
+    assert eng.requested_device == "gpu"
     assert eng.language == "ZH"
 
 
@@ -168,6 +169,7 @@ async def test_live_agent_dynamic_schema_and_prompt_gating() -> None:
     reg_high = build_default_stage_tools(tts_backend=tts_high, tts_tier="high")
     speak_high = next(d for d in reg_high.list_definitions() if d.name == "tts_speak")
     assert "emotion" in speak_high.parameters["properties"]
+    assert "emotion_intensity" in speak_high.parameters["properties"]
     assert "情绪=" in speak_high.description
     assert "情绪=" in build_tts_speak_tool_description(get_tts_capabilities("high"))
     assert "支持音量/速度/音调/情绪" in format_tts_prompt_guidance(get_tts_capabilities("high"))
@@ -179,8 +181,11 @@ async def test_live_agent_dynamic_schema_and_prompt_gating() -> None:
     assert "原生情感合成" in sys_high
     assert "请勿使用 <情绪=...>" not in sys_high
     assert "emotion" in sys_high.lower()
-    await reg_high.invoke("tts_speak", {"text": "你好", "emotion": "happy"})
+    await reg_high.invoke(
+        "tts_speak", {"text": "你好", "emotion": "happy", "emotion_intensity": 0.9}
+    )
     assert tts_high.calls[-1]["emotion"] == "happy"
+    assert tts_high.calls[-1]["emotion_intensity"] == pytest.approx(0.9)
     assert ToolCall(id="1", name="tts_speak", arguments={"text": "hi"}).name == "tts_speak"
 
 

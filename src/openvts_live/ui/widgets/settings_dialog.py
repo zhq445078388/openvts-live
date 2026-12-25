@@ -217,6 +217,7 @@ class _VoiceLabInstallWorker(QThread):
         python_exe: str,
         cancel_event: threading.Event,
         device_mode: str = "auto",
+        with_cosyvoice: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -228,6 +229,7 @@ class _VoiceLabInstallWorker(QThread):
             if device_mode in ("auto", "cpu", "gpu", "cuda", "rocm")
             else "auto"
         )
+        self._with_cosyvoice = bool(with_cosyvoice)
         self._proc: subprocess.Popen[str] | None = None
 
     def request_cancel(self) -> None:
@@ -249,21 +251,7 @@ class _VoiceLabInstallWorker(QThread):
             with contextlib.suppress(OSError):
                 proc.terminate()
 
-    def run(self) -> None:
-        script = _resolve_bootstrap_voicelab_script()
-        if script is None:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "message_zh": "未找到安装脚本 scripts/bootstrap_voicelab.ps1。",
-                    "status": voicelab_runtime_status(self._runtime_dir),
-                }
-            )
-            return
-        from openvts_live.storage.runtime_paths import resolve_console_python_exe
-
-        python_exe = resolve_console_python_exe(self._python_exe)
+    def _build_command(self, script: Path, python_exe: str) -> list[str]:
         shell = "powershell.exe" if os.name == "nt" else "pwsh"
         cmd = [
             shell,
@@ -281,6 +269,26 @@ class _VoiceLabInstallWorker(QThread):
             "-MirrorMode",
             "auto",
         ]
+        if self._with_cosyvoice:
+            cmd.append("-WithCosyVoice")
+        return cmd
+
+    def run(self) -> None:
+        script = _resolve_bootstrap_voicelab_script()
+        if script is None:
+            self.completed.emit(
+                {
+                    "success": False,
+                    "cancelled": False,
+                    "message_zh": "未找到安装脚本 scripts/bootstrap_voicelab.ps1。",
+                    "status": voicelab_runtime_status(self._runtime_dir),
+                }
+            )
+            return
+        from openvts_live.storage.runtime_paths import resolve_console_python_exe
+
+        python_exe = resolve_console_python_exe(self._python_exe)
+        cmd = self._build_command(script, python_exe)
         kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -1282,7 +1290,7 @@ class SettingsDialog(QDialog):
 
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
         gpu_rt = detect_torch_gpu_runtime()
-        if selected_tier == "medium":
+        if selected_tier in ("medium", "high"):
             cfg_dev = str(getattr(self._config.audio, "tts_device", "auto") or "auto").strip()
             env_dev = os.environ.get("VOICELAB_DEVICE", "").strip()
             configured_device = (
@@ -1302,6 +1310,14 @@ class SettingsDialog(QDialog):
                 )
                 return
 
+            if selected_tier == "high" and resolved.backend == "directml":
+                self.tts_device_status_label.setText(
+                    "高档 CosyVoice2-0.5B 暂不支持 DirectML"
+                    f"（{resolved.gpu_name or resolved.device}），"
+                    "将自动回退到 CPU 运行（建议使用 NVIDIA CUDA 或 AMD ROCm）。"
+                )
+                return
+
             if not resolved.used_cpu_fallback and resolved.backend != "cpu":
                 backend_label = format_gpu_backend_label(resolved.backend, resolved.vendor)
                 vram_text = (
@@ -1310,9 +1326,14 @@ class SettingsDialog(QDialog):
                     else ""
                 )
                 gpu_desc = f"{backend_label} · {resolved.gpu_name or 'GPU'}{vram_text}"
-                self.tts_device_status_label.setText(
-                    f"当前推理设备：GPU 加速已就绪（{gpu_desc}）"
-                )
+                if selected_tier == "high":
+                    self.tts_device_status_label.setText(
+                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}，自动 FP16）"
+                    )
+                else:
+                    self.tts_device_status_label.setText(
+                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}）"
+                    )
                 return
 
             if resolved.used_cpu_fallback and gpu_rt.available:
@@ -1351,7 +1372,7 @@ class SettingsDialog(QDialog):
         except Exception:
             hw_gpu = None
 
-        if selected_tier == "medium":
+        if selected_tier in ("medium", "high"):
             if hw_gpu is not None:
                 hw_name = str(hw_gpu.get("name") or "独立显卡")
                 hw_vendor = str(hw_gpu.get("vendor") or "")
@@ -1366,7 +1387,8 @@ class SettingsDialog(QDialog):
                 )
             else:
                 self.tts_device_status_label.setText(
-                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，选择中档时将自动回退到 CPU 运行。"
+                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，"
+                    "选择中/高档时将自动回退到 CPU 运行。"
                 )
         else:
             if hw_gpu is not None:
@@ -1428,12 +1450,13 @@ class SettingsDialog(QDialog):
             str(Path(raw_rt).expanduser().resolve()) if raw_rt else raw_rt
         )
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        device_mode = "gpu" if selected_tier == "medium" else "cpu"
+        device_mode = "gpu" if selected_tier in ("medium", "high") else "cpu"
         worker = _VoiceLabInstallWorker(
             runtime_dir=runtime_dir,
             python_exe=resolve_console_python_exe(sys.executable),
             cancel_event=cancel_event,
             device_mode=device_mode,
+            with_cosyvoice=(selected_tier == "high"),
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)

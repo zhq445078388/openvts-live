@@ -123,6 +123,7 @@ class TTSBackend(Protocol):
         interrupt: bool = False,
         wait_done: bool = False,
         speech_style: SpeechStyle = "normal",
+        emotion_intensity: float | None = None,
     ) -> dict[str, Any]:
         """Synthesize and play speech audio."""
         ...
@@ -531,6 +532,7 @@ class StubTTSBackend:
         interrupt: bool = False,
         wait_done: bool = False,
         speech_style: SpeechStyle = "normal",
+        emotion_intensity: float | None = None,
     ) -> dict[str, Any]:
         resolved_style = normalize_speech_style(speech_style)
         utterance_id = f"utt_{uuid.uuid4().hex[:8]}"
@@ -548,6 +550,7 @@ class StubTTSBackend:
             "utterance_id": utterance_id,
             "text": text,
             "emotion": emotion,
+            "emotion_intensity": emotion_intensity,
             "voice": voice,
             "speed": speed,
             "interrupt": interrupt,

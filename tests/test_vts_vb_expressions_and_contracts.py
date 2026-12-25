@@ -543,8 +543,11 @@ async def test_live_agent_uses_exact_same_tool_specs_as_mcp() -> None:
                 assert definition.description == mcp_by_name[name].description
         else:
             assert "emotion" not in definition.parameters.get("properties", {})
+            assert "emotion_intensity" not in definition.parameters.get("properties", {})
         properties = definition.parameters.get("properties", {})
-        expected_params = set(spec["parameters"]) - ({"emotion"} if name == "tts_speak" else set())
+        expected_params = set(spec["parameters"]) - (
+            {"emotion", "emotion_intensity"} if name == "tts_speak" else set()
+        )
         assert set(properties) == expected_params, (
             f"LiveAgent schema params mismatch for {name}"
         )
@@ -612,11 +615,17 @@ async def test_tool_numeric_bounds_match_across_tool_specs_mcp_and_live_agent() 
             if not expected:
                 continue
             if name in definitions:
-                prop = definitions[name].parameters["properties"][parameter_name]
-                assert _extract_numeric_bounds(prop) == expected, (
-                    f"LiveAgent bounds mismatch for {name}.{parameter_name}: {prop}"
-                )
-                checked += 1
+                if (name, parameter_name) == ("tts_speak", "emotion_intensity") and (
+                    parameter_name not in definitions[name].parameters["properties"]
+                ):
+                    # Capability-gated on non-native tiers (default low tier).
+                    pass
+                else:
+                    prop = definitions[name].parameters["properties"][parameter_name]
+                    assert _extract_numeric_bounds(prop) == expected, (
+                        f"LiveAgent bounds mismatch for {name}.{parameter_name}: {prop}"
+                    )
+                    checked += 1
             if name in mcp_by_name:
                 prop = mcp_by_name[name].input_schema["properties"][parameter_name]
                 assert _extract_numeric_bounds(prop) == expected, (

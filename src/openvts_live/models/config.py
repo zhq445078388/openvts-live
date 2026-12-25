@@ -198,6 +198,7 @@ class AudioConfig(BaseModel):
     input_device: str = ""
     tts_tier: TTSTier = "low"
     tts_device: str = "auto"
+    tts_cosyvoice_fp16: bool | None = None
     tts_language: Literal["ZH", "EN", "JP"] = "ZH"
     tts_runtime_dir: str = "./data/tts_runtime"
     tts_postprocess: dict[str, bool] = Field(

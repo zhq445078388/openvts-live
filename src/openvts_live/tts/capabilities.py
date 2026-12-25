@@ -3,8 +3,12 @@
 - ``low``: OpenVoice V2 + MeloTTS on CPU (unified Python 3.11 in-process).
 - ``medium``: OpenVoice V2 + MeloTTS on GPU (NVIDIA CUDA / AMD ROCm / DirectML,
   in-process with safe CPU fallback and low-latency sentence streaming).
-- ``high``: Forward-looking stub with full native emotion capabilities that
-  safely falls back at runtime until a high-tier engine is wired in.
+- ``high``: CosyVoice2-0.5B + OpenVoice V2 in-process bridge on GPU (CUDA /
+  AMD ROCm) with native emotion & intensity control, inline emotion tags,
+  cached speaker prompt tensors, and safe fallback to OpenVoice V2.
+
+Note: ``supports_streaming=True`` indicates sentence-level chunked streaming
+playback (not intra-sentence token streaming).
 """
 
 from __future__ import annotations
@@ -68,8 +72,8 @@ TTS_CAPABILITIES: dict[TTSTier, TTSCapabilities] = {
     ),
     "high": TTSCapabilities(
         tier="high",
-        label_zh="高档（全功能，暂未接入）",
-        implemented=False,
+        label_zh="高档 · CosyVoice2-0.5B + OpenVoice V2（原生情感 · GPU 加速）",
+        implemented=True,
         supports_native_emotion=True,
         supports_inline_emotion_tag=True,
         supports_streaming=True,
@@ -79,7 +83,7 @@ TTS_CAPABILITIES: dict[TTSTier, TTSCapabilities] = {
         supports_speed_control=True,
         supports_multitrack_voice_blend=True,
         supports_zero_shot_clone=True,
-        supported_languages=("ZH", "EN", "JP"),
+        supported_languages=("ZH", "EN"),
     ),
 }
 
@@ -105,8 +109,9 @@ def format_tts_prompt_guidance(caps: TTSCapabilities) -> str:
     ]
     if caps.supports_inline_emotion_tag:
         lines.append(
-            "语音富文本支持音量/速度/音调/情绪/语气/重音/拖音及停顿/表情/动作/拟声标签，"
-            "也可传递 emotion 参数驱动原生情感合成。"
+            "语音富文本支持音量/速度/音调/情绪/强度/语气/重音/拖音及停顿/表情/动作/拟声标签，"
+            "可使用 <情绪=开心:0.8> 或 <情绪=开心|强度=0.8> 细粒度控制情绪强度，"
+            "也可传递 emotion 和 emotion_intensity（0.0-1.0，默认 0.7）参数驱动原生情感合成。"
         )
     else:
         lines.append(
@@ -122,13 +127,21 @@ def build_tts_speak_tool_description(caps: TTSCapabilities) -> str:
     langs = "/".join(caps.supported_languages)
     tag_fields = ["音量=0.2..3", "速度=0.5..2", "音调=-4..4"]
     if caps.supports_inline_emotion_tag:
-        tag_fields.append("情绪=开心/强调/温柔/委屈/惊讶/生气/害羞/撒娇")
+        tag_fields.append("情绪=开心/友好/温柔/平静/严肃/惊讶/疑问/委屈/生气/害羞/撒娇[:0.0..1.0]")
+        tag_fields.append("强度=0.0..1.0")
     tag_fields.extend(["语气=气声/悄悄话/吐舌/鼓嘴", "重音=1", "拖音=1.3"])
     tags_spec = "|".join(tag_fields)
 
     params = ["text (required non-empty string)"]
     if caps.supports_native_emotion:
-        params.append("emotion (optional string such as happy, smile, shy)")
+        params.append(
+            "emotion (optional string such as friendly, calm, gentle, happy, serious, "
+            "surprised, questioning, sad, angry, shy, playful, neutral, or ZH aliases)"
+        )
+        params.append(
+            "emotion_intensity (optional number 0.0-1.0, default 0.7 — controls native "
+            "emotion expressiveness from mild <0.4 to expressive >=0.75)"
+        )
     params.extend(
         [
             "voice (optional voice-pack id or name override)",
@@ -149,7 +162,7 @@ def build_tts_speak_tool_description(caps: TTSCapabilities) -> str:
         "text",
     ]
     if caps.supports_native_emotion:
-        ret_fields.append("emotion")
+        ret_fields.extend(["emotion", "emotion_intensity"])
     ret_fields.extend(
         [
             "voice",

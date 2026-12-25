@@ -2029,6 +2029,7 @@ class OpenVTSMainWindow(FluentWindow):
         return (
             str(getattr(audio_cfg, "tts_tier", "low") or "low"),
             str(getattr(audio_cfg, "tts_device", "auto") or "auto"),
+            getattr(audio_cfg, "tts_cosyvoice_fp16", None),
             str(getattr(audio_cfg, "tts_language", "ZH") or "ZH"),
             round(float(getattr(audio_cfg, "tts_speed_multiplier", 1.0)), 3),
             str(getattr(audio_cfg, "tts_runtime_dir", "") or ""),
@@ -2225,6 +2226,10 @@ class OpenVTSMainWindow(FluentWindow):
         from openvts_live.tts.factory import create_tts_engine
 
         new_engine = create_tts_engine(audio_cfg)  # type: ignore[arg-type]
+        replace_fn = getattr(self.tts_service, "replace_synthesizer", None)
+        if callable(replace_fn):
+            replace_fn(new_engine, async_close=True)
+            return
         old_engine = getattr(self.tts_service, "_synthesizer", None)
         self.tts_service._synthesizer = new_engine
         if old_engine is not None and old_engine is not new_engine:
@@ -2320,6 +2325,10 @@ class OpenVTSMainWindow(FluentWindow):
             logger.warning(
                 "Some preflight workers did not exit within the shutdown window."
             )
+        join_disposes = getattr(self.tts_service, "join_pending_disposes", None)
+        if callable(join_disposes):
+            with contextlib.suppress(Exception):
+                join_disposes(timeout=5.0)
         for t in list(getattr(self, "_engine_close_threads", ())):
             with contextlib.suppress(Exception):
                 t.join(timeout=1.0)

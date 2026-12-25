@@ -10,6 +10,14 @@ from openvts_live.tts.capabilities import (
     get_tts_capabilities,
     normalize_tts_tier,
 )
+from openvts_live.tts.cosyvoice_engine import (
+    ENGINE_NAME_COSYVOICE2,
+    CosyVoiceTTSEngine,
+)
+from openvts_live.tts.cosyvoice_prosody import (
+    build_cosyvoice_instruction,
+    normalize_cosyvoice_emotion,
+)
 from openvts_live.tts.engine import (
     ENGINE_NAME_FALLBACK,
     SynthesizedAudio,
@@ -72,7 +80,9 @@ from openvts_live.tts.voicemixer_engine import (
 __all__ = [
     "AudioOutputDevice",
     "AudioPlayer",
+    "CosyVoiceTTSEngine",
     "DEFAULT_POSTPROCESS_OPTIONS",
+    "ENGINE_NAME_COSYVOICE2",
     "ENGINE_NAME_FALLBACK",
     "ENGINE_NAME_OPENVOICE_MELO",
     "GPUBackend",
@@ -104,6 +114,7 @@ __all__ = [
     "apply_extended_speech_style",
     "apply_soft_limiter",
     "apply_speech_style",
+    "build_cosyvoice_instruction",
     "build_tts_speak_tool_description",
     "clear_melo_bert_device_caches",
     "clear_torch_gpu_cache",
@@ -114,6 +125,7 @@ __all__ = [
     "get_tts_capabilities",
     "has_rich_text_markup",
     "list_output_devices",
+    "normalize_cosyvoice_emotion",
     "normalize_device_preference",
     "normalize_postprocess_options",
     "normalize_speech_style",

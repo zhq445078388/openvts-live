@@ -943,17 +943,26 @@ async def _run_web_command(
                     raise ValueError("Missing 'text' field for speak action")
                 emotion_raw = payload.get("emotion")
                 emotion = str(emotion_raw).strip() if emotion_raw else None
+                raw_intensity = payload.get("emotion_intensity")
+                if raw_intensity is not None and raw_intensity != "":
+                    from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
+
+                    emotion_intensity: float | None = clamp_emotion_intensity(raw_intensity)
+                else:
+                    emotion_intensity = None
                 voice_raw = payload.get("voice")
                 voice = str(voice_raw).strip() if voice_raw else None
                 speed = float(payload.get("speed", 1.0))
                 interrupt = bool(payload.get("interrupt", False))
-                return await tts_service.speak(
-                    text,
-                    emotion=emotion,
-                    voice=voice,
-                    speed=speed,
-                    interrupt=interrupt,
-                )
+                speak_kwargs: dict[str, Any] = {
+                    "emotion": emotion,
+                    "voice": voice,
+                    "speed": speed,
+                    "interrupt": interrupt,
+                }
+                if emotion_intensity is not None:
+                    speak_kwargs["emotion_intensity"] = emotion_intensity
+                return await tts_service.speak(text, **speak_kwargs)
 
             if action == "stop":
                 fade_ms = int(payload.get("fade_ms", 120))

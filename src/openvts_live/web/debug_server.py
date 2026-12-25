@@ -538,14 +538,25 @@ def render_debug_console_html(*, auth_required: bool = False) -> str:
         </div>
         <div class="form-row">
           <div>
-            <label for="speak-emotion">附带表情 / Emotion</label>
+            <label for="speak-emotion">附带情绪 / Emotion</label>
             <select id="speak-emotion">
               <option value="neutral">neutral (平静)</option>
+              <option value="friendly">friendly (友好)</option>
+              <option value="calm">calm (沉稳)</option>
+              <option value="gentle">gentle (温柔)</option>
               <option value="happy">happy (开心)</option>
+              <option value="serious">serious (严肃)</option>
               <option value="surprised">surprised (惊讶)</option>
+              <option value="questioning">questioning (疑问)</option>
+              <option value="sad">sad (委屈)</option>
               <option value="shy">shy (害羞)</option>
+              <option value="playful">playful (撒娇)</option>
               <option value="angry">angry (生气)</option>
             </select>
+          </div>
+          <div>
+            <label for="speak-intensity">情绪强度 / Intensity</label>
+            <input id="speak-intensity" type="number" min="0.0" max="1.0" step="0.1" value="0.7" />
           </div>
           <div>
             <label for="speak-speed">语速 / Speed</label>
@@ -694,8 +705,10 @@ def render_debug_console_html(*, auth_required: bool = False) -> str:
         return;
       }}
       const emotion = document.getElementById("speak-emotion").value;
+      const intensityEl = document.getElementById("speak-intensity");
+      const emotion_intensity = intensityEl ? Number(intensityEl.value) : 0.7;
       const speed = Number(document.getElementById("speak-speed").value) || 1.0;
-      postAction({{ action: "speak", text, emotion, speed }});
+      postAction({{ action: "speak", text, emotion, emotion_intensity, speed }});
     }});
 
     document.getElementById("stop-btn").addEventListener("click", () => {{

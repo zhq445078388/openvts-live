@@ -7,6 +7,7 @@ import os
 from typing import Any
 
 from openvts_live.tts.capabilities import get_tts_capabilities, normalize_tts_tier
+from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
 from openvts_live.tts.gpu_runtime import normalize_device_preference
 from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
@@ -14,16 +15,15 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_device_for_tier(tier: str, audio_cfg: Any) -> str:
-    """Map TTS tier to OpenVoiceMixer inference device preference.
+    """Map TTS tier to inference device preference.
 
     - ``low``: always pinned to ``"cpu"`` (original CPU-only low tier).
-    - ``medium``: GPU acceleration (``"gpu"`` by default, covering NVIDIA CUDA,
-      AMD ROCm/HIP, and DirectML; honors ``audio_cfg.tts_device`` or
-      ``VOICELAB_DEVICE`` when targeting a specific GPU such as ``cuda:1`` /
-      ``rocm:1``).
-    - ``high``: unimplemented stub; safely falls back to ``"cpu"``.
+    - ``medium`` / ``high``: GPU acceleration (``"gpu"`` by default, covering
+      NVIDIA CUDA, AMD ROCm/HIP, and DirectML on medium; honors
+      ``audio_cfg.tts_device`` or ``VOICELAB_DEVICE`` when targeting a specific
+      GPU such as ``cuda:1`` / ``rocm:1``).
     """
-    if tier != "medium":
+    if tier not in ("medium", "high"):
         return "cpu"
 
     raw_cfg_device = str(getattr(audio_cfg, "tts_device", "") or "").strip()
@@ -39,18 +39,21 @@ def _resolve_device_for_tier(tier: str, audio_cfg: Any) -> str:
         normalized = normalize_device_preference(candidate)
     except ValueError:
         logger.warning(
-            "Ignoring invalid tts_device %r; defaulting medium tier to 'gpu'.",
+            "Ignoring invalid tts_device %r; defaulting %s tier to 'gpu'.",
             candidate,
+            tier,
         )
         return "gpu"
     return "gpu" if normalized == "auto" else normalized
 
 
-def create_tts_engine(audio_cfg: Any) -> OpenVoiceMixerTTSEngine:
-    """Create the configured TTS synthesizer (``low`` = CPU, ``medium`` = GPU).
+def create_tts_engine(audio_cfg: Any) -> OpenVoiceMixerTTSEngine | CosyVoiceTTSEngine:
+    """Create the configured TTS synthesizer.
 
-    ``high`` remains a forward-looking stub that logs a clear notice and safely
-    falls back to the ``low`` (CPU) engine.
+    - ``low``: OpenVoice V2 + MeloTTS on CPU.
+    - ``medium``: OpenVoice V2 + MeloTTS on GPU (CUDA / ROCm / DirectML fallback).
+    - ``high``: CosyVoice2-0.5B + OpenVoice V2 bridge on GPU (CUDA / ROCm, safe
+      CPU / OpenVoice V2 fallback when weights are missing or on DirectML).
     """
     requested_tier = normalize_tts_tier(getattr(audio_cfg, "tts_tier", "low"))
     caps = get_tts_capabilities(requested_tier)
@@ -60,6 +63,7 @@ def create_tts_engine(audio_cfg: Any) -> OpenVoiceMixerTTSEngine:
             requested_tier,
             caps.label_zh,
         )
+        requested_tier = "low"
 
     runtime_dir = str(
         getattr(audio_cfg, "tts_runtime_dir", "./data/tts_runtime") or "./data/tts_runtime"
@@ -67,7 +71,20 @@ def create_tts_engine(audio_cfg: Any) -> OpenVoiceMixerTTSEngine:
     language = str(getattr(audio_cfg, "tts_language", "ZH") or "ZH")
     postprocess_options = getattr(audio_cfg, "tts_postprocess", None)
     speed_multiplier = float(getattr(audio_cfg, "tts_speed_multiplier", 1.0))
-    device = _resolve_device_for_tier(requested_tier if caps.implemented else "low", audio_cfg)
+    device = _resolve_device_for_tier(requested_tier, audio_cfg)
+
+    if requested_tier == "high":
+        raw_fp16 = getattr(audio_cfg, "tts_cosyvoice_fp16", None)
+        fp16_opt = bool(raw_fp16) if isinstance(raw_fp16, bool) else None
+        return CosyVoiceTTSEngine(
+            runtime_dir=runtime_dir,
+            language=language,
+            device=device,
+            fallback_to_cpu=True,
+            fp16=fp16_opt,
+            postprocess_options=postprocess_options,
+            speed_multiplier=speed_multiplier,
+        )
 
     return OpenVoiceMixerTTSEngine(
         runtime_dir=runtime_dir,

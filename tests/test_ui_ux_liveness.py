@@ -238,8 +238,9 @@ def test_u2_u7_settings_tabs_and_single_download_routing(tmp_path: Path) -> None
     assert tier_model.item(1).isEnabled() is True
     assert "GPU" in dlg.tts_tier_combo.itemText(1)
     assert "即将推出" not in dlg.tts_tier_combo.itemText(1)
-    assert tier_model.item(2).isEnabled() is False
-    assert "即将推出" in dlg.tts_tier_combo.itemText(2)
+    assert tier_model.item(2).isEnabled() is True
+    assert "CosyVoice2" in dlg.tts_tier_combo.itemText(2)
+    assert "即将推出" not in dlg.tts_tier_combo.itemText(2)
     dlg.close()
 
 
@@ -948,15 +949,15 @@ def test_fix_p2_1_saved_unavailable_tts_tier_coerced_to_low(tmp_path: Path) -> N
     assert dlg_med.build_config().audio.tts_tier == "medium"
     dlg_med.close()
 
-    # High tier remains unimplemented and is safely coerced back to low.
+    # High (CosyVoice2-0.5B) tier is now implemented and preserved on load/save.
     cfg.audio.tts_tier = "high"
     repo.save_config(cfg)
 
     dlg = SettingsDialog(repo)
-    assert dlg.tts_tier_combo.currentData() == "low"
-    assert dlg.tts_tier_notice_label.isHidden() is False
+    assert dlg.tts_tier_combo.currentData() == "high"
+    assert dlg.tts_tier_notice_label.isHidden() is True
     saved = dlg.build_config()
-    assert saved.audio.tts_tier == "low"
+    assert saved.audio.tts_tier == "high"
     dlg.close()
 
 

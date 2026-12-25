@@ -874,6 +874,33 @@ class LiveSessionOrchestrator:
             self.tts_service.set_tts_tier(normalized)
         self._rebuild_stage_tools(tts_capabilities=caps)
 
+    def switch_tts_tier(self, tier: str) -> None:
+        """Hot-switch TTS tier (low/medium/high), swapping synthesizer & releasing VRAM."""
+        from openvts_live.tts.capabilities import normalize_tts_tier
+        from openvts_live.tts.factory import create_tts_engine
+
+        normalized = normalize_tts_tier(tier)
+        audio_cfg = getattr(self.config, "audio", None)
+        if audio_cfg is not None:
+            with contextlib.suppress(Exception):
+                audio_cfg.tts_tier = normalized
+            new_engine = create_tts_engine(audio_cfg)
+            if self.tts_service is not None:
+                if hasattr(self.tts_service, "replace_synthesizer"):
+                    self.tts_service.replace_synthesizer(new_engine)
+                else:
+                    old_engine = getattr(self.tts_service, "_synthesizer", None)
+                    self.tts_service._synthesizer = new_engine
+                    close_fn = getattr(old_engine, "close", None)
+                    if (
+                        old_engine is not None
+                        and old_engine is not new_engine
+                        and callable(close_fn)
+                    ):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+        self.refresh_tts_capabilities(normalized)
+
     def update_preset(self, preset: CharacterPreset) -> None:
         """Hot-apply an edited ``CharacterPreset`` (keeps active model profile allowlist)."""
         self.preset = preset

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import threading
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -76,6 +77,7 @@ class _UtteranceRequest:
     utterance_id: str
     text: str
     emotion: str | None
+    emotion_intensity: float | None
     voice: str | None
     speed: float
     speech_style: SpeechStyle
@@ -146,6 +148,7 @@ class TTSService:
         self._current_utterance_id: str | None = None
         self._last_text: str | None = None
         self._last_emotion: str | None = None
+        self._last_emotion_intensity: float | None = None
         self._last_voice: str | None = None
         self._last_speed: float = 1.0
         self._last_speech_style: SpeechStyle = "normal"
@@ -157,6 +160,8 @@ class TTSService:
         # First-audio timestamps (``self._clock``, default time.monotonic) for latency.
         self._playback_started_at: OrderedDict[str, float] = OrderedDict()
         self._start_events: dict[str, asyncio.Event] = {}
+        self._dispose_lock = threading.Lock()
+        self._dispose_threads: list[threading.Thread] = []
 
     def set_lipsync_callback(self, cb: Callable[[float], None] | None) -> None:
         """Attach or clear the synchronous lip-sync callback (e.g. VTSController)."""
@@ -175,6 +180,69 @@ class TTSService:
         caps = get_tts_capabilities(tier)
         self._tts_capabilities = caps
         return caps
+
+    def join_pending_disposes(self, timeout: float = 5.0) -> None:
+        """Wait for background engine-dispose threads spawned by ``replace_synthesizer``."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._dispose_lock:
+            pending = list(self._dispose_threads)
+        for t in pending:
+            if not t.is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            with contextlib.suppress(Exception):
+                t.join(timeout=remaining)
+        with self._dispose_lock:
+            self._dispose_threads = [th for th in self._dispose_threads if th.is_alive()]
+
+    def replace_synthesizer(
+        self,
+        synthesizer: TTSSynthesizer,
+        *,
+        async_close: bool = False,
+    ) -> None:
+        """Hot-swap the underlying synthesizer and release the previous engine's resources.
+
+        Bumps generation and cancels any active synthesis task so an in-flight
+        multi-chunk utterance cannot mix chunks from two different engines.
+        When ``async_close`` is ``True`` (or an active synthesis task is in
+        flight), disposes the old engine in a tracked daemon thread so the event
+        loop never blocks on the cross-engine lock.
+        """
+        self._generation += 1
+        synth_task = self._synth_task
+        had_active_synth = synth_task is not None and not synth_task.done()
+        if had_active_synth and synth_task is not None:
+            synth_task.cancel()
+        _wake_chunk_queue(self._active_chunk_queue)
+        self._cancel_active_cue_tasks()
+
+        old = self._synthesizer
+        self._synthesizer = synthesizer
+        if old is not None and old is not synthesizer:
+            unload_fn = getattr(old, "close", None) or getattr(old, "unload", None)
+            if callable(unload_fn):
+                if async_close or had_active_synth:
+                    def _close_bg(fn: Any = unload_fn) -> None:
+                        with contextlib.suppress(Exception):
+                            fn()
+
+                    t = threading.Thread(
+                        target=_close_bg,
+                        name="openvts-tts-dispose",
+                        daemon=True,
+                    )
+                    with self._dispose_lock:
+                        self._dispose_threads = [
+                            th for th in self._dispose_threads if th.is_alive()
+                        ]
+                        self._dispose_threads.append(t)
+                    t.start()
+                else:
+                    with contextlib.suppress(Exception):
+                        unload_fn()
 
     def set_subtitle_callback(self, cb: Callable[[str], None] | None) -> None:
         """Attach or clear the live spoken subtitle text callback."""
@@ -305,6 +373,7 @@ class TTSService:
                 {
                     "ok": True,
                     "utterance_id": utterance_id,
+                    "emotion_intensity": None,
                     "completed": False,
                     "interrupted": True,
                     "status": "closed",
@@ -314,6 +383,7 @@ class TTSService:
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
+        await asyncio.to_thread(self.join_pending_disposes)
 
     def _resolve_future(self, fut: asyncio.Future[dict[str, Any]], payload: dict[str, Any]) -> None:
         if "played_text" not in payload:
@@ -415,6 +485,7 @@ class TTSService:
                     "utterance_id": item.utterance_id,
                     "text": item.text,
                     "emotion": item.emotion,
+                    "emotion_intensity": item.emotion_intensity,
                     "voice": item.voice,
                     "speed": item.speed,
                     "speech_style": item.speech_style,
@@ -436,9 +507,15 @@ class TTSService:
         interrupt: bool = False,
         wait_done: bool = False,
         speech_style: SpeechStyle = "normal",
+        emotion_intensity: float | None = None,
     ) -> dict[str, Any]:
         """Synthesize and play speech audio via the FIFO queue."""
         resolved_style = normalize_speech_style(speech_style)
+        from openvts_live.tts.cosyvoice_prosody import clamp_emotion_intensity
+
+        clamped_intensity: float | None = None
+        if emotion_intensity is not None:
+            clamped_intensity = clamp_emotion_intensity(emotion_intensity)
         cleaned = text.strip()
         if not cleaned:
             return {
@@ -460,6 +537,7 @@ class TTSService:
             utterance_id=utterance_id,
             text=cleaned,
             emotion=emotion,
+            emotion_intensity=clamped_intensity,
             voice=voice,
             speed=float(speed),
             speech_style=resolved_style,
@@ -484,6 +562,7 @@ class TTSService:
             "queue_size": len(self._queue),
             "text": cleaned,
             "emotion": emotion,
+            "emotion_intensity": clamped_intensity,
             "voice": voice,
             "speed": float(speed),
             "speech_style": resolved_style,
@@ -517,6 +596,7 @@ class TTSService:
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
+        await asyncio.to_thread(self.join_pending_disposes)
 
         if self._subtitle_broadcaster is not None:
             await self._subtitle_broadcaster.publish("subtitle_clear")
@@ -530,17 +610,19 @@ class TTSService:
 
     async def get_status(self) -> dict[str, Any]:
         """Return current TTS playback, queue, and subtitle status."""
-        return {
+        status: dict[str, Any] = {
             "speaking": self._speaking,
             "voice_state": self._voice_state,
             "queue_size": len(self._queue),
             "current_utterance_id": self._current_utterance_id,
             "last_text": self._last_text,
             "last_emotion": self._last_emotion,
+            "last_emotion_intensity": self._last_emotion_intensity,
             "last_voice": self._last_voice,
             "last_speed": self._last_speed,
             "last_speech_style": self._last_speech_style,
             "last_engine": self._last_engine,
+            "tts_tier": self._tts_capabilities.tier,
             "stop_count": self._stop_count,
             "speaker": self._speaker_name,
             "device": self._player.device,
@@ -552,6 +634,11 @@ class TTSService:
             ),
             "backend": "tts_service",
         }
+        rt_fn = getattr(self._synthesizer, "runtime_status", None)
+        if callable(rt_fn):
+            with contextlib.suppress(Exception):
+                status["engine_status"] = rt_fn()
+        return status
 
     async def _worker_loop(self) -> None:
         assert self._queue_event is not None
@@ -567,13 +654,16 @@ class TTSService:
             req = self._queue.popleft()
             await self._process_utterance(req)
 
-    def _synthesizer_supports_emotion(self) -> bool:
+    def _synthesizer_supports_kwarg(self, kwarg: str) -> bool:
         with contextlib.suppress(TypeError, ValueError):
             sig_params = inspect.signature(self._synthesizer.synthesize_async).parameters
-            return "emotion" in sig_params or any(
+            return kwarg in sig_params or any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
             )
         return False
+
+    def _synthesizer_supports_emotion(self) -> bool:
+        return self._synthesizer_supports_kwarg("emotion")
 
     async def _synthesize_chunk(
         self,
@@ -581,11 +671,13 @@ class TTSService:
         req: _UtteranceRequest,
         *,
         is_rich: bool,
+        synthesizer: TTSSynthesizer | None = None,
     ) -> tuple[Any, int, float, str, str, list[TimedStageCue], int]:
         """Synthesize a single chunk (rich or plain) and return normalized audio metadata."""
+        active_synth = synthesizer if synthesizer is not None else self._synthesizer
         if is_rich:
             audio = await synthesize_rich_text_segments_async(
-                self._synthesizer,
+                active_synth,
                 chunk_segs,
                 voice_profile=self._voice_profile,
                 voice_id=req.voice,
@@ -593,6 +685,7 @@ class TTSService:
                 base_pitch_shift=self._pitch_shift,
                 base_speech_style=req.speech_style,
                 base_emotion=req.emotion,
+                base_emotion_intensity=req.emotion_intensity,
             )
             samples = audio.samples
             sample_rate = int(audio.sample_rate)
@@ -611,9 +704,13 @@ class TTSService:
             "speed": req.speed,
             "pitch_shift": self._pitch_shift,
         }
-        if req.emotion and self._synthesizer_supports_emotion():
+        if req.emotion and self._synthesizer_supports_kwarg("emotion"):
             synth_kwargs["emotion"] = req.emotion
-        audio = await self._synthesizer.synthesize_async(spoken_plain, **synth_kwargs)
+        if req.emotion_intensity is not None and self._synthesizer_supports_kwarg(
+            "emotion_intensity"
+        ):
+            synth_kwargs["emotion_intensity"] = req.emotion_intensity
+        audio = await active_synth.synthesize_async(spoken_plain, **synth_kwargs)
         samples = audio.samples
         sample_rate = int(audio.sample_rate)
         if req.speech_style != "normal":
@@ -632,6 +729,7 @@ class TTSService:
                     "utterance_id": req.utterance_id,
                     "text": req.text,
                     "emotion": req.emotion,
+                    "emotion_intensity": req.emotion_intensity,
                     "voice": req.voice,
                     "speed": req.speed,
                     "speech_style": req.speech_style,
@@ -647,6 +745,7 @@ class TTSService:
         self._current_utterance_id = req.utterance_id
         self._last_text = req.text
         self._last_emotion = req.emotion
+        self._last_emotion_intensity = req.emotion_intensity
         self._last_voice = req.voice
         self._last_speed = req.speed
         self._last_speech_style = req.speech_style
@@ -700,6 +799,7 @@ class TTSService:
 
             chunk_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
             self._active_chunk_queue = chunk_queue
+            utterance_synth = self._synthesizer
 
             async def _produce_chunks() -> None:
                 for idx, chunk_segs in enumerate(chunks):
@@ -707,7 +807,12 @@ class TTSService:
                         _wake_chunk_queue(chunk_queue)
                         return
                     try:
-                        payload = await self._synthesize_chunk(chunk_segs, req, is_rich=is_rich)
+                        payload = await self._synthesize_chunk(
+                            chunk_segs,
+                            req,
+                            is_rich=is_rich,
+                            synthesizer=utterance_synth,
+                        )
                     except asyncio.CancelledError:
                         _wake_chunk_queue(chunk_queue)
                         raise
@@ -772,6 +877,7 @@ class TTSService:
                             "utterance_id": req.utterance_id,
                             "text": req.text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -843,6 +949,7 @@ class TTSService:
                             "utterance_id": req.utterance_id,
                             "text": req.text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1013,6 +1120,7 @@ class TTSService:
                             "text": req.text,
                             "display_text": display_text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1035,6 +1143,7 @@ class TTSService:
                             "text": req.text,
                             "display_text": display_text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1058,6 +1167,7 @@ class TTSService:
                         "text": req.text,
                         "display_text": display_text,
                         "emotion": req.emotion,
+                        "emotion_intensity": req.emotion_intensity,
                         "voice": voice_id or req.voice,
                         "speed": req.speed,
                         "speech_style": req.speech_style,
