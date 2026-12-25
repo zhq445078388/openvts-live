@@ -883,7 +883,8 @@ def test_bootstrap_voicelab_checkonly_both_shells_live(shell_name: str) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
-    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert proc.stderr == "", proc.stderr
+    payload = json.loads(proc.stdout)
     assert "gpu_available" in payload
     assert "gpu_backend" in payload
     assert "torch_version" in payload
@@ -950,3 +951,338 @@ def test_settings_device_hint_honors_pinned_unavailable_device(
     assert captured
     assert "rocm:1" in captured[-1]
     assert "回退到 CPU" in captured[-1]
+
+
+@pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
+def test_bootstrap_invoke_native_command_handles_stderr_and_traceback(
+    shell_name: str, tmp_path: Path
+) -> None:
+    import json
+    import shutil
+    import subprocess
+
+    shell_path = shutil.which(shell_name)
+    if not shell_path:
+        pytest.skip(f"{shell_name} not installed")
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
+    log_file = tmp_path / "install.log"
+    harness = tmp_path / "harness.ps1"
+    script_ps = str(script).replace("'", "''")
+    log_ps = str(log_file).replace("'", "''")
+    py_ps = sys.executable.replace("'", "''")
+    harness.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$InstallLogPath = '{log_ps}'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{script_ps}', [ref]$tokens, [ref]$errors
+)
+if ($errors.Count -gt 0) {{
+    throw "Parse errors in bootstrap_voicelab.ps1: $($errors | Out-String)"
+}}
+$fnType = [System.Management.Automation.Language.FunctionDefinitionAst]
+$fns = @('Write-InstallLog', 'Write-Step', 'Get-RootErrorLine', 'Invoke-NativeCommand')
+foreach ($fnName in $fns) {{
+    $fnAst = $ast.Find({{ param($n) $n -is $fnType -and $n.Name -eq $fnName }}, $true)
+    if ($null -eq $fnAst) {{ throw "Missing function: $fnName" }}
+    Invoke-Expression $fnAst.Extent.Text
+}}
+
+$py = '{py_ps}'
+$hasNativeVar = $null -ne (
+    Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue
+)
+if ($hasNativeVar) {{ $PSNativeCommandUseErrorActionPreference = $true }}
+
+$warnCode = "import sys; sys.stderr.write('UserWarning: harmless warning\\n'); print('ok-out')"
+$warnRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', $warnCode) -Quiet
+$eapAfterOk = [string]$ErrorActionPreference
+$nativeAfterOk = if ($hasNativeVar) {{
+    [bool]$PSNativeCommandUseErrorActionPreference
+}} else {{
+    $null
+}}
+
+$jsonCode = "import json, sys; sys.stderr.write('startup noise\\n'); print(json.dumps({{'k': 1}}))"
+$jsonRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', $jsonCode) -Quiet
+$tbRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', "import no_such_ovts_mod_xyz") -Quiet
+Write-Step "[STAGE] Mirror failed for test.pth: simulated timeout"
+
+$noiseOnly1 = Get-RootErrorLine -Lines @('Traceback (most recent call last):')
+$noiseOnly2 = Get-RootErrorLine -Lines @(
+    'Traceback (most recent call last):',
+    'System.Management.Automation.RemoteException',
+    'During handling of the above exception, another exception occurred:'
+)
+
+$threwMissing = $false
+try {{
+    $null = Invoke-NativeCommand -FilePath 'ovts_nonexistent_binary_xyz_9999' -Quiet
+}} catch {{
+    $threwMissing = $true
+}}
+$eapAfterThrow = [string]$ErrorActionPreference
+$nativeAfterThrow = if ($hasNativeVar) {{
+    [bool]$PSNativeCommandUseErrorActionPreference
+}} else {{
+    $null
+}}
+
+$out = [ordered]@{{
+    warn_exit = $warnRes.ExitCode
+    warn_root = $warnRes.RootError
+    warn_stdout = ($warnRes.StdOut -join "`n")
+    warn_stderr = ($warnRes.StdErr -join "`n")
+    json_stdout = ($jsonRes.StdOut -join "`n")
+    json_stderr = ($jsonRes.StdErr -join "`n")
+    tb_exit = $tbRes.ExitCode
+    tb_root = $tbRes.RootError
+    noise_only_1 = $noiseOnly1
+    noise_only_2 = $noiseOnly2
+    eap_after_ok = $eapAfterOk
+    eap_after_throw = $eapAfterThrow
+    native_after_ok = $nativeAfterOk
+    native_after_throw = $nativeAfterThrow
+    threw_missing = $threwMissing
+    has_native_var = $hasNativeVar
+}}
+Write-Output ($out | ConvertTo-Json -Compress)
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [shell_path, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout
+    out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    assert out_lines[0] == "[STAGE] Mirror failed for test.pth: simulated timeout"
+    assert len(out_lines) == 2, out_lines
+    payload = json.loads(out_lines[1])
+    assert payload["warn_exit"] == 0
+    assert payload["warn_root"] == ""
+    assert payload["warn_stdout"].strip() == "ok-out"
+    assert "UserWarning: harmless warning" in payload["warn_stderr"]
+    assert json.loads(payload["json_stdout"]) == {"k": 1}
+    assert "startup noise" in payload["json_stderr"]
+    assert payload["tb_exit"] != 0
+    assert "Traceback (most recent call last):" not in payload["tb_root"]
+    assert "ModuleNotFoundError: No module named 'no_such_ovts_mod_xyz'" in payload["tb_root"]
+    assert payload["noise_only_1"] == ""
+    assert payload["noise_only_2"] == ""
+    assert payload["eap_after_ok"] == "Stop"
+    assert payload["eap_after_throw"] == "Stop"
+    assert payload["threw_missing"] is True
+    if payload["has_native_var"]:
+        assert payload["native_after_ok"] is True
+        assert payload["native_after_throw"] is True
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "UserWarning: harmless warning" in log_text
+    assert "ModuleNotFoundError: No module named 'no_such_ovts_mod_xyz'" in log_text
+    assert "Mirror failed for test.pth: simulated timeout" in log_text
+
+
+@pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
+def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
+    shell_name: str, tmp_path: Path
+) -> None:
+    import json
+    import shutil
+    import subprocess
+
+    shell_path = shutil.which(shell_name)
+    if not shell_path:
+        pytest.skip(f"{shell_name} not installed")
+
+    wrapper = tmp_path / "noisy_python.cmd"
+    wrapper.write_text(
+        "@echo off\r\n"
+        "echo startup warning: simulated native stderr 1>&2\r\n"
+        f'"{sys.executable}" %*\r\n',
+        encoding="utf-8",
+    )
+    script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
+    proc = subprocess.run(
+        [
+            shell_path,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-CheckOnly",
+            "-TargetDir",
+            str(tmp_path / "rt_noisy"),
+            "-PythonExe",
+            str(wrapper),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert proc.stderr == "", proc.stderr
+    payload = json.loads(proc.stdout)
+    expected_ver = f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"
+    assert payload["python_version"] == expected_ver
+    assert not (tmp_path / "rt_noisy" / "install.log").exists()
+
+
+def test_format_voicelab_install_error_skips_traceback_header_and_points_to_log(
+    tmp_path: Path,
+) -> None:
+    from openvts_live.ui.widgets.settings_dialog import _format_voicelab_install_error
+
+    rt_dir = tmp_path / "tts_runtime"
+    rt_dir.mkdir(parents=True)
+    log_path = rt_dir / "install.log"
+    log_path.write_text("log", encoding="utf-8")
+
+    msg = _format_voicelab_install_error(
+        [
+            "[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...",
+            "Traceback (most recent call last):",
+            '  File "<string>", line 1, in <module>',
+            "ModuleNotFoundError: No module named 'openvoice'",
+            "[ERROR] Traceback (most recent call last):",
+        ],
+        last_error="Traceback (most recent call last):",
+        exit_code=1,
+        runtime_dir=str(rt_dir),
+    )
+    assert "安装失败：" in msg
+    assert "Traceback (most recent call last):" not in msg
+    assert "ModuleNotFoundError: No module named 'openvoice'" in msg
+    assert "install.log" in msg
+    assert str(rt_dir) in msg
+
+    msg_only_header = _format_voicelab_install_error(
+        [
+            "[ERROR] Traceback (most recent call last):",
+            "System.Management.Automation.RemoteException",
+        ],
+        last_error="System.Management.Automation.RemoteException",
+        exit_code=1,
+        runtime_dir=str(rt_dir),
+    )
+    assert "Traceback (most recent call last):" not in msg_only_header
+    assert "RemoteException" not in msg_only_header
+    assert "退出码 1" in msg_only_header
+    assert "install.log" in msg_only_header
+
+    # Preserve an already-informative error message without duplicating install.log.
+    msg_existing = _format_voicelab_install_error(
+        [],
+        last_error=f"UniDic download failed（详看日志：{log_path}）",
+        exit_code=1,
+        runtime_dir=str(rt_dir),
+    )
+    assert msg_existing.count("install.log") == 1
+
+    # Early failure where install.log was never created must not point at a nonexistent file.
+    missing_rt = tmp_path / "never_created"
+    msg_no_log = _format_voicelab_install_error(
+        [],
+        last_error="Specified PythonExe not found: C:\\missing\\python.exe",
+        exit_code=1,
+        runtime_dir=str(missing_rt),
+    )
+    assert "Specified PythonExe not found" in msg_no_log
+    assert "install.log" not in msg_no_log
+
+
+def test_voicelab_install_worker_cancel_kills_process_tree() -> None:
+    import shutil
+    import subprocess
+    import threading
+    import time
+
+    from openvts_live.ui.widgets.settings_dialog import _VoiceLabInstallWorker
+
+    shell = shutil.which("powershell.exe") if sys.platform == "win32" else shutil.which("pwsh")
+    if not shell:
+        pytest.skip("PowerShell not available")
+
+    py_cmd = f'& "{sys.executable}" -c "import time; time.sleep(15)"'
+    proc = subprocess.Popen(
+        [shell, "-NoProfile", "-Command", py_cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    worker = _VoiceLabInstallWorker(
+        runtime_dir="",
+        python_exe=sys.executable,
+        cancel_event=threading.Event(),
+    )
+    worker._proc = proc
+    try:
+        time.sleep(0.4)
+        assert proc.poll() is None
+        started = time.monotonic()
+        worker.request_cancel()
+        assert proc.stdout is not None
+        _ = proc.stdout.read()
+        proc.wait(timeout=4)
+        elapsed = time.monotonic() - started
+        assert elapsed < 4.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
+def test_unidic_extractor_rejects_valid_zip_without_sys_dic(tmp_path: Path) -> None:
+    import re
+    import subprocess
+    import zipfile
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
+    text = script.read_text(encoding="utf-8")
+    match = re.search(
+        r"\$installUnidicCode\s*=\s*@'\r?\n(.*?)\r?\n'@",
+        text,
+        re.DOTALL,
+    )
+    assert match is not None, "installUnidicCode heredoc missing"
+    extractor_code = match.group(1)
+
+    bad_zip = tmp_path / "unidic_bad.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("unidic/README", "missing sys.dic")
+
+    fake_unidic_dir = tmp_path / "fake_unidic"
+    fake_unidic_dir.mkdir()
+    (fake_unidic_dir / "unidic.py").write_text("", encoding="utf-8")
+
+    # Run extractor in an isolated subprocess with fake `unidic` module on sys.path.
+    runner = tmp_path / "run_extract.py"
+    runner.write_text(
+        f"import sys\nsys.path.insert(0, {str(fake_unidic_dir)!r})\n"
+        f"sys.argv = ['extract', {str(bad_zip)!r}, '3.1.0']\n"
+        + extractor_code,
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(runner)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "missing unidic/sys.dic" in (proc.stderr + proc.stdout)
+    assert not (fake_unidic_dir / "dicdir" / "sys.dic").exists()

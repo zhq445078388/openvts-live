@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   OpenVTS-Live unified single-Python 3.11 installer for OpenVoice V2 + MeloTTS (CPU low tier + NVIDIA/AMD GPU medium tier).
@@ -49,6 +49,133 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
 } catch { }
+$InstallLogPath = ''
+
+function Write-InstallLog {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($InstallLogPath)) { return }
+    try {
+        [System.IO.File]::AppendAllText($InstallLogPath, ($Text + [Environment]::NewLine), $Utf8NoBom)
+    } catch { }
+}
+
+function Write-Step {
+    param([string]$Text)
+    Write-Host $Text
+    Write-InstallLog -Text $Text
+}
+
+function Get-RootErrorLine {
+    param([string[]]$Lines)
+    if ($null -eq $Lines -or $Lines.Count -eq 0) { return '' }
+    $nonEmpty = @()
+    foreach ($l in $Lines) {
+        $t = ([string]$l).Trim()
+        if (-not [string]::IsNullOrWhiteSpace($t)) {
+            $nonEmpty += $t
+        }
+    }
+    if ($nonEmpty.Count -eq 0) { return '' }
+    # Prefer the final explicit error/exception line (never a traceback header or boilerplate).
+    for ($i = $nonEmpty.Count - 1; $i -ge 0; $i--) {
+        $cand = $nonEmpty[$i]
+        if ($cand -match '^Traceback \(most recent call last\):?$') { continue }
+        if ($cand -match '^System\.Management\.Automation\.RemoteException$') { continue }
+        if ($cand -match '^(ERROR:|CRITICAL:|FATAL:|\[ERROR\])' -or $cand -match '^[A-Za-z_][\w.]*(?:Error|Exception):') {
+            return $cand
+        }
+    }
+    # Fallback: last non-empty line that is not the traceback header or boilerplate.
+    for ($i = $nonEmpty.Count - 1; $i -ge 0; $i--) {
+        $cand = $nonEmpty[$i]
+        if ($cand -match '^Traceback \(most recent call last\):?$') { continue }
+        if ($cand -match '^During handling of the above exception') { continue }
+        if ($cand -match '^The above exception was the direct cause') { continue }
+        if ($cand -match '^System\.Management\.Automation\.RemoteException$') { continue }
+        return $cand
+    }
+    return ''
+}
+
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+
+        [Parameter(Mandatory = $false)]
+        [string[]]$Arguments = @(),
+
+        [switch]$Quiet,
+        [switch]$NoLog
+    )
+    $prevEap = $ErrorActionPreference
+    $hasNativePref = $null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)
+    $prevNativePref = $false
+    if ($hasNativePref) {
+        $prevNativePref = [bool]$PSNativeCommandUseErrorActionPreference
+    }
+    $captured = New-Object System.Collections.Generic.List[string]
+    $stdoutLines = New-Object System.Collections.Generic.List[string]
+    $stderrLines = New-Object System.Collections.Generic.List[string]
+    $exitCode = 1
+    try {
+        # In Windows PowerShell 5.1, $ErrorActionPreference='Stop' converts ANY native
+        # stderr line (even harmless warnings or redirected *>$null probes) into a
+        # terminating RemoteException on the very first line (e.g. "Traceback (most recent call last):").
+        $ErrorActionPreference = 'Continue'
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $false
+        }
+        $global:LASTEXITCODE = 0
+        & $FilePath @Arguments 2>&1 | ForEach-Object {
+            $isErr = $_ -is [System.Management.Automation.ErrorRecord]
+            $line = if ($isErr) {
+                if ($_.Exception -and -not [string]::IsNullOrWhiteSpace($_.Exception.Message)) {
+                    $_.Exception.Message
+                } else {
+                    $_.ToString()
+                }
+            } else {
+                [string]$_
+            }
+            $captured.Add($line)
+            if ($isErr) {
+                $stderrLines.Add($line)
+            } else {
+                $stdoutLines.Add($line)
+            }
+            if (-not $NoLog) {
+                Write-InstallLog -Text $line
+            }
+            if (-not $Quiet) {
+                Write-Host $line
+            }
+        }
+        $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $prevNativePref
+        }
+    }
+    $outArr = $captured.ToArray()
+    $stdOutArr = $stdoutLines.ToArray()
+    $stdErrArr = $stderrLines.ToArray()
+    $rootErr = if ($exitCode -ne 0) { Get-RootErrorLine -Lines $outArr } else { '' }
+    return [ordered]@{
+        ExitCode = $exitCode
+        StdOut = $stdOutArr
+        StdErr = $stdErrArr
+        Output = $outArr
+        RootError = $rootErr
+    }
+}
+
+function Test-UnidicReady {
+    param([string]$PythonPath)
+    $checkRes = Invoke-NativeCommand -FilePath $PythonPath -Arguments @('-c', "import pathlib, sys; import unidic; sys.exit(0 if (pathlib.Path(unidic.DICDIR) / 'sys.dic').is_file() else 1)") -Quiet -NoLog
+    return ($checkRes.ExitCode -eq 0)
+}
 
 $OpenVoiceCommit = '74a1d147b17a8c3092dd5430504bd83ef6c7eb23'
 $MeloTTSCommit = '209145371cff8fc3bd60d7be902ea69cbdb7965a'
@@ -236,7 +363,7 @@ function Invoke-DownloadWithFallback {
     }
     foreach ($url in $Urls) {
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
-        Write-Host "[STAGE] Downloading $Label from $url"
+        Write-Step "[STAGE] Downloading $Label from $url"
         $tmpDest = $Destination + '.part'
         try {
             if (Test-Path -LiteralPath $tmpDest) {
@@ -250,9 +377,9 @@ function Invoke-DownloadWithFallback {
                 Move-Item -LiteralPath $tmpDest -Destination $Destination -Force
                 return $true
             }
-            Write-Host "[STAGE] Downloaded $Label invalid or too small, trying next mirror..."
+            Write-Step "[STAGE] Downloaded $Label invalid or too small, trying next mirror..."
         } catch {
-            Write-Host ("[STAGE] Mirror failed for {0}: {1}" -f $Label, $_.Exception.Message)
+            Write-Step ("[STAGE] Mirror failed for {0}: {1}" -f $Label, $_.Exception.Message)
         } finally {
             if (Test-Path -LiteralPath $tmpDest) {
                 Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
@@ -411,9 +538,9 @@ print(json.dumps(out, ensure_ascii=False))
         # Encode as UTF-8 Base64 so Windows PowerShell 5.1 does not strip embedded double quotes.
         $probeBytes = [System.Text.Encoding]::UTF8.GetBytes($probeCode)
         $probeB64 = [Convert]::ToBase64String($probeBytes)
-        $raw = & $PythonPath -c "import base64; exec(base64.b64decode('$probeB64').decode('utf-8'))" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $null -ne $raw) {
-            $jsonStr = ([string]($raw | Out-String)).Trim()
+        $probeRes = Invoke-NativeCommand -FilePath $PythonPath -Arguments @('-c', "import base64; exec(base64.b64decode('$probeB64').decode('utf-8'))") -Quiet -NoLog
+        if ($probeRes.ExitCode -eq 0 -and $probeRes.StdOut.Count -gt 0) {
+            $jsonStr = ([string]($probeRes.StdOut | Out-String)).Trim()
             if (-not [string]::IsNullOrWhiteSpace($jsonStr)) {
                 $parsed = $jsonStr | ConvertFrom-Json
                 $fallback.torch_installed = [bool]$parsed.torch_installed
@@ -443,12 +570,12 @@ if ($CheckOnly) {
     $gpuStatus = Get-TorchGpuStatus -PythonPath ''
     try {
         $pyFound = Resolve-TargetPython -Explicit $PythonExe
-        $pyVerRaw = & $pyFound -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $null -ne $pyVerRaw) {
-            $pyVersion = ([string]($pyVerRaw | Out-String)).Trim()
+        $pyVerRes = Invoke-NativeCommand -FilePath $pyFound -Arguments @('-c', "import sys; print('%d.%d.%d' % sys.version_info[:3])") -Quiet -NoLog
+        if ($pyVerRes.ExitCode -eq 0 -and $pyVerRes.StdOut.Count -gt 0) {
+            $pyVersion = ([string]($pyVerRes.StdOut | Out-String)).Trim()
         }
-        & $pyFound -c "import torch, openvoice, melo, librosa, transformers, numpy" *> $null
-        $depsReady = ($LASTEXITCODE -eq 0)
+        $depsRes = Invoke-NativeCommand -FilePath $pyFound -Arguments @('-c', 'import torch, openvoice, melo, librosa, transformers, numpy') -Quiet -NoLog
+        $depsReady = ($depsRes.ExitCode -eq 0)
         $gpuStatus = Get-TorchGpuStatus -PythonPath $pyFound
     } catch { }
     $ckptInfo = Get-CheckpointsStatus -CkptRoot $CkptDir
@@ -489,13 +616,19 @@ if ($CheckOnly) {
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-voicelab-' + [Guid]::NewGuid().ToString('N'))
 
 try {
-    $ResolvedPy = Resolve-TargetPython -Explicit $PythonExe
     New-Item -ItemType Directory -Force -Path $TargetDir, $CkptDir, $HfCacheDir, $NltkDataDir, $SrcCacheDir, $TempDir | Out-Null
+    $InstallLogPath = Join-Path $TargetDir 'install.log'
+    $logHeader = "=== OpenVTS-Live VoiceLab install started $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) | DeviceMode=$DeviceMode | MirrorMode=$MirrorMode | PythonExe=$PythonExe ==="
+    try {
+        [System.IO.File]::WriteAllText($InstallLogPath, ($logHeader + [Environment]::NewLine), $Utf8NoBom)
+    } catch { }
+    $ResolvedPy = Resolve-TargetPython -Explicit $PythonExe
 
     $env:HF_HOME = $HfCacheDir
     $env:NLTK_DATA = $NltkDataDir
     $env:HF_HUB_DISABLE_XET = '1'
     $env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
+    $env:PYTHONIOENCODING = 'utf-8'
 
     # Capture any user-explicit HF_ENDPOINT before auto-selection so we never discard or overwrite it.
     $preExistingHfEndpoint = [string]$env:HF_ENDPOINT
@@ -506,48 +639,49 @@ try {
     $selectedHfEndpoint = ''
     if ($hasPreExistingHfEndpoint) {
         $selectedHfEndpoint = ''
-        Write-Host "[STAGE] Preserving user-configured HF_ENDPOINT: $($preExistingHfEndpoint.Trim())"
+        Write-Step "[STAGE] Preserving user-configured HF_ENDPOINT: $($preExistingHfEndpoint.Trim())"
     } elseif ($MirrorMode -eq 'cn') {
         if (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
-            Write-Host '[STAGE] Using HF mirror: https://hf-mirror.com'
+            Write-Step '[STAGE] Using HF mirror: https://hf-mirror.com'
         } elseif (Test-UrlReachable -Url 'https://huggingface.co') {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
-            Write-Host '[STAGE] hf-mirror.com redirects to huggingface.co (308); keeping default official HF_ENDPOINT.'
+            Write-Step '[STAGE] hf-mirror.com redirects to huggingface.co (308); keeping default official HF_ENDPOINT.'
         } else {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
-            Write-Host '[STAGE] hf-mirror.com HEAD probe failed; not persisting hf_endpoint in ready stamp.'
+            Write-Step '[STAGE] hf-mirror.com HEAD probe failed; not persisting hf_endpoint in ready stamp.'
         }
     } elseif ($MirrorMode -eq 'global') {
         Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
         $selectedHfEndpoint = ''
-        Write-Host '[STAGE] Using official HuggingFace endpoint.'
+        Write-Step '[STAGE] Using official HuggingFace endpoint.'
     } else {
         if (Test-UrlReachable -Url 'https://huggingface.co') {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
-            Write-Host '[STAGE] Official huggingface.co reachable; keeping default HF_ENDPOINT.'
+            Write-Step '[STAGE] Official huggingface.co reachable; keeping default HF_ENDPOINT.'
         } elseif (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
-            Write-Host '[STAGE] huggingface.co unreachable; switching HF_ENDPOINT to https://hf-mirror.com'
+            Write-Step '[STAGE] huggingface.co unreachable; switching HF_ENDPOINT to https://hf-mirror.com'
         }
     }
 
-    Write-Host '[PROGRESS] 5% Checking unified Python 3.11 interpreter...'
-    $pyVerRaw = & $ResolvedPy -c "import sys; print('%d.%d.%d' % sys.version_info[:3])"
-    $pyVerCode = $LASTEXITCODE
-    $pyVer = if ($null -ne $pyVerRaw) { ([string]($pyVerRaw | Out-String)).Trim() } else { '' }
+    Write-Step '[PROGRESS] 5% Checking unified Python 3.11 interpreter...'
+    $pyVerRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import sys; print('%d.%d.%d' % sys.version_info[:3])") -Quiet
+    $pyVerCode = $pyVerRes.ExitCode
+    $pyVer = if ($pyVerRes.StdOut.Count -gt 0) { ([string]($pyVerRes.StdOut | Out-String)).Trim() } else { '' }
     if ($pyVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($pyVer)) {
-        throw "Failed to query Python version from $ResolvedPy (exit $pyVerCode)."
+        $detail = if (-not [string]::IsNullOrWhiteSpace($pyVerRes.RootError)) { ": $($pyVerRes.RootError)" } else { '' }
+        throw "Failed to query Python version from $ResolvedPy (exit $pyVerCode)$detail"
     }
     if (-not $pyVer.StartsWith('3.11.')) {
         throw "OpenVTS-Live unified runtime requires Python 3.11.x, got $pyVer ($ResolvedPy)."
     }
-    Write-Host "[STAGE] Using unified Python $pyVer at $ResolvedPy"
+    Write-Step "[STAGE] Using unified Python $pyVer at $ResolvedPy"
 
     $pipOfficial = @('https://pypi.org/simple')
     $pipChina = @(
@@ -563,21 +697,24 @@ try {
     function Invoke-PipInstall {
         param([string[]]$Packages, [string]$Label, [string[]]$ExtraArgs = @())
         $lastCode = 1
+        $lastErr = ''
         foreach ($idx in $pipIndexes) {
-            Write-Host "[STAGE] Installing $Label via $idx"
+            Write-Step "[STAGE] Installing $Label via $idx"
             $argsList = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
-            & $ResolvedPy @argsList
-            $lastCode = $LASTEXITCODE
+            $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $argsList
+            $lastCode = $res.ExitCode
             if ($lastCode -eq 0) { return }
-            Write-Host "[STAGE] Mirror $idx failed for $Label (exit $lastCode), trying next..."
+            $lastErr = $res.RootError
+            Write-Step "[STAGE] Mirror $idx failed for $Label (exit $lastCode), trying next..."
         }
-        throw "Failed to install $Label (exit $lastCode)."
+        $detail = if (-not [string]::IsNullOrWhiteSpace($lastErr)) { ": $lastErr" } else { '' }
+        throw "Failed to install $Label (exit $lastCode)$detail"
     }
 
-    Write-Host '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
+    Write-Step '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
     Invoke-PipInstall -Packages @('setuptools==80.9.0', 'wheel') -Label 'build helpers'
 
-    Write-Host '[PROGRESS] 25% Checking / installing PyTorch (CPU / NVIDIA CUDA / AMD ROCm)...'
+    Write-Step '[PROGRESS] 25% Checking / installing PyTorch (CPU / NVIDIA CUDA / AMD ROCm)...'
     $existingTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
     $hwGpu = Get-DetectedGpuHardware
 
@@ -611,9 +748,9 @@ try {
         )
     )
     if ($keepExistingGpu) {
-        Write-Host ("[STAGE] Keeping existing GPU PyTorch {0} ({1}: {2})." -f $existingTorch.torch_version, $existingTorch.gpu_backend, $existingTorch.gpu_name)
+        Write-Step ("[STAGE] Keeping existing GPU PyTorch {0} ({1}: {2})." -f $existingTorch.torch_version, $existingTorch.gpu_backend, $existingTorch.gpu_name)
     } elseif ($targetAccel -eq 'cpu' -and $existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
-        Write-Host '[STAGE] CPU PyTorch 2.3.1 already installed, skipping.'
+        Write-Step '[STAGE] CPU PyTorch 2.3.1 already installed, skipping.'
     } else {
         $torchOk = $false
 
@@ -624,20 +761,20 @@ try {
                 'https://download.pytorch.org/whl/cu128'
             )
             foreach ($cidx in $cudaIndexes) {
-                Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
-                & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $cidx 'torch' 'torchaudio'
-                if ($LASTEXITCODE -eq 0) {
+                Write-Step "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
+                $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $cidx, 'torch', 'torchaudio')
+                if ($res.ExitCode -eq 0) {
                     $torchOk = $true
                     break
                 }
             }
             if (-not $torchOk) {
-                Write-Host '[STAGE] CUDA PyTorch install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable.'
+                Write-Step '[STAGE] CUDA PyTorch install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable.'
             }
         } elseif ($targetAccel -eq 'rocm') {
             $rocmArch = [string]$hwGpu.rocm_arch
             if ([string]::IsNullOrWhiteSpace($rocmArch)) {
-                Write-Host "[STAGE] AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override. Falling back to CPU PyTorch 2.3.1."
+                Write-Step "[STAGE] AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override. Falling back to CPU PyTorch 2.3.1."
             } else {
                 $rocmIndexes = @(
                     'https://stable.repo.amd.com/rocm/whl-next/',
@@ -648,15 +785,15 @@ try {
                 }
                 $torchSpec = "torch[device-$rocmArch]"
                 foreach ($ridx in $rocmIndexes) {
-                    Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
-                    & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $ridx $torchSpec 'torchaudio'
-                    if ($LASTEXITCODE -eq 0) {
+                    Write-Step "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
+                    $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $ridx, $torchSpec, 'torchaudio')
+                    if ($res.ExitCode -eq 0) {
                         $torchOk = $true
                         break
                     }
                 }
                 if (-not $torchOk) {
-                    Write-Host "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable."
+                    Write-Step "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable."
                 }
             }
         }
@@ -666,10 +803,10 @@ try {
             $postFailTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
             if ($postFailTorch.gpu_available -and $postFailTorch.torchaudio_installed) {
                 $torchOk = $true
-                Write-Host ("[STAGE] GPU install failed; retaining existing usable GPU PyTorch {0} ({1}: {2})." -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_name)
+                Write-Step ("[STAGE] GPU install failed; retaining existing usable GPU PyTorch {0} ({1}: {2})." -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_name)
             } elseif ($existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
                 $torchOk = $true
-                Write-Host '[STAGE] Keeping existing CPU PyTorch 2.3.1.'
+                Write-Step '[STAGE] Keeping existing CPU PyTorch 2.3.1.'
             } else {
                 $torchIndexes = @(
                     'https://download.pytorch.org/whl/cpu',
@@ -679,23 +816,26 @@ try {
                 if ($MirrorMode -eq 'cn') {
                     $torchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
                 }
+                $lastTorchErr = ''
                 foreach ($tidx in $torchIndexes) {
-                    Write-Host "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
-                    & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --index-url $tidx 'torch==2.3.1' 'torchaudio==2.3.1'
-                    if ($LASTEXITCODE -eq 0) {
+                    Write-Step "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
+                    $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $tidx, 'torch==2.3.1', 'torchaudio==2.3.1')
+                    if ($res.ExitCode -eq 0) {
                         $torchOk = $true
                         break
                     }
+                    $lastTorchErr = $res.RootError
                 }
             }
         }
 
         if (-not $torchOk) {
-            throw 'Failed to install PyTorch and torchaudio.'
+            $detail = if (-not [string]::IsNullOrWhiteSpace($lastTorchErr)) { ": $lastTorchErr" } else { '' }
+            throw "Failed to install PyTorch and torchaudio$detail"
         }
     }
 
-    Write-Host '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins)...'
+    Write-Step '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins)...'
     $deps = @(
         'numpy==1.26.4',
         'scipy==1.11.4',
@@ -738,10 +878,13 @@ try {
             [string]$ModuleCheck,
             [string]$DirName
         )
-        & $ResolvedPy -c "import $ModuleCheck" *> $null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "[STAGE] $DirName ($ModuleCheck) already importable, skipping."
-            return
+        $modCheckRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import sys; sys.exit(0) if __import__('importlib.util').util.find_spec('$ModuleCheck') else sys.exit(1)") -Quiet -NoLog
+        if ($modCheckRes.ExitCode -eq 0) {
+            $importRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import $ModuleCheck") -Quiet -NoLog
+            if ($importRes.ExitCode -eq 0) {
+                Write-Step "[STAGE] $DirName ($ModuleCheck) already importable, skipping."
+                return
+            }
         }
         $officialZip = "https://codeload.github.com/$Repo/zip/$Commit"
         $chinaZips = @("https://gh-proxy.com/$officialZip")
@@ -767,36 +910,104 @@ try {
             throw "Extracted $DirName archive is empty."
         }
         Move-Item -LiteralPath $inner.FullName -Destination $extractRoot -Force
-        Write-Host "[STAGE] Installing $DirName (--no-deps --no-build-isolation) from $extractRoot"
-        & $ResolvedPy -m pip install --disable-pip-version-check --no-input --no-warn-script-location --no-deps --no-build-isolation -e $extractRoot
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to install $DirName from source."
+        Write-Step "[STAGE] Installing $DirName (--no-deps --no-build-isolation) from $extractRoot"
+        $pipRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--no-deps', '--no-build-isolation', '-e', $extractRoot)
+        if ($pipRes.ExitCode -ne 0) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($pipRes.RootError)) { ": $($pipRes.RootError)" } else { '' }
+            throw "Failed to install $DirName from source$detail"
         }
     }
 
-    Write-Host '[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...'
+    Write-Step '[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...'
     Install-GitHubArchive -Repo 'myshell-ai/OpenVoice' -Commit $OpenVoiceCommit -ModuleCheck 'openvoice' -DirName 'OpenVoice'
     Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS'
 
-    Write-Host '[PROGRESS] 75% Checking UniDic dictionary...'
-    & $ResolvedPy -c "import unidic, pathlib; p = pathlib.Path(unidic.DICDIR); assert (p / 'sys.dic').is_file()" *> $null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host '[STAGE] Downloading UniDic dictionary (~526 MB)...'
-        & $ResolvedPy -m unidic download
-        if ($LASTEXITCODE -ne 0) {
-            throw 'UniDic dictionary download failed.'
+    Write-Step '[PROGRESS] 75% Checking UniDic dictionary...'
+    if (-not (Test-UnidicReady -PythonPath $ResolvedPy)) {
+        $unidicOk = $false
+        $unidicErr = ''
+        $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($curlCmd) {
+            # Deterministic path under SrcCacheDir so cancelling and retrying resumes via curl -C -.
+            $unidicZip = Join-Path $SrcCacheDir 'unidic-3.1.0.zip.part'
+            $unidicUrl = 'https://cotonoha-dic.s3-ap-northeast-1.amazonaws.com/unidic-3.1.0.zip'
+            $unidicVer = '3.1.0+2021-08-31'
+            Write-Step '[STAGE] Downloading UniDic dictionary (~526 MB, resumable)...'
+            $curlRes = Invoke-NativeCommand -FilePath $curlCmd.Source -Arguments @('-sSL', '--fail', '--retry', '5', '--retry-all-errors', '--retry-delay', '2', '--speed-limit', '65536', '--speed-time', '15', '-C', '-', '-o', $unidicZip, $unidicUrl)
+            if ($curlRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $unidicZip -PathType Leaf)) {
+                $installUnidicCode = @'
+import os, shutil, sys, zipfile, unidic
+zip_path, version = sys.argv[1], sys.argv[2]
+cdir = os.path.dirname(os.path.abspath(unidic.__file__))
+with zipfile.ZipFile(zip_path, 'r') as zf:
+    zf.extractall(cdir)
+outdir = os.path.join(cdir, 'unidic')
+if not os.path.isfile(os.path.join(outdir, 'sys.dic')):
+    raise RuntimeError('Extracted UniDic archive is missing unidic/sys.dic')
+dicdir = os.path.join(cdir, 'dicdir')
+if os.path.isdir(dicdir):
+    shutil.rmtree(dicdir)
+shutil.move(outdir, dicdir)
+with open(os.path.join(dicdir, 'version'), 'w', encoding='utf-8') as vf:
+    vf.write(f'unidic-{version}')
+with open(os.path.join(dicdir, 'mecabrc'), 'w', encoding='utf-8') as mf:
+    mf.write('# This is a dummy file.')
+print('UniDic installed to', dicdir)
+'@
+                $unidicBytes = [System.Text.Encoding]::UTF8.GetBytes($installUnidicCode)
+                $unidicB64 = [Convert]::ToBase64String($unidicBytes)
+                $extractRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import base64; exec(base64.b64decode('$unidicB64').decode('utf-8'))", $unidicZip, $unidicVer)
+                if ($extractRes.ExitCode -eq 0 -and (Test-UnidicReady -PythonPath $ResolvedPy)) {
+                    $unidicOk = $true
+                    Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
+                } else {
+                    $unidicErr = if (-not [string]::IsNullOrWhiteSpace($extractRes.RootError)) {
+                        $extractRes.RootError
+                    } else {
+                        'Extracted UniDic dictionary is missing dicdir/sys.dic'
+                    }
+                    Remove-Item -LiteralPath $unidicZip -Force -ErrorAction SilentlyContinue
+                }
+            } else {
+                $unidicErr = $curlRes.RootError
+                Write-Step "[STAGE] Resumable UniDic download failed ($unidicErr); falling back to python -m unidic download..."
+            }
+        }
+        if (-not $unidicOk) {
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+                Write-Step "[STAGE] Downloading UniDic dictionary via unidic (~526 MB, attempt $attempt/2)..."
+                $unidicRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'unidic', 'download')
+                if ($unidicRes.ExitCode -eq 0 -and (Test-UnidicReady -PythonPath $ResolvedPy)) {
+                    $unidicOk = $true
+                    break
+                }
+                $unidicErr = if (-not [string]::IsNullOrWhiteSpace($unidicRes.RootError)) {
+                    $unidicRes.RootError
+                } else {
+                    'Downloaded UniDic dictionary is missing dicdir/sys.dic'
+                }
+                if ($attempt -lt 2) {
+                    Write-Step "[STAGE] UniDic download attempt $attempt failed ($unidicErr); retrying..."
+                    Start-Sleep -Seconds 3
+                }
+            }
+        }
+        if (-not $unidicOk) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($unidicErr)) { ": $unidicErr" } else { '' }
+            throw "UniDic dictionary download failed$detail"
         }
     } else {
-        Write-Host '[STAGE] UniDic dictionary already present, skipping.'
+        Write-Step '[STAGE] UniDic dictionary already present, skipping.'
     }
 
-    Write-Host '[PROGRESS] 82% Downloading NLTK resources...'
-    & $ResolvedPy -m nltk.downloader -d $NltkDataDir cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng
-    if ($LASTEXITCODE -ne 0) {
-        throw 'NLTK data download failed.'
+    Write-Step '[PROGRESS] 82% Downloading NLTK resources...'
+    $nltkRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'nltk.downloader', '-d', $NltkDataDir, 'cmudict', 'averaged_perceptron_tagger', 'averaged_perceptron_tagger_eng')
+    if ($nltkRes.ExitCode -ne 0) {
+        $detail = if (-not [string]::IsNullOrWhiteSpace($nltkRes.RootError)) { ": $($nltkRes.RootError)" } else { '' }
+        throw "NLTK data download failed$detail"
     }
 
-    Write-Host '[PROGRESS] 88% Downloading OpenVoice V2 checkpoints...'
+    Write-Step '[PROGRESS] 88% Downloading OpenVoice V2 checkpoints...'
     $ckptFiles = @(
         @{ Rel = 'converter\config.json'; Hf = 'converter/config.json'; MinBytes = 100; TorchMagic = $false },
         @{ Rel = 'converter\checkpoint.pth'; Hf = 'converter/checkpoint.pth'; MinBytes = 1000000; TorchMagic = $true },
@@ -809,7 +1020,7 @@ try {
         $dest = Join-Path $CkptDir $item.Rel
         $requireMagic = [bool]$item.TorchMagic
         if (Test-CheckpointFileValid -Path $dest -MinBytes $item.MinBytes -RequireTorchMagic:$requireMagic) {
-            Write-Host "[STAGE] Checkpoint $($item.Hf) already present, skipping."
+            Write-Step "[STAGE] Checkpoint $($item.Hf) already present, skipping."
             continue
         }
         $officialUrl = "https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/main/$($item.Hf)"
@@ -820,10 +1031,11 @@ try {
         }
     }
 
-    Write-Host '[PROGRESS] 96% Verifying imports and writing ready stamp...'
-    & $ResolvedPy -c "import torch, numpy, librosa, transformers, openvoice, melo; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)"
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Unified Python OpenVoice V2 + MeloTTS import self-check failed.'
+    Write-Step '[PROGRESS] 96% Verifying imports and writing ready stamp...'
+    $verifyRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import torch, numpy, librosa, transformers, openvoice, melo; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)")
+    if ($verifyRes.ExitCode -ne 0) {
+        $detail = if (-not [string]::IsNullOrWhiteSpace($verifyRes.RootError)) { ": $($verifyRes.RootError)" } else { '' }
+        throw "Unified Python OpenVoice V2 + MeloTTS import self-check failed$detail"
     }
 
     $convSha = Get-Sha256Hex -Path (Join-Path $CkptDir 'converter\checkpoint.pth')
@@ -854,11 +1066,20 @@ try {
     [System.IO.File]::WriteAllText($stampTmp, ($stamp | ConvertTo-Json -Depth 4), $Utf8NoBom)
     Move-Item -LiteralPath $stampTmp -Destination $StampPath -Force
 
-    Write-Host '[PROGRESS] 100% Ready.'
-    Write-Host "[READY] OpenVoice V2 + MeloTTS installed into unified Python $pyVer ($TargetDir)"
+    Write-Step '[PROGRESS] 100% Ready.'
+    Write-Step "[READY] OpenVoice V2 + MeloTTS installed into unified Python $pyVer ($TargetDir)"
     exit 0
 } catch {
     $msg = $_.Exception.Message
+    if ($msg -match '^Traceback \(most recent call last\):?$' -or $msg -match '^System\.Management\.Automation\.RemoteException$') {
+        $msg = '安装过程中发生未捕获的 Python 异常'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($InstallLogPath)) {
+        Write-InstallLog -Text "[ERROR] $msg"
+        if ((Test-Path -LiteralPath $InstallLogPath -PathType Leaf) -and $msg -notmatch 'install\.log') {
+            $msg = "$msg（详看日志：$InstallLogPath）"
+        }
+    }
     Write-Host "[ERROR] $msg"
     exit 1
 } finally {

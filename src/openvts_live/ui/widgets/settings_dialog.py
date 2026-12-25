@@ -134,6 +134,72 @@ _ACTIVE_VOICELAB_WORKERS: set[_VoiceLabInstallWorker] = set()
 _ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
 
 
+_TRACEBACK_HEADER_RE = re.compile(r"^traceback \(most recent call last\):?$", re.IGNORECASE)
+_REMOTE_EXCEPTION_RE = re.compile(
+    r"^system\.management\.automation\.remoteexception$", re.IGNORECASE
+)
+_VOICELAB_ERROR_LINE_RE = re.compile(
+    r"^(?:ERROR:|CRITICAL:|FATAL:|[A-Za-z_][\w.]*(?:Error|Exception):)",
+    re.IGNORECASE,
+)
+
+
+def _is_voicelab_noise_line(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return True
+    if _TRACEBACK_HEADER_RE.match(s) or _REMOTE_EXCEPTION_RE.match(s):
+        return True
+    return s.startswith(("During handling of the above", "The above exception"))
+
+
+def _format_voicelab_install_error(
+    lines: list[str],
+    *,
+    last_error: str,
+    exit_code: int,
+    runtime_dir: str,
+) -> str:
+    """Extract an actionable failure summary without stopping at 'Traceback (...):'."""
+    def _clean(raw: str) -> str:
+        s = raw.strip()
+        if s.startswith("[ERROR]"):
+            s = s.removeprefix("[ERROR]").strip()
+        return s
+
+    chosen = _clean(last_error)
+    if _is_voicelab_noise_line(chosen):
+        chosen = ""
+        # Prefer explicit exception / pip ERROR lines from the bottom up.
+        for raw in reversed(lines):
+            cand = _clean(raw)
+            if _is_voicelab_noise_line(cand):
+                continue
+            if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
+                continue
+            if _VOICELAB_ERROR_LINE_RE.match(cand):
+                chosen = cand
+                break
+        if not chosen:
+            for raw in reversed(lines):
+                cand = _clean(raw)
+                if _is_voicelab_noise_line(cand):
+                    continue
+                if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
+                    continue
+                chosen = cand
+                break
+    if not chosen:
+        chosen = f"退出码 {exit_code}"
+
+    rt = str(runtime_dir or "").strip()
+    if rt and "install.log" not in chosen.lower():
+        log_path = Path(rt) / "install.log"
+        if log_path.is_file():
+            chosen = f"{chosen}（详看日志：{log_path}）"
+    return f"安装失败：{chosen}"
+
+
 def _resolve_bootstrap_voicelab_script() -> Path | None:
     from openvts_live.storage.runtime_paths import resolve_bootstrap_voicelab_script
 
@@ -167,7 +233,19 @@ class _VoiceLabInstallWorker(QThread):
     def request_cancel(self) -> None:
         self._cancel_event.set()
         proc = self._proc
-        if proc is not None and proc.poll() is None:
+        if proc is None or proc.poll() is not None:
+            return
+        if os.name == "nt":
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        if proc.poll() is None:
             with contextlib.suppress(OSError):
                 proc.terminate()
 
@@ -217,17 +295,23 @@ class _VoiceLabInstallWorker(QThread):
             self._proc = proc
             assert proc.stdout is not None
             last_error = ""
+            recent_lines: list[str] = []
             pct_re = re.compile(r"\[PROGRESS\]\s*(\d+)%\s*(.*)")
             for raw_line in proc.stdout:
                 line = raw_line.strip()
                 if not line:
                     continue
+                recent_lines.append(line)
+                if len(recent_lines) > 120:
+                    recent_lines.pop(0)
                 match = pct_re.match(line)
                 if match:
                     self.progress.emit(int(match.group(1)), match.group(2).strip())
                 elif line.startswith("[ERROR]"):
-                    last_error = line.removeprefix("[ERROR]").strip()
-                    self.progress.emit(0, last_error)
+                    err_text = line.removeprefix("[ERROR]").strip()
+                    if err_text and not _is_voicelab_noise_line(err_text):
+                        last_error = err_text
+                        self.progress.emit(0, last_error)
                 elif line.startswith("[STAGE]"):
                     self.progress.emit(-1, line.removeprefix("[STAGE]").strip())
             code = proc.wait()
@@ -239,7 +323,12 @@ class _VoiceLabInstallWorker(QThread):
                 msg = "内置语音引擎已就绪！"
                 ok = True
             else:
-                msg = f"安装失败：{last_error or f'退出码 {code}'}"
+                msg = _format_voicelab_install_error(
+                    recent_lines,
+                    last_error=last_error,
+                    exit_code=code,
+                    runtime_dir=self._runtime_dir,
+                )
                 ok = False
             self.completed.emit(
                 {
