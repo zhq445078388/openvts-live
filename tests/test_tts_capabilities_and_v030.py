@@ -114,23 +114,34 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert high.supports_speed_control is True
     assert high.supports_multitrack_voice_blend is True
     assert high.supports_zero_shot_clone is True
-    assert set(TTS_CAPABILITIES.keys()) == {"low", "medium", "high"}
+    assert set(TTS_CAPABILITIES.keys()) == {"low", "medium", "high", "xhigh"}
 
     # Low tier uses CPU; medium tier uses GPU; unimplemented high safely falls back to low (CPU).
+    rtx_4060_report = {
+        "best_gpu": {
+            "name": "NVIDIA GeForce RTX 4060",
+            "vendor": "NVIDIA",
+            "dedicated_vram_mb": 8192,
+            "is_discrete": True,
+            "is_virtual_filtered": False,
+        },
+        "cpu_cores": 8,
+        "ram_mb": 16384,
+    }
     cfg = AppConfig()
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
     cfg.audio.tts_tier = "low"
-    eng_low = create_tts_engine(cfg.audio)
+    eng_low = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
     assert isinstance(eng_low, OpenVoiceMixerTTSEngine)
     assert eng_low.requested_device == "cpu"
 
     cfg.audio.tts_tier = "medium"
-    eng_med = create_tts_engine(cfg.audio)
+    eng_med = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
     assert isinstance(eng_med, OpenVoiceMixerTTSEngine)
     assert eng_med.requested_device == "gpu"
 
     cfg.audio.tts_tier = "high"
-    eng = create_tts_engine(cfg.audio)
+    eng = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
     assert isinstance(eng, OpenVoiceMixerTTSEngine)
     assert eng.requested_device == "cpu"
     assert eng.language == "ZH"
@@ -284,7 +295,7 @@ def test_voicelab_runtime_status_and_ui_smoke(tmp_path: Path) -> None:
     ensure_builtin_assets(repo)
 
     dlg = SettingsDialog(repo)
-    assert dlg.tts_tier_combo.count() == 3
+    assert dlg.tts_tier_combo.count() == 4
     assert dlg.tts_language_combo.count() == 3
     assert len(dlg._postprocess_checks) == 5
     with patch("PySide6.QtWidgets.QMessageBox.exec", return_value=0):

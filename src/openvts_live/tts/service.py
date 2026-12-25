@@ -76,6 +76,7 @@ class _UtteranceRequest:
     utterance_id: str
     text: str
     emotion: str | None
+    emotion_intensity: float | None
     voice: str | None
     speed: float
     speech_style: SpeechStyle
@@ -146,6 +147,7 @@ class TTSService:
         self._current_utterance_id: str | None = None
         self._last_text: str | None = None
         self._last_emotion: str | None = None
+        self._last_emotion_intensity: float | None = None
         self._last_voice: str | None = None
         self._last_speed: float = 1.0
         self._last_speech_style: SpeechStyle = "normal"
@@ -314,6 +316,14 @@ class TTSService:
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
+        synth_close = getattr(self._synthesizer, "close", None)
+        if callable(synth_close):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(synth_close), timeout=5.0)
+            except TimeoutError:
+                logger.warning("Timed out waiting for TTS synthesizer close()")
+            except Exception:
+                logger.exception("Error while closing TTS synthesizer")
 
     def _resolve_future(self, fut: asyncio.Future[dict[str, Any]], payload: dict[str, Any]) -> None:
         if "played_text" not in payload:
@@ -415,6 +425,7 @@ class TTSService:
                     "utterance_id": item.utterance_id,
                     "text": item.text,
                     "emotion": item.emotion,
+                    "emotion_intensity": item.emotion_intensity,
                     "voice": item.voice,
                     "speed": item.speed,
                     "speech_style": item.speech_style,
@@ -436,9 +447,18 @@ class TTSService:
         interrupt: bool = False,
         wait_done: bool = False,
         speech_style: SpeechStyle = "normal",
+        emotion_intensity: float | None = None,
     ) -> dict[str, Any]:
         """Synthesize and play speech audio via the FIFO queue."""
         resolved_style = normalize_speech_style(speech_style)
+        clamped_intensity: float | None = None
+        if emotion_intensity is not None:
+            try:
+                val = float(emotion_intensity)
+                if val == val and abs(val) != float("inf"):
+                    clamped_intensity = max(0.0, min(1.0, val))
+            except (TypeError, ValueError):
+                clamped_intensity = None
         cleaned = text.strip()
         if not cleaned:
             return {
@@ -460,6 +480,7 @@ class TTSService:
             utterance_id=utterance_id,
             text=cleaned,
             emotion=emotion,
+            emotion_intensity=clamped_intensity,
             voice=voice,
             speed=float(speed),
             speech_style=resolved_style,
@@ -484,6 +505,7 @@ class TTSService:
             "queue_size": len(self._queue),
             "text": cleaned,
             "emotion": emotion,
+            "emotion_intensity": clamped_intensity,
             "voice": voice,
             "speed": float(speed),
             "speech_style": resolved_style,
@@ -501,6 +523,10 @@ class TTSService:
         synth_task = self._synth_task
         if synth_task is not None and not synth_task.done():
             synth_task.cancel()
+            cancel_fn = getattr(self._synthesizer, "cancel_inflight", None)
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
         _wake_chunk_queue(self._active_chunk_queue)
         self._cancel_active_cue_tasks()
 
@@ -537,6 +563,7 @@ class TTSService:
             "current_utterance_id": self._current_utterance_id,
             "last_text": self._last_text,
             "last_emotion": self._last_emotion,
+            "last_emotion_intensity": self._last_emotion_intensity,
             "last_voice": self._last_voice,
             "last_speed": self._last_speed,
             "last_speech_style": self._last_speech_style,
@@ -567,13 +594,19 @@ class TTSService:
             req = self._queue.popleft()
             await self._process_utterance(req)
 
-    def _synthesizer_supports_emotion(self) -> bool:
+    def _synthesizer_supports_kwarg(self, kwarg: str) -> bool:
         with contextlib.suppress(TypeError, ValueError):
             sig_params = inspect.signature(self._synthesizer.synthesize_async).parameters
-            return "emotion" in sig_params or any(
+            return kwarg in sig_params or any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
             )
         return False
+
+    def _synthesizer_supports_emotion(self) -> bool:
+        return self._synthesizer_supports_kwarg("emotion")
+
+    def _synthesizer_supports_emotion_intensity(self) -> bool:
+        return self._synthesizer_supports_kwarg("emotion_intensity")
 
     async def _synthesize_chunk(
         self,
@@ -593,6 +626,7 @@ class TTSService:
                 base_pitch_shift=self._pitch_shift,
                 base_speech_style=req.speech_style,
                 base_emotion=req.emotion,
+                base_emotion_intensity=req.emotion_intensity,
             )
             samples = audio.samples
             sample_rate = int(audio.sample_rate)
@@ -613,6 +647,8 @@ class TTSService:
         }
         if req.emotion and self._synthesizer_supports_emotion():
             synth_kwargs["emotion"] = req.emotion
+        if req.emotion_intensity is not None and self._synthesizer_supports_emotion_intensity():
+            synth_kwargs["emotion_intensity"] = req.emotion_intensity
         audio = await self._synthesizer.synthesize_async(spoken_plain, **synth_kwargs)
         samples = audio.samples
         sample_rate = int(audio.sample_rate)
@@ -632,6 +668,7 @@ class TTSService:
                     "utterance_id": req.utterance_id,
                     "text": req.text,
                     "emotion": req.emotion,
+                    "emotion_intensity": req.emotion_intensity,
                     "voice": req.voice,
                     "speed": req.speed,
                     "speech_style": req.speech_style,
@@ -647,6 +684,7 @@ class TTSService:
         self._current_utterance_id = req.utterance_id
         self._last_text = req.text
         self._last_emotion = req.emotion
+        self._last_emotion_intensity = req.emotion_intensity
         self._last_voice = req.voice
         self._last_speed = req.speed
         self._last_speech_style = req.speech_style
@@ -772,6 +810,7 @@ class TTSService:
                             "utterance_id": req.utterance_id,
                             "text": req.text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -843,6 +882,7 @@ class TTSService:
                             "utterance_id": req.utterance_id,
                             "text": req.text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1013,6 +1053,7 @@ class TTSService:
                             "text": req.text,
                             "display_text": display_text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1035,6 +1076,7 @@ class TTSService:
                             "text": req.text,
                             "display_text": display_text,
                             "emotion": req.emotion,
+                            "emotion_intensity": req.emotion_intensity,
                             "voice": voice_id or req.voice,
                             "speed": req.speed,
                             "speech_style": req.speech_style,
@@ -1058,6 +1100,7 @@ class TTSService:
                         "text": req.text,
                         "display_text": display_text,
                         "emotion": req.emotion,
+                        "emotion_intensity": req.emotion_intensity,
                         "voice": voice_id or req.voice,
                         "speed": req.speed,
                         "speech_style": req.speech_style,

@@ -49,6 +49,7 @@ _TIER_SHORT_LABELS: dict[str, str] = {
     "low": "标准",
     "medium": "中档",
     "high": "旗舰",
+    "xhigh": "超高档",
 }
 _LANG_SHORT_LABELS: dict[str, str] = {
     "ZH": "中文",
@@ -76,6 +77,15 @@ def format_tts_tier_badge(
             )
         else:
             tier_short = _TIER_SHORT_LABELS["medium"]
+    elif tier_key == "xhigh":
+        if active_device is not None:
+            tier_short = (
+                "超高档（CPU 回退）"
+                if str(active_device).strip().lower() == "cpu"
+                else "超高档 GPU"
+            )
+        else:
+            tier_short = _TIER_SHORT_LABELS["xhigh"]
     else:
         tier_short = _TIER_SHORT_LABELS.get(tier_key, "标准")
     lang_short = _LANG_SHORT_LABELS.get(lang_code, lang_code)
@@ -783,17 +793,36 @@ class RunningViewWidget(QWidget):
         ):
             self._vts_controller.set_lipsync_level_sync(0.0)
 
+    def _effective_tts_tier(self, cfg=None) -> str:
+        if self._tts_service is not None:
+            caps = getattr(self._tts_service, "_tts_capabilities", None)
+            tier = getattr(caps, "tier", None) if caps is not None else None
+            if isinstance(tier, str) and tier.strip():
+                return tier.strip().lower()
+        if cfg is None:
+            cfg = self.repo.load_config()
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
+        eff_tier, _downgraded, _reason = resolve_allowed_tts_tier(raw_tier)
+        return eff_tier
+
     def _refresh_tts_tier_badge(self) -> None:
         cfg = self.repo.load_config()
         active_device: str | None = None
         if self._tts_service is not None:
             synth = getattr(self._tts_service, "_synthesizer", None)
-            resolved = getattr(synth, "_resolved_device", None) if synth is not None else None
-            dev = getattr(resolved, "device", None) if resolved is not None else None
-            if isinstance(dev, str) and dev.strip():
-                active_device = dev.strip()
+            if synth is not None:
+                resolved = getattr(synth, "_resolved_device", None)
+                dev = getattr(resolved, "device", None) if resolved is not None else None
+                if isinstance(dev, str) and dev.strip():
+                    active_device = dev.strip()
+                else:
+                    prop_dev = getattr(synth, "active_device", None)
+                    if isinstance(prop_dev, str) and prop_dev.strip():
+                        active_device = prop_dev.strip()
         label, tooltip = format_tts_tier_badge(
-            cfg.audio.tts_tier,
+            self._effective_tts_tier(cfg),
             cfg.audio.tts_language,
             active_device=active_device,
         )
@@ -803,8 +832,17 @@ class RunningViewWidget(QWidget):
     def _refresh_llm_and_voice_chips(self, cfg=None) -> None:
         if cfg is None:
             cfg = self.repo.load_config()
-        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
-        self._tts_ready = bool(readiness.get("tts_ready"))
+        if self._effective_tts_tier(cfg) == "xhigh":
+            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+            qwen_venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip() or None
+            qwen_status = qwen_tts_runtime_status(cfg.audio.tts_runtime_dir, qwen_venv)
+            self._tts_ready = bool(qwen_status.get("ready"))
+        else:
+            readiness = get_voice_model_readiness(
+                cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir
+            )
+            self._tts_ready = bool(readiness.get("tts_ready"))
         if self._tts_service is None:
             self.status_voice.set_state(
                 "语音：未启动",

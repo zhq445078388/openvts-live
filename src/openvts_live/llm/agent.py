@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -576,15 +577,31 @@ def _register_tts_tools(
         text = str(args.get("text", "")).strip()
         if not text:
             raise ValueError("text must not be empty")
-        return await tts.speak(
-            text=text,
-            emotion=args.get("emotion") if resolved_caps.supports_native_emotion else None,
-            voice=args.get("voice"),
-            speed=float(args.get("speed", 1.0)),
-            interrupt=bool(args.get("interrupt", False)),
-            wait_done=bool(args.get("wait_done", False)),
-            speech_style=args.get("speech_style", "normal"),
-        )
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "emotion": args.get("emotion") if resolved_caps.supports_native_emotion else None,
+            "voice": args.get("voice"),
+            "speed": float(args.get("speed", 1.0)),
+            "interrupt": bool(args.get("interrupt", False)),
+            "wait_done": bool(args.get("wait_done", False)),
+            "speech_style": args.get("speech_style", "normal"),
+        }
+        if resolved_caps.supports_native_emotion and "emotion_intensity" in args:
+            raw_int = args.get("emotion_intensity")
+            if raw_int is not None:
+                try:
+                    val = float(raw_int)
+                    if val == val and abs(val) != float("inf"):
+                        val = max(0.0, min(1.0, val))
+                        with contextlib.suppress(TypeError, ValueError):
+                            params = inspect.signature(tts.speak).parameters
+                            if "emotion_intensity" in params or any(
+                                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                            ):
+                                kwargs["emotion_intensity"] = val
+                except (TypeError, ValueError):
+                    pass
+        return await tts.speak(**kwargs)
 
     properties: dict[str, Any] = {
         "text": {"type": "string"},
@@ -599,6 +616,11 @@ def _register_tts_tools(
     }
     if resolved_caps.supports_native_emotion:
         properties["emotion"] = {"type": "string"}
+        properties["emotion_intensity"] = {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+        }
 
     speak_params = apply_schema_descriptions(
         "tts_speak",

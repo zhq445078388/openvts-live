@@ -502,8 +502,11 @@ async def test_mcp_tool_contracts_full_descriptions_and_instructions() -> None:
 
         properties = tool.input_schema.get("properties", {})
         parameter_specs = spec["parameters"]
-        assert set(properties) == set(parameter_specs), (
-            f"Schema params mismatch for {name}: {set(properties)} != {set(parameter_specs)}"
+        expected_params = set(parameter_specs) - (
+            {"emotion", "emotion_intensity"} if name == "tts_speak" else set()
+        )
+        assert set(properties) == expected_params, (
+            f"Schema params mismatch for {name}: {set(properties)} != {expected_params}"
         )
         for parameter_name, prop in properties.items():
             assert prop.get("description"), f"{name}.{parameter_name} missing description"
@@ -543,8 +546,11 @@ async def test_live_agent_uses_exact_same_tool_specs_as_mcp() -> None:
                 assert definition.description == mcp_by_name[name].description
         else:
             assert "emotion" not in definition.parameters.get("properties", {})
+            assert "emotion_intensity" not in definition.parameters.get("properties", {})
         properties = definition.parameters.get("properties", {})
-        expected_params = set(spec["parameters"]) - ({"emotion"} if name == "tts_speak" else set())
+        expected_params = set(spec["parameters"]) - (
+            {"emotion", "emotion_intensity"} if name == "tts_speak" else set()
+        )
         assert set(properties) == expected_params, (
             f"LiveAgent schema params mismatch for {name}"
         )
@@ -611,19 +617,38 @@ async def test_tool_numeric_bounds_match_across_tool_specs_mcp_and_live_agent() 
             }
             if not expected:
                 continue
-            if name in definitions:
+            if name in definitions and parameter_name in definitions[name].parameters["properties"]:
                 prop = definitions[name].parameters["properties"][parameter_name]
                 assert _extract_numeric_bounds(prop) == expected, (
                     f"LiveAgent bounds mismatch for {name}.{parameter_name}: {prop}"
                 )
                 checked += 1
-            if name in mcp_by_name:
+            if (
+                name in mcp_by_name
+                and parameter_name in mcp_by_name[name].input_schema["properties"]
+            ):
                 prop = mcp_by_name[name].input_schema["properties"][parameter_name]
                 assert _extract_numeric_bounds(prop) == expected, (
                     f"MCP bounds mismatch for {name}.{parameter_name}: {prop}"
                 )
                 checked += 1
     assert checked >= 30
+
+    # Low-tier MCP schema strictly hides emotion & emotion_intensity; high/xhigh expose them.
+    low_tts_props = mcp_by_name["tts_speak"].input_schema["properties"]
+    assert "emotion" not in low_tts_props
+    assert "emotion_intensity" not in low_tts_props
+    for native_tier in ("high", "xhigh"):
+        native_cfg = MCPConfig(server_name=f"test-bounds-{native_tier}")
+        native_server = create_mcp_server(config=native_cfg, tts_tier=native_tier)
+        native_tools = {t.name: t for t in await native_server.list_tools()}
+        native_props = native_tools["tts_speak"].input_schema["properties"]
+        assert "emotion" in native_props
+        assert "emotion_intensity" in native_props
+        assert _extract_numeric_bounds(native_props["emotion_intensity"]) == {
+            "minimum": 0.0,
+            "maximum": 1.0,
+        }
 
     expected_critical_bounds = {
         ("vts_set_emotion", "duration"): {"minimum": 0.0, "maximum": 300.0},

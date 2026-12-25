@@ -71,6 +71,18 @@ def resolve_bootstrap_voicelab_script() -> Path | None:
     return None
 
 
+def resolve_bootstrap_qwen_tts_script() -> Path | None:
+    """Resolve ``bootstrap_qwen_tts.ps1`` for both dev checkouts and packaged builds."""
+    candidates: list[Path] = []
+    for root in _app_root_candidates():
+        candidates.append(root / "bootstrap_qwen_tts.ps1")
+        candidates.append(root / "scripts" / "bootstrap_qwen_tts.ps1")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_console_python_exe(executable: str | Path | None = None) -> str:
     """Return a console-capable Python executable (``pythonw.exe`` -> sibling ``python.exe``)."""
     raw = str(executable).strip() if executable is not None else ""
@@ -87,6 +99,7 @@ def resolve_console_python_exe(executable: str | Path | None = None) -> str:
 
 
 __all__ = [
+    "resolve_bootstrap_qwen_tts_script",
     "resolve_bootstrap_voicelab_script",
     "resolve_console_python_exe",
     "resolve_vendor_voicemixer_dir",

@@ -469,7 +469,14 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 )
             },
             "emotion": {
-                "description": "Optional emotion hint such as happy, smile, or shy."
+                "description": "Optional emotion hint such as happy, smile, shy, friendly, or calm."
+            },
+            "emotion_intensity": {
+                "description": (
+                    "Optional emotion intensity 0.0-1.0 (default 0.7) for native-emotion tiers."
+                ),
+                "minimum": 0.0,
+                "maximum": 1.0,
             },
             "voice": {
                 "description": "Optional voice-pack id or name override; omit for active voice."

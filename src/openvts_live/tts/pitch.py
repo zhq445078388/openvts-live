@@ -300,8 +300,72 @@ def shift_pitch_formant_preserving(
     return np.clip(shifted, -1.0, 1.0).astype(np.float32, copy=False)
 
 
+def time_stretch_preserving_pitch(
+    samples: np.ndarray,
+    sample_rate: int,
+    speed: float,
+) -> np.ndarray:
+    """Time-stretch 1D mono float32 PCM by ``speed`` while preserving pitch.
+
+    Args:
+        samples: 1D mono PCM array (converted to ``np.float32``).
+        sample_rate: Sample rate in Hz (must be > 0).
+        speed: Playback speed multiplier, clamped to ``[0.5, 2.0]``. Values
+            greater than 1.0 shorten duration (e.g. ``1.3`` -> ``~1/1.3``);
+            values within ``±0.02`` of ``1.0`` return a clipped no-op copy.
+
+    Returns:
+        Finite ``np.float32`` mono PCM clipped to ``[-1.0, 1.0]``.
+    """
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+
+    arr = _normalize_mono_float32(samples)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    if not math.isfinite(speed):
+        logger.warning(
+            "Non-finite speed=%r passed to time_stretch_preserving_pitch; returning no-op",
+            speed,
+        )
+        return np.clip(arr, -1.0, 1.0).astype(np.float32, copy=True)
+
+    clamped = max(0.5, min(2.0, float(speed)))
+    if abs(clamped - 1.0) < 0.02:
+        return np.clip(arr, -1.0, 1.0).astype(np.float32, copy=True)
+
+    stretch_ratio = 1.0 / clamped
+    orig_f64 = arr.astype(np.float64, copy=False)
+    orig_peak = float(np.max(np.abs(orig_f64)))
+    if orig_peak < 1e-7:
+        target_length = max(1, int(round(orig_f64.size * stretch_ratio)))
+        return np.zeros(target_length, dtype=np.float32)
+
+    n_fft = _choose_n_fft(sample_rate)
+    hop_length = n_fft // 4
+
+    if orig_f64.size < max(64, n_fft // 2):
+        target_length = max(1, int(round(orig_f64.size * stretch_ratio)))
+        stretched = _resample_cubic(orig_f64, target_length)
+        return np.clip(np.nan_to_num(stretched, nan=0.0), -1.0, 1.0).astype(np.float32)
+
+    if orig_f64.size < n_fft:
+        n_fft = 1 << max(6, int(math.floor(math.log2(orig_f64.size))))
+        hop_length = max(16, n_fft // 4)
+
+    stretched = _phase_vocoder_time_stretch(orig_f64, stretch_ratio, n_fft, hop_length)
+    stretched = np.nan_to_num(stretched, nan=0.0, posinf=1.0, neginf=-1.0)
+    out_peak = float(np.max(np.abs(stretched)))
+    if out_peak > 1.0:
+        stretched = stretched * (min(1.0, max(orig_peak, 0.95)) / out_peak)
+
+    return np.clip(stretched, -1.0, 1.0).astype(np.float32, copy=False)
+
+
 __all__ = [
     "MAX_PITCH_SEMITONES",
     "MIN_PITCH_SEMITONES",
     "shift_pitch_formant_preserving",
+    "time_stretch_preserving_pitch",
 ]

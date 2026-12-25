@@ -46,7 +46,11 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
             cpu_cores=8,
             ram_mb=32768,
         )
-        assert report["recommended_tier"] == "medium"
+        assert report["recommended_tier"] == "xhigh"
+        assert report["allowed_tiers"] == ("low", "medium", "high", "xhigh")
+        assert report["max_tier"] == "xhigh"
+        assert report["gpu_supported"] is True
+        assert report["tier_restrictions"] == {}
         best = report["best_gpu"]
         assert best is not None
         assert best["dedicated_vram_mb"] == vram_gb * 1024
@@ -54,7 +58,7 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
         assert best["is_discrete"] is True
         assert best["is_virtual_filtered"] is False
         assert f"{vram_gb:.1f} GB" in report["recommendation_text"]
-        assert "OpenVoice V2" in report["recommendation_text"]
+        assert "Qwen3-TTS 1.7B" in report["recommendation_text"]
         if "AMD" in name:
             assert "AMD ROCm" in report["recommendation_text"]
         else:
@@ -193,7 +197,9 @@ def test_intel_and_amd_igpu_classification() -> None:
         ram_mb=16384,
     )
     assert report_arc["best_gpu"]["is_discrete"] is True
-    assert report_arc["recommended_tier"] == "medium"
+    assert report_arc["gpu_supported"] is False
+    assert report_arc["allowed_tiers"] == ("low",)
+    assert report_arc["recommended_tier"] == "low"
 
     report_amd_apu = hw.probe_hardware(
         adapters=[
@@ -236,5 +242,151 @@ def test_non_windows_safe_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     assert report["adapters"] == []
     assert report["best_gpu"] is None
     assert report["recommended_tier"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("name", "vendor_id", "vram_mb", "shared_mb", "expected_supported", "expected_allowed"),
+    [
+        # Excluded legacy NVIDIA
+        ("NVIDIA GeForce GTX 1060 6GB", 0x10DE, 6144, 0, False, ("low",)),
+        ("NVIDIA GeForce GTX 1660 SUPER", 0x10DE, 6144, 0, False, ("low",)),
+        ("NVIDIA GeForce MX450", 0x10DE, 2048, 0, False, ("low",)),
+        ("NVIDIA Quadro P4000", 0x10DE, 8192, 0, False, ("low",)),
+        ("Tesla P100-PCIE-16GB", 0x10DE, 16384, 0, False, ("low",)),
+        ("Tesla V100-SXM2-16GB", 0x10DE, 16384, 0, False, ("low",)),
+        ("Tesla K80", 0x10DE, 12288, 0, False, ("low",)),
+        ("NVIDIA TITAN Xp", 0x10DE, 12288, 0, False, ("low",)),
+        # Supported NVIDIA boundary checks
+        ("NVIDIA GeForce RTX 2050", 0x10DE, 3583, 0, True, ("low",)),
+        ("NVIDIA GeForce RTX 2050", 0x10DE, 3584, 0, True, ("low", "medium")),
+        ("NVIDIA GeForce RTX 2050", 0x10DE, 4096, 0, True, ("low", "medium")),
+        ("NVIDIA GeForce RTX 2060", 0x10DE, 4608, 0, True, ("low", "medium")),
+        ("NVIDIA GeForce RTX 2060", 0x10DE, 4609, 0, True, ("low", "medium", "high")),
+        ("NVIDIA GeForce RTX 2060", 0x10DE, 6144, 0, True, ("low", "medium", "high")),
+        ("NVIDIA GeForce RTX 4060", 0x10DE, 8192, 0, True, ("low", "medium", "high")),
+        ("NVIDIA GeForce RTX 3080", 0x10DE, 10240, 0, True, ("low", "medium", "high")),
+        ("NVIDIA GeForce RTX 3080", 0x10DE, 11263, 0, True, ("low", "medium", "high")),
+        ("NVIDIA GeForce RTX 3060", 0x10DE, 11264, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA GeForce RTX 3060", 0x10DE, 12288, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA GeForce RTX 4070", 0x10DE, 12288, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA GeForce RTX 5090", 0x10DE, 32768, 0, True, ("low", "medium", "high", "xhigh")),
+        ("Tesla T4", 0x10DE, 16384, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA L4", 0x10DE, 24576, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA L40S", 0x10DE, 49152, 0, True, ("low", "medium", "high", "xhigh")),
+        ("Quadro RTX 6000", 0x10DE, 24576, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA RTX A5000", 0x10DE, 24576, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA RTX PRO 6000", 0x10DE, 98304, 0, True, ("low", "medium", "high", "xhigh")),
+        (
+            "NVIDIA RTX 4000 Ada Generation",
+            0x10DE,
+            20480,
+            0,
+            True,
+            ("low", "medium", "high", "xhigh"),
+        ),
+        ("NVIDIA A100-SXM4-40GB", 0x10DE, 40960, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA H100 PCIe", 0x10DE, 81920, 0, True, ("low", "medium", "high", "xhigh")),
+        ("NVIDIA B200", 0x10DE, 196608, 0, True, ("low", "medium", "high", "xhigh")),
+        # AMD RDNA 2 / APU excluded vs RDNA 3+/4/Strix Halo supported
+        ("AMD Radeon RX 6700 XT", 0x1002, 12288, 0, False, ("low",)),
+        ("AMD Radeon 780M Graphics", 0x1002, 4096, 16384, False, ("low",)),
+        ("AMD Radeon RX 7600", 0x1002, 8192, 0, True, ("low", "medium", "high")),
+        ("AMD Radeon RX 7700 XT", 0x1002, 12288, 0, True, ("low", "medium", "high", "xhigh")),
+        ("AMD Radeon AI PRO R9700", 0x1002, 32768, 0, True, ("low", "medium", "high", "xhigh")),
+        (
+            "AMD Radeon 8060S Graphics",
+            0x1002,
+            512,
+            65536,
+            True,
+            ("low", "medium", "high", "xhigh"),
+        ),
+        # Intel excluded
+        ("Intel(R) UHD Graphics 770", 0x8086, 4096, 0, False, ("low",)),
+        ("Intel(R) Iris(R) Xe Graphics", 0x8086, 4096, 0, False, ("low",)),
+        ("Intel(R) Arc(TM) A770 Graphics", 0x8086, 16384, 0, False, ("low",)),
+    ],
+)
+def test_4tier_hardware_vram_hard_gate_matrix(
+    name: str,
+    vendor_id: int,
+    vram_mb: int,
+    shared_mb: int,
+    expected_supported: bool,
+    expected_allowed: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(hw.HARDWARE_TIER_GATE_OVERRIDE_ENV, raising=False)
+    report = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name=name,
+                vendor_id=vendor_id,
+                dedicated_vram_bytes=vram_mb * 1024 * 1024,
+                shared_system_memory_bytes=shared_mb * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=32768,
+    )
+    assert report["gpu_supported"] is expected_supported
+    assert report["allowed_tiers"] == expected_allowed
+    assert report["max_tier"] == expected_allowed[-1]
+    for restricted_tier in ("low", "medium", "high", "xhigh"):
+        if restricted_tier not in expected_allowed:
+            assert restricted_tier in report["tier_restrictions"]
+            assert report["tier_restrictions"][restricted_tier]
+        else:
+            assert restricted_tier not in report["tier_restrictions"]
+
+
+def test_strix_halo_selection_and_cpu_only_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(hw.HARDWARE_TIER_GATE_OVERRIDE_ENV, raising=False)
+    # CPU-only
+    cpu_report = hw.probe_hardware(adapters=[], cpu_cores=8, ram_mb=16384)
+    assert cpu_report["allowed_tiers"] == ("low",)
+    assert cpu_report["gpu_supported"] is False
+    assert cpu_report["max_tier"] == "low"
+
+    # Strix Halo beats unsupported iGPU with larger carveout and uses half shared RAM
+    halo_report = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="AMD Radeon 780M Graphics",
+                vendor_id=0x1002,
+                dedicated_vram_bytes=2048 * 1024 * 1024,
+                shared_system_memory_bytes=8192 * 1024 * 1024,
+            ),
+            hw.RawAdapterDescriptor(
+                name="AMD Radeon 8060S Graphics",
+                vendor_id=0x1002,
+                dedicated_vram_bytes=512 * 1024 * 1024,
+                shared_system_memory_bytes=65536 * 1024 * 1024,
+            ),
+        ],
+        cpu_cores=16,
+        ram_mb=65536,
+    )
+    assert halo_report["best_gpu"]["name"] == "AMD Radeon 8060S Graphics"
+    assert halo_report["effective_vram_mb"] == 32768
+    assert halo_report["allowed_tiers"] == ("low", "medium", "high", "xhigh")
+
+    # Developer override bypasses gate while still reporting honest gpu_supported=False
+    monkeypatch.setenv(hw.HARDWARE_TIER_GATE_OVERRIDE_ENV, "1")
+    ov_report = hw.probe_hardware(
+        adapters=[
+            hw.RawAdapterDescriptor(
+                name="NVIDIA GeForce GTX 1660 SUPER",
+                vendor_id=0x10DE,
+                dedicated_vram_bytes=6144 * 1024 * 1024,
+            )
+        ],
+        cpu_cores=8,
+        ram_mb=16384,
+    )
+    assert ov_report["gate_overridden"] is True
+    assert ov_report["gpu_supported"] is False
+    assert ov_report["allowed_tiers"] == ("low", "medium", "high", "xhigh")
+    assert ov_report["tier_restrictions"] == {}
 
 
