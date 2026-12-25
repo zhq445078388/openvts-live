@@ -19,10 +19,32 @@ _LLM_ENVELOPE_RE = re.compile(
     re.I,
 )
 _TECH_JARGON_RE = re.compile(
-    r"(?:\b(?:winerror|errno|llm|http|traceback|exception|openai_chat|anthropic"
-    r"|httpx|urllib|ssl|socket|connecterror)\b)",
+    r"(?<![A-Za-z0-9_])(?:winerror\s*\d*|errno\s*\d*|http\s*\d*|llm|traceback"
+    r"|exception|openai_chat|anthropic|httpx|urllib|ssl|socket|connecterror"
+    r"|bearer|sk-[a-z0-9_-]{6,})(?![A-Za-z0-9_])",
     re.I,
 )
+_WINERROR_TIMEOUT_RE = re.compile(r"winerror\s*10060", re.I)
+_WINERROR_NETWORK_RE = re.compile(r"winerror\s*(?:10061|10054|11001)", re.I)
+_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])bearer\s+[^\s\"',;&]+"), "[REDACTED]"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_])"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])((?:api[_-]?key|access_token|token|password|secret)"
+            r"\s*[:=]\s*[\"']?)[^\s\"',;&]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r"(?i)([?&](?:api_?key|key|token|secret)=)[^&\s]+"), r"\1[REDACTED]"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    redacted = text
+    for pattern, repl in _SECRET_REDACTION_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
 
 FALLBACK_ZH = "出了点问题（详情已写入日志）"
 VAULT_NAME_RULE_ZH = '名称里不能有 / \\ : * ? " < > | 这些符号，也不能以点开头'
@@ -45,6 +67,7 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
     raw = str(error or "").strip()
     text = " ".join(raw.split())
     stripped = _LLM_ENVELOPE_RE.sub("", text).strip()
+    safe_stripped = _redact_secrets(stripped)
     low = f"{exc_name} {text}".lower()
 
     if "unsafe vault name" in low or "vault name" in low:
@@ -67,12 +90,11 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
         return "找不到这个模型，请从下拉框里选一个"
     if code is not None and code >= 500:
         return "服务商那边暂时出错了，稍后再试"
-    if any(
-        k in low
-        for k in ("timeout", "timed out", "readtimeout", "connecttimeout", "winerror 10060")
+    if _WINERROR_TIMEOUT_RE.search(low) or any(
+        k in low for k in ("timeout", "timed out", "readtimeout", "connecttimeout")
     ):
         return "连接超时，请检查网络或接口地址"
-    if any(
+    if _WINERROR_NETWORK_RE.search(low) or any(
         k in low
         for k in (
             "connecterror",
@@ -87,9 +109,6 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
             "network is unreachable",
             "network error",
             "connection reset",
-            "winerror 10061",
-            "winerror 10054",
-            "winerror 11001",
             "sslerror",
             "certificate verify failed",
             "目标计算机积极拒绝",
@@ -97,9 +116,15 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
         )
     ):
         return "连不上服务器，请检查网络或接口地址"
+    if "proxy" in low or any(k in low for k in ("代理失败", "代理连接", "代理错误")):
+        return "代理连接失败，请检查代理设置或网络"
     if code == 400:
-        if stripped and _CJK_RE.search(stripped) and not _TECH_JARGON_RE.search(stripped):
-            return f"请求参数或模型名有误：{stripped}"
+        if (
+            safe_stripped
+            and _CJK_RE.search(safe_stripped)
+            and not _TECH_JARGON_RE.search(safe_stripped)
+        ):
+            return f"请求参数或模型名有误：{safe_stripped}"
         return "请求参数或模型名有误，请检查模型名称和接口配置"
     if exc_name == "FileNotFoundError" and any(
         k in low for k in ("pwsh", "powershell", "winerror 2", "no such file")
@@ -112,8 +137,12 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
     if "no space left" in low or "disk full" in low or "errno 28" in low:
         return "磁盘空间不足，请清理后再试"
 
-    if stripped and _CJK_RE.search(stripped) and not _TECH_JARGON_RE.search(stripped):
-        return stripped
+    if (
+        safe_stripped
+        and _CJK_RE.search(safe_stripped)
+        and not _TECH_JARGON_RE.search(safe_stripped)
+    ):
+        return safe_stripped
     return fallback
 
 

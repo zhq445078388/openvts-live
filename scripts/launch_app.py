@@ -1549,6 +1549,7 @@ def _run_streaming_pip(
 
     reader = threading.Thread(target=_reader, daemon=True)
     reader.start()
+    killed = False
     deadline = time.monotonic() + max(0.05, float(timeout))
     try:
         while True:
@@ -1568,6 +1569,7 @@ def _run_streaming_pip(
             if status_line is not None:
                 say(status_line)
         if timed_out:
+            killed = True
             _kill_process_tree(proc, guard)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
@@ -1577,28 +1579,29 @@ def _run_streaming_pip(
                 proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 timed_out = True
+                killed = True
                 _kill_process_tree(proc, guard)
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=5)
     except BaseException:
-        _kill_process_tree(proc, guard)
-        with contextlib.suppress(Exception):
-            if proc.stdout is not None:
-                proc.stdout.close()
+        if not killed:
+            killed = True
+            _kill_process_tree(proc, guard)
         with contextlib.suppress(Exception):
             proc.wait(timeout=5)
         raise
     finally:
-        if timed_out or proc.poll() is None:
+        if (timed_out or proc.poll() is None) and not killed:
             _kill_process_tree(proc, guard)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
         else:
             guard.close()
-        with contextlib.suppress(Exception):
-            if proc.stdout is not None:
-                proc.stdout.close()
-        reader.join(timeout=0.5)
+        reader.join(timeout=0.2)
+        if not reader.is_alive():
+            with contextlib.suppress(Exception):
+                if proc.stdout is not None:
+                    proc.stdout.close()
     if timed_out:
         raise subprocess.TimeoutExpired(command, timeout, output="".join(lines))
     return int(proc.returncode or 0), "".join(lines)

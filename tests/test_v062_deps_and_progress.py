@@ -316,6 +316,55 @@ def test_run_streaming_pip_timeout_kills_orphan_descendant_holding_stdout(
                 os.kill(pid, 0)
 
 
+def test_run_streaming_pip_timeout_degraded_without_job_object_does_not_block_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import os
+    import signal
+    import time
+
+    mod = _load_launch_app()
+    monkeypatch.setattr(mod, "_attach_windows_job_object", lambda _proc: None)
+    pid_file = tmp_path / "orphan_degraded.pid"
+    child_code = (
+        f"import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        f"time.sleep(2.5)"
+    )
+    parent_code = (
+        f"import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"print('Collecting degraded-holder>=1.0', flush=True)"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_streaming_pip(
+            [sys.executable, "-c", parent_code],
+            cwd=str(ROOT),
+            timeout=0.5,
+            say=lambda _line: None,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.3, (
+        f"_run_streaming_pip blocked on pipe close when Job Object was unavailable: {elapsed:.2f}s"
+    )
+    # Clean up the detached test child so no stray process lingers.
+    if pid_file.exists():
+        pid = int(pid_file.read_text().strip())
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def test_configure_voicelab_env_sets_nltk_proxy_flag_and_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

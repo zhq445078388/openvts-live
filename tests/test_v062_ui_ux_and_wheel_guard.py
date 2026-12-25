@@ -1437,6 +1437,24 @@ def test_friendly_error_zh_llm_envelopes_and_winerror_cases() -> None:
     msg5 = friendly_error_zh("发生异常 [WinError 9999] 未知")
     assert "WinError 9999" not in msg5
 
+    # Case 6 (R3 P2-1): Secret redaction in HTTP 400 CJK detail & CJK pass-through
+    msg6 = friendly_error_zh("LLM API error HTTP 400 (openai_chat): 密钥 sk-live-secret123 无效")
+    assert "sk-live-secret123" not in msg6
+    assert "请求参数或模型名有误" in msg6
+
+    msg7 = friendly_error_zh("请求失败：Bearer sk-live-abc123")
+    assert "sk-live-abc123" not in msg7
+    assert "Bearer" not in msg7
+
+    # Case 7 (R3 P2-1): CJK-adjacent ASCII jargon and WinError without space
+    msg8 = friendly_error_zh("发生WinError10061错误")
+    assert "连不上服务器" in msg8
+    assert "WinError" not in msg8
+
+    msg9 = friendly_error_zh("HTTP代理失败")
+    assert "HTTP" not in msg9
+    assert msg9 != "HTTP代理失败"
+
 
 def test_ping_worker_and_apply_ping_result_log_redacted_diagnostics_and_tooltip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
