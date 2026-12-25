@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import platform
+import queue
 import re
 import signal
 import subprocess
@@ -1319,9 +1320,175 @@ def _format_pip_dl_line(line: str) -> str | None:
     return None
 
 
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Terminate proc and any descendant processes holding inherited pipes open."""
-    if proc.poll() is not None:
+class _ProcessTreeGuard:
+    """Best-effort OS job object (Windows) or process group (POSIX) for killing descendants."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lock = threading.Lock()
+        self._job: int | None = None
+        self._pgid: int | None = None
+        if os.name == "nt":
+            self._job = _attach_windows_job_object(proc)
+        else:
+            with contextlib.suppress(OSError, AttributeError):
+                self._pgid = os.getpgid(proc.pid)
+
+    def terminate(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+            pgid = self._pgid
+        if os.name == "nt":
+            if job is not None:
+                _terminate_and_close_windows_job(job)
+            else:
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(self._proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        **_subprocess_extra_kwargs(),
+                    )
+        else:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            if self._proc.poll() is None:
+                self._proc.kill()
+
+    def close(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+        if os.name == "nt" and job is not None:
+            _close_windows_job_handle(job)
+
+
+def _windows_job_api() -> Any | None:
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
+    if os.name != "nt":
+        return None
+    raw_handle = getattr(proc, "_handle", None)
+    if not isinstance(raw_handle, int):
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = _windows_job_api()
+        if kernel32 is None:
+            return None
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(raw_handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _terminate_and_close_windows_job(job: int) -> None:
+    try:
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            handle = wintypes.HANDLE(job)
+            kernel32.TerminateJobObject(handle, 1)
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _close_windows_job_handle(job: int) -> None:
+    try:
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
+
+def _kill_process_tree(
+    proc: subprocess.Popen[str],
+    guard: _ProcessTreeGuard | None = None,
+) -> None:
+    """Terminate proc and any descendants holding inherited pipes open."""
+    if guard is not None:
+        guard.terminate()
         return
     if os.name == "nt":
         with contextlib.suppress(Exception):
@@ -1333,9 +1500,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 **_subprocess_extra_kwargs(),
             )
     else:
-        with contextlib.suppress(Exception):
-            import signal
-
+        with contextlib.suppress(OSError, ProcessLookupError):
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     with contextlib.suppress(Exception):
         if proc.poll() is None:
@@ -1367,33 +1532,56 @@ def _run_streaming_pip(
         bufsize=1,
         **extra_kwargs,
     )
+    guard = _ProcessTreeGuard(proc)
     lines: list[str] = []
-    timed_out = threading.Event()
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    timed_out = False
 
-    def _on_timeout() -> None:
-        timed_out.set()
-        _kill_process_tree(proc)
-        with contextlib.suppress(Exception):
-            if proc.stdout is not None:
-                proc.stdout.close()
-
-    timer = threading.Timer(max(0.05, float(timeout)), _on_timeout)
-    timer.daemon = True
-    timer.start()
-    try:
-        assert proc.stdout is not None
+    def _reader() -> None:
         try:
+            assert proc.stdout is not None
             for raw_line in proc.stdout:
-                lines.append(raw_line)
-                status_line = _format_pip_dl_line(raw_line)
-                if status_line is not None:
-                    say(status_line)
+                line_queue.put(raw_line)
         except (OSError, ValueError):
-            if not timed_out.is_set():
-                raise
-        proc.wait(timeout=5 if timed_out.is_set() else None)
+            pass
+        finally:
+            line_queue.put(None)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                raw_line = line_queue.get(timeout=remaining)
+            except queue.Empty:
+                timed_out = True
+                break
+            if raw_line is None:
+                break
+            lines.append(raw_line)
+            status_line = _format_pip_dl_line(raw_line)
+            if status_line is not None:
+                say(status_line)
+        if timed_out:
+            _kill_process_tree(proc, guard)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+        else:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_tree(proc, guard)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
     except BaseException:
-        _kill_process_tree(proc)
+        _kill_process_tree(proc, guard)
         with contextlib.suppress(Exception):
             if proc.stdout is not None:
                 proc.stdout.close()
@@ -1401,15 +1589,17 @@ def _run_streaming_pip(
             proc.wait(timeout=5)
         raise
     finally:
-        timer.cancel()
-        if proc.poll() is None:
-            _kill_process_tree(proc)
+        if timed_out or proc.poll() is None:
+            _kill_process_tree(proc, guard)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
+        else:
+            guard.close()
         with contextlib.suppress(Exception):
             if proc.stdout is not None:
                 proc.stdout.close()
-    if timed_out.is_set():
+        reader.join(timeout=0.5)
+    if timed_out:
         raise subprocess.TimeoutExpired(command, timeout, output="".join(lines))
     return int(proc.returncode or 0), "".join(lines)
 

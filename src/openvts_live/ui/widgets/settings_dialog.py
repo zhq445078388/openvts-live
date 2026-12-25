@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import sys
@@ -78,6 +79,7 @@ from openvts_live.ui.widgets.voice_pack_panel import (
     VoicePackPanel,
 )
 
+logger = logging.getLogger(__name__)
 _REPAIR_BADGE_SUFFIX = "文件不完整，点「重新检查 / 修复」即可"
 
 
@@ -237,6 +239,7 @@ class _PingWorker(QThread):
         except Exception as exc:
             safe_err = redact_secret(str(exc), self._api_key)
             safe_url = redact_secret(self._base_url, self._api_key)
+            logger.warning("LLM ping failed: %s", safe_err)
             result = PingResult(
                 ok=False,
                 normalized_url=safe_url,
@@ -1795,6 +1798,10 @@ class SettingsDialog(QDialog):
         self._set_save_testing_busy(False)
 
         changed_mid_ping = self._current_llm_signature() != pinged["signature"]
+        raw_detail = str(result.error_detail or "").strip()
+        detail = redact_secret(raw_detail, pinged["api_key"]) if raw_detail else ""
+        if detail:
+            logger.warning("LLM probe detail: %s", detail)
 
         if changed_mid_ping:
             # The fields changed while the test was running: never attribute this result
@@ -1805,6 +1812,7 @@ class SettingsDialog(QDialog):
                 else "配置在测试期间已更改，请重新测试。"
             )
             self.ping_status_label.setText(notice)
+            self.ping_status_label.setToolTip("")
             self.ping_status_label.setStyleSheet(
                 "color: #b45309; font-size: 12px; font-weight: 600;"
             )
@@ -1822,11 +1830,13 @@ class SettingsDialog(QDialog):
             if candidate and candidate != current:
                 self.base_url_edit.setText(candidate)
             self.ping_status_label.setText(result.message)
+            self.ping_status_label.setToolTip("")
             self.ping_status_label.setStyleSheet(
                 "color: #047857; font-size: 12px; font-weight: 600;"
             )
         else:
             self.ping_status_label.setText(result.message)
+            self.ping_status_label.setToolTip(detail)
             self.ping_status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
 
         record_llm_probe_result(

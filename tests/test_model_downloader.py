@@ -944,7 +944,7 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：未下载"
-    assert dlg.voicelab_status_badge.text() == "说话声音：尚未安装"
+    assert dlg.voicelab_status_badge.text() == "说话声音 · 低档语音：尚未安装"
     assert settings_panel.action_btn.isHidden() is False
     assert settings_panel.action_btn.text() == "下载听音识别"
     assert (
@@ -992,7 +992,7 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：已就绪"
-    assert dlg.voicelab_status_badge.text() == "说话声音：已就绪"
+    assert dlg.voicelab_status_badge.text() == "说话声音 · 低档语音：已就绪"
     assert settings_panel.action_btn.isHidden() is True
     assert (
         settings_panel.badges_widget.width()

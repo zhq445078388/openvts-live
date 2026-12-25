@@ -264,6 +264,58 @@ def test_run_streaming_pip_timeout_kills_child_tree_promptly() -> None:
     assert elapsed < 2.5, f"_run_streaming_pip took too long to abort on timeout: {elapsed:.2f}s"
 
 
+def test_run_streaming_pip_timeout_kills_orphan_descendant_holding_stdout(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    mod = _load_launch_app()
+    marker = tmp_path / "descendant_finished.txt"
+    pid_file = tmp_path / "descendant.pid"
+    child_code = (
+        f"import pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(__import__('os').getpid())); "
+        f"time.sleep(3); "
+        f"pathlib.Path({str(marker)!r}).write_text('still-alive')"
+    )
+    parent_code = (
+        f"import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"print('Collecting orphan-holder>=1.0', flush=True)"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_streaming_pip(
+            [sys.executable, "-c", parent_code],
+            cwd=str(ROOT),
+            timeout=0.5,
+            say=lambda _line: None,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, (
+        f"_run_streaming_pip blocked after parent exited with descendant holding stdout: "
+        f"{elapsed:.2f}s"
+    )
+    # Give a moment to confirm the descendant was actually terminated and never finishes.
+    time.sleep(0.3)
+    assert not marker.exists(), "Orphan descendant survived timeout termination"
+    if pid_file.exists():
+        import os
+
+        pid = int(pid_file.read_text().strip())
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            assert str(pid) not in res.stdout
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
 def test_configure_voicelab_env_sets_nltk_proxy_flag_and_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

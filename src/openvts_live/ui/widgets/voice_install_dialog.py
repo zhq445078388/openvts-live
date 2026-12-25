@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -220,9 +222,166 @@ def friendly_install_stage_text(stage: str) -> str:
     return "正在准备环境…"
 
 
+def _windows_job_api() -> Any | None:
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
+    if os.name != "nt":
+        return None
+    raw_handle = getattr(proc, "_handle", None)
+    if not isinstance(raw_handle, int):
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = _windows_job_api()
+        if kernel32 is None:
+            return None
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(raw_handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _terminate_and_close_windows_job(job: int) -> None:
+    with contextlib.suppress(Exception):
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            handle = wintypes.HANDLE(job)
+            kernel32.TerminateJobObject(handle, 1)
+            kernel32.CloseHandle(handle)
+
+
+def _close_windows_job_handle(job: int) -> None:
+    with contextlib.suppress(Exception):
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+
+
+class _ProcessTreeGuard:
+    """Best-effort OS job object (Windows) or process group (POSIX) for killing descendants."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lock = threading.Lock()
+        self._job: int | None = None
+        self._pgid: int | None = None
+        if os.name == "nt":
+            self._job = _attach_windows_job_object(proc)
+        else:
+            with contextlib.suppress(OSError, AttributeError):
+                self._pgid = os.getpgid(proc.pid)
+
+    @property
+    def active(self) -> bool:
+        return self._job is not None or self._pgid is not None
+
+    def terminate(self) -> bool:
+        with self._lock:
+            job = self._job
+            self._job = None
+            pgid = self._pgid
+        if os.name == "nt":
+            if job is not None:
+                _terminate_and_close_windows_job(job)
+                if self._proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        self._proc.terminate()
+                return True
+            return False
+        if pgid is not None:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+            if self._proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    self._proc.terminate()
+            return True
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+        if os.name == "nt" and job is not None:
+            _close_windows_job_handle(job)
+
+
 def _terminate_process_tree(proc: subprocess.Popen[str] | None) -> None:
-    """Kill an installer subprocess and its children (``taskkill /T`` on Windows)."""
-    if proc is None or proc.poll() is not None:
+    """Kill an installer subprocess and any descendants even if the parent exited."""
+    if proc is None:
         return
     if os.name == "nt":
         with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -234,6 +393,9 @@ def _terminate_process_tree(proc: subprocess.Popen[str] | None) -> None:
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+    else:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
     if proc.poll() is None:
         with contextlib.suppress(OSError):
             proc.terminate()
@@ -310,14 +472,31 @@ class VoiceEngineInstallWorker(QThread):
                 self._tier = "low"
 
         self._proc: subprocess.Popen[str] | None = None
+        self._proc_guard: _ProcessTreeGuard | None = None
+        self._proc_lock = threading.Lock()
 
     @property
     def tier(self) -> str:
         return self._tier
 
+    def _kill_proc(
+        self,
+        proc: subprocess.Popen[str] | None = None,
+        guard: _ProcessTreeGuard | None = None,
+    ) -> None:
+        if proc is None or guard is None:
+            with self._proc_lock:
+                if proc is None:
+                    proc = self._proc
+                if guard is None:
+                    guard = self._proc_guard
+        killed_by_guard = guard.terminate() if guard is not None else False
+        if not killed_by_guard:
+            _terminate_process_tree(proc)
+
     def request_cancel(self) -> None:
         self._cancel_event.set()
-        _terminate_process_tree(self._proc)
+        self._kill_proc()
 
     def _emit_cancelled(self) -> None:
         self.completed.emit(
@@ -436,16 +615,22 @@ class VoiceEngineInstallWorker(QThread):
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            kwargs["start_new_session"] = True
         if self._cancel_event.is_set():
             # Cancel arrived while resolving the script/python: never spawn the installer.
             self._emit_cancelled()
             return
+        guard: _ProcessTreeGuard | None = None
         try:
             proc = subprocess.Popen(cmd, **kwargs)
-            self._proc = proc
+            guard = _ProcessTreeGuard(proc)
+            with self._proc_lock:
+                self._proc = proc
+                self._proc_guard = guard
             if self._cancel_event.is_set():
                 # request_cancel() may have run before self._proc was assigned.
-                _terminate_process_tree(proc)
+                self._kill_proc(proc, guard)
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
                     proc.wait(timeout=5)
                 self._emit_cancelled()
@@ -508,6 +693,15 @@ class VoiceEngineInstallWorker(QThread):
                     "status": self._check_status(),
                 }
             )
+        finally:
+            if guard is not None:
+                if self._cancel_event.is_set():
+                    guard.terminate()
+                else:
+                    guard.close()
+            with self._proc_lock:
+                self._proc_guard = None
+                self._proc = None
 
 
 class VoiceInstallProgressDialog(QDialog):

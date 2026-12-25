@@ -756,6 +756,8 @@ class RunningViewWidget(QWidget):
         self._refresh_paused_toggle_lock()
 
     def _on_mic_toggled(self, checked: bool) -> None:
+        if self._ai_paused and not checked:
+            self._mic_is_active = False
         self.mic_toggle_btn.setText("关闭麦克风" if checked else "开启麦克风")
         self._refresh_paused_toggle_lock()
         self.toggle_mic_requested.emit(checked)
@@ -774,6 +776,8 @@ class RunningViewWidget(QWidget):
             self.danmaku_status_label.setText("弹幕: 已连接" if active else "弹幕: 未连接")
 
     def _on_danmaku_toggled(self, checked: bool) -> None:
+        if self._ai_paused and not checked:
+            self._danmaku_is_active = False
         self.danmaku_toggle_btn.setText("断开弹幕" if checked else "连接弹幕")
         self._refresh_paused_toggle_lock()
         self.toggle_danmaku_requested.emit(checked)

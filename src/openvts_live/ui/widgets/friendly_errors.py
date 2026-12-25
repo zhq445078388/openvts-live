@@ -14,6 +14,15 @@ _HTTP_CODE_RE = re.compile(
     r"|internal|bad\s+gateway|service\s+unavailable|gateway|鉴权))",
     re.I,
 )
+_LLM_ENVELOPE_RE = re.compile(
+    r"^(?:LLM\s+(?:network|API)\s+error(?:\s+HTTP\s+\d+)?(?:\s*\([^)]*\))?:\s*)+",
+    re.I,
+)
+_TECH_JARGON_RE = re.compile(
+    r"(?:\b(?:winerror|errno|llm|http|traceback|exception|openai_chat|anthropic"
+    r"|httpx|urllib|ssl|socket|connecterror)\b)",
+    re.I,
+)
 
 FALLBACK_ZH = "出了点问题（详情已写入日志）"
 VAULT_NAME_RULE_ZH = '名称里不能有 / \\ : * ? " < > | 这些符号，也不能以点开头'
@@ -35,6 +44,7 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
     exc_name = type(error).__name__ if isinstance(error, BaseException) else ""
     raw = str(error or "").strip()
     text = " ".join(raw.split())
+    stripped = _LLM_ENVELOPE_RE.sub("", text).strip()
     low = f"{exc_name} {text}".lower()
 
     if "unsafe vault name" in low or "vault name" in low:
@@ -57,7 +67,10 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
         return "找不到这个模型，请从下拉框里选一个"
     if code is not None and code >= 500:
         return "服务商那边暂时出错了，稍后再试"
-    if any(k in low for k in ("timeout", "timed out", "readtimeout", "connecttimeout")):
+    if any(
+        k in low
+        for k in ("timeout", "timed out", "readtimeout", "connecttimeout", "winerror 10060")
+    ):
         return "连接超时，请检查网络或接口地址"
     if any(
         k in low
@@ -65,17 +78,29 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
             "connecterror",
             "connection refused",
             "connectionrefused",
+            "all connection attempts failed",
+            "actively refused",
             "failed to establish",
             "name or service not known",
             "getaddrinfo",
             "nodename nor servname",
             "network is unreachable",
+            "network error",
             "connection reset",
+            "winerror 10061",
+            "winerror 10054",
+            "winerror 11001",
             "sslerror",
             "certificate verify failed",
+            "目标计算机积极拒绝",
+            "无法连接",
         )
     ):
         return "连不上服务器，请检查网络或接口地址"
+    if code == 400:
+        if stripped and _CJK_RE.search(stripped) and not _TECH_JARGON_RE.search(stripped):
+            return f"请求参数或模型名有误：{stripped}"
+        return "请求参数或模型名有误，请检查模型名称和接口配置"
     if exc_name == "FileNotFoundError" and any(
         k in low for k in ("pwsh", "powershell", "winerror 2", "no such file")
     ):
@@ -87,8 +112,8 @@ def friendly_error_zh(error: object, *, fallback: str = FALLBACK_ZH) -> str:
     if "no space left" in low or "disk full" in low or "errno 28" in low:
         return "磁盘空间不足，请清理后再试"
 
-    if text and _CJK_RE.search(text):
-        return text
+    if stripped and _CJK_RE.search(stripped) and not _TECH_JARGON_RE.search(stripped):
+        return stripped
     return fallback
 
 

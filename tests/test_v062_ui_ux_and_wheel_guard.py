@@ -1306,3 +1306,245 @@ def test_vault_inspector_delete_fact_requires_confirm_when_visible(
         assert repo.list_vault_facts(meta.id) == []
     finally:
         dlg.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Round-2 review fixes (F1, F3, F4, F5)
+# ---------------------------------------------------------------------------
+
+
+def test_pause_off_during_inflight_stop_does_not_auto_resume(tmp_path: Path) -> None:
+    import asyncio
+
+    from openvts_live.ui.window import HomePresetsPage
+
+    app = _app()
+    repo = _make_repo(tmp_path)
+    page = HomePresetsPage(repo)
+
+    async def _run_scenario(off_target: str) -> list[str]:
+        calls: list[str] = []
+        stop_entered = asyncio.Event()
+        release_stop = asyncio.Event()
+
+        class _GatedOrch:
+            async def stop_microphone(self) -> None:
+                calls.append("stop_mic")
+                stop_entered.set()
+                await release_stop.wait()
+
+            async def stop_danmaku(self) -> None:
+                calls.append("stop_danmaku")
+
+            async def start_microphone(self) -> bool:
+                calls.append("start_mic")
+                return True
+
+            async def start_danmaku(self) -> dict[str, Any]:
+                calls.append("start_danmaku")
+                return {"active": True, "adapters": [{"platform": "bili", "is_running": True}]}
+
+        tasks: list[asyncio.Task[Any]] = []
+
+        def _schedule(coro_fn: Any) -> bool:
+            tasks.append(asyncio.create_task(coro_fn()))
+            return True
+
+        orch = _GatedOrch()
+        page._orchestrator = orch  # type: ignore[assignment]
+        page._schedule_task = _schedule  # type: ignore[method-assign]
+        page._ai_desired_paused = False
+        page._paused_resume_mic = False
+        page._paused_resume_danmaku = False
+        page._paused_mic_user_off = False
+        page._paused_danmaku_user_off = False
+        page.running_view.set_orchestrator_active(True)
+        page.running_view.set_ai_paused(False)
+        page.running_view.set_mic_active(True)
+        page.running_view.set_danmaku_status(True, "bili")
+        app.processEvents()
+
+        # Pause starts stopping mic asynchronously.
+        page._on_pause_ai_toggled(True)
+        app.processEvents()
+        await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+        if off_target == "danmaku":
+            # User clicks Disconnect Danmaku while stop_microphone() is still awaiting.
+            page.running_view.danmaku_toggle_btn.click()
+            app.processEvents()
+            assert page._paused_resume_danmaku is False
+            assert page.running_view.is_danmaku_active() is False
+        else:
+            # User clicks Disable Mic while stop_microphone() is still awaiting.
+            page.running_view.mic_toggle_btn.click()
+            app.processEvents()
+            assert page._paused_resume_mic is False
+            assert page.running_view.is_mic_active() is False
+        release_stop.set()
+
+        await asyncio.gather(*tasks)
+        tasks.clear()
+
+        # Resume must NOT re-start the input the user explicitly turned OFF while paused.
+        page._on_pause_ai_toggled(False)
+        app.processEvents()
+        await asyncio.gather(*tasks)
+        return calls
+
+    try:
+        calls_danmaku_off = asyncio.run(_run_scenario("danmaku"))
+        assert "start_danmaku" not in calls_danmaku_off
+        assert "start_mic" in calls_danmaku_off
+
+        calls_mic_off = asyncio.run(_run_scenario("mic"))
+        assert "start_mic" not in calls_mic_off
+        assert "start_danmaku" in calls_mic_off
+    finally:
+        page.close()
+
+
+def test_friendly_error_zh_llm_envelopes_and_winerror_cases() -> None:
+    from openvts_live.llm.client import LLMClientError
+    from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
+
+    # Case 1: English network envelope
+    msg1 = friendly_error_zh("LLM network error (openai_chat): All connection attempts failed")
+    assert "连不上服务器" in msg1
+    assert "LLM network error" not in msg1
+
+    # Case 2: Mixed Chinese/English WinError 10061 envelope
+    msg2 = friendly_error_zh(
+        LLMClientError(
+            "LLM network error (openai_chat): [WinError 10061] 由于目标计算机积极拒绝，无法连接。"
+        )
+    )
+    assert "连不上服务器" in msg2
+    assert "LLM network error" not in msg2
+    assert "WinError 10061" not in msg2
+
+    # Case 3: HTTP 400 with Chinese detail
+    msg3 = friendly_error_zh("LLM API error HTTP 400 (openai_chat): 模型不存在")
+    assert "LLM API error" not in msg3
+    assert "openai_chat" not in msg3
+    assert "模型不存在" in msg3
+
+    # Case 4: HTTP 400 with English secret-like text does not echo raw payload
+    msg4 = friendly_error_zh("LLM API error HTTP 400 (openai_chat): invalid key=sk-secret999")
+    assert "sk-secret999" not in msg4
+    assert "请求参数或模型名有误" in msg4
+
+    # Case 5: Raw CJK message tainted with technical jargon is not passed through verbatim
+    msg5 = friendly_error_zh("发生异常 [WinError 9999] 未知")
+    assert "WinError 9999" not in msg5
+
+
+def test_ping_worker_and_apply_ping_result_log_redacted_diagnostics_and_tooltip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from openvts_live.llm.sniffer import PingResult
+
+    _app()
+    repo = _make_repo(tmp_path)
+    secret = "sk-testsecretvalue123456"
+
+    # _PingWorker logs redacted failure
+    async def _boom(**_kw: Any) -> PingResult:
+        raise RuntimeError(f"boom with {secret}")
+
+    monkeypatch.setattr(sd_mod, "sniff_and_ping_llm", _boom)
+    worker = sd_mod._PingWorker(
+        base_url="https://example.com/v1",
+        api_key=secret,
+        protocol=sd_mod.LLMProtocol.OPENAI_CHAT,
+        model="gpt-4o",
+        provider_id="custom",
+    )
+    emitted: list[PingResult] = []
+    worker.completed.connect(emitted.append)
+    with caplog.at_level(logging.WARNING, logger="openvts_live.ui.widgets.settings_dialog"):
+        worker.run()
+    assert len(emitted) == 1
+    assert secret not in emitted[0].error_detail
+    assert any("LLM ping failed:" in rec.message for rec in caplog.records)
+    assert all(secret not in rec.message for rec in caplog.records)
+
+    # _apply_ping_result logs error_detail, sets tooltip on error, clears tooltip on ok
+    dlg = SettingsDialog(repo)
+    try:
+        dlg.api_key_edit.setText(secret)
+        dlg._pending_ping = dlg._capture_ping_identity()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="openvts_live.ui.widgets.settings_dialog"):
+            dlg._apply_ping_result(
+                PingResult(
+                    ok=False,
+                    normalized_url="https://example.com/v1",
+                    message="测试失败：连不上服务器",
+                    error_detail=f"WinError 10061 leaked={secret}",
+                )
+            )
+        assert any("LLM probe detail:" in rec.message for rec in caplog.records)
+        assert all(secret not in rec.message for rec in caplog.records)
+        assert "WinError 10061" in dlg.ping_status_label.toolTip()
+        assert secret not in dlg.ping_status_label.toolTip()
+
+        dlg._pending_ping = dlg._capture_ping_identity()
+        dlg._apply_ping_result(
+            PingResult(
+                ok=True,
+                normalized_url="https://example.com/v1",
+                message="连接成功",
+                error_detail="",
+            )
+        )
+        assert dlg.ping_status_label.toolTip() == ""
+    finally:
+        dlg.close()
+
+
+def test_wizard_autosave_logs_failure_and_rejects_duplicate_persona_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from openvts_live.ui.widgets import wizard as wiz_mod
+    from openvts_live.ui.widgets.wizard import PresetWizardWidget
+
+    _app()
+    repo = _make_repo(tmp_path)
+    existing = repo.list_personas()[0]
+    wiz = PresetWizardWidget(repo)
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        wiz_mod.InfoBar,
+        "warning",
+        staticmethod(lambda title, content, **_kw: warnings.append((title, content))),
+    )
+    try:
+        wiz.reset_wizard()
+        wiz._go_to_step(1)
+        before_count = len(repo.list_personas())
+        wiz.persona_editor_scroll.setVisible(True)
+        wiz.persona_editor.setVisible(True)
+        # Duplicate name with altered case / whitespace
+        wiz.persona_editor.name_edit.setText(f"  {existing.name.upper()}  ")
+        wiz._on_next()
+        assert len(repo.list_personas()) == before_count
+        assert wiz._current_step == 1
+        assert warnings and warnings[0][0] == "名称重复"
+
+        # Non-duplicate name that raises during save logs diagnostic
+        wiz.persona_editor.name_edit.setText("会失败的人设")
+
+        def _fail_save() -> None:
+            raise OSError("disk read-only")
+
+        monkeypatch.setattr(wiz.persona_editor, "_on_save", _fail_save)
+        with caplog.at_level(logging.WARNING, logger="openvts_live.ui.wizard"):
+            assert wiz._autosave_typed_persona() is False
+        assert any("Wizard persona autosave failed:" in rec.message for rec in caplog.records)
+        assert any("disk read-only" in rec.message for rec in caplog.records)
+    finally:
+        wiz.close()

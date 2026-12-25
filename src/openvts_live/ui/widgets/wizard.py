@@ -646,12 +646,25 @@ class PresetWizardWidget(QWidget):
         """
         if self.persona_editor_scroll.isHidden():
             return True
-        if not self.persona_editor.name_edit.text().strip():
+        name = self.persona_editor.name_edit.text().strip()
+        if not name:
             return True
+        lowered = name.casefold()
+        current_id = self.persona_editor._current_id
+        for existing in self.repo.list_personas():
+            if existing.id != current_id and existing.name.strip().casefold() == lowered:
+                InfoBar.warning(
+                    title="名称重复",
+                    content=f"已存在同名人设「{existing.name}」，请换一个名字避免混淆。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                return False
         try:
             # Emits persona_saved -> _on_new_persona_saved selects the new persona.
             self.persona_editor._on_save()
         except Exception as exc:
+            logger.warning("Wizard persona autosave failed: %s", exc)
             InfoBar.error(
                 title="人设没能保存",
                 content=friendly_error_zh(exc),

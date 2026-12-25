@@ -420,6 +420,8 @@ class HomePresetsPage(QWidget):
         self._reload_worker: _VoiceReloadWorker | None = None
         self._paused_resume_mic = False
         self._paused_resume_danmaku = False
+        self._paused_mic_user_off = False
+        self._paused_danmaku_user_off = False
         self._ai_desired_paused = False
         self._pause_in_progress = False
         self._pause_lock: asyncio.Lock | None = None
@@ -680,6 +682,8 @@ class HomePresetsPage(QWidget):
         self._orchestrator = None
         self._paused_resume_mic = False
         self._paused_resume_danmaku = False
+        self._paused_mic_user_off = False
+        self._paused_danmaku_user_off = False
         self._ai_desired_paused = False
         self._pause_in_progress = False
         if self._owns_memory:
@@ -1005,6 +1009,8 @@ class HomePresetsPage(QWidget):
         if desired and not self._ai_desired_paused:
             # Snapshot currently active inputs before any async stop changes them;
             # keep resume flags already recorded by an in-flight transition.
+            self._paused_mic_user_off = False
+            self._paused_danmaku_user_off = False
             self._paused_resume_mic = self._paused_resume_mic or self.running_view.is_mic_active()
             self._paused_resume_danmaku = (
                 self._paused_resume_danmaku or self.running_view.is_danmaku_active()
@@ -1043,7 +1049,8 @@ class HomePresetsPage(QWidget):
                                         await orch.stop_microphone()
                                     if self._orchestrator is not orch:
                                         return
-                                    self._paused_resume_mic = True
+                                    if not getattr(self, "_paused_mic_user_off", False):
+                                        self._paused_resume_mic = True
                                 self.running_view.set_mic_active(False)
                                 await self._stop_inputs_for_pause(orch)
                                 return
@@ -1080,14 +1087,20 @@ class HomePresetsPage(QWidget):
     async def _stop_inputs_for_pause(self, orch: LiveSessionOrchestrator) -> None:
         """Stop the mic/danmaku that feed the AI while paused, remembering what was on."""
         if self.running_view.is_mic_active():
-            self._paused_resume_mic = True
+            if self.running_view.mic_toggle_btn.isChecked() and not getattr(
+                self, "_paused_mic_user_off", False
+            ):
+                self._paused_resume_mic = True
             with contextlib.suppress(Exception):
                 await orch.stop_microphone()
             if self._orchestrator is not orch:
                 return
             self.running_view.set_mic_active(False)
         if self._ai_desired_paused and self.running_view.is_danmaku_active():
-            self._paused_resume_danmaku = True
+            if self.running_view.danmaku_toggle_btn.isChecked() and not getattr(
+                self, "_paused_danmaku_user_off", False
+            ):
+                self._paused_resume_danmaku = True
             with contextlib.suppress(Exception):
                 await orch.stop_danmaku()
             if self._orchestrator is not orch:
@@ -1106,6 +1119,8 @@ class HomePresetsPage(QWidget):
         if not enabled and self._ai_desired_paused:
             # User switched the mic OFF while paused: don't auto-restore it on resume.
             self._paused_resume_mic = False
+            self._paused_mic_user_off = True
+            self.running_view.set_mic_active(False)
 
         async def _toggle() -> None:
             async with self._get_pause_lock():
@@ -1129,7 +1144,8 @@ class HomePresetsPage(QWidget):
                                 await orch.stop_microphone()
                             if self._orchestrator is not orch:
                                 return
-                            self._paused_resume_mic = True
+                            if not getattr(self, "_paused_mic_user_off", False):
+                                self._paused_resume_mic = True
                         self.running_view.set_mic_active(False)
                         return
                     self.running_view.set_mic_active(started)
@@ -1151,7 +1167,8 @@ class HomePresetsPage(QWidget):
 
     async def _connect_danmaku_async(self, orch: LiveSessionOrchestrator) -> None:
         if getattr(self, "_ai_desired_paused", False):
-            self._paused_resume_danmaku = True
+            if not getattr(self, "_paused_danmaku_user_off", False):
+                self._paused_resume_danmaku = True
             self.running_view.set_danmaku_status(False, "已暂停")
             return
         try:
@@ -1164,7 +1181,8 @@ class HomePresetsPage(QWidget):
             if self._orchestrator is not orch:
                 return
             if getattr(self, "_ai_desired_paused", False):
-                self._paused_resume_danmaku = True
+                if not getattr(self, "_paused_danmaku_user_off", False):
+                    self._paused_resume_danmaku = True
                 self.running_view.set_danmaku_status(False, "已暂停")
                 return
             self.running_view.set_danmaku_status(False, "连接失败")
@@ -1175,7 +1193,8 @@ class HomePresetsPage(QWidget):
             return
         if getattr(self, "_ai_desired_paused", False):
             # A pause arrived while connecting: stop again and restore on resume.
-            self._paused_resume_danmaku = True
+            if not getattr(self, "_paused_danmaku_user_off", False):
+                self._paused_resume_danmaku = True
             with contextlib.suppress(Exception):
                 await orch.stop_danmaku()
             if self._orchestrator is not orch:
@@ -1222,6 +1241,8 @@ class HomePresetsPage(QWidget):
         if not enabled and getattr(self, "_ai_desired_paused", False):
             # User disconnected danmaku while paused: don't auto-reconnect on resume.
             self._paused_resume_danmaku = False
+            self._paused_danmaku_user_off = True
+            self.running_view.set_danmaku_status(False, "已暂停")
 
         async def _toggle() -> None:
             async def _apply_toggle() -> None:
