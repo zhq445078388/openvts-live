@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -489,8 +489,16 @@ class _DraftVoiceMixerDialog(VoiceMixerDialog):
         parent: QWidget | None = None,
         *,
         initial_pack: VoicePack | None = None,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
-        super().__init__(repo, parent, initial_pack=initial_pack)
+        super().__init__(
+            repo,
+            parent,
+            initial_pack=initial_pack,
+            synthesizer_provider=synthesizer_provider,
+            hardware_report=hardware_report,
+        )
         self.setWindowTitle("配置声线混合")
         self.save_btn.setText("应用混合")
 
@@ -516,9 +524,18 @@ class VoiceMixerPanel(QWidget):
 
     tracks_changed = Signal()
 
-    def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
+    ) -> None:
         super().__init__(parent)
         self.repo = repo
+        self._synthesizer_provider = synthesizer_provider
+        self._hardware_report = hardware_report
         self._tracks: list[VoiceTrack] = []
 
         root = QVBoxLayout(self)
@@ -595,7 +612,13 @@ class VoiceMixerPanel(QWidget):
             if self._tracks
             else None
         )
-        dialog = _DraftVoiceMixerDialog(self.repo, self, initial_pack=initial)
+        dialog = _DraftVoiceMixerDialog(
+            self.repo,
+            self,
+            initial_pack=initial,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         if exec_dialog:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self._apply_saved_pack(dialog.saved_pack)
@@ -617,11 +640,23 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
 
     voice_created = Signal(object)
 
-    def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
+    ) -> None:
         self.repo = repo
         self.created_voice: VoicePack | None = None
         super().__init__(parent)
-        self.mixer_panel = VoiceMixerPanel(repo, self)
+        self.mixer_panel = VoiceMixerPanel(
+            repo,
+            self,
+            synthesizer_provider=synthesizer_provider,
+            hardware_report=hardware_report,
+        )
         self.set_mixer_widget(self.mixer_panel)
 
     def _default_validate_step(self, step: int) -> str | None:
@@ -686,10 +721,19 @@ class VoiceEditDialog(VoiceMixerDialog):
         repo: AssetRepository,
         pack: VoicePack,
         parent: QWidget | None = None,
+        *,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         self.repo = repo
         self.pack = pack
-        super().__init__(repo, parent, initial_pack=pack)
+        super().__init__(
+            repo,
+            parent,
+            initial_pack=pack,
+            synthesizer_provider=synthesizer_provider,
+            hardware_report=hardware_report,
+        )
         self.setWindowTitle(f"编辑声线 · {pack.name}")
 
         root = self.layout()

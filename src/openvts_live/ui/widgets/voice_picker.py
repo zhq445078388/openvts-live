@@ -6,8 +6,10 @@ import asyncio
 import contextlib
 import os
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Any
 
 from PySide6.QtCore import QRectF, Qt, QThread, Signal
@@ -72,10 +74,61 @@ PREVIEW_BUTTON_LABELS: dict[SpeechStyle, str] = {
 _ACTIVE_PREVIEW_WORKERS: set[_VoicePreviewWorker] = set()
 
 
+def drain_active_preview_workers(timeout_ms: int = 3000) -> int:
+    """Cooperatively stop and wait for any in-flight voice preview worker threads."""
+    workers: list[_VoicePreviewWorker] = []
+    for worker in list(_ACTIVE_PREVIEW_WORKERS):
+        try:
+            if worker.isRunning():
+                workers.append(worker)
+            else:
+                _ACTIVE_PREVIEW_WORKERS.discard(worker)
+        except RuntimeError:
+            _ACTIVE_PREVIEW_WORKERS.discard(worker)
+    for worker in workers:
+        with contextlib.suppress(RuntimeError):
+            worker.request_stop()
+    deadline = _monotonic() + max(0, int(timeout_ms)) / 1000.0
+    for worker in workers:
+        remaining_ms = max(0, int((deadline - _monotonic()) * 1000))
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                worker.wait(remaining_ms)
+    remaining = 0
+    for worker in list(_ACTIVE_PREVIEW_WORKERS):
+        try:
+            if worker.isRunning():
+                remaining += 1
+            else:
+                _ACTIVE_PREVIEW_WORKERS.discard(worker)
+        except RuntimeError:
+            _ACTIVE_PREVIEW_WORKERS.discard(worker)
+    return remaining
+
+
+def _has_cached_melotts_chinese(runtime_dir: str | Path | None) -> bool:
+    """Best-effort check for cached MeloTTS-Chinese weights in ``hf_cache``."""
+    if not runtime_dir:
+        return False
+    hub_dir = Path(runtime_dir) / "hf_cache" / "hub"
+    if not hub_dir.is_dir():
+        return False
+    for entry in hub_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        low = entry.name.lower()
+        if "melotts" in low and "chinese" in low:
+            snaps = entry / "snapshots"
+            if snaps.is_dir() and any(snaps.iterdir()):
+                return True
+    return False
+
+
 class _VoicePreviewWorker(QThread):
     """Non-blocking, interruptible worker thread for short voice mixer previews."""
 
     finished_preview = Signal(bool, str)
+    status_changed = Signal(str)
 
     def __init__(
         self,
@@ -90,6 +143,8 @@ class _VoicePreviewWorker(QThread):
         speed_multiplier: float = 1.2,
         silence_scale: float = 0.20,
         audio_config: Any | None = None,
+        shared_engine: Any | None = None,
+        hardware_report: Any | None = None,
         preview_text: str = "你好，这是当前混合声音的试听效果。",
         parent: QWidget | None = None,
     ) -> None:
@@ -104,6 +159,8 @@ class _VoicePreviewWorker(QThread):
         self._speed_multiplier = float(speed_multiplier)
         self._silence_scale = float(silence_scale)
         self._audio_config = audio_config
+        self._shared_engine = shared_engine
+        self._hardware_report = hardware_report
         self._preview_text = preview_text
         self._stop_requested = threading.Event()
         self._state_lock = threading.Lock()
@@ -128,6 +185,7 @@ class _VoicePreviewWorker(QThread):
     def run(self) -> None:
         loop: asyncio.AbstractEventLoop | None = None
         engine: Any | None = None
+        owns_engine = False
         try:
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
@@ -138,19 +196,38 @@ class _VoicePreviewWorker(QThread):
             from openvts_live.tts.playback import AudioPlayer
             from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
-            if self._audio_config is not None:
-                engine = create_tts_engine(self._audio_config)
+            if self._shared_engine is not None:
+                engine = self._shared_engine
+                owns_engine = False
+            elif self._audio_config is not None:
+                engine = create_tts_engine(
+                    self._audio_config,
+                    hardware_report=self._hardware_report,
+                )
+                owns_engine = True
             else:
                 engine = OpenVoiceMixerTTSEngine(
                     runtime_dir=self._models_dir,
                     speed_multiplier=self._speed_multiplier,
                 )
+                owns_engine = True
             if not self._headless and not engine.is_real_model_ready():
                 self.finished_preview.emit(
                     False,
                     "「说话声音」组件尚未安装，请先到「设置 → 声音与弹幕」安装。",
                 )
                 return
+
+            if (
+                isinstance(engine, OpenVoiceMixerTTSEngine)
+                and getattr(engine, "_engine", None) is None
+                and not _has_cached_melotts_chinese(
+                    getattr(engine, "runtime_dir", None) or self._models_dir
+                )
+            ):
+                self.status_changed.emit(
+                    "首次试听正在下载/加载中文语音模型（约 900 MB），请稍候 1–3 分钟…"
+                )
 
             audio = engine.synthesize(
                 self._preview_text,
@@ -208,7 +285,7 @@ class _VoicePreviewWorker(QThread):
                 logger.warning("Voice preview failed: %s", exc)
                 self.finished_preview.emit(False, f"试听失败：{exc}")
         finally:
-            if engine is not None:
+            if engine is not None and owns_engine:
                 with contextlib.suppress(Exception):
                     engine.close()
             with self._state_lock:
@@ -491,10 +568,14 @@ class VoiceMixerDialog(QDialog):
         *,
         initial_pack: VoicePack | None = None,
         data_dir: str | Path | None = None,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self._data_dir = Path(data_dir) if data_dir is not None else self.repo.base_dir
+        self._synthesizer_provider = synthesizer_provider
+        self._hardware_report = hardware_report
         self._preview_worker: _VoicePreviewWorker | None = None
         self._active_preview_style: SpeechStyle | None = None
         self._speech_style: SpeechStyle = "normal"
@@ -821,6 +902,11 @@ class VoiceMixerDialog(QDialog):
         self._active_preview_style = target_style
         self._preview_buttons[target_style].setText("停止试听")
         self.preview_status_label.setText(f"正在{PREVIEW_BUTTON_LABELS[target_style]}...")
+        shared_engine = (
+            self._synthesizer_provider()
+            if callable(self._synthesizer_provider)
+            else None
+        )
         worker = _VoicePreviewWorker(
             pack,
             models_dir=cfg.audio.tts_runtime_dir,
@@ -829,15 +915,29 @@ class VoiceMixerDialog(QDialog):
             speech_style=target_style,
             speed_multiplier=float(getattr(cfg.audio, "tts_speed_multiplier", 1.0)),
             audio_config=cfg.audio,
+            shared_engine=shared_engine,
+            hardware_report=self._hardware_report,
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
         worker.finished.connect(lambda w=worker: _ACTIVE_PREVIEW_WORKERS.discard(w))
+        worker.status_changed.connect(
+            lambda message, w=worker: self._on_preview_status(message, w)
+        )
         worker.finished_preview.connect(
             lambda ok, message, w=worker: self._on_preview_finished(ok, message, w)
         )
         self._preview_worker = worker
         worker.start()
+
+    def _on_preview_status(
+        self,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self.preview_status_label.setText(message)
 
     def _on_preview_finished(
         self,
@@ -862,6 +962,8 @@ class VoiceMixerDialog(QDialog):
         self._reset_preview_buttons()
         if worker is None:
             return
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.status_changed.disconnect()
         with contextlib.suppress(RuntimeError, TypeError):
             worker.finished_preview.disconnect()
         worker.request_stop()
@@ -920,9 +1022,14 @@ class VoicePickerWidget(QWidget):
         self,
         repo: AssetRepository,
         parent: QWidget | None = None,
+        *,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
+        self._synthesizer_provider = synthesizer_provider
+        self._hardware_report = hardware_report
         self._selected_voice_id: str = DEFAULT_FEMALE_VOICE_ID
         self._staged_pack: VoicePack | None = None
         self._build_ui()
@@ -1133,7 +1240,12 @@ class VoicePickerWidget(QWidget):
             self.voice_selected.emit(voice_id)
 
     def _on_create_voice(self) -> None:
-        dialog = VoiceMixerDialog(self.repo, self)
+        dialog = VoiceMixerDialog(
+            self.repo,
+            self,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.saved_pack is not None:
             self.refresh()
             self.select_voice(dialog.saved_pack.id)
@@ -1245,4 +1357,5 @@ __all__ = [
     "TrackVoicePickerDialog",
     "VoiceMixerDialog",
     "VoicePickerWidget",
+    "drain_active_preview_workers",
 ]

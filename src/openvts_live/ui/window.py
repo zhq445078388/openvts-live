@@ -7,6 +7,7 @@ import contextlib
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -33,7 +34,11 @@ from qfluentwidgets import (
     setThemeColor,
 )
 
-from openvts_live.logging_setup import get_logger
+from openvts_live.logging_setup import (
+    configure_logging,
+    get_logger,
+    install_runtime_crash_diagnostics,
+)
 from openvts_live.models.assets import (
     CharacterPreset,
     LongTermVaultMeta,
@@ -1543,10 +1548,19 @@ class VoiceLibraryPage(QWidget):
     library_changed = Signal()
     voice_pack_updated = Signal(object)
 
-    def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("voice_library_page")
         self.repo = repo
+        self._synthesizer_provider = synthesizer_provider
+        self._hardware_report = hardware_report
         self._selected_voice_id: str | None = None
         self._build_ui()
         self.refresh()
@@ -1583,7 +1597,12 @@ class VoiceLibraryPage(QWidget):
         root.addWidget(self.gallery, 1)
 
         # Hidden picker kept for compatibility with legacy references.
-        self.voice_picker = VoicePickerWidget(self.repo, self)
+        self.voice_picker = VoicePickerWidget(
+            self.repo,
+            self,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         self.voice_picker.setVisible(False)
 
     def refresh(self) -> None:
@@ -1619,7 +1638,12 @@ class VoiceLibraryPage(QWidget):
             self._selected_voice_id = None
 
     def open_create_wizard(self, *, exec_dialog: bool = True) -> VoiceWizardDialog:
-        dialog = VoiceWizardDialog(self.repo, self)
+        dialog = VoiceWizardDialog(
+            self.repo,
+            self,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         dialog.voice_created.connect(self._on_voice_created)
         if exec_dialog:
             dialog.exec()
@@ -1636,7 +1660,13 @@ class VoiceLibraryPage(QWidget):
         if pack is None:
             return None
         self._selected_voice_id = pack.id
-        dialog = VoiceEditDialog(self.repo, pack, self)
+        dialog = VoiceEditDialog(
+            self.repo,
+            pack,
+            self,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         dialog.asset_copied.connect(self._on_voice_changed)
         dialog.asset_reset.connect(self._on_voice_changed)
         if exec_dialog:
@@ -1918,12 +1948,14 @@ class OpenVTSMainWindow(FluentWindow):
         tts_service: TTSService | None = None,
         subtitle_broadcaster: SubtitleBroadcaster | None = None,
         memory_service: MemoryService | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__()
         self.repo = repo or AssetRepository()
         self.vts_controller = vts_controller
         self.subtitle_broadcaster = subtitle_broadcaster
         self.memory_service = memory_service
+        self._hardware_report = hardware_report
         self._reconnect_tasks: set[asyncio.Task[object]] = set()
         initial_cfg = self.repo.load_config()
         self._tts_models_dir = str(initial_cfg.audio.tts_runtime_dir)
@@ -1938,7 +1970,12 @@ class OpenVTSMainWindow(FluentWindow):
             from openvts_live.tts.service import TTSService as _TTSService
 
             cfg = self.repo.load_config()
-            hw_report = probe_hardware()
+            hw_report = (
+                self._hardware_report
+                if self._hardware_report is not None
+                else probe_hardware()
+            )
+            self._hardware_report = hw_report
             eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
                 cfg.audio.tts_tier, hardware_report=hw_report
             )
@@ -1976,7 +2013,12 @@ class OpenVTSMainWindow(FluentWindow):
         )
         self.persona_page = PersonaLibraryPage(self.repo, self)
         self.persona_page.persona_updated.connect(self._on_persona_updated)
-        self.voice_page = VoiceLibraryPage(self.repo, self)
+        self.voice_page = VoiceLibraryPage(
+            self.repo,
+            self,
+            synthesizer_provider=self._get_shared_preview_synthesizer,
+            hardware_report=self._hardware_report,
+        )
         self.voice_page.voice_pack_updated.connect(self._on_voice_pack_updated)
         self.vault_page = VaultLibraryPage(self.repo, self)
         self.model_adapter_page = ModelAdapterPage(
@@ -2035,6 +2077,19 @@ class OpenVTSMainWindow(FluentWindow):
         orch = getattr(self.home_page, "_orchestrator", None)
         if orch is not None and hasattr(orch, "reload_active_model_profile"):
             orch.reload_active_model_profile(profile)
+
+    def _get_shared_preview_synthesizer(self) -> Any | None:
+        """Return the active main-window synthesizer when ready for preview reuse."""
+        synth = getattr(self.tts_service, "_synthesizer", None)
+        if synth is None:
+            return None
+        try:
+            current_sig = self._build_tts_engine_signature(self.repo.load_config().audio)
+            if current_sig != self._tts_engine_signature:
+                return None
+        except Exception:
+            return None
+        return synth
 
     @staticmethod
     def _build_tts_engine_signature(audio_cfg: object) -> tuple[object, ...]:
@@ -2380,6 +2435,12 @@ class OpenVTSMainWindow(FluentWindow):
         for t in list(getattr(self, "_engine_close_threads", ())):
             with contextlib.suppress(Exception):
                 t.join(timeout=1.0)
+        from openvts_live.ui.widgets.voice_picker import drain_active_preview_workers
+
+        if drain_active_preview_workers(timeout_ms=3000):
+            logger.warning(
+                "Some voice preview workers did not exit within the shutdown window."
+            )
         if drain_active_voice_reload_workers(wait_ms=1500):
             logger.warning(
                 "Some voice model reload workers did not exit within the shutdown window."
@@ -2405,6 +2466,11 @@ def launch_desktop_app(
     vts_profile: str | None = None,
 ) -> int:
     """Launch the native Windows 11 Fluent desktop shell with ``qasync`` and ``VTSController``."""
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    resolved_dir = data_dir if data_dir is not None else base_dir
+    configure_logging()
+    install_runtime_crash_diagnostics(Path(resolved_dir) / "logs")
+
     import qasync
 
     from openvts_live.tts.factory import create_tts_engine
@@ -2414,7 +2480,6 @@ def launch_desktop_app(
     from openvts_live.vts.client import VTSClient
     from openvts_live.vts.mixer import VTSController
 
-    resolved_dir = data_dir if data_dir is not None else base_dir
     _set_windows_app_user_model_id()
     app = QApplication.instance()
     if app is None:
@@ -2486,6 +2551,7 @@ def launch_desktop_app(
         vts_controller=vts_controller,
         tts_service=tts_service,
         subtitle_broadcaster=subtitle_broadcaster,
+        hardware_report=hw_report,
     )
     if app_icon is not None:
         window.setWindowIcon(app_icon)

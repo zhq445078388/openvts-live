@@ -1041,6 +1041,77 @@ print('UniDic installed to', dicdir)
         }
     }
 
+    Write-Step '[PROGRESS] 92% Pre-downloading Chinese MeloTTS & BERT weights...'
+    $hfEndpoints = @()
+    $primaryHf = if ($hasPreExistingHfEndpoint) {
+        $preExistingHfEndpoint.Trim().TrimEnd('/')
+    } elseif (-not [string]::IsNullOrWhiteSpace($selectedHfEndpoint)) {
+        $selectedHfEndpoint.Trim().TrimEnd('/')
+    } else {
+        'https://huggingface.co'
+    }
+    $hfEndpoints += $primaryHf
+    $altHf = if ($primaryHf -match 'hf-mirror\.com') { 'https://huggingface.co' } else { 'https://hf-mirror.com' }
+    if ($hfEndpoints -notcontains $altHf) {
+        $hfEndpoints += $altHf
+    }
+    $prewarmCode = @'
+import os
+import sys
+from huggingface_hub import snapshot_download
+
+endpoint = sys.argv[1].strip().rstrip("/")
+os.environ["HF_ENDPOINT"] = endpoint
+os.environ["HF_HUB_DISABLE_XET"] = "1"
+os.environ["HF_HUB_ETAG_TIMEOUT"] = "15"
+os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
+
+import huggingface_hub.constants as hfc
+hfc.ENDPOINT = endpoint
+hfc.HUGGINGFACE_CO_URL_TEMPLATE = f"{endpoint}/{{repo_id}}/resolve/{{revision}}/{{filename}}"
+
+print(f"Pre-warming MeloTTS-Chinese via {endpoint}...", flush=True)
+snapshot_download(
+    repo_id="myshell-ai/MeloTTS-Chinese",
+    allow_patterns=["config.json", "checkpoint.pth"],
+)
+print(f"Pre-warming bert-base-multilingual-uncased via {endpoint}...", flush=True)
+snapshot_download(
+    repo_id="bert-base-multilingual-uncased",
+    ignore_patterns=["flax_model*", "tf_model*", "rust_model*", "*.h5", "*.ot", "*.msgpack"],
+)
+print("PREWARM_OK", flush=True)
+'@
+    $prewarmBytes = [System.Text.Encoding]::UTF8.GetBytes($prewarmCode)
+    $prewarmB64 = [Convert]::ToBase64String($prewarmBytes)
+    $prewarmOk = $false
+    $prevEtagTimeout = $env:HF_HUB_ETAG_TIMEOUT
+    $prevDlTimeout = $env:HF_HUB_DOWNLOAD_TIMEOUT
+    $prevHfEndpointLoop = $env:HF_ENDPOINT
+    try {
+        $env:HF_HOME = $HfCacheDir
+        $env:HF_HUB_DISABLE_XET = '1'
+        $env:HF_HUB_ETAG_TIMEOUT = '15'
+        $env:HF_HUB_DOWNLOAD_TIMEOUT = '120'
+        foreach ($ep in $hfEndpoints) {
+            Write-Step "[STAGE] Pre-warming MeloTTS-Chinese & BERT via $ep"
+            $env:HF_ENDPOINT = $ep
+            $pwRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import base64; exec(base64.b64decode('$prewarmB64').decode('utf-8'))", $ep)
+            if ($pwRes.ExitCode -eq 0) {
+                $prewarmOk = $true
+                break
+            }
+            Write-Step "[STAGE] Pre-warm via $ep failed ($($pwRes.RootError)); trying fallback endpoint..."
+        }
+    } finally {
+        if ($null -eq $prevEtagTimeout) { Remove-Item Env:HF_HUB_ETAG_TIMEOUT -ErrorAction SilentlyContinue } else { $env:HF_HUB_ETAG_TIMEOUT = $prevEtagTimeout }
+        if ($null -eq $prevDlTimeout) { Remove-Item Env:HF_HUB_DOWNLOAD_TIMEOUT -ErrorAction SilentlyContinue } else { $env:HF_HUB_DOWNLOAD_TIMEOUT = $prevDlTimeout }
+        if ($null -eq $prevHfEndpointLoop) { Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue } else { $env:HF_ENDPOINT = $prevHfEndpointLoop }
+    }
+    if (-not $prewarmOk) {
+        Write-Step '[WARN] Could not pre-download MeloTTS-Chinese / BERT weights right now; first preview will retry automatically with mirror fallback.'
+    }
+
     Write-Step '[PROGRESS] 96% Verifying imports and writing ready stamp...'
     $verifyRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import torch, numpy, librosa, transformers, openvoice, melo; print('OK', torch.__version__, numpy.__version__, librosa.__version__, transformers.__version__)")
     if ($verifyRes.ExitCode -ne 0) {

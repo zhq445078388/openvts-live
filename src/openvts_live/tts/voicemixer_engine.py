@@ -81,6 +81,7 @@ MAX_TEXT_CHARS = 280
 MAX_MIX_SOURCES = 12
 READY_STAMP_FILENAME = ".voicelab_ready.json"
 OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
+HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 DEFAULT_TAU = 0.3
 
 _STRONG_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
@@ -443,6 +444,53 @@ def _is_hf_mirror_metadata_error(exc: BaseException) -> bool:
     return False
 
 
+_HF_TIMEOUT_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "MaxRetryError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ConnectTimeoutError",
+        "ReadTimeoutError",
+        "NewConnectionError",
+        "ConnectionError",
+        "Timeout",
+        "SSLError",
+        "ProxyError",
+    }
+)
+_HF_TIMEOUT_KEYWORDS: tuple[str, ...] = (
+    "timed out",
+    "timeout",
+    "connection",
+    "max retries exceeded",
+    "huggingface.co",
+    "ssl",
+    "winerror 10060",
+    "winerror 10054",
+    "winerror 10061",
+)
+
+
+def _is_hf_network_timeout_error(exc: BaseException) -> bool:
+    """Return ``True`` when ``exc`` looks like a HuggingFace network/connection timeout."""
+    cur: BaseException | None = exc
+    seen = 0
+    while cur is not None and seen < 5:
+        seen += 1
+        if isinstance(cur, (ConnectionError, TimeoutError)):
+            return True
+        if type(cur).__name__ in _HF_TIMEOUT_TYPE_NAMES:
+            return True
+        msg = str(cur).lower()
+        if isinstance(cur, OSError) and any(k in msg for k in _HF_TIMEOUT_KEYWORDS):
+            return True
+        if any(k in msg for k in _HF_TIMEOUT_KEYWORDS):
+            return True
+        next_exc = cur.__cause__ or cur.__context__
+        cur = next_exc if next_exc is not cur else None
+    return False
+
+
 def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     data_root = runtime_dir / "data"
     dirs = {
@@ -464,9 +512,14 @@ def _configure_voicelab_env(runtime_dir: Path) -> dict[str, Path]:
     os.environ["HF_HOME"] = str(dirs["hf_cache"])
     os.environ["NLTK_DATA"] = str(dirs["nltk_data"])
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     endpoint = _read_ready_stamp_hf_endpoint(runtime_dir)
     if endpoint:
         os.environ.setdefault("HF_ENDPOINT", endpoint)
+    active_endpoint = os.environ.get("HF_ENDPOINT", "").strip()
+    if active_endpoint:
+        _sync_hf_endpoint_modules(active_endpoint)
     return dirs
 
 
@@ -521,31 +574,51 @@ class OpenVoiceMixerTTSEngine:
         self._closed = False
 
     def _maybe_fallback_hf_endpoint(self, exc: BaseException) -> bool:
-        """Switch auto-injected mirror ``HF_ENDPOINT`` back to official HuggingFace on error."""
+        """Bidirectionally fall back ``HF_ENDPOINT`` between mirror and official hub."""
         global _AUTO_INJECTED_HF_ENDPOINT
         with _GLOBAL_ENGINE_LOCK:
-            injected = (_AUTO_INJECTED_HF_ENDPOINT or "").strip().rstrip("/")
-            if not injected:
-                return False
             current = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
-            if current != injected:
-                # User explicitly changed HF_ENDPOINT; drop stale auto-injection provenance.
+            injected = (_AUTO_INJECTED_HF_ENDPOINT or "").strip().rstrip("/")
+
+            # Path 1: auto-injected mirror (e.g. hf-mirror.com) metadata/308 -> official HF.
+            if injected and current == injected and _is_hf_mirror_metadata_error(exc):
+                logger.warning(
+                    "Auto-configured HF_ENDPOINT (%s) failed with mirror metadata error (%s); "
+                    "falling back to %s and retrying once.",
+                    current,
+                    exc,
+                    OFFICIAL_HF_ENDPOINT,
+                )
+                os.environ["HF_ENDPOINT"] = OFFICIAL_HF_ENDPOINT
+                _sync_hf_endpoint_modules(OFFICIAL_HF_ENDPOINT)
+                _AUTO_INJECTED_HF_ENDPOINT = None
+                clear_melo_bert_device_caches()
+                return True
+
+            # User explicitly set a non-official mirror; drop stale auto-injection provenance.
+            if injected and current and current != injected:
                 _AUTO_INJECTED_HF_ENDPOINT = None
                 return False
-            if not _is_hf_mirror_metadata_error(exc):
-                return False
-            logger.warning(
-                "Auto-configured HF_ENDPOINT (%s) failed with mirror metadata error (%s); "
-                "falling back to %s and retrying once.",
-                current,
-                exc,
-                OFFICIAL_HF_ENDPOINT,
-            )
-            os.environ["HF_ENDPOINT"] = OFFICIAL_HF_ENDPOINT
-            _sync_hf_endpoint_modules(OFFICIAL_HF_ENDPOINT)
-            _AUTO_INJECTED_HF_ENDPOINT = None
-            clear_melo_bert_device_caches()
-            return True
+
+            # Path 2: official huggingface.co (or unset) timeout/network -> hf-mirror.com.
+            if (
+                current in ("", OFFICIAL_HF_ENDPOINT.rstrip("/"))
+                and _is_hf_network_timeout_error(exc)
+            ):
+                logger.warning(
+                    "Official HuggingFace endpoint (%s) failed with network/timeout error (%s); "
+                    "falling back to %s and retrying once.",
+                    current or OFFICIAL_HF_ENDPOINT,
+                    exc,
+                    HF_MIRROR_ENDPOINT,
+                )
+                os.environ["HF_ENDPOINT"] = HF_MIRROR_ENDPOINT
+                _sync_hf_endpoint_modules(HF_MIRROR_ENDPOINT)
+                _AUTO_INJECTED_HF_ENDPOINT = HF_MIRROR_ENDPOINT
+                clear_melo_bert_device_caches()
+                return True
+
+            return False
 
     def _resolve_device(self, *, refresh: bool = False) -> ResolvedDevice:
         if self._resolved_device is not None and not refresh:

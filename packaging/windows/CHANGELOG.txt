@@ -7,6 +7,10 @@ v0.6.1（2026-12-25）
 - OpenVoice 改为非 editable 安装（直接写入 `site-packages/openvoice/`），避免可编辑 `.pth` 在便携版移动目录或热安装时失效；MeloTTS 保留 `-Editable` 以确保词典与配置数据文件完整。
 - 强化运行时就绪状态检测与自愈：当安装记录包含真实 `python_exe` 时校验 `torch` / `openvoice` / `melo` 是否真实可定位，缺失时在设置页提示「依赖缺失，请修复」并支持目录搬迁后回退到 `<runtime_dir>/src/`。
 - 改进合成缺少组件时的错误提示，引导用户到「设置 → 声音与弹幕」点击「重新检查 / 修复」。
+- 新增 Windows 闪退防护与崩溃诊断日志：启动阶段自动设置 `KMP_DUPLICATE_LIB_OK=TRUE` 防止 OpenMP 重复 DLL 异常退出，在 `pythonw.exe` 无控制台模式下安全接管空 `stdout`/`stderr` 并记录脱敏异常与 `faulthandler` 原生崩溃堆栈至 `data\logs\app.log` 与 `data\logs\crash.log`（不影响 MCP `stdio` 模式）。
+- 优化「创建声音 / 编辑声线」试听体验：优先复用主窗口已加载的语音引擎避免重复占显存导致 OOM/闪退；首次下载中文语音模型时显示进度提示；关闭主窗口时安全等待并收尾在途试听线程。
+- 修复 HuggingFace 权重下载静默卡死问题：设置默认超时（etag 15s / download 60s），实时同步已导入模块的镜像地址，并支持官方源超时自动切换 `hf-mirror.com` 的双向回退。
+- 在 `scripts/bootstrap_voicelab.ps1` 安装流程中增加中文 MeloTTS 与 BERT 权重预下载（带自动镜像回退，失败仅警告不阻断安装），让首次试听开箱即用。
 
 v0.6.0（2026-12-25）
 --------------------
