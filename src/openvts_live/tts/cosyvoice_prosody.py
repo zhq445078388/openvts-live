@@ -23,13 +23,24 @@ EMOTION_TEMPLATES: dict[str, str | None] = {
     "calm": "请用沉稳、清晰、平和的语气说话。",
     "gentle": "请用温柔、耐心、轻柔的语气说话。",
     "happy": "请用轻快、愉悦、有喜悦感的语气说话。",
+    "excited": "请用非常兴奋、元气满满、活泼热烈的语气说话。",
     "serious": "请用严肃、明确、有力度但不喊叫的语气说话。",
+    "emphasis": "请用认真强调、吐字清晰有力的语气说话。",
     "surprised": "请用自然惊讶的语气说话，避免夸张表演。",
     "questioning": "请体现疑问，突出疑问重点，句尾自然收束。",
+    "thinking": "请用若有所思、缓慢思考的语气说话。",
     "sad": "请用低落、略带委屈和难过的语气说话，保持克制自然。",
     "angry": "请用生气、不满、语气坚定的方式说话，不要尖叫。",
     "shy": "请用害羞、略带腼腆和轻柔的语气说话，保持自然。",
     "playful": "请用俏皮、撒娇、带一点笑意的语气说话，不要过度表演。",
+    "fearful": "紧张害怕、略带发颤或压低声音但吐字清晰的语气。",
+    "disgusted": "略带嫌弃、无语、微皱眉头的吐槽语气，不要过度夸张。",
+    "crying": "带着明显哭腔和哽咽感、声音微颤地说话，保持自然不刻意做作。",
+    "proud": "得意洋洋、自信满满、带点小骄傲和轻快笑意的语气。",
+    "tired": "疲惫慵懒、略带困意和有气无力、语速偏慢放松的语气。",
+    "embarrassed": "有些尴尬窘迫、略带停顿和干笑掩饰的语气。",
+    "tsundere": "带着点傲娇、嘴硬心软、微微赌气又不失可爱的语气。",
+    "sarcastic": "带着调侃、吐槽和轻微阴阳怪气的戏谑语气，保持自然分寸。",
     "neutral": None,
 }
 
@@ -39,14 +50,49 @@ EMOTION_TEMPLATES_EN: dict[str, str | None] = {
     "calm": "Please speak in a calm, clear, steady tone.",
     "gentle": "Please speak in a gentle, patient, soft tone.",
     "happy": "Please speak in a cheerful, upbeat, happy tone.",
+    "excited": "Please speak with high excitement, energy, and enthusiasm.",
     "serious": "Please speak in a serious, clear, firm tone without shouting.",
+    "emphasis": "Please speak seriously with clear emphasis and conviction.",
     "surprised": "Please speak in a naturally surprised tone without exaggerating.",
     "questioning": "Please speak with a natural questioning tone and clear focus.",
+    "thinking": "Please speak thoughtfully in a calm, pondering tone.",
     "sad": "Please speak in a subdued, slightly sad, restrained tone.",
     "angry": "Please speak in a firm, dissatisfied, annoyed tone without screaming.",
     "shy": "Please speak in a shy, soft, slightly hesitant tone.",
     "playful": "Please speak in a playful, lighthearted tone with a hint of a smile.",
+    "fearful": "Speak fearfully and nervously with a slightly trembling, tense tone.",
+    "disgusted": "Speak with mild disgust, annoyance, and an unimpressed, deadpan tone.",
+    "crying": "Speak with a tearful, choking-up voice on the verge of crying.",
+    "proud": "Speak proudly and smugly with bright confidence and a self-satisfied smile.",
+    "tired": "Speak in a tired, sleepy, languid, low-energy tone at a relaxed pace.",
+    "embarrassed": "Speak awkwardly and embarrassedly with slight hesitation.",
+    "tsundere": (
+        "Speak in a pouty, tsundere tone—slightly prickly on the surface yet affectionate "
+        "underneath."
+    ),
+    "sarcastic": "Speak in a teasing, witty, mildly sarcastic tone.",
     "neutral": None,
+}
+
+# Native speaking-style prompt templates (e.g. whisper / breathy).
+SPEAKING_STYLE_ALIASES: dict[str, str] = {
+    "whisper": "whisper",
+    "悄悄话": "whisper",
+    "耳语": "whisper",
+    "低语": "whisper",
+    "breathy": "breathy",
+    "气声": "breathy",
+    "轻喘": "breathy",
+}
+
+SPEAKING_STYLE_TEMPLATES: dict[str, str] = {
+    "whisper": "用轻声耳语、贴近麦克风说悄悄话的语气说话。",
+    "breathy": "用轻柔带气声、呼吸感明显的语气说话。",
+}
+
+SPEAKING_STYLE_TEMPLATES_EN: dict[str, str] = {
+    "whisper": "Speak in a soft, intimate whisper.",
+    "breathy": "Speak in a soft, airy, breathy voice.",
 }
 
 INTENSITY_HINTS_EN: tuple[tuple[float, str], ...] = (
@@ -66,6 +112,7 @@ EMOTION_ALIASES: dict[str, str] = {
     "平静": "calm",
     "冷静": "calm",
     "沉稳": "calm",
+    "从容": "calm",
     "平和": "calm",
     # gentle
     "gentle": "gentle",
@@ -76,23 +123,26 @@ EMOTION_ALIASES: dict[str, str] = {
     # happy
     "happy": "happy",
     "smile": "happy",
-    "excited": "happy",
     "开心": "happy",
     "快乐": "happy",
     "高兴": "happy",
     "愉快": "happy",
     "微笑": "happy",
-    "元气": "happy",
-    "活泼": "happy",
-    "兴奋": "happy",
-    "激动": "happy",
+    # excited
+    "excited": "excited",
+    "元气": "excited",
+    "活泼": "excited",
+    "兴奋": "excited",
+    "激动": "excited",
     # serious
     "serious": "serious",
-    "emphasis": "serious",
     "严肃": "serious",
-    "认真": "serious",
-    "强调": "serious",
+    "庄重": "serious",
     "郑重": "serious",
+    # emphasis
+    "emphasis": "emphasis",
+    "认真": "emphasis",
+    "强调": "emphasis",
     # surprised
     "surprised": "surprised",
     "惊讶": "surprised",
@@ -100,11 +150,13 @@ EMOTION_ALIASES: dict[str, str] = {
     "震惊": "surprised",
     # questioning
     "questioning": "questioning",
-    "thinking": "questioning",
+    "curious": "questioning",
     "疑问": "questioning",
     "好奇": "questioning",
-    "思考": "questioning",
     "疑惑": "questioning",
+    # thinking
+    "thinking": "thinking",
+    "思考": "thinking",
     # sad
     "sad": "sad",
     "委屈": "sad",
@@ -129,6 +181,68 @@ EMOTION_ALIASES: dict[str, str] = {
     "撒娇": "playful",
     "调皮": "playful",
     "俏皮": "playful",
+    # fearful
+    "fearful": "fearful",
+    "scared": "fearful",
+    "afraid": "fearful",
+    "nervous": "fearful",
+    "害怕": "fearful",
+    "恐惧": "fearful",
+    "紧张": "fearful",
+    "慌张": "fearful",
+    # disgusted
+    "disgusted": "disgusted",
+    "speechless": "disgusted",
+    "嫌弃": "disgusted",
+    "厌恶": "disgusted",
+    "鄙视": "disgusted",
+    "无语": "disgusted",
+    # crying
+    "crying": "crying",
+    "tearful": "crying",
+    "sobbing": "crying",
+    "哭腔": "crying",
+    "哽咽": "crying",
+    "啜泣": "crying",
+    "委屈哭": "crying",
+    # proud
+    "proud": "proud",
+    "smug": "proud",
+    "confident": "proud",
+    "得意": "proud",
+    "骄傲": "proud",
+    "炫耀": "proud",
+    "臭屁": "proud",
+    # tired
+    "tired": "tired",
+    "sleepy": "tired",
+    "lazy": "tired",
+    "exhausted": "tired",
+    "疲惫": "tired",
+    "困倦": "tired",
+    "慵懒": "tired",
+    "有气无力": "tired",
+    "累": "tired",
+    # embarrassed
+    "embarrassed": "embarrassed",
+    "awkward": "embarrassed",
+    "尴尬": "embarrassed",
+    "窘迫": "embarrassed",
+    "社死": "embarrassed",
+    # tsundere
+    "tsundere": "tsundere",
+    "pouty": "tsundere",
+    "傲娇": "tsundere",
+    "闹别扭": "tsundere",
+    "赌气": "tsundere",
+    "嘴硬": "tsundere",
+    # sarcastic
+    "sarcastic": "sarcastic",
+    "teasing": "sarcastic",
+    "嘲讽": "sarcastic",
+    "阴阳怪气": "sarcastic",
+    "吐槽": "sarcastic",
+    "调侃": "sarcastic",
     # neutral
     "neutral": "neutral",
     "normal": "neutral",
@@ -253,7 +367,12 @@ def build_cosyvoice_instruction(
         parts.append(base)
         parts.append(intensity_hint(intensity, language=lang))
     if style_text:
-        parts.append(f"Speaking style: {style_text}." if is_en else f"表达风格：{style_text}。")
+        style_key = SPEAKING_STYLE_ALIASES.get(style_text.lower())
+        style_templates = SPEAKING_STYLE_TEMPLATES_EN if is_en else SPEAKING_STYLE_TEMPLATES
+        if style_key is not None and style_key in style_templates:
+            parts.append(style_templates[style_key])
+        else:
+            parts.append(f"Speaking style: {style_text}." if is_en else f"表达风格：{style_text}。")
     if words:
         if is_en:
             joined = ", ".join(words[:8])
@@ -285,6 +404,9 @@ __all__ = [
     "MAX_COSYVOICE_SPEED",
     "MIN_COSYVOICE_SPEED",
     "PROMPT_END_MARKER",
+    "SPEAKING_STYLE_ALIASES",
+    "SPEAKING_STYLE_TEMPLATES",
+    "SPEAKING_STYLE_TEMPLATES_EN",
     "build_cosyvoice_instruction",
     "clamp_cosyvoice_speed",
     "clamp_emotion_intensity",

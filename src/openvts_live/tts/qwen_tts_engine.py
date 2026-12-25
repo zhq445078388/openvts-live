@@ -90,11 +90,14 @@ _DEFAULT_SPEAKER_BY_LANG: dict[str, str] = {
 _EMOTION_ALIAS_MAP: dict[str, str] = {
     "neutral": "neutral",
     "normal": "neutral",
+    "none": "neutral",
+    "中性": "neutral",
     "正常": "neutral",
-    "平静": "neutral",
+    "无": "neutral",
     "happy": "happy",
     "smile": "happy",
     "开心": "happy",
+    "快乐": "happy",
     "高兴": "happy",
     "愉快": "happy",
     "微笑": "happy",
@@ -105,6 +108,7 @@ _EMOTION_ALIAS_MAP: dict[str, str] = {
     "元气": "excited",
     "gentle": "gentle",
     "温柔": "gentle",
+    "柔和": "gentle",
     "轻柔": "gentle",
     "体贴": "gentle",
     "sad": "sad",
@@ -112,6 +116,7 @@ _EMOTION_ALIAS_MAP: dict[str, str] = {
     "难过": "sad",
     "伤心": "sad",
     "失落": "sad",
+    "沮丧": "sad",
     "surprised": "surprised",
     "惊讶": "surprised",
     "吃惊": "surprised",
@@ -120,10 +125,12 @@ _EMOTION_ALIAS_MAP: dict[str, str] = {
     "生气": "angry",
     "愤怒": "angry",
     "不满": "angry",
+    "恼火": "angry",
     "shy": "shy",
     "害羞": "shy",
     "羞涩": "shy",
     "不好意思": "shy",
+    "腼腆": "shy",
     "emphasis": "emphasis",
     "强调": "emphasis",
     "认真": "emphasis",
@@ -138,9 +145,11 @@ _EMOTION_ALIAS_MAP: dict[str, str] = {
     "亲切": "friendly",
     "热情": "friendly",
     "calm": "calm",
+    "平静": "calm",
     "冷静": "calm",
     "沉稳": "calm",
     "从容": "calm",
+    "平和": "calm",
     "serious": "serious",
     "严肃": "serious",
     "庄重": "serious",
@@ -150,6 +159,60 @@ _EMOTION_ALIAS_MAP: dict[str, str] = {
     "疑问": "questioning",
     "好奇": "questioning",
     "疑惑": "questioning",
+    "fearful": "fearful",
+    "scared": "fearful",
+    "afraid": "fearful",
+    "nervous": "fearful",
+    "害怕": "fearful",
+    "恐惧": "fearful",
+    "紧张": "fearful",
+    "慌张": "fearful",
+    "disgusted": "disgusted",
+    "speechless": "disgusted",
+    "嫌弃": "disgusted",
+    "厌恶": "disgusted",
+    "鄙视": "disgusted",
+    "无语": "disgusted",
+    "crying": "crying",
+    "tearful": "crying",
+    "sobbing": "crying",
+    "哭腔": "crying",
+    "哽咽": "crying",
+    "啜泣": "crying",
+    "委屈哭": "crying",
+    "proud": "proud",
+    "smug": "proud",
+    "confident": "proud",
+    "得意": "proud",
+    "骄傲": "proud",
+    "炫耀": "proud",
+    "臭屁": "proud",
+    "tired": "tired",
+    "sleepy": "tired",
+    "lazy": "tired",
+    "exhausted": "tired",
+    "疲惫": "tired",
+    "困倦": "tired",
+    "慵懒": "tired",
+    "有气无力": "tired",
+    "累": "tired",
+    "embarrassed": "embarrassed",
+    "awkward": "embarrassed",
+    "尴尬": "embarrassed",
+    "窘迫": "embarrassed",
+    "社死": "embarrassed",
+    "tsundere": "tsundere",
+    "pouty": "tsundere",
+    "傲娇": "tsundere",
+    "闹别扭": "tsundere",
+    "赌气": "tsundere",
+    "嘴硬": "tsundere",
+    "sarcastic": "sarcastic",
+    "teasing": "sarcastic",
+    "嘲讽": "sarcastic",
+    "阴阳怪气": "sarcastic",
+    "吐槽": "sarcastic",
+    "调侃": "sarcastic",
 }
 
 _EMOTION_INSTRUCT_ZH: dict[str, str] = {
@@ -167,6 +230,14 @@ _EMOTION_INSTRUCT_ZH: dict[str, str] = {
     "calm": "用冷静沉稳、从容不迫、安定清晰的语气说话",
     "serious": "用严肃庄重、郑重认真的语气说话",
     "questioning": "用带着疑问和好奇、句尾微微上扬的语气说话",
+    "fearful": "紧张害怕、略带发颤或压低声音但吐字清晰的语气",
+    "disgusted": "略带嫌弃、无语、微皱眉头的吐槽语气，不要过度夸张",
+    "crying": "带着明显哭腔和哽咽感、声音微颤地说话，保持自然不刻意做作",
+    "proud": "得意洋洋、自信满满、带点小骄傲和轻快笑意的语气",
+    "tired": "疲惫慵懒、略带困意和有气无力、语速偏慢放松的语气",
+    "embarrassed": "有些尴尬窘迫、略带停顿和干笑掩饰的语气",
+    "tsundere": "带着点傲娇、嘴硬心软、微微赌气又不失可爱的语气",
+    "sarcastic": "带着调侃、吐槽和轻微阴阳怪气的戏谑语气，保持自然分寸",
 }
 
 _EMOTION_INSTRUCT_EN: dict[str, str] = {
@@ -184,6 +255,17 @@ _EMOTION_INSTRUCT_EN: dict[str, str] = {
     "calm": "Speak calmly in a steady, composed, reassuring tone",
     "serious": "Speak seriously in a solemn, earnest, dignified tone",
     "questioning": "Speak curiously with a questioning tone and rising inflection",
+    "fearful": "Speak fearfully and nervously with a slightly trembling, tense tone",
+    "disgusted": "Speak with mild disgust, annoyance, and an unimpressed, deadpan tone",
+    "crying": "Speak with a tearful, choking-up voice on the verge of crying",
+    "proud": "Speak proudly and smugly with bright confidence and a self-satisfied smile",
+    "tired": "Speak in a tired, sleepy, languid, low-energy tone at a relaxed pace",
+    "embarrassed": "Speak awkwardly and embarrassedly with slight hesitation",
+    "tsundere": (
+        "Speak in a pouty, tsundere tone—slightly prickly on the surface yet affectionate "
+        "underneath"
+    ),
+    "sarcastic": "Speak in a teasing, witty, mildly sarcastic tone",
 }
 
 _EMOTION_INSTRUCT_JP: dict[str, str] = {
@@ -201,6 +283,39 @@ _EMOTION_INSTRUCT_JP: dict[str, str] = {
     "calm": "冷静で落ち着いており、余裕のあるトーンで話してください",
     "serious": "真剣で重みのある、丁寧で厳粛なトーンで話してください",
     "questioning": "疑問や好奇心を込めて、語尾を軽く上げて話してください",
+    "fearful": "怯えて少し震えた、緊張感のあるトーンで話してください",
+    "disgusted": "少し呆れて嫌そうな、冷めたトーンで話してください",
+    "crying": "涙声で声を震わせながら、少し言葉に詰まるように話してください",
+    "proud": "得意げで自信満々に、ちょっと自慢するような明るいトーンで話してください",
+    "tired": "疲れて眠そうに、力の抜けたゆったりしたトーンで話してください",
+    "embarrassed": "気まずくて照れくさそうに、少し言葉を選びながら話してください",
+    "tsundere": "ツンデレっぽく、少し拗ねて強がりながらも可愛らしいトーンで話してください",
+    "sarcastic": "皮肉っぽく、少しからかうようなユーモラスなトーンで話してください",
+}
+
+_SPEAKING_STYLE_ALIASES: dict[str, str] = {
+    "whisper": "whisper",
+    "悄悄话": "whisper",
+    "耳语": "whisper",
+    "低语": "whisper",
+    "breathy": "breathy",
+    "气声": "breathy",
+    "轻喘": "breathy",
+}
+
+_SPEAKING_STYLE_INSTRUCT_ZH: dict[str, str] = {
+    "whisper": "用轻声耳语、贴近麦克风说悄悄话的语气说话",
+    "breathy": "用轻柔带气声、呼吸感明显的语气说话",
+}
+
+_SPEAKING_STYLE_INSTRUCT_EN: dict[str, str] = {
+    "whisper": "Speak in a soft, intimate whisper",
+    "breathy": "Speak in a soft, airy, breathy voice",
+}
+
+_SPEAKING_STYLE_INSTRUCT_JP: dict[str, str] = {
+    "whisper": "耳元で囁くような小さなウィスパーボイスで話してください",
+    "breathy": "息を多めに含んだ柔らかくエアリーな声で話してください",
 }
 
 _INTENSITY_RE = re.compile(r"^\s*([^\s:：]+)\s*[:：]\s*([^\s]+)\s*$")
@@ -385,13 +500,28 @@ def build_qwen_emotion_instruct(
     language: str = "ZH",
     speed: float = 1.0,
     emotion_intensity: float | None = None,
+    speaking_style: str | None = None,
 ) -> str:
-    """Convert emotion, intensity, speed cadence, or free-form text into Qwen3 instruct."""
+    """Convert emotion, intensity, style, speed cadence, or free-form text into instruct."""
     lang = (language or "ZH").strip().upper()
     speed_hint = _speed_hint_for_lang(lang, speed)
+    sep = ", " if lang == "EN" else ("、" if lang == "JP" else "，")
+
+    style_raw = (speaking_style or "").strip()
+    style_key = _SPEAKING_STYLE_ALIASES.get(style_raw.lower()) if style_raw else None
+    style_hint = ""
+    if style_key is not None:
+        if lang == "EN":
+            style_hint = _SPEAKING_STYLE_INSTRUCT_EN.get(style_key, "")
+        elif lang == "JP":
+            style_hint = _SPEAKING_STYLE_INSTRUCT_JP.get(style_key, "")
+        else:
+            style_hint = _SPEAKING_STYLE_INSTRUCT_ZH.get(style_key, "")
+
     raw = (emotion or "").strip()
     if not raw:
-        return speed_hint
+        parts = [p for p in (style_hint, speed_hint) if p]
+        return sep.join(parts)
 
     suffix_intensity: float | None = None
     token = raw
@@ -407,14 +537,17 @@ def build_qwen_emotion_instruct(
 
     canonical = _EMOTION_ALIAS_MAP.get(token.lower()) or _EMOTION_ALIAS_MAP.get(token)
     if canonical is None:
-        # Preserve free-form natural-language instruction directly (append speed cue if needed).
+        # Preserve free-form natural-language instruction directly (append style/speed cues).
+        parts = [raw]
+        if style_hint and style_hint not in raw:
+            parts.append(style_hint)
         if speed_hint and speed_hint not in raw:
-            sep = ", " if lang == "EN" else ("、" if lang == "JP" else "，")
-            return f"{raw}{sep}{speed_hint}"
-        return raw
+            parts.append(speed_hint)
+        return sep.join(parts)
 
     if canonical == "neutral":
-        return speed_hint
+        parts = [p for p in (style_hint, speed_hint) if p]
+        return sep.join(parts)
 
     explicit_int = _normalize_intensity(emotion_intensity)
     effective_int = (
@@ -429,28 +562,21 @@ def build_qwen_emotion_instruct(
             base = f"Slightly and subtly, {base[0].lower()}{base[1:]}"
         elif effective_int > 0.78:
             base = f"Strongly and vividly, {base[0].lower()}{base[1:]}"
-        if speed_hint:
-            base = f"{base}, {speed_hint}"
-        return base
-
-    if lang == "JP":
+    elif lang == "JP":
         base = _EMOTION_INSTRUCT_JP.get(canonical, "")
         if effective_int < 0.45:
             base = f"少し控えめに、{base}"
         elif effective_int > 0.78:
             base = f"とても感情を込めて、{base}"
-        if speed_hint:
-            base = f"{base}、{speed_hint}"
-        return base
+    else:
+        base = _EMOTION_INSTRUCT_ZH.get(canonical, "")
+        if effective_int < 0.45:
+            base = f"略微带一点情绪，{base}"
+        elif effective_int > 0.78:
+            base = f"非常强烈且富有感染力地，{base}"
 
-    base = _EMOTION_INSTRUCT_ZH.get(canonical, "")
-    if effective_int < 0.45:
-        base = f"略微带一点情绪，{base}"
-    elif effective_int > 0.78:
-        base = f"非常强烈且富有感染力地，{base}"
-    if speed_hint:
-        base = f"{base}，{speed_hint}"
-    return base
+    parts = [p for p in (base, style_hint, speed_hint) if p]
+    return sep.join(parts)
 
 
 def _resolve_venv_python(venv_dir: Path) -> Path:
@@ -1044,6 +1170,7 @@ class QwenTTSEngine:
         pitch_shift: float = 0.0,
         emotion: str | None = None,
         emotion_intensity: float | None = None,
+        speaking_style: str | None = None,
     ) -> SynthesizedAudio:
         cleaned = (text or "").strip()
         resolved_voice_id = (
@@ -1075,6 +1202,7 @@ class QwenTTSEngine:
                 language=self.language,
                 speed=effective_speed,
                 emotion_intensity=emotion_intensity,
+                speaking_style=speaking_style,
             )
             if mode == "custom_voice"
             else ""
@@ -1266,6 +1394,7 @@ class QwenTTSEngine:
         pitch_shift: float = 0.0,
         emotion: str | None = None,
         emotion_intensity: float | None = None,
+        speaking_style: str | None = None,
     ) -> SynthesizedAudio:
         """Non-blocking wrapper around ``synthesize`` using ``asyncio.to_thread``."""
         return await asyncio.to_thread(
@@ -1277,6 +1406,7 @@ class QwenTTSEngine:
             pitch_shift=pitch_shift,
             emotion=emotion,
             emotion_intensity=emotion_intensity,
+            speaking_style=speaking_style,
         )
 
     def set_language(self, language: str) -> str:

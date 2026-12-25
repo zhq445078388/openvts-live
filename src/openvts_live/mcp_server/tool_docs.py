@@ -444,14 +444,17 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "automatically stripped of inline tags). Call once per spoken reply and do not repeat "
             "the same text in your final assistant message.\n"
             "Inline rich-text tags (optional, compact): <音量=0.2..3|速度=0.5..2|音调=-4..4|"
-            "情绪=开心/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/委屈/生气/害羞/撒娇[:0.0..1.0]|"
+            "情绪=开心/兴奋/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/思考/委屈/哭腔/生气/嫌弃/"
+            "害羞/尴尬/撒娇/傲娇/得意/害怕/疲惫/嘲讽[:0.0..1.0]|"
             "强度=0.0..1.0|语气=气声/悄悄话/吐舌/鼓嘴|重音=1|拖音=1.3>文本</>, plus inline "
             "<停顿=0.5/> <表情=开心/> <动作=歪头/> <笑/> <轻笑/> <叹气/> <吸气/> <哼/> "
             "(also supports <情绪=开心:0.8> and <情绪=开心|强度=0.8>).\n"
-            "Parameters: text (required non-empty string); emotion (optional string such as "
-            "friendly, calm, gentle, happy, serious, surprised, questioning, sad, angry, shy, "
-            "playful, neutral, or ZH aliases); emotion_intensity (optional number 0.0-1.0, "
-            "default 0.7 — controls native emotion expressiveness on high-tier CosyVoice2); "
+            "Parameters: text (required non-empty string); emotion (optional string: "
+            "neutral, happy, excited, friendly, gentle, calm, serious, emphasis, surprised, "
+            "questioning, thinking, sad, angry, shy, playful, fearful, disgusted, crying, "
+            "proud, tired, embarrassed, tsundere, sarcastic, or ZH aliases); emotion_intensity "
+            "(optional number 0.0-1.0, default 0.7 — controls native emotion expressiveness on "
+            "high-tier CosyVoice2 / xhigh-tier Qwen3-TTS); "
             "voice (optional voice-pack id or name override); speed (number 0.5-2.0, default "
             "1.0); interrupt (boolean, default false — stop current playback and clear pending "
             "queue first); wait_done (boolean, default false — await completion when true, "
@@ -474,8 +477,10 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             },
             "emotion": {
                 "description": (
-                    "Optional emotion hint (e.g. friendly, calm, gentle, happy, serious, "
-                    "surprised, questioning, sad, angry, shy, playful, neutral, or ZH aliases)."
+                    "Optional emotion hint: neutral, happy, excited, friendly, gentle, calm, "
+                    "serious, emphasis, surprised, questioning, thinking, sad, angry, shy, "
+                    "playful, fearful, disgusted, crying, proud, tired, embarrassed, tsundere, "
+                    "sarcastic, or ZH aliases."
                 )
             },
             "emotion_intensity": {

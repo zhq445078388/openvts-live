@@ -144,7 +144,10 @@ def build_tts_speak_tool_description(caps: TTSCapabilities) -> str:
     langs = "/".join(caps.supported_languages)
     tag_fields = ["音量=0.2..3", "速度=0.5..2", "音调=-4..4"]
     if caps.supports_inline_emotion_tag:
-        tag_fields.append("情绪=开心/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/委屈/生气/害羞/撒娇[:0.0..1.0]")
+        tag_fields.append(
+            "情绪=开心/兴奋/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/思考/委屈/哭腔/生气/嫌弃/"
+            "害羞/尴尬/撒娇/傲娇/得意/害怕/疲惫/嘲讽[:0.0..1.0]"
+        )
         tag_fields.append("强度=0.0..1.0")
     tag_fields.extend(["语气=气声/悄悄话/吐舌/鼓嘴", "重音=1", "拖音=1.3"])
     tags_spec = "|".join(tag_fields)
@@ -152,8 +155,9 @@ def build_tts_speak_tool_description(caps: TTSCapabilities) -> str:
     params = ["text (required non-empty string)"]
     if caps.supports_native_emotion:
         params.append(
-            "emotion (optional string such as friendly, calm, gentle, happy, serious, "
-            "surprised, questioning, sad, angry, shy, playful, neutral, or ZH aliases)"
+            "emotion (optional string: neutral, happy, excited, friendly, gentle, calm, serious, "
+            "emphasis, surprised, questioning, thinking, sad, angry, shy, playful, fearful, "
+            "disgusted, crying, proud, tired, embarrassed, tsundere, sarcastic, or ZH aliases)"
         )
         params.append(
             "emotion_intensity (optional number 0.0-1.0, default 0.7 — controls native "

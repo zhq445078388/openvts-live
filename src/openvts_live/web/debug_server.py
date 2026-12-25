@@ -540,18 +540,29 @@ def render_debug_console_html(*, auth_required: bool = False) -> str:
           <div>
             <label for="speak-emotion">附带情绪 / Emotion</label>
             <select id="speak-emotion">
-              <option value="neutral">neutral (平静)</option>
-              <option value="friendly">friendly (友好)</option>
-              <option value="calm">calm (沉稳)</option>
-              <option value="gentle">gentle (温柔)</option>
+              <option value="neutral">neutral (中性)</option>
               <option value="happy">happy (开心)</option>
+              <option value="excited">excited (兴奋)</option>
+              <option value="friendly">friendly (友好)</option>
+              <option value="gentle">gentle (温柔)</option>
+              <option value="calm">calm (平静/沉稳)</option>
               <option value="serious">serious (严肃)</option>
+              <option value="emphasis">emphasis (强调)</option>
               <option value="surprised">surprised (惊讶)</option>
               <option value="questioning">questioning (疑问)</option>
-              <option value="sad">sad (委屈)</option>
-              <option value="shy">shy (害羞)</option>
-              <option value="playful">playful (撒娇)</option>
+              <option value="thinking">thinking (思考)</option>
+              <option value="sad">sad (委屈/难过)</option>
               <option value="angry">angry (生气)</option>
+              <option value="shy">shy (害羞)</option>
+              <option value="playful">playful (撒娇/调皮)</option>
+              <option value="fearful">fearful (害怕/紧张)</option>
+              <option value="disgusted">disgusted (嫌弃/无语)</option>
+              <option value="crying">crying (哭腔/哽咽)</option>
+              <option value="proud">proud (得意/骄傲)</option>
+              <option value="tired">tired (疲惫/困倦)</option>
+              <option value="embarrassed">embarrassed (尴尬/窘迫)</option>
+              <option value="tsundere">tsundere (傲娇)</option>
+              <option value="sarcastic">sarcastic (嘲讽/吐槽)</option>
             </select>
           </div>
           <div>

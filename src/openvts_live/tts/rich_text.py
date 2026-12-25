@@ -118,6 +118,9 @@ _ATTR_KEY_ALIASES: dict[str, str] = {
 
 _EMOTION_ALIASES: dict[str, str] = {
     "正常": "neutral",
+    "normal": "neutral",
+    "none": "neutral",
+    "无": "neutral",
     "平静": "calm",
     "冷静": "calm",
     "沉稳": "calm",
@@ -151,6 +154,7 @@ _EMOTION_ALIASES: dict[str, str] = {
     "难过": "sad",
     "伤心": "sad",
     "失落": "sad",
+    "沮丧": "sad",
     "sad": "sad",
     "惊讶": "surprised",
     "吃惊": "surprised",
@@ -159,10 +163,12 @@ _EMOTION_ALIASES: dict[str, str] = {
     "生气": "angry",
     "愤怒": "angry",
     "不满": "angry",
+    "恼火": "angry",
     "angry": "angry",
     "害羞": "shy",
     "羞涩": "shy",
     "不好意思": "shy",
+    "腼腆": "shy",
     "shy": "shy",
     "强调": "emphasis",
     "认真": "emphasis",
@@ -182,6 +188,60 @@ _EMOTION_ALIASES: dict[str, str] = {
     "疑惑": "questioning",
     "curious": "questioning",
     "questioning": "questioning",
+    "fearful": "fearful",
+    "scared": "fearful",
+    "afraid": "fearful",
+    "nervous": "fearful",
+    "害怕": "fearful",
+    "恐惧": "fearful",
+    "紧张": "fearful",
+    "慌张": "fearful",
+    "disgusted": "disgusted",
+    "speechless": "disgusted",
+    "嫌弃": "disgusted",
+    "厌恶": "disgusted",
+    "鄙视": "disgusted",
+    "无语": "disgusted",
+    "crying": "crying",
+    "tearful": "crying",
+    "sobbing": "crying",
+    "哭腔": "crying",
+    "哽咽": "crying",
+    "啜泣": "crying",
+    "委屈哭": "crying",
+    "proud": "proud",
+    "smug": "proud",
+    "confident": "proud",
+    "得意": "proud",
+    "骄傲": "proud",
+    "炫耀": "proud",
+    "臭屁": "proud",
+    "tired": "tired",
+    "sleepy": "tired",
+    "lazy": "tired",
+    "exhausted": "tired",
+    "疲惫": "tired",
+    "困倦": "tired",
+    "慵懒": "tired",
+    "有气无力": "tired",
+    "累": "tired",
+    "embarrassed": "embarrassed",
+    "awkward": "embarrassed",
+    "尴尬": "embarrassed",
+    "窘迫": "embarrassed",
+    "社死": "embarrassed",
+    "tsundere": "tsundere",
+    "pouty": "tsundere",
+    "傲娇": "tsundere",
+    "闹别扭": "tsundere",
+    "赌气": "tsundere",
+    "嘴硬": "tsundere",
+    "sarcastic": "sarcastic",
+    "teasing": "sarcastic",
+    "嘲讽": "sarcastic",
+    "阴阳怪气": "sarcastic",
+    "吐槽": "sarcastic",
+    "调侃": "sarcastic",
 }
 
 _STYLE_ALIASES: dict[str, ExtendedSpeechStyle] = {
@@ -321,6 +381,14 @@ _EMOTION_PROSODY: dict[str, _EmotionProsody] = {
     "thinking": _EmotionProsody(0.96, 0.95, 0.0, False, EmotionName.THINKING, 0.70),
     "serious": _EmotionProsody(1.08, 0.94, -0.3, True, EmotionName.NEUTRAL, 0.78),
     "questioning": _EmotionProsody(1.02, 0.98, 0.6, False, EmotionName.THINKING, 0.72),
+    "fearful": _EmotionProsody(0.92, 1.05, 0.4, False, EmotionName.SURPRISED, 0.65),
+    "disgusted": _EmotionProsody(0.95, 0.95, -0.5, False, EmotionName.ANGRY, 0.50),
+    "crying": _EmotionProsody(0.82, 0.85, -0.6, False, EmotionName.SAD, 0.90),
+    "proud": _EmotionProsody(1.10, 1.02, 0.6, False, EmotionName.SMILE, 0.80),
+    "tired": _EmotionProsody(0.84, 0.86, -0.7, False, EmotionName.SAD, 0.40),
+    "embarrassed": _EmotionProsody(0.90, 0.93, 0.3, False, EmotionName.SHY, 0.72),
+    "tsundere": _EmotionProsody(1.04, 1.04, 0.5, False, EmotionName.SHY, 0.68),
+    "sarcastic": _EmotionProsody(1.02, 0.97, 0.2, False, EmotionName.SMILE, 0.62),
 }
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "是", "强", "开"})
@@ -1281,6 +1349,10 @@ async def synthesize_rich_text_segments_async(
     )
     pass_emotion = _synthesizer_accepts_emotion(synthesizer)
     pass_emotion_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
+    pass_speaking_style = pass_emotion and _synthesizer_accepts_kwarg(
+        synthesizer, "speaking_style"
+    )
+    native_styles = frozenset({"whisper", "breathy"})
 
     # First pass: synthesize speech segments so the real synthesizer sample rate is known
     # before materializing any leading pause or paralinguistic buffers.
@@ -1335,6 +1407,9 @@ async def synthesize_rich_text_segments_async(
             )
             if seg_intensity is not None:
                 synth_kwargs["emotion_intensity"] = seg_intensity
+        style_handled_natively = pass_speaking_style and seg_style in native_styles
+        if style_handled_natively:
+            synth_kwargs["speaking_style"] = seg_style
         audio = await synthesizer.synthesize_async(spoken, **synth_kwargs)
         seg_sr = int(getattr(audio, "sample_rate", 0) or 0)
         if seg_sr > 0 and not sr_known:
@@ -1350,7 +1425,8 @@ async def synthesize_rich_text_segments_async(
         if raw.size == 0:
             continue
         effective_sr = seg_sr if seg_sr > 0 else target_sample_rate
-        pending_items.append(("speech", (raw, effective_sr, seg_style, stress, volume)))
+        dsp_style: ExtendedSpeechStyle = "normal" if style_handled_natively else seg_style
+        pending_items.append(("speech", (raw, effective_sr, dsp_style, stress, volume)))
 
     # Second pass: materialize all buffers at target_sample_rate and compute exact cue offsets.
     chunks: list[tuple[np.ndarray, bool]] = []
