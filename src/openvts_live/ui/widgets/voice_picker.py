@@ -247,10 +247,13 @@ class _VoicePreviewWorker(QObject):
                 engine = self._shared_engine
                 owns_engine = False
             elif self._audio_config is not None:
-                engine = create_tts_engine(
-                    self._audio_config,
-                    hardware_report=self._hardware_report,
-                )
+                if self._hardware_report is not None:
+                    engine = create_tts_engine(
+                        self._audio_config,
+                        hardware_report=self._hardware_report,
+                    )
+                else:
+                    engine = create_tts_engine(self._audio_config)
                 owns_engine = True
             else:
                 engine = OpenVoiceMixerTTSEngine(
@@ -971,9 +974,11 @@ class VoiceMixerDialog(QDialog):
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
         worker.finished.connect(lambda w=worker: _ACTIVE_PREVIEW_WORKERS.discard(w))
-        worker.status_changed.connect(
-            lambda message, w=worker: self._on_preview_status(message, w)
-        )
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            status_sig.connect(
+                lambda message, w=worker: self._on_preview_status(message, w)
+            )
         worker.finished_preview.connect(
             lambda ok, message, w=worker: self._on_preview_finished(ok, message, w)
         )
@@ -1012,8 +1017,10 @@ class VoiceMixerDialog(QDialog):
         self._reset_preview_buttons()
         if worker is None:
             return
-        with contextlib.suppress(RuntimeError, TypeError):
-            worker.status_changed.disconnect()
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                status_sig.disconnect()
         with contextlib.suppress(RuntimeError, TypeError):
             worker.finished_preview.disconnect()
         worker.request_stop()
