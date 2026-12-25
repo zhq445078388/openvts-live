@@ -1,6 +1,13 @@
 OpenVTS-Live 更新日志
 ====================
 
+v0.6.0（2026-12-25）
+--------------------
+- 新增四档语音架构：`high` 高档（CosyVoice2-0.5B + OpenVoice V2 进程内桥接，支持 AMD ROCm FP16/MIOpen-OFF 优化与说话人张量缓存）与 `xhigh` 超高档（Qwen3-TTS 1.7B 独立 sidecar 进程隔离）。
+- 统一 23 种情绪目录，新增 `emotion_intensity`（0.0–1.0）强度调节与原生耳语/气声指令支持。
+- 新增四档 GPU 架构与显存硬门槛检测（NVIDIA RTX 20+ / AMD RDNA 3+），不满足硬件要求时自动提示并安全回退。
+- 新增 Windows 一键安装引导脚本 `bootstrap_cosyvoice.ps1` 与 `bootstrap_qwen_tts.ps1`。
+
 v0.5.1（2026-12-25）
 --------------------
 - 修复全新 Windows 环境下点击「安装说话声音」在 65% 处因 PowerShell 5.1 截断异常而报错 `Traceback (most recent call last):` 导致安装失败的问题；
