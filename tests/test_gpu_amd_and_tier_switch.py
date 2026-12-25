@@ -1216,6 +1216,10 @@ def test_format_voicelab_install_error_skips_traceback_header_and_points_to_log(
     assert "install.log" not in msg_no_log
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows taskkill /T /F process-tree cancellation",
+)
 def test_voicelab_install_worker_cancel_kills_process_tree() -> None:
     import shutil
     import subprocess
@@ -1224,7 +1228,7 @@ def test_voicelab_install_worker_cancel_kills_process_tree() -> None:
 
     from openvts_live.ui.widgets.settings_dialog import _VoiceLabInstallWorker
 
-    shell = shutil.which("powershell.exe") if sys.platform == "win32" else shutil.which("pwsh")
+    shell = shutil.which("powershell.exe")
     if not shell:
         pytest.skip("PowerShell not available")
 
