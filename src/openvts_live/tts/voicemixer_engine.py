@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -25,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import site
 import sys
 import tempfile
 import threading
@@ -262,7 +264,91 @@ def _read_wav_file(path: Path) -> tuple[np.ndarray, int]:
 
 
 def _has_module(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def refresh_voicelab_import_paths(runtime_dir: str | Path | None = None) -> None:
+    """Refresh ``sys.path`` and ``.pth`` / editable finders for OpenVoice & MeloTTS.
+
+    When ``bootstrap_voicelab.ps1`` installs packages into an already-running
+    process, newly written ``.pth`` files are not executed automatically. Calling
+    :func:`site.addsitedir` activates them in-process, and falling back to
+    ``<runtime_dir>/src/{OpenVoice,MeloTTS}`` handles moved portable folders.
+    """
+    importlib.invalidate_caches()
+    if not (_has_module("openvoice") and _has_module("melo")):
+        raw_candidates: list[str] = []
+        with contextlib.suppress(Exception):
+            raw_candidates.extend(site.getsitepackages())
+        with contextlib.suppress(Exception):
+            user_sp = site.getusersitepackages()
+            if isinstance(user_sp, str) and user_sp:
+                raw_candidates.append(user_sp)
+        raw_candidates.append(str(Path(sys.prefix) / "Lib" / "site-packages"))
+        with contextlib.suppress(Exception):
+            exe_sp = Path(sys.executable).resolve().parent / "Lib" / "site-packages"
+            raw_candidates.append(str(exe_sp))
+
+        seen_dirs: set[str] = set()
+        for raw_dir in raw_candidates:
+            if not raw_dir:
+                continue
+            norm = os.path.normcase(os.path.abspath(raw_dir))
+            if norm in seen_dirs:
+                continue
+            seen_dirs.add(norm)
+            if os.path.isdir(raw_dir):
+                with contextlib.suppress(Exception):
+                    site.addsitedir(raw_dir)
+        importlib.invalidate_caches()
+
+    if runtime_dir is not None and not (_has_module("openvoice") and _has_module("melo")):
+        rt = Path(runtime_dir)
+        existing_norm = {
+            os.path.normcase(os.path.abspath(p)) for p in sys.path if p
+        }
+        fallbacks: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("openvoice", ("src/OpenVoice", "sources/OpenVoice")),
+            ("melo", ("src/MeloTTS", "sources/MeloTTS")),
+        )
+        for pkg, rel_candidates in fallbacks:
+            if _has_module(pkg):
+                continue
+            for rel in rel_candidates:
+                cand = rt / rel
+                if (cand / pkg / "__init__.py").is_file():
+                    cand_str = str(cand)
+                    norm = os.path.normcase(os.path.abspath(cand_str))
+                    if norm not in existing_norm:
+                        sys.path.insert(0, cand_str)
+                        existing_norm.add(norm)
+                    importlib.invalidate_caches()
+                    break
+
+
+def has_voicelab_python_deps(
+    runtime_dir: str | Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Check ``torch``, ``openvoice``, and ``melo`` via fast ``find_spec`` only."""
+    refresh_voicelab_import_paths(runtime_dir)
+    missing = [name for name in ("torch", "openvoice", "melo") if not _has_module(name)]
+    return (len(missing) == 0, missing)
+
+
+def _read_ready_stamp(runtime_dir: Path | None) -> dict[str, Any] | None:
+    if runtime_dir is None:
+        return None
+    stamp_path = runtime_dir / READY_STAMP_FILENAME
+    if not stamp_path.is_file():
+        return None
+    try:
+        data = json.loads(stamp_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def _has_checkpoints(runtime_dir: Path | None) -> bool:
@@ -585,8 +671,13 @@ class OpenVoiceMixerTTSEngine:
             return False
         if not _has_checkpoints(self.runtime_dir):
             return False
-        deps_ok = _has_module("torch") and _has_module("openvoice") and _has_module("melo")
-        return deps_ok or _has_ready_stamp(self.runtime_dir)
+        deps_ok, _ = has_voicelab_python_deps(self.runtime_dir)
+        if deps_ok:
+            return True
+        stamp = _read_ready_stamp(self.runtime_dir)
+        if stamp is None or not bool(stamp.get("ready")):
+            return False
+        return not str(stamp.get("python_exe") or "").strip()
 
     def _apply_voicelab_paths(self, cfg_mod: Any, dirs: dict[str, Path]) -> None:
         cfg_mod.CHECKPOINTS_DIR = dirs["checkpoints"]
@@ -637,6 +728,8 @@ class OpenVoiceMixerTTSEngine:
             vendor_str = str(self.vendor_dir)
             if vendor_str not in sys.path:
                 sys.path.insert(0, vendor_str)
+
+            refresh_voicelab_import_paths(self.runtime_dir)
 
             from voicelab import config as vl_config  # noqa: PLC0415
             from voicelab import embeddings as vl_embeddings  # noqa: PLC0415
@@ -945,6 +1038,19 @@ class OpenVoiceMixerTTSEngine:
                         text,
                         resolved_voice_id,
                         "语音引擎已关闭，本次合成已取消",
+                    )
+                except ModuleNotFoundError as exc:
+                    logger.warning(
+                        "In-process OpenVoice+Melo missing module: %s", exc
+                    )
+                    return self._fallback_result(
+                        text,
+                        resolved_voice_id,
+                        (
+                            f"语音运行环境缺少组件（{exc}），"
+                            "请到「设置 → 声音与弹幕」点击「重新检查 / 修复」，"
+                            "或在安装完成后重启软件再试。"
+                        ),
                     )
                 except Exception as exc:
                     if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):

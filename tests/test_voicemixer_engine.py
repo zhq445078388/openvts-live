@@ -459,3 +459,189 @@ def test_engine_ready_stamp_detection(tmp_path: Path) -> None:
 
     engine = OpenVoiceMixerTTSEngine(runtime_dir=runtime, vendor_dir=vendor)
     assert engine.is_real_model_ready() is True
+
+
+def _make_ready_runtime_layout(tmp_path: Path, stamp_payload: dict[str, Any]) -> tuple[Path, Path]:
+    runtime = tmp_path / "tts_runtime"
+    vendor = tmp_path / "vendor"
+    (runtime / "checkpoints" / "converter").mkdir(parents=True)
+    (runtime / "checkpoints" / "base_speakers" / "ses").mkdir(parents=True)
+    (vendor / "voicelab").mkdir(parents=True)
+    (vendor / "voicelab" / "engine.py").write_text("# stub\n", encoding="utf-8")
+    (runtime / "checkpoints" / "converter" / "config.json").write_text("{}", encoding="utf-8")
+    (runtime / "checkpoints" / "converter" / "checkpoint.pth").write_bytes(b"ckpt")
+    (runtime / "checkpoints" / "base_speakers" / "ses" / "zh.pth").write_bytes(b"se")
+    (runtime / READY_STAMP_FILENAME).write_text(json.dumps(stamp_payload), encoding="utf-8")
+    return runtime, vendor
+
+
+def test_refresh_voicelab_import_paths_discovers_hot_installed_pth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import importlib.util
+    import site
+
+    from openvts_live.tts import voicemixer_engine as ve
+
+    fake_sp = tmp_path / "site-packages"
+    fake_sp.mkdir()
+    editable_root = tmp_path / "editable_ov"
+    pkg_dir = editable_root / "openvoice"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("__version__ = '0.0-test'\n", encoding="utf-8")
+    (fake_sp / "openvoice_hot_test.pth").write_text(str(editable_root) + "\n", encoding="utf-8")
+
+    orig_sys_path = list(sys.path)
+    orig_find_spec = importlib.util.find_spec
+
+    def _masked_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "melo":
+            return None
+        # Only find openvoice once editable_root has been added via .pth
+        if name == "openvoice" and str(editable_root) not in sys.path:
+            return None
+        return orig_find_spec(name, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(site, "getsitepackages", lambda: [str(fake_sp)])
+        monkeypatch.setattr(site, "getusersitepackages", lambda: "")
+        monkeypatch.setattr(importlib.util, "find_spec", _masked_find_spec)
+        assert not ve._has_module("openvoice")
+
+        ve.refresh_voicelab_import_paths()
+        assert str(editable_root) in sys.path
+        assert ve._has_module("openvoice")
+    finally:
+        sys.path[:] = orig_sys_path
+        importlib.invalidate_caches()
+
+
+def test_refresh_voicelab_import_paths_falls_back_to_runtime_src_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import site
+
+    from openvts_live.tts import voicemixer_engine as ve
+
+    rt = tmp_path / "rt"
+    ov_src = rt / "src" / "OpenVoice"
+    melo_src = rt / "src" / "MeloTTS"
+    (ov_src / "openvoice").mkdir(parents=True)
+    (ov_src / "openvoice" / "__init__.py").write_text("", encoding="utf-8")
+    (melo_src / "melo").mkdir(parents=True)
+    (melo_src / "melo" / "__init__.py").write_text("", encoding="utf-8")
+
+    orig_sys_path = list(sys.path)
+    try:
+        monkeypatch.setattr(site, "getsitepackages", lambda: [])
+        monkeypatch.setattr(site, "getusersitepackages", lambda: "")
+        monkeypatch.setattr(
+            ve,
+            "_has_module",
+            lambda name: (
+                (name == "openvoice" and str(ov_src) in sys.path)
+                or (name == "melo" and str(melo_src) in sys.path)
+            ),
+        )
+
+        ve.refresh_voicelab_import_paths(rt)
+        assert str(ov_src) in sys.path
+        assert str(melo_src) in sys.path
+    finally:
+        sys.path[:] = orig_sys_path
+        importlib.invalidate_caches()
+
+
+def test_ready_status_checks_real_deps_when_python_exe_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openvts_live.storage.model_downloader import voicelab_runtime_status
+    from openvts_live.tts import voicemixer_engine as ve
+
+    # Mock dependency check so the test behaves identically on GPU/torch and torch-less CI.
+    monkeypatch.setattr(ve, "refresh_voicelab_import_paths", lambda _rt=None: None)
+    monkeypatch.setattr(ve, "_has_module", lambda name: name != "openvoice")
+
+    # Real install stamp (with python_exe) must report not ready when openvoice is missing.
+    rt_real, vendor_real = _make_ready_runtime_layout(
+        tmp_path / "real",
+        {"ready": True, "python_exe": r"C:\Python311\python.exe"},
+    )
+    engine_real = OpenVoiceMixerTTSEngine(runtime_dir=rt_real, vendor_dir=vendor_real)
+    assert engine_real.is_real_model_ready() is False
+
+    status_real = voicelab_runtime_status(rt_real)
+    assert status_real["ready"] is False
+    assert status_real["missing_deps"] == ["openvoice"]
+    assert "openvoice" in status_real["summary_zh"]
+    assert "重新检查 / 修复" in status_real["summary_zh"]
+
+    # Minimal synthetic stamp without python_exe remains backward-compatible for CI fixtures.
+    rt_min, vendor_min = _make_ready_runtime_layout(
+        tmp_path / "min",
+        {"ready": True},
+    )
+    engine_min = OpenVoiceMixerTTSEngine(runtime_dir=rt_min, vendor_dir=vendor_min)
+    assert engine_min.is_real_model_ready() is True
+
+    status_min = voicelab_runtime_status(rt_min)
+    assert status_min["ready"] is True
+    assert status_min["missing_deps"] == []
+
+
+def test_synthesize_module_not_found_returns_actionable_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, vendor = _make_ready_runtime_layout(tmp_path, {"ready": True})
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=runtime, vendor_dir=vendor)
+
+    def _raise_missing() -> Any:
+        raise ModuleNotFoundError("No module named 'openvoice'")
+
+    monkeypatch.setattr(engine, "_ensure_backend", _raise_missing)
+    res = engine.synthesize("你好世界")
+    assert res.engine_name == ENGINE_NAME_FALLBACK
+    assert "语音运行环境缺少组件" in res.synthesis_mode_detail
+    assert "No module named 'openvoice'" in res.synthesis_mode_detail
+    assert "重新检查 / 修复" in res.synthesis_mode_detail
+
+
+def test_bootstrap_voicelab_openvoice_non_editable_and_melo_editable_ast() -> None:
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "bootstrap_voicelab.ps1"
+    content = script.read_text(encoding="utf-8")
+
+    # Verify OpenVoice is installed non-editable and MeloTTS keeps -Editable.
+    ov_line = next(
+        line.strip()
+        for line in content.splitlines()
+        if "Install-GitHubArchive" in line and "myshell-ai/OpenVoice" in line
+    )
+    melo_line = next(
+        line.strip()
+        for line in content.splitlines()
+        if "Install-GitHubArchive" in line and "myshell-ai/MeloTTS" in line
+    )
+    assert "-Editable" not in ov_line
+    assert "-Editable" in melo_line
+
+    shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+    if shell is not None:
+        ps_cmd = (
+            "$errs = $null; $tokens = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{script}', "
+            "[ref]$tokens, [ref]$errs) | Out-Null; "
+            "if ($errs.Count -gt 0) { $errs | ForEach-Object { $_.Message }; exit 1 }"
+        )
+        proc = subprocess.run(
+            [shell, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr

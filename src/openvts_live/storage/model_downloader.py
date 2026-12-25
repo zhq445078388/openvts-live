@@ -359,6 +359,17 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
     )
     checkpoints_ready = converter_ok and (zh_ok or jp_ok or en_ok)
     ready = bool(stamp_ready and checkpoints_ready)
+    missing_deps: list[str] = []
+    if stamp_ready and checkpoints_ready:
+        stamp_has_python_exe = isinstance(stamp_payload, dict) and bool(
+            str(stamp_payload.get("python_exe") or "").strip()
+        )
+        if stamp_has_python_exe:
+            from openvts_live.tts.voicemixer_engine import has_voicelab_python_deps
+
+            deps_ok, missing_deps = has_voicelab_python_deps(root)
+            if not deps_ok:
+                ready = False
 
     gpu_available = False
     gpu_backend = "cpu"
@@ -413,6 +424,10 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
         )
     elif ready:
         summary_zh = "低档语音引擎（OpenVoice V2 + MeloTTS，CPU）已就绪"
+    elif missing_deps:
+        summary_zh = (
+            f"语音引擎依赖缺失（{', '.join(missing_deps)}），请点击「重新检查 / 修复」"
+        )
     else:
         summary_zh = "语音引擎（OpenVoice V2 + MeloTTS）尚未安装"
 
@@ -421,6 +436,7 @@ def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
         "ready": ready,
         "stamp_ready": stamp_ready,
         "checkpoints_ready": checkpoints_ready,
+        "missing_deps": missing_deps,
         "cosyvoice_ready": cosyvoice_ready,
         "cosyvoice_source_ready": cosy_src_ok,
         "cosyvoice_model_ready": cosy_model_ok,

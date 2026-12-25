@@ -880,7 +880,8 @@ try {
             [string]$Repo,
             [string]$Commit,
             [string]$ModuleCheck,
-            [string]$DirName
+            [string]$DirName,
+            [switch]$Editable
         )
         $modCheckRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-c', "import sys; sys.exit(0) if __import__('importlib.util').util.find_spec('$ModuleCheck') else sys.exit(1)") -Quiet -NoLog
         if ($modCheckRes.ExitCode -eq 0) {
@@ -914,8 +915,13 @@ try {
             throw "Extracted $DirName archive is empty."
         }
         Move-Item -LiteralPath $inner.FullName -Destination $extractRoot -Force
-        Write-Step "[STAGE] Installing $DirName (--no-deps --no-build-isolation) from $extractRoot"
-        $pipRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--no-deps', '--no-build-isolation', '-e', $extractRoot)
+        $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--no-deps', '--no-build-isolation')
+        if ($Editable) {
+            $pipArgs += '-e'
+        }
+        $pipArgs += $extractRoot
+        Write-Step "[STAGE] Installing $DirName (--no-deps --no-build-isolation$(if ($Editable) { ' -e' } else { '' })) from $extractRoot"
+        $pipRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $pipArgs
         if ($pipRes.ExitCode -ne 0) {
             $detail = if (-not [string]::IsNullOrWhiteSpace($pipRes.RootError)) { ": $($pipRes.RootError)" } else { '' }
             throw "Failed to install $DirName from source$detail"
@@ -924,7 +930,7 @@ try {
 
     Write-Step '[PROGRESS] 65% Installing pinned OpenVoice and MeloTTS from source...'
     Install-GitHubArchive -Repo 'myshell-ai/OpenVoice' -Commit $OpenVoiceCommit -ModuleCheck 'openvoice' -DirName 'OpenVoice'
-    Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS'
+    Install-GitHubArchive -Repo 'myshell-ai/MeloTTS' -Commit $MeloTTSCommit -ModuleCheck 'melo' -DirName 'MeloTTS' -Editable
 
     Write-Step '[PROGRESS] 75% Checking UniDic dictionary...'
     if (-not (Test-UnidicReady -PythonPath $ResolvedPy)) {

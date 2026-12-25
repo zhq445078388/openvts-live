@@ -1509,6 +1509,10 @@ class SettingsDialog(QDialog):
             self.voicelab_status_badge.setText("说话声音：已就绪")
             self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
             self.voicelab_install_btn.setText("重新检查 / 修复")
+        elif status.get("missing_deps"):
+            self.voicelab_status_badge.setText("说话声音：依赖缺失，请修复")
+            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            self.voicelab_install_btn.setText("重新检查 / 修复")
         else:
             self.voicelab_status_badge.setText("说话声音：尚未安装")
             self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
@@ -1600,6 +1604,10 @@ class SettingsDialog(QDialog):
         from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
 
         invalidate_gpu_runtime_cache()
+        if data.get("success"):
+            from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
+
+            refresh_voicelab_import_paths(self._config.audio.tts_runtime_dir)
         status = self._refresh_voicelab_status()
         self._refresh_tts_device_hint()
         if data.get("success") or status.get("ready"):
