@@ -170,6 +170,7 @@ class AudioPlayer:
             lipsync_analyzer if lipsync_analyzer is not None else LipSyncAnalyzer(frame_ms=chunk_ms)
         )
         self._active_token: _PlaybackToken | None = None
+        self.last_error: str | None = None
 
     @property
     def device(self) -> str | int | None:
@@ -214,9 +215,9 @@ class AudioPlayer:
             stream.start()
             return stream
         except Exception as exc:
+            self.last_error = str(exc) or type(exc).__name__
             logger.warning(
-                "Failed to open audio output stream (device=%r, sr=%d): %s; "
-                "falling back to headless null sink.",
+                "Failed to open audio output stream (device=%r, sr=%d): %s",
                 self._device,
                 sample_rate,
                 exc,
@@ -231,9 +232,9 @@ class AudioPlayer:
     @staticmethod
     def _close_stream(stream: Any) -> None:
         try:
-            stream.stop()
+            stream.abort()
         except Exception:  # pragma: no cover - defensive cleanup
-            logger.debug("Ignoring error stopping audio stream", exc_info=True)
+            logger.debug("Ignoring error aborting audio stream", exc_info=True)
         try:
             stream.close()
         except Exception:  # pragma: no cover - defensive cleanup
@@ -276,11 +277,12 @@ class AudioPlayer:
         """Play PCM samples in 20ms chunks.
 
         Returns ``True`` if playback finished naturally, or ``False`` if it was
-        interrupted by :meth:`stop`.
+        interrupted by :meth:`stop` or the output stream could not be opened.
         """
         if sample_rate <= 0:
             raise ValueError("sample_rate must be > 0")
 
+        self.last_error = None
         token = _PlaybackToken()
         self._active_token = token
         stream: Any | None = None
@@ -298,7 +300,23 @@ class AudioPlayer:
             chunk_duration = chunk_size / float(sample_rate)
 
             if not self.headless and _sd is not None and _np is not None:
-                stream = await asyncio.to_thread(self._open_stream, sample_rate, chunk_size)
+                try:
+                    stream = await asyncio.to_thread(
+                        self._open_stream, sample_rate, chunk_size
+                    )
+                except Exception as exc:
+                    self.last_error = str(exc) or type(exc).__name__
+                    stream = None
+                if stream is None:
+                    if not self.last_error:
+                        self.last_error = "audio output stream unavailable"
+                    logger.warning(
+                        "Audio output stream unavailable (device=%r, sr=%d): %s",
+                        self._device,
+                        sample_rate,
+                        self.last_error,
+                    )
+                    return False
 
             # Fire playback-start hook only after any device stream open completes
             # so timed VTS stage cues stay aligned with audible output.

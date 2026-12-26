@@ -8,10 +8,10 @@ ManifestDPIAware true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.7.0"
+  !define VERSION "0.7.1"
 !endif
 !ifndef VERSION_4
-  !define VERSION_4 "0.7.0.0"
+  !define VERSION_4 "0.7.1.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\..\dist\OpenVTS-Live"
@@ -86,11 +86,14 @@ Page custom ChangelogPageCreate ChangelogPageLeave
 !insertmacro MUI_PAGE_INSTFILES
 
 ; 6) Finish
+; Keep the Run checkbox label short and free of trailing explanations: MUI2 creates
+; the checkbox at a fixed height (195u x 10u), so long parenthetical text wraps/clips.
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE_NAME}"
+!define MUI_FINISHPAGE_RUN_TEXT "完成后运行 OpenVTS-Live"
 !ifdef LITE_BUILD
-  !define MUI_FINISHPAGE_RUN_TEXT "完成后运行 OpenVTS-Live（首次启动会自动准备运行环境）"
+  !define MUI_FINISHPAGE_TEXT "OpenVTS-Live 已安装完成。$\r$\n首次启动会自动准备运行环境，只需一次。"
 !else
-  !define MUI_FINISHPAGE_RUN_TEXT "完成后运行 OpenVTS-Live"
+  !define MUI_FINISHPAGE_TEXT "OpenVTS-Live 已安装完成。$\r$\n点击「完成」关闭安装程序。"
 !endif
 !insertmacro MUI_PAGE_FINISH
 
