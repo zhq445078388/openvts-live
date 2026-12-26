@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import CheckBox, InfoBar, InfoBarPosition, PrimaryPushButton, PushButton
 
+from openvts_live.logging_setup import get_logger
 from openvts_live.models.assets import (
     PERSONA_SCENE_STYLE_KEYS,
     PERSONA_SCENE_STYLE_LABELS,
@@ -42,7 +43,10 @@ from openvts_live.models.persona_patch import (
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.ui.theme import MUTED_TEXT_STYLE, SUBTITLE_TEXT_STYLE, make_card
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.mbti_sliders import MBTISlidersWidget
+
+logger = get_logger("ui.persona_editor")
 
 _SCENE_PLACEHOLDERS: dict[str, str] = {
     "welcome": "例如：热情地叫出名字，问问是第一次来吗",
@@ -53,6 +57,13 @@ _SCENE_PLACEHOLDERS: dict[str, str] = {
 }
 _EXAMPLE_ARROWS: tuple[str, ...] = ("→", "->", "=>")
 MIN_SENTENCE_CAP = 4  # RolePersona.max_sentence_chars lower bound
+GUIDE_TOGGLE_TEXT = "进阶：让其他 AI 帮你写人设"
+FINE_TUNE_TOGGLE_TEXT = "进阶：表情与动作微调"
+SECTION_RESET_TEXT = "重置这一项"
+
+
+def _toggle_label(text: str, expanded: bool) -> str:
+    return f"{text} {'▾' if expanded else '▸'}"
 
 
 def _split_tags(raw: str) -> list[str]:
@@ -87,10 +98,12 @@ def _format_example_lines(items: list[Any]) -> str:
 class PersonaEditorWidget(QWidget):
     """Single-source manual persona editor reused in the library and wizards.
 
-    The left pane is a directly editable manual form; the right pane is the
-    reusable :class:`AgentGuideCard` that lets users hand a copyable prompt
-    to their own external AI Agent. Intentionally excludes .role.yaml import
-    controls (those stay exclusively in the top-level Persona Library).
+    The main pane is a directly editable manual form, followed by the optional
+    「说话风格」 section. Advanced extras stay collapsed by default: the reusable
+    :class:`AgentGuideCard` (copyable prompts for an external AI helper) behind
+    「进阶：让其他 AI 帮你写人设」, and the thinking / face / emotion-duration
+    sliders behind 「进阶：表情与动作微调」. Intentionally excludes .role.yaml
+    import controls (those stay exclusively in the top-level Persona Library).
     """
 
     persona_saved = Signal(object)
@@ -126,24 +139,33 @@ class PersonaEditorWidget(QWidget):
         form_card, form_layout = make_card(self.splitter, margins=(18, 16, 18, 16))
         form_card.setMinimumWidth(0)
         form_layout.setSpacing(6)
+        form_header = QHBoxLayout()
         form_title = QLabel("手动填写人设", form_card)
         form_title.setStyleSheet(SUBTITLE_TEXT_STYLE)
-        form_layout.addWidget(form_title)
+        form_header.addWidget(form_title, 1)
+        self.guide_toggle_btn = PushButton(_toggle_label(GUIDE_TOGGLE_TEXT, False), form_card)
+        self.guide_toggle_btn.setToolTip(
+            "把现成的说明和提示词复制给你常用的 AI 助手，让它帮你写人设、配声音、整理记忆。"
+        )
+        self.guide_toggle_btn.clicked.connect(self._toggle_guide)
+        form_header.addWidget(self.guide_toggle_btn)
+        form_layout.addLayout(form_header)
         form_hint = QLabel(
-            "默认直接填写下面的表单即可；需要时也可以把右侧卡片里的说明发给你的 AI 助手，"
-            "一键完成建角色、配音和整理记忆。",
+            "直接填写下面的表单就可以；想让其他 AI 助手代写，点右上角的「进阶」按钮。",
             form_card,
         )
         form_hint.setWordWrap(True)
         form_hint.setStyleSheet(MUTED_TEXT_STYLE)
         form_layout.addWidget(form_hint)
 
-        form_layout.addWidget(QLabel("角色名称", form_card))
+        self.name_label = QLabel("角色名称", form_card)
+        form_layout.addWidget(self.name_label)
         self.name_edit = QLineEdit(form_card)
         self.name_edit.setPlaceholderText("给角色起个名字")
         form_layout.addWidget(self.name_edit)
 
-        form_layout.addWidget(QLabel("性格关键词（逗号分隔）", form_card))
+        self.traits_label = QLabel("性格关键词（逗号分隔）", form_card)
+        form_layout.addWidget(self.traits_label)
         self.traits_edit = QLineEdit(form_card)
         self.traits_edit.setPlaceholderText("例如：温柔, 幽默, 爱吐槽")
         form_layout.addWidget(self.traits_edit)
@@ -189,17 +211,44 @@ class PersonaEditorWidget(QWidget):
         self.guide_scroll.setWidget(self.agent_guide_card)
         self.guide_card = self.agent_guide_card
         self.splitter.setSizes([470, 430])
+        # Advanced: collapsed by default so the form gets the full width.
+        self.guide_scroll.setVisible(False)
+
+        # 「说话风格」 sits directly under the main form.
+        root.addWidget(self._build_speech_style_card())
 
         self.mbti_sliders = MBTISlidersWidget(mbti_enabled=False, parent=self)
         root.addWidget(self.mbti_sliders)
 
+        # Advanced: expression & motion fine-tuning (three slider cards), collapsed.
+        self.fine_tune_toggle_btn = PushButton(
+            _toggle_label(FINE_TUNE_TOGGLE_TEXT, False), self
+        )
+        self.fine_tune_toggle_btn.setToolTip(
+            "思考小动作、眼睛与嘴巴幅度、表情时长；不调也能正常直播。"
+        )
+        self.fine_tune_toggle_btn.clicked.connect(self._toggle_fine_tune)
+        fine_tune_row = QHBoxLayout()
+        fine_tune_row.addWidget(self.fine_tune_toggle_btn)
+        fine_tune_row.addStretch(1)
+        root.addLayout(fine_tune_row)
+
+        self.fine_tune_body = QWidget(self)
+        fine_tune_layout = QVBoxLayout(self.fine_tune_body)
+        fine_tune_layout.setContentsMargins(0, 0, 0, 0)
+        fine_tune_layout.setSpacing(10)
+        root.addWidget(self.fine_tune_body)
+        ft_parent = self.fine_tune_body
+
         # Per-persona weighted thinking micro-actions card
-        th_card, th_layout = make_card(self, margins=(14, 10, 14, 10))
+        th_card, th_layout = make_card(ft_parent, margins=(14, 10, 14, 10))
         th_header = QHBoxLayout()
-        th_title = QLabel("思考小动作权重（等待模型回复时随机触发，全 0 为关闭）", th_card)
+        th_title = QLabel("思考小动作（等 AI 想回复时随机做，全部为 0 就关闭）", th_card)
         th_title.setStyleSheet(SUBTITLE_TEXT_STYLE)
+        th_title.setWordWrap(True)
         th_header.addWidget(th_title, 1)
-        self.reset_thinking_btn = PushButton("恢复默认", th_card)
+        self.reset_thinking_btn = PushButton(SECTION_RESET_TEXT, th_card)
+        self.reset_thinking_btn.setToolTip("只把这一组滑块恢复为默认值（保存后才生效）")
         self.reset_thinking_btn.clicked.connect(self._reset_thinking_habits)
         th_header.addWidget(self.reset_thinking_btn)
         th_layout.addLayout(th_header)
@@ -236,15 +285,16 @@ class PersonaEditorWidget(QWidget):
             self._thinking_sliders[key] = slider
             self._thinking_labels[key] = val_lbl
         th_layout.addLayout(th_grid)
-        root.addWidget(th_card)
+        fine_tune_layout.addWidget(th_card)
 
         # Per-persona eye & mouth parameter overrides card
-        fp_card, fp_layout = make_card(self, margins=(14, 10, 14, 10))
+        fp_card, fp_layout = make_card(ft_parent, margins=(14, 10, 14, 10))
         fp_header = QHBoxLayout()
-        fp_title = QLabel("面部参数覆盖（眼睛 / 嘴巴）", fp_card)
+        fp_title = QLabel("眼睛与嘴巴幅度", fp_card)
         fp_title.setStyleSheet(SUBTITLE_TEXT_STYLE)
         fp_header.addWidget(fp_title, 1)
-        self.reset_face_params_btn = PushButton("恢复默认", fp_card)
+        self.reset_face_params_btn = PushButton(SECTION_RESET_TEXT, fp_card)
+        self.reset_face_params_btn.setToolTip("只把这一组滑块恢复为默认值（保存后才生效）")
         self.reset_face_params_btn.clicked.connect(self._reset_face_params)
         fp_header.addWidget(self.reset_face_params_btn)
         fp_layout.addLayout(fp_header)
@@ -269,7 +319,7 @@ class PersonaEditorWidget(QWidget):
         self.eye_open_idle_slider.valueChanged.connect(
             lambda v: self.eye_open_idle_value.setText(f"{v / 100.0:.2f}")
         )
-        eye_hint = QLabel("默认 0.70；若模型易瞪眼可调低", fp_card)
+        eye_hint = QLabel("默认 0.70；如果形象看起来像在瞪眼，可以调低", fp_card)
         eye_hint.setStyleSheet(MUTED_TEXT_STYLE)
         fp_grid.addWidget(eye_lbl, 0, 0)
         fp_grid.addWidget(self.eye_open_idle_slider, 0, 1)
@@ -302,15 +352,18 @@ class PersonaEditorWidget(QWidget):
         fp_grid.addWidget(mouth_hint, 3, 1, 1, 2)
 
         fp_layout.addLayout(fp_grid)
-        root.addWidget(fp_card)
+        fine_tune_layout.addWidget(fp_card)
 
         # Per-persona default emotion durations & surprised mouth-hold card
-        ed_card, ed_layout = make_card(self, margins=(14, 10, 14, 10))
+        ed_card, ed_layout = make_card(ft_parent, margins=(14, 10, 14, 10))
         ed_header = QHBoxLayout()
         ed_title = QLabel("表情默认时长（秒）", ed_card)
         ed_title.setStyleSheet(SUBTITLE_TEXT_STYLE)
         ed_header.addWidget(ed_title, 1)
-        self.reset_emotion_durations_btn = PushButton("恢复默认", ed_card)
+        self.reset_emotion_durations_btn = PushButton(SECTION_RESET_TEXT, ed_card)
+        self.reset_emotion_durations_btn.setToolTip(
+            "只把这一组滑块恢复为默认值（保存后才生效）"
+        )
         self.reset_emotion_durations_btn.clicked.connect(self._reset_emotion_durations)
         ed_header.addWidget(self.reset_emotion_durations_btn)
         ed_layout.addLayout(ed_header)
@@ -396,9 +449,8 @@ class PersonaEditorWidget(QWidget):
         ed_hint.setStyleSheet(MUTED_TEXT_STYLE)
         ed_grid.addWidget(ed_hint, 4, 0, 1, 6)
         ed_layout.addLayout(ed_grid)
-        root.addWidget(ed_card)
-
-        root.addWidget(self._build_speech_style_card())
+        fine_tune_layout.addWidget(ed_card)
+        self.fine_tune_body.setVisible(False)
 
         action_row = QHBoxLayout()
         action_row.addStretch(1)
@@ -506,7 +558,44 @@ class PersonaEditorWidget(QWidget):
         self._last_sentence_cap = value
 
     def _toggle_speech_style(self) -> None:
-        self._set_speech_style_expanded(not self.speech_style_body.isVisible())
+        self._set_speech_style_expanded(self.speech_style_body.isHidden())
+
+    def _toggle_guide(self) -> None:
+        self._set_guide_expanded(self.guide_scroll.isHidden())
+
+    def _set_guide_expanded(self, expanded: bool) -> None:
+        """Show/hide the external-AI guide card (same pattern as 「说话风格」)."""
+        self.guide_scroll.setVisible(expanded)
+        self.guide_toggle_btn.setText(_toggle_label(GUIDE_TOGGLE_TEXT, expanded))
+
+    def is_guide_expanded(self) -> bool:
+        return not self.guide_scroll.isHidden()
+
+    def _toggle_fine_tune(self) -> None:
+        self._set_fine_tune_expanded(self.fine_tune_body.isHidden())
+
+    def _set_fine_tune_expanded(self, expanded: bool) -> None:
+        """Show/hide the three expression & motion slider cards."""
+        self.fine_tune_body.setVisible(expanded)
+        self.fine_tune_toggle_btn.setText(_toggle_label(FINE_TUNE_TOGGLE_TEXT, expanded))
+
+    def is_fine_tune_expanded(self) -> bool:
+        return not self.fine_tune_body.isHidden()
+
+    def set_identity_fields_visible(
+        self,
+        visible: bool,
+        *,
+        traits_label: str | None = None,
+    ) -> None:
+        """Hide name / content filter when a host wizard already asks for them.
+
+        The keyword field stays visible (hosts may merge it with their own tags);
+        pass ``traits_label`` to explain how it combines with the host's input.
+        """
+        for widget in (self.name_label, self.name_edit, self.filter_profanity_checkbox):
+            widget.setVisible(visible)
+        self.traits_label.setText(traits_label or "性格关键词（逗号分隔）")
 
     def _set_speech_style_expanded(self, expanded: bool) -> None:
         self.speech_style_body.setVisible(expanded)
@@ -590,6 +679,15 @@ class PersonaEditorWidget(QWidget):
             "filter_profanity_and_nsfw": self.filter_profanity_checkbox.isChecked(),
             "mbti": mbti,
             **self._speech_style_from_widgets(),
+        }
+
+    def draft_snapshot(self) -> dict[str, Any]:
+        """Side-effect-free comparable view of every editable field (for "unsaved changes")."""
+        return {
+            **self._draft_from_widgets(),
+            "thinking_habits": self._thinking_habits_from_widgets().model_dump(mode="json"),
+            "face_params": self._face_params_from_widgets().model_dump(mode="json"),
+            "emotion_durations": self._emotion_durations_from_widgets().model_dump(mode="json"),
         }
 
     def _apply_draft_to_widgets(self, draft: dict[str, Any]) -> None:
@@ -801,7 +899,8 @@ class PersonaEditorWidget(QWidget):
     # Save
     # ------------------------------------------------------------------
 
-    def _on_save(self) -> None:
+    def _on_save(self) -> bool:
+        """Validate and save the draft; returns True only when it was written to disk."""
         name = self.name_edit.text().strip()
         if not name:
             InfoBar.warning(
@@ -810,10 +909,33 @@ class PersonaEditorWidget(QWidget):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
-            return
-        persona = self.build_persona()
+            return False
+        lowered = name.casefold()
+        for existing in self.repo.list_personas():
+            if existing.id != self._current_id and existing.name.strip().casefold() == lowered:
+                InfoBar.warning(
+                    title="名称重复",
+                    content=f"已存在同名人设「{existing.name}」，请换一个名字避免混淆。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                return False
+        previous_id = self._current_id
+        try:
+            persona = self.build_persona()
+            self.repo.save_persona(persona)
+        except Exception as exc:
+            # build_persona() assigns a fresh id; keep the draft "new" if nothing was written.
+            self._current_id = previous_id
+            logger.warning("Persona editor save failed: %s", exc)
+            InfoBar.error(
+                title="人设没能保存",
+                content=friendly_error_zh(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return False
         self._current_id = persona.id
-        self.repo.save_persona(persona)
         self.persona_saved.emit(persona)
         InfoBar.success(
             title="已保存",
@@ -821,6 +943,7 @@ class PersonaEditorWidget(QWidget):
             position=InfoBarPosition.TOP,
             parent=self,
         )
+        return True
 
 
 __all__ = ["PersonaEditorWidget"]

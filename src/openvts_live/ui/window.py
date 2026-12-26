@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -17,8 +18,10 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -29,6 +32,7 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     NavigationItemPosition,
+    PrimaryPushButton,
     PushButton,
     Theme,
     setTheme,
@@ -50,7 +54,11 @@ from openvts_live.models.assets import (
 )
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
-from openvts_live.storage.repository import AssetRepository, BuiltinAssetError
+from openvts_live.storage.repository import (
+    AssetRepository,
+    BuiltinAssetError,
+    _unique_copy_name,
+)
 from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.asset_dialogs import (
@@ -75,10 +83,13 @@ from openvts_live.ui.widgets.model_adapter_page import ModelAdapterPage
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
 from openvts_live.ui.widgets.preflight_panel import (
     PreflightDialog,
+    collect_preflight_snapshot,
     config_llm_signature,
     drain_active_preflight_workers,
+    get_llm_probe_info,
     is_llm_fields_configured,
     is_preflight_dismissed,
+    is_preflight_required_ready,
     record_llm_probe_result,
 )
 from openvts_live.ui.widgets.running_view import RunningViewWidget, format_tts_tier_badge
@@ -90,8 +101,16 @@ from openvts_live.ui.widgets.voice_install_dialog import (
     prompt_and_install_voice_engine,
     tier_friendly_tooltip,
 )
-from openvts_live.ui.widgets.voice_pack_panel import drain_active_model_workers
-from openvts_live.ui.widgets.voice_picker import VoicePickerWidget
+from openvts_live.ui.widgets.voice_pack_panel import (
+    _ACTIVE_MODEL_WORKERS,
+    FRIENDLY_FAILURE_TEXT,
+    _ModelDownloadWorker,
+    drain_active_model_workers,
+)
+from openvts_live.ui.widgets.voice_picker import (
+    VoicePickerWidget,
+    invalidate_cached_preview_engine,
+)
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
 if TYPE_CHECKING:
@@ -111,6 +130,291 @@ _MAIN_TIER_SHORT_LABELS: dict[str, str] = {
     "high": "高档",
     "xhigh": "超高档",
 }
+_FRIENDLY_TOOL_ACTION_NAMES: dict[str, str] = {
+    "vts_get_state": "查看形象状态",
+    "vts_set_emotion": "切换表情",
+    "vts_perform_action": "做出动作",
+    "vts_set_parameters": "调整形象",
+    "vts_list_parameters": "查看形象参数",
+    "vts_trigger_hotkey": "触发形象动作",
+    "vts_activate_expression": "切换表情",
+    "vts_move_model": "移动形象位置",
+    "tts_speak": "说话",
+    "tts_stop": "停止说话",
+    "tts_get_status": "查看声音状态",
+    "memory_get_pending_short_term": "查看近期记忆",
+    "memory_commit_long_term": "保存长期记忆",
+    "memory_search": "回忆往事",
+    "memory_search_short_term": "回忆刚才的内容",
+    "memory_get_viewer_context": "查看观众资料",
+}
+
+
+def _format_tool_action_label(tool_name: str, ok: bool) -> str:
+    friendly = _FRIENDLY_TOOL_ACTION_NAMES.get(tool_name.strip(), "做了一个动作")
+    if ok:
+        return friendly
+    return f"动作未完成：{friendly}" if friendly != "做了一个动作" else "动作未完成"
+
+
+class _SafeDeleteReferenceDialog(QDialog):
+    """Unified safe-delete resolution dialog for referenced personas / vaults / voices."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        *,
+        kind_label: str,
+        target_name: str,
+        refs: list[CharacterPreset],
+        replacements: list[tuple[str, str]],
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"删除{kind_label}")
+        self.setMinimumWidth(460)
+        self.selected_action: Literal["cancel", "replace_and_delete", "open_preset"] = "cancel"
+        self.selected_replacement_id: str | None = None
+        self.selected_preset_id: str | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
+
+        names = "、".join(preset.name for preset in refs)
+        desc = QLabel(
+            f"{kind_label}「{target_name}」正被 {len(refs)} 个预设使用（{names}）。\n"
+            "你可以把这些预设改用另一个，或先打开对应预设调整。",
+            self,
+        )
+        desc.setWordWrap(True)
+        root.addWidget(desc)
+
+        replace_row = QHBoxLayout()
+        replace_row.setSpacing(8)
+        replace_label = QLabel("把这些预设改用：", self)
+        replace_row.addWidget(replace_label)
+        self.replacement_combo = QComboBox(self)
+        for asset_id, label in replacements:
+            self.replacement_combo.addItem(label, asset_id)
+        replace_row.addWidget(self.replacement_combo, 1)
+        root.addLayout(replace_row)
+
+        self.hint_label = QLabel("", self)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet("color: #b45309; font-size: 12px;")
+        if not replacements:
+            self.replacement_combo.setEnabled(False)
+            self.hint_label.setText(
+                f"暂时没有其他可用的{kind_label}可以替换。请先打开上面的预设调整，或新建一个{kind_label}后再删除。"
+            )
+            self.hint_label.setVisible(True)
+        else:
+            self.hint_label.setVisible(False)
+        root.addWidget(self.hint_label)
+
+        self.open_preset_buttons: list[PushButton] = []
+        if refs:
+            jump_title = QLabel("或直接打开引用它的预设：", self)
+            jump_title.setStyleSheet("color: #4b5563; font-size: 12px;")
+            root.addWidget(jump_title)
+            for preset in refs:
+                btn = PushButton(f"打开预设「{preset.name}」", self)
+                btn.clicked.connect(
+                    lambda _=False, pid=preset.id: self._on_open_preset(pid)
+                )
+                self.open_preset_buttons.append(btn)
+                root.addWidget(btn)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.cancel_btn = PushButton("取消", self)
+        self.cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(self.cancel_btn)
+
+        self.replace_and_delete_btn = PrimaryPushButton("替换并删除", self)
+        self.replace_and_delete_btn.setEnabled(bool(replacements))
+        self.replace_and_delete_btn.clicked.connect(self._on_replace_and_delete)
+        footer.addWidget(self.replace_and_delete_btn)
+        root.addLayout(footer)
+
+    def _on_replace_and_delete(self) -> None:
+        replacement_id = str(self.replacement_combo.currentData() or "").strip()
+        if not replacement_id:
+            return
+        self.selected_action = "replace_and_delete"
+        self.selected_replacement_id = replacement_id
+        self.accept()
+
+    def _on_open_preset(self, preset_id: str) -> None:
+        self.selected_action = "open_preset"
+        self.selected_preset_id = preset_id
+        self.reject()
+
+
+class _SttInstallProgressDialog(QDialog):
+    """Compact progress modal installing STT components directly without leaving the view."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        tts_dir: str,
+        stt_dir: str,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("下载听音识别组件")
+        self.setFixedWidth(440)
+        self._tts_dir = str(tts_dir or "")
+        self._stt_dir = str(stt_dir or "")
+        self._worker: _ModelDownloadWorker | None = None
+        self._cancelling = False
+        self._pending_report: dict[str, Any] | None = None
+        self.succeeded = False
+        self.cancelled = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        self.status_label = QLabel("正在准备下载听音识别组件…", self)
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        root.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = PushButton("取消下载", self)
+        self.cancel_btn.clicked.connect(self._on_cancel)
+        btn_row.addWidget(self.cancel_btn)
+        root.addLayout(btn_row)
+
+    def is_worker_running(self) -> bool:
+        worker = self._worker
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
+    def start_download(self) -> None:
+        if self._worker is not None:
+            return
+        self._cancelling = False
+        self._pending_report = None
+        worker = _ModelDownloadWorker(
+            tts_dir=self._tts_dir,
+            stt_dir=self._stt_dir,
+            cancel_event=threading.Event(),
+            only="stt",
+            parent=None,
+        )
+        _ACTIVE_MODEL_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_MODEL_WORKERS.discard(w))
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.progress.connect(self._on_progress)
+        worker.completed.connect(self._on_completed)
+        self._worker = worker
+        worker.start()
+
+    def _on_progress(
+        self,
+        bundle_id: str,
+        label_zh: str,
+        done: int,
+        total: int,
+        stage: str,
+    ) -> None:
+        del bundle_id
+        if self._cancelling:
+            return
+        if stage == "downloading":
+            if total > 0:
+                pct = int(min(100, max(0, done * 100 // total)))
+                self.progress_bar.setValue(pct)
+                self.status_label.setText(
+                    f"正在下载{label_zh}… {pct}% "
+                    f"({done / 1048576:.0f} / {total / 1048576:.0f} MB)"
+                )
+            else:
+                self.status_label.setText(f"正在下载{label_zh}…")
+        elif stage == "extracting":
+            self.status_label.setText(f"正在解压{label_zh}…")
+        elif stage == "verifying":
+            self.status_label.setText(f"正在检查{label_zh}…")
+        elif stage == "installing":
+            self.status_label.setText(f"正在启用{label_zh}…")
+        elif stage == "done":
+            self.progress_bar.setValue(100)
+            self.status_label.setText(f"{label_zh}已就绪")
+
+    def _finalize_report(self, data: dict[str, Any]) -> None:
+        self._worker = None
+        self._cancelling = False
+        self._pending_report = None
+        if data.get("success"):
+            self.succeeded = True
+            super().accept()
+            return
+        self.cancelled = bool(data.get("cancelled"))
+        self.status_label.setText("已取消下载。" if self.cancelled else FRIENDLY_FAILURE_TEXT)
+        super().reject()
+
+    def _on_completed(self, report: object) -> None:
+        data = report if isinstance(report, dict) else {}
+        if self.is_worker_running():
+            # Wait for QThread.finished before closing/deleting the dialog.
+            self._pending_report = data
+            self.cancel_btn.setEnabled(False)
+            self.status_label.setText("正在收尾，请稍候…")
+            return
+        self._finalize_report(data)
+
+    def _on_worker_finished(self) -> None:
+        pending = self._pending_report
+        if pending is not None:
+            self._finalize_report(pending)
+            return
+        was_cancelling = self._cancelling
+        self._worker = None
+        self._cancelling = False
+        if was_cancelling:
+            self.cancelled = True
+            self.status_label.setText("已取消下载。")
+            super().reject()
+
+    def _on_cancel(self) -> None:
+        worker = self._worker
+        if worker is None:
+            super().reject()
+            return
+        self._cancelling = True
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("正在取消下载，请稍候…")
+        with contextlib.suppress(RuntimeError):
+            worker.request_cancel()
+
+    def reject(self) -> None:
+        if self.is_worker_running():
+            self._on_cancel()
+            return
+        super().reject()
+
+    def exec(self) -> int:  # noqa: A003
+        self.start_download()
+        return super().exec()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.is_worker_running():
+            self._on_cancel()
+            event.ignore()
+            return
+        super().closeEvent(event)
 
 
 def resolve_initial_desktop_config(
@@ -406,6 +710,7 @@ class HomePresetsPage(QWidget):
         tts_service: TTSService | None = None,
         memory_service: MemoryService | None = None,
         hardware_report: Any | None = None,
+        synthesizer_provider: Callable[[], Any] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("presets_page")
@@ -415,6 +720,7 @@ class HomePresetsPage(QWidget):
         self._external_memory_service = memory_service
         self._memory_service: MemoryService | None = memory_service
         self._hardware_report = hardware_report
+        self._synthesizer_provider = synthesizer_provider
         self._owns_memory = False
         self._orchestrator: LiveSessionOrchestrator | None = None
         self._reload_worker: _VoiceReloadWorker | None = None
@@ -496,9 +802,12 @@ class HomePresetsPage(QWidget):
         self.empty_view = self.gallery
         self.stack.addWidget(self.gallery)
 
-        # 1: 5-step Wizard
-        self.wizard = PresetWizardWidget(self.repo, self)
+        # 1: 5-step Wizard (skip landing choice; import lives in header)
+        self.wizard = PresetWizardWidget(self.repo, self, skip_choice=True)
+        if self._synthesizer_provider is not None:
+            self.wizard.voice_picker.set_synthesizer_provider(self._synthesizer_provider)
         self.wizard.preset_saved.connect(self._on_wizard_saved)
+        self.wizard.preset_saved_and_go_live.connect(self.open_running)
         self.wizard.cancelled.connect(self.show_home)
         self.stack.addWidget(self.wizard)
 
@@ -558,11 +867,13 @@ class HomePresetsPage(QWidget):
                 primary_text="启动",
                 show_edit=True,
                 show_delete=not preset.is_builtin,
+                show_copy=True,
                 parent=self.gallery.grid_container,
             )
             card.primary_requested.connect(self._on_primary_preset)
             card.edit_requested.connect(self.open_preset_edit_dialog)
             card.clicked.connect(self.open_preset_edit_dialog)
+            card.copy_requested.connect(self._on_copy_preset_requested)
             card.delete_requested.connect(self._request_delete_preset)
             cards.append(card)
         self.gallery.set_items(cards, add_card=self.add_card)
@@ -585,6 +896,8 @@ class HomePresetsPage(QWidget):
             return None
         dialog = PresetEditDialog(self.repo, preset, self)
         dialog.preset_saved.connect(self._on_preset_saved)
+        dialog.persona_saved.connect(self._on_inline_persona_changed)
+        dialog.persona_created.connect(self._on_inline_persona_changed)
         dialog.asset_copied.connect(self._on_preset_changed)
         dialog.asset_reset.connect(self._on_preset_changed)
         if exec_dialog:
@@ -607,6 +920,38 @@ class HomePresetsPage(QWidget):
         del preset
         self.refresh_presets()
         self.library_changed.emit()
+
+    def _on_inline_persona_changed(self, persona: object) -> None:
+        del persona
+        self.refresh_presets()
+        self.library_changed.emit()
+
+    def _on_copy_preset_requested(self, preset_id: str) -> CharacterPreset | None:
+        original = self.repo.get_preset(preset_id)
+        if original is None:
+            return None
+        existing = [p.name for p in self.repo.list_presets()]
+        new_name = _unique_copy_name(original.name, existing)
+        try:
+            copied = self.repo.copy_preset(
+                preset_id,
+                new_name,
+                copy_persona=False,
+                copy_voice=False,
+                copy_vault=False,
+            )
+        except Exception as exc:
+            InfoBar.error(
+                title="复制失败",
+                content=str(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return None
+        self.refresh_presets()
+        self.library_changed.emit()
+        self.open_preset_edit_dialog(copied.id)
+        return copied
 
     def _request_delete_preset(self, preset_id: str) -> bool:
         preset = self.repo.get_preset(preset_id)
@@ -763,8 +1108,11 @@ class HomePresetsPage(QWidget):
         self.stack.setCurrentWidget(self.gallery)
         self.refresh_presets()
 
-    def open_wizard(self) -> None:
+    def open_wizard(self, *, persona_id: str | None = None) -> None:
         self.wizard.reset_wizard()
+        if persona_id:
+            self.wizard._selected_persona_id = str(persona_id)
+            self.wizard._refresh_personas()
         self.stack.setCurrentWidget(self.wizard)
 
     @staticmethod
@@ -867,24 +1215,37 @@ class HomePresetsPage(QWidget):
             if not llm_configured:
                 self.running_view.set_llm_status("unconfigured")
             else:
-                self.running_view.set_llm_status("failed", err_msg)
+                checked_at: str | None = None
                 if orch is not None:
                     self._persist_live_llm_probe(orch, ok=False, message=err_msg)
+                    with contextlib.suppress(Exception):
+                        _, _, checked_at = get_llm_probe_info(
+                            self.repo, self.repo.load_config()
+                        )
+                self.running_view.set_llm_status("failed", err_msg, checked_at=checked_at)
         elif timed_out:
             # A timed-out turn never answered: report a failure and never persist ok.
             if not llm_configured:
                 self.running_view.set_llm_status("unconfigured")
             else:
-                self.running_view.set_llm_status("failed", "等待回复超时")
+                checked_at = None
                 if orch is not None:
                     self._persist_live_llm_probe(orch, ok=False, message="等待回复超时")
+                    with contextlib.suppress(Exception):
+                        _, _, checked_at = get_llm_probe_info(
+                            self.repo, self.repo.load_config()
+                        )
+                self.running_view.set_llm_status("failed", "等待回复超时", checked_at=checked_at)
         elif (
             orch is not None
             and llm_configured
             and finish_reason in _LLM_OK_FINISH_REASONS
         ):
-            self.running_view.set_llm_status("ok")
             self._persist_live_llm_probe(orch, ok=True)
+            checked_at = None
+            with contextlib.suppress(Exception):
+                _, _, checked_at = get_llm_probe_info(self.repo, self.repo.load_config())
+            self.running_view.set_llm_status("ok", checked_at=checked_at)
             current_hint = self.running_view.hint_label.text().strip()
             if current_hint.startswith("大模型调用失败"):
                 self._apply_inline_hints(orch)
@@ -920,10 +1281,17 @@ class HomePresetsPage(QWidget):
 
     def on_llm_probe_changed(self, ok: bool, message: str = "") -> None:
         """Sync the running-view LLM chip with a manual/save probe of the saved config."""
+        checked_at: str | None = None
+        with contextlib.suppress(Exception):
+            _, _, checked_at = get_llm_probe_info(self.repo, self.repo.load_config())
         if ok:
-            self.running_view.set_llm_status("ok")
+            self.running_view.set_llm_status("ok", checked_at=checked_at)
         else:
-            self.running_view.set_llm_status("failed", message or "连接测试未通过")
+            self.running_view.set_llm_status(
+                "failed",
+                message or "连接测试未通过",
+                checked_at=checked_at,
+            )
         orch = self._orchestrator
         if ok and orch is not None:
             current_hint = self.running_view.hint_label.text().strip()
@@ -943,8 +1311,7 @@ class HomePresetsPage(QWidget):
         ok = bool(getattr(tool_event, "ok", True))
         if not name:
             return
-        label = f"动作：{name}" if ok else f"动作未完成：{name}"
-        self.running_view.show_tool_event(label)
+        self.running_view.show_tool_event(_format_tool_action_label(name, ok))
 
     def _on_send_text(self, text: str) -> None:
         orch = self._orchestrator
@@ -1375,6 +1742,12 @@ class HomePresetsPage(QWidget):
                 )
 
         self.running_view.load_preset(active_preset)
+        if hasattr(self.running_view, "set_speech_style"):
+            raw_style = str(getattr(active_cfg.audio, "speech_style", "") or "").strip()
+            try:
+                self.running_view.set_speech_style(raw_style)
+            except ValueError:
+                self.running_view.set_speech_style("normal")
 
         if self._external_memory_service is not None:
             self._memory_service = self._external_memory_service
@@ -1457,6 +1830,13 @@ class HomePresetsPage(QWidget):
         self.running_view.set_orchestrator_active(True)
         self.running_view.set_active_model_status("", matched=False)
         self.running_view.refresh_status()
+        with contextlib.suppress(Exception):
+            llm_state, llm_reason, llm_checked_at = get_llm_probe_info(self.repo, active_cfg)
+            self.running_view.set_llm_status(
+                llm_state,
+                llm_reason,
+                checked_at=llm_checked_at,
+            )
         self._apply_inline_hints(orch)
         self.stack.setCurrentWidget(self.running_view)
         self._start_model_poll(orch)
@@ -1548,6 +1928,8 @@ class PersonaLibraryPage(QWidget):
 
     library_changed = Signal()
     persona_updated = Signal(object)
+    create_preset_with_persona_requested = Signal(object)
+    open_preset_requested = Signal(str)
 
     def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1619,11 +2001,13 @@ class PersonaLibraryPage(QWidget):
                 primary_text="编辑",
                 show_edit=False,
                 show_delete=not persona.is_builtin,
+                show_copy=True,
                 parent=self.gallery.grid_container,
             )
             card.primary_requested.connect(self.open_edit_dialog)
             card.clicked.connect(self.open_edit_dialog)
             card.edit_requested.connect(self.open_edit_dialog)
+            card.copy_requested.connect(self._on_copy_persona_requested)
             card.delete_requested.connect(self._request_delete_persona)
             cards.append(card)
         self.gallery.set_items(cards, add_card=self.add_card)
@@ -1631,7 +2015,7 @@ class PersonaLibraryPage(QWidget):
             self._selected_id = None
 
     def open_create_wizard(self, *, exec_dialog: bool = True) -> PersonaWizardDialog:
-        dialog = PersonaWizardDialog(self.repo, self)
+        dialog = PersonaWizardDialog(self.repo, self, skip_choice=True)
         dialog.persona_created.connect(self._on_persona_created)
         if exec_dialog:
             dialog.exec()
@@ -1661,12 +2045,49 @@ class PersonaLibraryPage(QWidget):
         self._selected_id = persona.id
         self.refresh()
         self.library_changed.emit()
-        InfoBar.success(
+        bar = InfoBar.success(
             title="已创建",
             content=f"人设「{persona.name}」已创建。",
+            duration=8000,
             position=InfoBarPosition.TOP,
             parent=self,
         )
+        add_widget = getattr(bar, "addWidget", None)
+        if callable(add_widget):
+            create_preset_btn = PushButton("用它创建预设", bar)
+            create_preset_btn.clicked.connect(
+                lambda _=False, p=persona: self._create_preset_from_toast(p, bar)
+            )
+            add_widget(create_preset_btn)
+            self._last_created_persona_btn = create_preset_btn
+
+    def _create_preset_from_toast(self, persona: RolePersona, bar: object) -> None:
+        if _is_qt_alive(bar):
+            with contextlib.suppress(RuntimeError):
+                bar.close()  # type: ignore[attr-defined]
+        self.create_preset_with_persona_requested.emit(persona)
+
+    def _on_copy_persona_requested(self, persona_id: str) -> RolePersona | None:
+        original = self.repo.get_persona(persona_id)
+        if original is None:
+            return None
+        existing = [p.name for p in self.repo.list_personas()]
+        new_name = _unique_copy_name(original.name, existing)
+        try:
+            copied = self.repo.copy_persona(persona_id, new_name)
+        except Exception as exc:
+            InfoBar.error(
+                title="复制失败",
+                content=str(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return None
+        self._selected_id = copied.id
+        self.refresh()
+        self.library_changed.emit()
+        self.open_edit_dialog(copied.id)
+        return copied
 
     def _on_saved(self, persona: RolePersona) -> None:
         self._selected_id = persona.id
@@ -1700,15 +2121,32 @@ class PersonaLibraryPage(QWidget):
             return False
         refs = [preset for preset in self.repo.list_presets() if preset.persona_id == persona_id]
         if refs:
-            names = "、".join(preset.name for preset in refs)
-            text = (
-                f"人设「{persona.name}」正被 {len(refs)} 个预设引用（{names}）。"
-                "删除后这些预设将找不到该人设，仍要删除吗？"
+            replacements = [
+                (p.id, p.name) for p in self.repo.list_personas() if p.id != persona_id
+            ]
+            dlg = _SafeDeleteReferenceDialog(
+                self,
+                kind_label="人设",
+                target_name=persona.name,
+                refs=refs,
+                replacements=replacements,
             )
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            if dlg.selected_action == "open_preset" and dlg.selected_preset_id:
+                self.open_preset_requested.emit(dlg.selected_preset_id)
+                dlg.deleteLater()
+                return False
+            replacement_id = dlg.selected_replacement_id
+            dlg.deleteLater()
+            if not accepted or not replacement_id:
+                return False
+            for preset in refs:
+                updated = preset.model_copy(update={"persona_id": replacement_id})
+                self.repo.save_preset(updated)
         else:
             text = f"确定删除人设「{persona.name}」吗？此操作无法撤销。"
-        if not ask_confirm(self, "删除人设", text, confirm_text="删除"):
-            return False
+            if not ask_confirm(self, "删除人设", text, confirm_text="删除"):
+                return False
         try:
             self.repo.delete_persona(persona.id)
         except BuiltinAssetError as exc:
@@ -1849,11 +2287,13 @@ class VoiceLibraryPage(QWidget):
                 primary_text="编辑",
                 show_edit=False,
                 show_delete=not pack.is_builtin,
+                show_copy=True,
                 parent=self.gallery.grid_container,
             )
             card.primary_requested.connect(self.open_edit_dialog)
             card.clicked.connect(self.open_edit_dialog)
             card.edit_requested.connect(self.open_edit_dialog)
+            card.copy_requested.connect(self._on_copy_voice_requested)
             if not pack.is_builtin:
                 card.delete_requested.connect(self._request_delete_voice)
             cards.append(card)
@@ -1867,12 +2307,35 @@ class VoiceLibraryPage(QWidget):
             self,
             synthesizer_provider=self._synthesizer_provider,
             hardware_report=self._hardware_report,
+            skip_choice=True,
         )
         dialog.voice_created.connect(self._on_voice_created)
         if exec_dialog:
             dialog.exec()
             dialog.deleteLater()
         return dialog
+
+    def _on_copy_voice_requested(self, voice_id: str) -> VoicePack | None:
+        original = self.repo.get_voice_pack(voice_id)
+        if original is None:
+            return None
+        existing = [p.name for p in self.repo.list_voice_packs()]
+        new_name = _unique_copy_name(original.name, existing)
+        try:
+            copied = self.repo.copy_voice_pack(voice_id, new_name)
+        except Exception as exc:
+            InfoBar.error(
+                title="复制失败",
+                content=str(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return None
+        self._selected_voice_id = copied.id
+        self.refresh()
+        self.library_changed.emit()
+        self.open_edit_dialog(copied.id)
+        return copied
 
     def open_edit_dialog(
         self,
@@ -1985,6 +2448,7 @@ class VaultLibraryPage(QWidget):
     """Top-level Long-Term Memory Vault card gallery with spacious inspectors."""
 
     library_changed = Signal()
+    open_preset_requested = Signal(str)
 
     def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2000,14 +2464,14 @@ class VaultLibraryPage(QWidget):
 
         self.gallery = CardGalleryWidget(
             title="长期记忆库",
-            subtitle="管理共享的长期记忆库。每个记忆库独立保存，可同时挂载到多个主播预设。",
+            subtitle="管理共享的长期记忆库。每个记忆库独立保存，可同时给多个主播预设使用。",
             empty_hint="还没有长期记忆库。点击下方「创建新记忆库」卡片，创建独立的记忆库文件。",
             parent=self,
         )
         self.gallery.setStyleSheet("CardGalleryWidget { background-color: #f8fafc; }")
 
         self.search_input = QLineEdit(self.gallery)
-        self.search_input.setPlaceholderText("搜索记忆库名称、说明或挂载预设...")
+        self.search_input.setPlaceholderText("搜索记忆库名称、说明或使用中的预设...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setFixedWidth(230)
         self.search_input.setMinimumHeight(32)
@@ -2033,7 +2497,7 @@ class VaultLibraryPage(QWidget):
             badges = [
                 f"事实 {stats['facts']} 条",
                 f"观众 {stats['viewers']} 位",
-                f"已挂载 {len(mounted)} 预设" if mounted else "未挂载",
+                f"{len(mounted)} 个角色在用" if mounted else "未使用",
             ]
             if vault.is_builtin:
                 status_badge = "内置"
@@ -2045,28 +2509,51 @@ class VaultLibraryPage(QWidget):
                 asset_id=vault.id,
                 category="vault",
                 title=vault.filename,
-                subtitle=vault.description or "独立长期记忆库，可按需挂载到多个预设。",
+                subtitle=vault.description or "独立长期记忆库，可同时给多个预设使用。",
                 badges=badges,
                 status_badge=status_badge,
                 primary_text="管理",
                 show_edit=False,
                 show_delete=not vault.is_builtin,
+                show_copy=True,
                 parent=self.gallery.grid_container,
             )
             card.primary_requested.connect(self.open_inspector_dialog)
             card.clicked.connect(self.open_inspector_dialog)
             card.edit_requested.connect(self.open_inspector_dialog)
+            card.copy_requested.connect(self._on_copy_vault_requested)
             card.delete_requested.connect(self._request_delete_vault)
             cards.append(card)
         self.gallery.set_items(cards, add_card=self.add_card)
 
     def open_create_wizard(self, *, exec_dialog: bool = True) -> VaultWizardDialog:
-        dialog = VaultWizardDialog(self.repo, self)
+        dialog = VaultWizardDialog(self.repo, self, skip_choice=True)
         dialog.vault_created.connect(self._on_vault_created)
         if exec_dialog:
             dialog.exec()
             dialog.deleteLater()
         return dialog
+
+    def _on_copy_vault_requested(self, vault_id: str) -> LongTermVaultMeta | None:
+        original = self.repo.get_long_term_vault(vault_id)
+        if original is None:
+            return None
+        existing = [v.id for v in self.repo.list_long_term_vaults()]
+        new_name = _unique_copy_name(original.id, existing)
+        try:
+            copied = self.repo.copy_long_term_vault(vault_id, new_name)
+        except Exception as exc:
+            InfoBar.error(
+                title="复制失败",
+                content=str(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return None
+        self.refresh()
+        self.library_changed.emit()
+        self.open_inspector_dialog(copied.id)
+        return copied
 
     def open_inspector_dialog(
         self,
@@ -2116,30 +2603,45 @@ class VaultLibraryPage(QWidget):
             return False
         mounted = self.repo.get_vault_mounted_presets(meta.id)
         if mounted and not force:
-            names = "、".join(preset.name for preset in mounted)
-            InfoBar.warning(
-                title="无法删除",
-                content=(
-                    f"记忆库「{meta.filename}」正被预设 {names} 挂载，"
-                    "请先调整这些预设后再删除。"
-                ),
-                position=InfoBarPosition.TOP,
-                parent=self,
+            replacements = [
+                (v.id, v.filename)
+                for v in self.repo.list_long_term_vaults()
+                if v.id != meta.id
+            ]
+            dlg = _SafeDeleteReferenceDialog(
+                self,
+                kind_label="记忆库",
+                target_name=meta.filename,
+                refs=mounted,
+                replacements=replacements,
             )
-            return False
-        if mounted:
+            accepted = dlg.exec() == QDialog.DialogCode.Accepted
+            if dlg.selected_action == "open_preset" and dlg.selected_preset_id:
+                self.open_preset_requested.emit(dlg.selected_preset_id)
+                dlg.deleteLater()
+                return False
+            replacement_id = dlg.selected_replacement_id
+            dlg.deleteLater()
+            if not accepted or not replacement_id:
+                return False
+            for preset in mounted:
+                updated = preset.model_copy(update={"long_term_vault_id": replacement_id})
+                self.repo.save_preset(updated)
+        elif mounted:
             names = "、".join(preset.name for preset in mounted)
             prompt = (
-                f"记忆库「{meta.filename}」正被预设 {names} 挂载。"
+                f"记忆库「{meta.filename}」正被预设 {names} 使用。"
                 "删除后这些预设将失去长期记忆，仍要删除吗？"
             )
+            if not ask_confirm(self, "删除记忆库", prompt, confirm_text="删除"):
+                return False
         else:
             prompt = (
                 f"确定删除记忆库「{meta.filename}」吗？"
                 "其中的长期记忆与观众档案将一并清除，且无法恢复。"
             )
-        if not ask_confirm(self, "删除记忆库", prompt, confirm_text="删除"):
-            return False
+            if not ask_confirm(self, "删除记忆库", prompt, confirm_text="删除"):
+                return False
         try:
             self.repo.delete_long_term_vault(meta.id, force=force)
         except BuiltinAssetError as exc:
@@ -2185,6 +2687,8 @@ class OpenVTSMainWindow(FluentWindow):
         self._syncing_tts_tier = False
         self._open_settings_dialog: SettingsDialog | None = None
         self._open_preflight_dialog: PreflightDialog | None = None
+        self._stt_install_in_progress = False
+        self._active_stt_install_dialog: _SttInstallProgressDialog | None = None
 
         from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
 
@@ -2246,10 +2750,29 @@ class OpenVTSMainWindow(FluentWindow):
             tts_service=self.tts_service,
             memory_service=self.memory_service,
             hardware_report=self._hardware_report,
+            synthesizer_provider=self._get_shared_preview_synthesizer,
         )
         self.home_page.tts_tier_changed.connect(self.switch_tts_tier_from_main_ui)
+        self.home_page.running_view.install_voice_requested.connect(
+            lambda: self._prompt_direct_tts_install(parent=self.home_page.running_view)
+        )
+        self.home_page.running_view.speech_style_changed.connect(
+            self._on_speech_style_changed
+        )
+        self.home_page.running_view.voice_pack_panel.set_tier_ready_checker(
+            self._active_tier_ready_status
+        )
+        raw_style = str(getattr(initial_cfg.audio, "speech_style", "") or "").strip()
+        try:
+            self.home_page.running_view.set_speech_style(raw_style)
+        except ValueError:
+            self.home_page.running_view.set_speech_style("normal")
         self.persona_page = PersonaLibraryPage(self.repo, self)
         self.persona_page.persona_updated.connect(self._on_persona_updated)
+        self.persona_page.create_preset_with_persona_requested.connect(
+            self._on_create_preset_with_persona
+        )
+        self.persona_page.open_preset_requested.connect(self._on_open_preset_from_library)
         self.voice_page = VoiceLibraryPage(
             self.repo,
             self,
@@ -2259,14 +2782,21 @@ class OpenVTSMainWindow(FluentWindow):
         self.voice_page.voice_pack_updated.connect(self._on_voice_pack_updated)
         self.voice_page.tts_tier_changed.connect(self.switch_tts_tier_from_main_ui)
         self.vault_page = VaultLibraryPage(self.repo, self)
+        self.vault_page.open_preset_requested.connect(self._on_open_preset_from_library)
         self.model_adapter_page = ModelAdapterPage(
             self.repo,
             self,
             vts_controller=self.vts_controller,
         )
         self.model_adapter_page.model_profile_saved.connect(self._on_model_profile_saved)
+        self.model_adapter_page.save_and_return_live_requested.connect(
+            self._on_model_adapter_return_live
+        )
+        self.model_adapter_page.reconnect_vts_requested.connect(
+            lambda: self._schedule_vts_reconnect()
+        )
         self.home_page.running_view.open_model_adapter_requested.connect(
-            lambda: self.switchTo(self.model_adapter_page)
+            self._open_model_adapter_and_sniff
         )
         self.home_page.open_settings_requested.connect(
             lambda tab: self.open_settings_dialog(tab=tab)
@@ -2335,6 +2865,201 @@ class OpenVTSMainWindow(FluentWindow):
         set_tier_fn = getattr(service, "set_tts_tier", None)
         if callable(set_tier_fn):
             set_tier_fn(target_tier)
+
+    def switchTo(self, interface: QWidget) -> None:  # noqa: N802
+        current = self.stackedWidget.currentWidget()
+        if (
+            hasattr(self, "model_adapter_page")
+            and current is self.model_adapter_page
+            and interface is not self.model_adapter_page
+            and not self.model_adapter_page.confirm_leave_if_dirty()
+        ):
+            return
+        super().switchTo(interface)
+
+    def _open_model_adapter_and_sniff(self) -> None:
+        self.switchTo(self.model_adapter_page)
+        if self.stackedWidget.currentWidget() is self.model_adapter_page:
+            self.model_adapter_page.trigger_auto_sniff()
+
+    def _on_model_adapter_return_live(self) -> None:
+        self.switchTo(self.home_page)
+
+    def _on_create_preset_with_persona(self, persona: object) -> None:
+        persona_id = str(getattr(persona, "id", "") or "")
+        self.switchTo(self.home_page)
+        if self.stackedWidget.currentWidget() is self.home_page:
+            self.home_page.open_wizard(persona_id=persona_id or None)
+
+    def _on_open_preset_from_library(self, preset_id: str) -> None:
+        self.switchTo(self.home_page)
+        if self.stackedWidget.currentWidget() is self.home_page:
+            self.home_page.open_preset_edit_dialog(preset_id)
+
+    def _on_speech_style_changed(self, style_id: str) -> None:
+        cfg = self.repo.load_config()
+        cfg.audio.speech_style = str(style_id or "")
+        self.repo.save_config(cfg)
+
+    def _active_tier_ready_status(self) -> tuple[bool, str]:
+        cfg = self.repo.load_config()
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            cfg.audio.tts_tier,
+            hardware_report=self._hardware_report,
+        )
+        ready, _reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
+        return ready, ("已就绪" if ready else "尚未安装")
+
+    def _refresh_voice_readiness_ui(self) -> None:
+        rv = getattr(self.home_page, "running_view", None)
+        if rv is not None:
+            panel = getattr(rv, "voice_pack_panel", None)
+            if panel is not None and hasattr(panel, "refresh_state"):
+                panel.refresh_state()
+            if hasattr(rv, "refresh_status"):
+                rv.refresh_status()
+        dlg = getattr(self, "_open_preflight_dialog", None)
+        if dlg is not None and _is_qt_alive(dlg):
+            with contextlib.suppress(RuntimeError):
+                dlg.panel.recheck()
+
+    def _prompt_direct_tts_install(
+        self,
+        parent: QWidget | None = None,
+        *,
+        tier: str | None = None,
+    ) -> bool:
+        cfg = self.repo.load_config()
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        raw_tier = tier or cfg.audio.tts_tier
+        eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            raw_tier,
+            hardware_report=self._hardware_report,
+        )
+        _ready, reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
+        ok, _msg = prompt_and_install_voice_engine(
+            parent if parent is not None else self,
+            tier=eff_tier,
+            runtime_dir=cfg.audio.tts_runtime_dir,
+            reason=reason or "说话声音还没安装好，现在安装吗？",
+            qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
+        )
+        if ok:
+            invalidate_cached_preview_engine()
+            self._rebuild_tts_engine_for_config(
+                cfg.audio,
+                hardware_report=self._hardware_report,
+            )
+            self.home_page.refresh_voice_pack_state(reload_models=True)
+            self._refresh_voice_readiness_ui()
+        return bool(ok)
+
+    def _clear_stt_install_state(self) -> None:
+        self._stt_install_in_progress = False
+        self._active_stt_install_dialog = None
+
+    def _prompt_direct_stt_install(self, parent: QWidget | None = None) -> bool:
+        from openvts_live.storage.model_downloader import get_voice_model_readiness
+
+        active_dlg = getattr(self, "_active_stt_install_dialog", None)
+        if getattr(self, "_stt_install_in_progress", False):
+            if active_dlg is not None and _is_qt_alive(active_dlg):
+                with contextlib.suppress(RuntimeError):
+                    active_dlg.raise_()
+                    active_dlg.activateWindow()
+            InfoBar.info(
+                title="正在下载",
+                content="正在下载听音识别组件，请等待当前任务完成。",
+                position=InfoBarPosition.TOP,
+                parent=parent if parent is not None else self,
+            )
+            return False
+
+        cfg = self.repo.load_config()
+        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+        stt_ready = bool(
+            readiness.get(
+                "stt_all_ready",
+                bool(readiness.get("stt_ready") and readiness.get("vad_ready")),
+            )
+        )
+        if stt_ready:
+            self._refresh_voice_readiness_ui()
+            return True
+
+        self._stt_install_in_progress = True
+        dlg = _SttInstallProgressDialog(
+            parent if parent is not None else self,
+            tts_dir=str(cfg.audio.tts_runtime_dir),
+            stt_dir=str(cfg.audio.stt_models_dir),
+        )
+        self._active_stt_install_dialog = dlg
+        ok = False
+        still_running = False
+        try:
+            dlg.exec()
+            ok = bool(dlg.succeeded)
+            still_running = bool(
+                callable(getattr(dlg, "is_worker_running", None)) and dlg.is_worker_running()
+            )
+        finally:
+            if still_running:
+                worker = getattr(dlg, "_worker", None)
+                if worker is not None:
+                    with contextlib.suppress(RuntimeError, TypeError):
+                        worker.progress.disconnect(dlg._on_progress)
+                    with contextlib.suppress(RuntimeError, TypeError):
+                        worker.completed.disconnect(dlg._on_completed)
+                    with contextlib.suppress(RuntimeError):
+                        worker.finished.connect(dlg.deleteLater)
+                        worker.finished.connect(self._clear_stt_install_state)
+                        worker.request_cancel()
+                else:
+                    dlg.deleteLater()
+                    self._clear_stt_install_state()
+            else:
+                dlg.deleteLater()
+                self._clear_stt_install_state()
+        if ok:
+            invalidate_cached_preview_engine()
+            self.home_page.refresh_voice_pack_state(reload_models=True)
+            self._refresh_voice_readiness_ui()
+            InfoBar.success(
+                title="听音识别已就绪",
+                content="听音识别组件已就绪，现在可以用麦克风对话了！",
+                position=InfoBarPosition.TOP,
+                parent=parent if parent is not None else self,
+            )
+        return ok
+
+    def _prompt_direct_all_voice_install(self, parent: QWidget | None = None) -> bool:
+        from openvts_live.storage.model_downloader import get_voice_model_readiness
+
+        cfg = self.repo.load_config()
+        tts_ready, _ = self._is_tier_runtime_ready(
+            str(cfg.audio.tts_tier or "low").strip().lower(),
+            cfg.audio,
+        )
+        ok_all = True
+        if not tts_ready:
+            ok_all = self._prompt_direct_tts_install(parent=parent)
+            if not ok_all:
+                self._refresh_voice_readiness_ui()
+                return False
+        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+        stt_ready = bool(
+            readiness.get(
+                "stt_all_ready",
+                bool(readiness.get("stt_ready") and readiness.get("vad_ready")),
+            )
+        )
+        if not stt_ready:
+            ok_all = self._prompt_direct_stt_install(parent=parent)
+        self._refresh_voice_readiness_ui()
+        return ok_all
 
     def _refresh_all_libraries(self) -> None:
         self.home_page.refresh_presets()
@@ -2498,11 +3223,12 @@ class OpenVTSMainWindow(FluentWindow):
         try:
             from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
+            cfg = self.repo.load_config()
+            prev_tier = str(cfg.audio.tts_tier or "low").strip().lower()
             eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
                 tier,
                 hardware_report=self._hardware_report,
             )
-            self._sync_main_tier_combos(eff_tier)
             if downgraded and downgrade_reason:
                 InfoBar.warning(
                     title="硬件不支持该档位",
@@ -2510,11 +3236,6 @@ class OpenVTSMainWindow(FluentWindow):
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
-
-            cfg = self.repo.load_config()
-            cfg.audio.tts_tier = eff_tier  # type: ignore[assignment]
-            self.repo.save_config(cfg)
-            self._on_settings_saved(cfg)
 
             if not self._is_headless_mode():
                 ready, reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
@@ -2528,12 +3249,19 @@ class OpenVTSMainWindow(FluentWindow):
                             getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""
                         ).strip(),
                     )
-                    if ok:
-                        self._rebuild_tts_engine_for_config(
-                            cfg.audio,
-                            hardware_report=self._hardware_report,
-                        )
-                        self.home_page.refresh_voice_pack_state(reload_models=True)
+                    if not ok:
+                        # P2-2: never save an uninstalled tier; revert selectors cleanly.
+                        self._sync_main_tier_combos(prev_tier)
+                        return prev_tier
+
+            cfg.audio.tts_tier = eff_tier  # type: ignore[assignment]
+            self.repo.save_config(cfg)
+            invalidate_cached_preview_engine()
+            self._sync_main_tier_combos(eff_tier)
+            self._on_settings_saved(cfg)
+            if not self._is_headless_mode():
+                self.home_page.refresh_voice_pack_state(reload_models=True)
+            self._refresh_voice_readiness_ui()
             return eff_tier
         finally:
             self._syncing_tts_tier = False
@@ -2558,6 +3286,9 @@ class OpenVTSMainWindow(FluentWindow):
         )
         self._open_settings_dialog = dialog
         dialog.config_saved.connect(self._on_settings_saved)
+        dialog.settings_applied.connect(self._on_settings_saved)
+        dialog.tts_tier_persisted.connect(self._on_settings_tts_tier_persisted)
+        dialog.test_vts_connection_requested.connect(self._on_test_vts_connection_requested)
         dialog.voice_pack_changed.connect(self._on_settings_voice_pack_changed)
         dialog.llm_probe_changed.connect(self._on_settings_llm_probe_changed)
         if exec_dialog:
@@ -2579,6 +3310,22 @@ class OpenVTSMainWindow(FluentWindow):
             lambda tab: self.open_settings_dialog(tab=tab)
         )
         dialog.reconnect_vts_requested.connect(lambda: self._schedule_vts_reconnect(dialog))
+        dialog.install_tts_requested.connect(
+            lambda d=dialog: self._prompt_direct_tts_install(parent=d)
+        )
+        dialog.install_stt_requested.connect(
+            lambda d=dialog: self._prompt_direct_stt_install(parent=d)
+        )
+        dialog.install_all_voice_requested.connect(
+            lambda d=dialog: self._prompt_direct_all_voice_install(parent=d)
+        )
+        dialog.start_live_requested.connect(
+            lambda d=dialog: self._on_preflight_start_live(d)
+        )
+        dialog.llm_quick_config_submitted.connect(
+            lambda pid, key, d=dialog: self._on_preflight_llm_quick_config(pid, key, d)
+        )
+        dialog.llm_probe_finished.connect(self.home_page.on_llm_probe_changed)
         self._open_preflight_dialog = dialog
         if exec_dialog:
             try:
@@ -2601,12 +3348,162 @@ class OpenVTSMainWindow(FluentWindow):
             if dialog.isVisible():
                 dialog.panel.recheck()
 
+    def _on_preflight_start_live(self, dialog: PreflightDialog | None = None) -> None:
+        del dialog
+        cfg = self.repo.load_config()
+        preset = None
+        if cfg.active_preset_id:
+            preset = self.repo.get_preset(cfg.active_preset_id)
+        if preset is None:
+            presets = self.repo.list_presets()
+            preset = presets[0] if presets else None
+        if preset is None:
+            return
+        self.switchTo(self.home_page)
+        self.home_page.open_running(preset)
+
+    def _on_preflight_llm_quick_config(
+        self,
+        provider_id: str,
+        api_key: str,
+        dialog: PreflightDialog | None = None,
+    ) -> None:
+        from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS
+
+        cfg = self.repo.load_config()
+        preset = LATEST_2026_PROVIDER_PRESETS.get(str(provider_id or "").strip().lower())
+        if preset is None:
+            preset = LATEST_2026_PROVIDER_PRESETS["custom"]
+        cfg.llm.provider_id = preset.id
+        cfg.llm.protocol = preset.protocol
+        if preset.base_url:
+            cfg.llm.base_url = preset.base_url
+        if preset.models and (not cfg.llm.chat.model or cfg.llm.chat.model not in preset.models):
+            cfg.llm.chat.model = preset.models[0]
+        cfg.llm.api_key = str(api_key or "").strip()
+        self.repo.save_config(cfg)
+        self._on_settings_saved(cfg)
+        if dialog is not None and _is_qt_alive(dialog):
+            with contextlib.suppress(RuntimeError):
+                if hasattr(dialog.panel, "_start_llm_probe"):
+                    dialog.panel._start_llm_probe(cfg)
+                else:
+                    dialog.panel.recheck()
+        rv = getattr(self.home_page, "running_view", None)
+        if rv is not None:
+            state, reason, checked_at = get_llm_probe_info(self.repo, cfg)
+            rv.set_llm_status(state, reason, checked_at=checked_at)
+
+    def _is_startup_preflight_all_ready(self) -> bool:
+        try:
+            vts_ready = bool(self.vts_controller is not None and self.vts_controller.is_vts_ready)
+            snap = collect_preflight_snapshot(self.repo, vts_ready=vts_ready)
+            cfg = self.repo.load_config()
+            tts_ready, _ = self._is_tier_runtime_ready(
+                str(cfg.audio.tts_tier or "low").strip().lower(),
+                cfg.audio,
+            )
+            statuses = {
+                "llm": "ok" if snap.get("llm_state") == "ok" else "error",
+                "tts": "ok" if tts_ready else "error",
+                "stt": "ok" if snap.get("stt_ready") else "error",
+                "vts": "ok" if snap.get("vts_ready") else "warn",
+                "mic": "ok" if snap.get("in_devices") else "warn",
+                "virtual_cable": "ok" if snap.get("vc_names") else "info",
+            }
+            return is_preflight_required_ready(statuses)
+        except Exception:
+            return False
+
     def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
         if is_preflight_dismissed(self.repo):
+            return None
+        if self._is_startup_preflight_all_ready():
             return None
         dialog = self.open_preflight_dialog(exec_dialog=False)
         dialog.show()
         return dialog
+
+    def _update_vts_client_endpoint(
+        self,
+        host: str,
+        port: int,
+        *,
+        vts_cfg: Any | None = None,
+    ) -> bool:
+        """Update or recreate ``vts_controller.client`` when host/port changed."""
+        ctrl = self.vts_controller
+        if ctrl is None:
+            return False
+        norm_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
+        norm_port = int(port)
+        client = getattr(ctrl, "client", None)
+        if client is not None:
+            cur_host = str(getattr(client, "host", "") or "").strip()
+            cur_port = int(getattr(client, "port", 0) or 0)
+            if cur_host == norm_host and cur_port == norm_port:
+                return False
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(close_fn())
+                except RuntimeError:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(close_fn())
+        from openvts_live.vts.client import VTSClient
+
+        base_cfg = vts_cfg if vts_cfg is not None else self.repo.load_config().vts
+        updated_cfg = base_cfg.model_copy(update={"host": norm_host, "port": norm_port})
+        ctrl.client = VTSClient(config=updated_cfg)
+        return True
+
+    def _on_test_vts_connection_requested(self, host: str, port: int) -> None:
+        dlg = self._open_settings_dialog
+        self._update_vts_client_endpoint(host, port)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if dlg is not None and _is_qt_alive(dlg):
+                dlg.set_vts_test_result(False, "程序还在准备中，请稍后再点「测试连接」。")
+            return
+
+        async def _run() -> None:
+            status = await self.reconnect_vts_async()
+            target_dlg = self._open_settings_dialog
+            if target_dlg is None or not _is_qt_alive(target_dlg):
+                return
+            if status == "connected":
+                target_dlg.set_vts_test_result(True, f"已连接（{host}:{port}）")
+            elif status == "connecting":
+                target_dlg.set_vts_test_result(
+                    False,
+                    "正在等待 VTube Studio 弹窗授权，请在 VTS 中点「允许」。",
+                )
+            else:
+                target_dlg.set_vts_test_result(
+                    False,
+                    f"无法连接 {host}:{port}，请确认 VTS 已开启「插件 API」。",
+                )
+
+        task = loop.create_task(_run())
+        self._reconnect_tasks.add(task)
+        task.add_done_callback(self._reconnect_tasks.discard)
+
+    def _on_settings_tts_tier_persisted(self, tier: str) -> None:
+        norm = str(tier or "low").strip().lower()
+        invalidate_cached_preview_engine()
+        sync_fn = getattr(self, "_sync_main_tier_combos", None)
+        if callable(sync_fn):
+            sync_fn(norm)
+        cfg = self.repo.load_config()
+        self._tts_engine_signature = self._build_tts_engine_signature(cfg.audio)
+        self._rebuild_tts_engine_for_config(cfg.audio, hardware_report=self._hardware_report)
+        set_tier_fn = getattr(self.tts_service, "set_tts_tier", None)
+        if callable(set_tier_fn):
+            set_tier_fn(norm)
+        self.home_page.refresh_voice_pack_state(reload_models=True)
+        self._refresh_voice_readiness_ui()
 
     async def reconnect_vts_async(self) -> Literal["connected", "connecting", "failed"]:
         ctrl = self.vts_controller
@@ -2748,6 +3645,15 @@ class OpenVTSMainWindow(FluentWindow):
         profile = getattr(vts_cfg, "tracking_profile", None)
         if self.vts_controller is not None and profile in ("ios", "vbridger"):
             self.vts_controller.set_tracking_profile(profile)
+        if self.vts_controller is not None and vts_cfg is not None:
+            new_host = getattr(vts_cfg, "host", None)
+            new_port = getattr(vts_cfg, "port", None)
+            if new_host is not None and new_port is not None:
+                update_ep = getattr(self, "_update_vts_client_endpoint", None)
+                if callable(update_ep) and update_ep(new_host, new_port, vts_cfg=vts_cfg):
+                    sched = getattr(self, "_schedule_vts_reconnect", None)
+                    if callable(sched):
+                        sched()
         audio_cfg = getattr(cfg, "audio", None)
         tts_dir_changed = False
         tts_engine_changed = False
@@ -2761,6 +3667,8 @@ class OpenVTSMainWindow(FluentWindow):
             if prev_sig is not None and new_sig != prev_sig:
                 self._tts_engine_signature = new_sig
                 tts_engine_changed = True
+        if tts_engine_changed or tts_dir_changed:
+            invalidate_cached_preview_engine()
         eff_tier: str | None = None
         if audio_cfg is not None and self.tts_service is not None:
             from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
@@ -2790,11 +3698,18 @@ class OpenVTSMainWindow(FluentWindow):
             saved_tier = eff_tier if eff_tier is not None else str(
                 getattr(audio_cfg, "tts_tier", "low") or "low"
             )
-            self._sync_main_tier_combos(saved_tier)
+            sync_fn = getattr(self, "_sync_main_tier_combos", None)
+            if callable(sync_fn):
+                sync_fn(saved_tier)
         self.home_page.on_config_updated(cfg)
         if hasattr(self.home_page, "_refresh_tts_tier_badge"):
             self.home_page._refresh_tts_tier_badge()
-        self.home_page.running_view.refresh_status()
+        rv = getattr(self.home_page, "running_view", None)
+        if rv is not None:
+            panel = getattr(rv, "voice_pack_panel", None)
+            if panel is not None and hasattr(panel, "refresh_state"):
+                panel.refresh_state()
+            rv.refresh_status()
         orchestrator = getattr(self.home_page, "_orchestrator", None)
         orchestrator_active = orchestrator is not None
         if orchestrator_active and audio_cfg is not None:
@@ -2810,9 +3725,11 @@ class OpenVTSMainWindow(FluentWindow):
     def _on_settings_voice_pack_changed(self, ok: bool) -> None:
         if not ok:
             return
+        invalidate_cached_preview_engine()
         if getattr(self.home_page, "_orchestrator", None) is None:
             self._reload_tts_engine()
         self.home_page.refresh_voice_pack_state()
+        self._refresh_voice_readiness_ui()
 
     def _on_settings_llm_probe_changed(
         self, ok: bool, message: str, signature: str = ""
@@ -2825,6 +3742,13 @@ class OpenVTSMainWindow(FluentWindow):
         self.home_page.on_llm_probe_changed(bool(ok), str(message or ""))
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if (
+            hasattr(self, "model_adapter_page")
+            and self.model_adapter_page is not None
+            and not self.model_adapter_page.confirm_leave_if_dirty()
+        ):
+            event.ignore()
+            return
         self.home_page.stop_preset()
         if drain_active_model_workers(wait_ms=1500):
             logger.warning(

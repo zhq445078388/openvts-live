@@ -573,6 +573,10 @@ def test_preset_wizard_step0_import_prefills_and_saves_new_preset(
     page = HomePresetsPage(repo)
     page.open_wizard()
     wizard = page.wizard
+    assert wizard.is_choice_skipped() is True
+    assert wizard.current_step() == 1
+    wizard.set_skip_choice(False)
+    wizard._go_to_step(0)
     assert wizard.current_step() == 0
     assert wizard.choice_step.isHidden() is False
 
@@ -667,6 +671,10 @@ def test_persona_wizard_step0_import_prefills_mbti_and_filter(
     repo.export_persona_yaml(BUILTIN_PERSONA_LIVELY_FEMALE_ID, exported)
     page = PersonaLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -721,6 +729,10 @@ def test_voice_wizard_step0_import_prefills_tracks(
     repo.export_voice_pack(BUILTIN_VOICE_LIVELY_FEMALE_ID, exported)
     page = VoiceLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -767,6 +779,10 @@ def test_vault_wizard_step0_import_prefills_facts_and_viewers(
     repo.export_vault_json(BUILTIN_VAULT_LIVELY_FEMALE_ID, exported)
     page = VaultLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -1622,9 +1638,12 @@ def test_preset_wizard_import_cancel_writes_nothing_and_save_failure_rolls_back(
         len(repo.list_long_term_vaults()),
     ) == counts_before
     page.open_wizard()
-    assert wizard.current_step() == 0
+    assert wizard.is_choice_skipped() is True
+    assert wizard.current_step() == 1
     assert wizard._staged_import is None
 
+    wizard.set_skip_choice(False)
+    wizard._go_to_step(0)
     wizard.choice_step.import_card.click()
     assert wizard.current_step() == 1
     staged = wizard._staged_import

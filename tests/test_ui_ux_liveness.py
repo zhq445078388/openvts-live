@@ -415,9 +415,21 @@ def test_u4_live_controls_verbatim_and_transcript_labels(tmp_path: Path) -> None
         stop=lambda **_kw: None,
     )
     rv.set_tts_service(fake_tts)  # type: ignore[arg-type]
+    # Without a running asyncio loop, scheduling fails so checkbox stays checked and nothing logs.
     rv.test_input.setText("欢迎新朋友")
     rv.send_test_btn.click()
     assert send_emitted == []
+    assert rv.speak_verbatim_cb.isChecked() is True
+    assert rv.log_list.count() == 0
+
+    # Once scheduling succeeds, verbatim message logs and checkbox auto-unchecks.
+    scheduled_factories: list[object] = []
+    rv._schedule_vts = lambda fn: (scheduled_factories.append(fn), True)[1]  # type: ignore[method-assign]
+    rv.test_input.setText("欢迎新朋友")
+    rv.send_test_btn.click()
+    assert send_emitted == []
+    assert len(scheduled_factories) == 1
+    assert rv.speak_verbatim_cb.isChecked() is False
     assert "直接念出：欢迎新朋友" in rv.log_list.item(rv.log_list.count() - 1).text()
 
     # Distinct transcript labels + latency display.

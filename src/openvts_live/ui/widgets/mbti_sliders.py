@@ -41,6 +41,16 @@ def _hex_soft_border(hex_color: str) -> str:
     return f"rgba({color.red()}, {color.green()}, {color.blue()}, 0.35)"
 
 
+def format_mbti_readout(dim: Mapping[str, str], value: int) -> str:
+    """Plain-language readout such as ``偏内向 72%`` (``均衡 50%`` at the midpoint)."""
+    val = _clamp_val(value)
+    if val == 50:
+        return "均衡 50%"
+    if val < 50:
+        return f"偏{dim['left_label']} {100 - val}%"
+    return f"偏{dim['right_label']} {val}%"
+
+
 class _BidirectionalAxisSlider(QSlider):
     """Custom-painted 0-100 horizontal slider with midpoint tick and center-out accent fill."""
 
@@ -49,6 +59,7 @@ class _BidirectionalAxisSlider(QSlider):
         self._accent = QColor(accent)
         self._hovered = False
         self._pressed = False
+        self._muted = False
         self.setRange(0, 100)
         self.setValue(50)
         self.setSingleStep(1)
@@ -59,12 +70,21 @@ class _BidirectionalAxisSlider(QSlider):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
+    def set_muted(self, muted: bool) -> None:
+        """Paint in grey (MBTI off) while staying draggable so a drag can switch it on."""
+        if self._muted != bool(muted):
+            self._muted = bool(muted)
+            self.update()
+
+    def is_muted(self) -> bool:
+        return self._muted
+
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        enabled = self.isEnabled()
+        enabled = self.isEnabled() and not self._muted
         pad_x = 11.0
         track_w = max(10.0, float(self.width()) - pad_x * 2.0)
         cy = float(self.height()) / 2.0
@@ -99,7 +119,7 @@ class _BidirectionalAxisSlider(QSlider):
         painter.drawLine(QPointF(mid_x, cy - 8.5), QPointF(mid_x, cy + 8.5))
 
         # Subtle hover/active halo behind thumb
-        if enabled and (self._hovered or self._pressed):
+        if self.isEnabled() and (self._hovered or self._pressed):
             halo = QColor(self._accent)
             halo.setAlpha(46 if self._pressed else 30)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -333,7 +353,9 @@ class MBTISlidersWidget(QWidget):
         # Header row 2: Helpful caption + enable toggle
         header_sub = QHBoxLayout()
         header_sub.setSpacing(8)
-        hint = QLabel("拖动比例尺在 0～100 之间调节左右倾向，50 为居中均衡。", card)
+        hint = QLabel(
+            "拖动比例尺调节左右倾向（50 为居中均衡）；拖动或套用模板会自动启用。", card
+        )
         hint.setStyleSheet(MUTED_TEXT_STYLE + " background: transparent;")
         hint.setWordWrap(True)
         header_sub.addWidget(hint, 1)
@@ -436,6 +458,9 @@ class MBTISlidersWidget(QWidget):
         if self._updating:
             return
         self._values[key] = _clamp_val(value)
+        if not self._mbti_enabled:
+            # First real user drag/keyboard change switches MBTI on (no dead controls).
+            self.set_mbti_enabled(True)
         self._sync_ui()
         self.values_changed.emit(self.get_values())
 
@@ -445,6 +470,8 @@ class MBTISlidersWidget(QWidget):
         template_idx = index - 1
         if 0 <= template_idx < len(MBTI_TEMPLATES):
             _, tpl_values = MBTI_TEMPLATES[template_idx]
+            if not self._mbti_enabled:
+                self.set_mbti_enabled(True)
             self.set_values(tpl_values, emit=True)
         # Return combo to placeholder prompt so the same template can be re-applied cleanly
         self._updating = True
@@ -460,7 +487,8 @@ class MBTISlidersWidget(QWidget):
 
     def _sync_ui(self) -> None:
         enabled = self._mbti_enabled
-        self.template_combo.setEnabled(enabled)
+        # Controls stay usable while MBTI is off; touching them switches it on.
+        self.template_combo.setEnabled(True)
         self._updating = True
         self.enable_checkbox.setChecked(enabled)
         self._updating = False
@@ -484,14 +512,13 @@ class MBTISlidersWidget(QWidget):
             key = dim["key"]
             accent = dim["accent"]
             val = self._values[key]
-            left_pct = 100 - val
-            right_pct = val
 
             slider = self._sliders[key]
             self._updating = True
             slider.setValue(val)
             self._updating = False
-            slider.setEnabled(enabled)
+            slider.setEnabled(True)
+            slider.set_muted(not enabled)
 
             self._left_poles[key].set_active(val < 50, enabled=enabled)
             self._right_poles[key].set_active(val > 50, enabled=enabled)
@@ -504,9 +531,7 @@ class MBTISlidersWidget(QWidget):
                     "border-radius: 12px; padding: 0px 8px; font-size: 11px; font-weight: 500;"
                 )
             else:
-                readout.setText(
-                    f"{dim['left_code']} {left_pct}% · {dim['right_code']} {right_pct}%"
-                )
+                readout.setText(format_mbti_readout(dim, val))
                 if enabled:
                     readout.setStyleSheet(
                         f"background-color: {_hex_soft_bg(accent)}; color: {accent}; "
@@ -542,7 +567,8 @@ class MBTISlidersWidget(QWidget):
                 "}"
             )
             self.behavior_label.setText(
-                "已停用 MBTI 处事倾向，当前将完全按手动编写的人设描述来回应。"
+                "未启用 MBTI 处事倾向，当前完全按手动编写的人设描述来回应。"
+                "拖动上面任意一条比例尺即可启用。"
             )
             self.behavior_label.setStyleSheet(
                 "color: #6b7280; font-size: 12px; line-height: 1.5; "
@@ -601,4 +627,5 @@ __all__ = [
     "compute_mbti_code",
     "describe_mbti_behavior",
     "dominant_letter",
+    "format_mbti_readout",
 ]

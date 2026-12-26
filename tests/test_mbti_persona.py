@@ -257,6 +257,11 @@ def test_persona_wizard_mbti_step_and_gallery_badges(qt_app, tmp_path: Path) -> 
         "设定与资料",
         "预览与确认",
     ]
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    assert dialog.current_step() == 1
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
     dialog.choose_create()
     assert dialog.current_step() == 1

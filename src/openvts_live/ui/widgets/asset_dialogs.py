@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
+    QScrollArea,
     QSlider,
     QTabWidget,
     QVBoxLayout,
@@ -68,19 +70,116 @@ from openvts_live.ui.theme import (
     make_card,
 )
 from openvts_live.ui.widgets.confirm import ask_confirm
-from openvts_live.ui.widgets.copy_dialog import CopyAssetDialog
-from openvts_live.ui.widgets.friendly_errors import friendly_name_error_zh
+from openvts_live.ui.widgets.copy_dialog import CopyAssetDialog, ask_save_before_continue
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh, friendly_name_error_zh
 from openvts_live.ui.widgets.mini_wizards import (
+    DISCARD_TITLE,
     PersonaMiniWizardDialog,
     VaultMiniWizardDialog,
     VoiceMiniWizardDialog,
 )
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
 from openvts_live.ui.widgets.voice_picker import VoiceMixerDialog
+from openvts_live.ui.widgets.wizard import (
+    CONSOLIDATION_FOLLOW_GLOBAL_HINT,
+    CONSOLIDATION_FOLLOW_GLOBAL_TEXT,
+    short_term_size_label,
+    short_term_size_tooltip,
+)
 
 BUILTIN_HINT_TEXT = (
-    "内置示例可直接编辑并保存；点击「拷贝」生成独立副本，点击「恢复默认」还原出厂内容。"
+    "内置示例可以直接编辑并保存；点「拷贝」生成独立副本，"
+    "点「还原出厂…」恢复出厂内容（会立即保存）。"
 )
+FACTORY_RESET_TITLE = "还原出厂内容（会立即保存）"
+EXPORT_MEMORY_QUESTION = "导出预设时是否包含观众记忆和粉丝档案？"
+MISSING_ASSET_LABEL = "（已删除，请重新选择）"
+
+
+def ask_include_memory(parent: QWidget | None) -> bool | None:
+    """Ask whether a preset export should embed fan memories / viewer profiles.
+
+    Returns True (include), False (leave them out) or None (cancel the export).
+    """
+    box = QMessageBox(parent)
+    box.setWindowTitle("导出预设")
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText(EXPORT_MEMORY_QUESTION)
+    box.setInformativeText(
+        "观众记忆和粉丝档案里可能有观众昵称、喜好等个人信息；分享给别人时建议不包含。"
+    )
+    exclude_btn = box.addButton("不包含（推荐分享时）", QMessageBox.ButtonRole.AcceptRole)
+    include_btn = box.addButton("包含", QMessageBox.ButtonRole.DestructiveRole)
+    cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(exclude_btn)
+    box.setEscapeButton(cancel_btn)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is include_btn:
+        return True
+    if clicked is exclude_btn:
+        return False
+    return None
+
+
+class _DiscardGuardMixin:
+    """Confirm before Cancel / Esc / window ✕ throws away edits (only when dirty).
+
+    Programmatic ``close()`` (host teardown, tests) never prompts; ``accept()`` is
+    never intercepted. Hosts implement :meth:`dirty_snapshot`.
+    """
+
+    _clean_snapshot: Any = None
+    _bypass_discard_guard: bool = False
+
+    def dirty_snapshot(self) -> Any:  # pragma: no cover - overridden
+        return None
+
+    def mark_clean(self) -> None:
+        self._clean_snapshot = self.dirty_snapshot()
+
+    def has_unsaved_changes(self) -> bool:
+        try:
+            return self.dirty_snapshot() != self._clean_snapshot
+        except Exception:
+            return False
+
+    def reject(self) -> None:
+        if (
+            not self._bypass_discard_guard
+            and self.isVisible()  # type: ignore[attr-defined]
+            and self.has_unsaved_changes()
+            and not ask_confirm(
+                self,  # type: ignore[arg-type]
+                DISCARD_TITLE,
+                "关闭后，这次的修改不会保存。",
+                confirm_text="放弃修改",
+                cancel_text="继续编辑",
+            )
+        ):
+            return
+        super().reject()  # type: ignore[misc]
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if event.spontaneous():
+            super().closeEvent(event)  # type: ignore[misc]
+            return
+        self._bypass_discard_guard = True
+        try:
+            super().closeEvent(event)  # type: ignore[misc]
+        finally:
+            self._bypass_discard_guard = False
+
+    def _resolve_unsaved_before(self, action: str, save: Callable[[], bool]) -> bool:
+        """Before 「拷贝」/「导出」: offer 「保存并继续」/「使用已保存版本」/「取消」 when dirty."""
+        if not self.isVisible() or not self.has_unsaved_changes():  # type: ignore[attr-defined]
+            return True
+        choice = ask_save_before_continue(self, action)  # type: ignore[arg-type]
+        if choice == "cancel":
+            return False
+        if choice == "save":
+            return save()
+        return True
 
 
 def _make_builtin_banner(parent: QWidget) -> QFrame:
@@ -163,17 +262,35 @@ class PersonaWizardDialog(PersonaMiniWizardDialog):
 
     persona_created = Signal(object)
 
-    def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        skip_choice: bool = False,
+    ) -> None:
         self.repo = repo
         self.editor: PersonaEditorWidget | None = None
         self.created_persona: RolePersona | None = None
-        super().__init__(parent)
+        super().__init__(parent, skip_choice=skip_choice)
         editor = PersonaEditorWidget(repo, self)
         editor.reset_draft()
         editor.save_btn.setVisible(False)
         editor.set_mbti_visible(False)
+        # Name and content filter are already asked in Step 1 (step-1 values win);
+        # extra keywords typed here are merged with the Step-1 tags.
+        editor.set_identity_fields_visible(
+            False, traits_label="更多性格关键词（可选，会和第 1 步选的标签合并）"
+        )
         self.editor = editor
         self.set_editor_widget(editor)
+
+    def dirty_snapshot(self) -> Any:
+        editor = self.editor
+        return (
+            super().dirty_snapshot(),
+            editor.draft_snapshot() if editor is not None else None,
+        )
 
     def _default_validate_step(self, step: int) -> str | None:
         base_error = super()._default_validate_step(step)
@@ -294,13 +411,13 @@ class PersonaWizardDialog(PersonaMiniWizardDialog):
         try:
             self.repo.save_persona(persona)
         except (OSError, ValueError) as exc:
-            self.set_error(f"创建人设失败：{exc}")
+            self.set_error(f"创建人设失败：{friendly_error_zh(exc, fallback=str(exc))}")
             return
         self.created_persona = persona
         super().accept()
         self.persona_created.emit(persona)
 
-class PersonaEditDialog(QDialog):
+class PersonaEditDialog(_DiscardGuardMixin, QDialog):
     """Spacious persona editor dialog with copy, export, and built-in factory reset."""
 
     persona_saved = Signal(object)
@@ -335,10 +452,20 @@ class PersonaEditDialog(QDialog):
         self.builtin_banner.setVisible(persona.is_builtin)
         root.addWidget(self.builtin_banner)
 
-        self.editor = PersonaEditorWidget(repo, self)
+        # Scrollable so 768–900 px tall screens can still reach every field and the footer.
+        self.editor_scroll = QScrollArea(self)
+        self.editor_scroll.setWidgetResizable(True)
+        self.editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.editor_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"
+        )
+        self.editor = PersonaEditorWidget(repo, self.editor_scroll)
         self.editor.save_btn.setVisible(False)
         self.editor.load_persona(persona)
-        root.addWidget(self.editor, 1)
+        self.editor_scroll.setWidget(self.editor)
+        root.addWidget(self.editor_scroll, 1)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -349,8 +476,8 @@ class PersonaEditDialog(QDialog):
         self.export_btn.setToolTip("导出为 .role.yaml 人设文件")
         self.export_btn.clicked.connect(self._on_export)
         footer.addWidget(self.export_btn)
-        self.reset_btn = PushButton("恢复默认", self)
-        self.reset_btn.setToolTip("将内置人设还原为出厂默认内容")
+        self.reset_btn = PushButton("还原出厂人设", self)
+        self.reset_btn.setToolTip("把这个内置人设还原为出厂内容（会立即保存，不能撤销）")
         self.reset_btn.clicked.connect(self._on_reset)
         self.reset_btn.setVisible(persona.is_builtin)
         footer.addWidget(self.reset_btn)
@@ -361,6 +488,10 @@ class PersonaEditDialog(QDialog):
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
         root.addLayout(footer)
+        self.mark_clean()
+
+    def dirty_snapshot(self) -> Any:
+        return self.editor.draft_snapshot()
 
     def build_persona(self) -> RolePersona:
         persona = self.editor.build_persona()
@@ -368,7 +499,8 @@ class PersonaEditDialog(QDialog):
             update={"id": self.persona.id, "is_builtin": self.persona.is_builtin}
         )
 
-    def _on_save(self) -> None:
+    def save_changes(self) -> bool:
+        """Validate and save without closing; True when the persona was written."""
         name = self.editor.name_edit.text().strip()
         if not name:
             InfoBar.warning(
@@ -377,7 +509,7 @@ class PersonaEditDialog(QDialog):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
-            return
+            return False
         lowered = name.lower()
         for existing in self.repo.list_personas():
             if existing.id != self.persona.id and existing.name.strip().lower() == lowered:
@@ -387,28 +519,35 @@ class PersonaEditDialog(QDialog):
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
-                return
+                return False
         persona = self.build_persona()
         try:
             self.repo.save_persona(persona)
         except (OSError, ValueError) as exc:
             InfoBar.error(
                 title="保存失败",
-                content=str(exc),
+                content=friendly_error_zh(exc, fallback=str(exc)),
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
-            return
+            return False
         self.saved_persona = persona
         self.persona = persona
         self.setWindowTitle(f"编辑人设 · {persona.name}")
+        self.mark_clean()
         self.persona_saved.emit(persona)
-        self.accept()
+        return True
+
+    def _on_save(self) -> None:
+        if self.save_changes():
+            self.accept()
 
     def export_to(self, dest_path: str | Path) -> Path:
         return self.repo.export_persona_yaml(self.persona.id, dest_path)
 
     def _on_copy(self) -> None:
+        if not self._resolve_unsaved_before("拷贝", self.save_changes):
+            return
         dialog = CopyAssetDialog(self.repo, "persona", self.persona.id, self)
         dialog.copied.connect(self._on_copied)
         dialog.exec()
@@ -428,9 +567,9 @@ class PersonaEditDialog(QDialog):
             return
         if not ask_confirm(
             self,
-            "恢复默认",
+            FACTORY_RESET_TITLE,
             f"确定将「{self.persona.name}」恢复为出厂默认内容？当前修改将被覆盖。",
-            confirm_text="恢复默认",
+            confirm_text="还原并保存",
         ):
             return
         try:
@@ -446,6 +585,7 @@ class PersonaEditDialog(QDialog):
         self.persona = restored
         self.editor.load_persona(restored)
         self.setWindowTitle(f"编辑人设 · {restored.name}")
+        self.mark_clean()
         self.asset_reset.emit(restored)
         InfoBar.success(
             title="已恢复默认",
@@ -455,6 +595,8 @@ class PersonaEditDialog(QDialog):
         )
 
     def _on_export(self) -> None:
+        if not self._resolve_unsaved_before("导出", self.save_changes):
+            return
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出人设文件",
@@ -648,10 +790,11 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
         *,
         synthesizer_provider: Callable[[], Any] | None = None,
         hardware_report: Any | None = None,
+        skip_choice: bool = False,
     ) -> None:
         self.repo = repo
         self.created_voice: VoicePack | None = None
-        super().__init__(parent)
+        super().__init__(parent, skip_choice=skip_choice)
         self.mixer_panel = VoiceMixerPanel(
             repo,
             self,
@@ -659,6 +802,13 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
             hardware_report=hardware_report,
         )
         self.set_mixer_widget(self.mixer_panel)
+
+    def dirty_snapshot(self) -> Any:
+        panel = getattr(self, "mixer_panel", None)
+        tracks = (
+            [track.model_dump(mode="json") for track in panel.tracks()] if panel else None
+        )
+        return (super().dirty_snapshot(), tracks)
 
     def _default_validate_step(self, step: int) -> str | None:
         base_error = super()._default_validate_step(step)
@@ -751,8 +901,8 @@ class VoiceEditDialog(VoiceMixerDialog):
         self.export_btn = PushButton("导出", self)
         self.export_btn.setToolTip("导出为 .voice.json 声线文件")
         self.export_btn.clicked.connect(self._on_export)
-        self.reset_btn = PushButton("恢复默认", self)
-        self.reset_btn.setToolTip("将内置声线还原为出厂默认内容")
+        self.reset_btn = PushButton("还原出厂声线", self)
+        self.reset_btn.setToolTip("把这个内置声线还原为出厂内容（会立即保存，不能撤销）")
         self.reset_btn.clicked.connect(self._on_reset)
         self.reset_btn.setVisible(pack.is_builtin)
         if isinstance(footer, QHBoxLayout):
@@ -852,9 +1002,9 @@ class VoiceEditDialog(VoiceMixerDialog):
             return
         if not ask_confirm(
             self,
-            "恢复默认",
+            FACTORY_RESET_TITLE,
             f"确定将「{self.pack.name}」恢复为出厂默认内容？当前修改将被覆盖。",
-            confirm_text="恢复默认",
+            confirm_text="还原并保存",
         ):
             return
         try:
@@ -882,12 +1032,18 @@ class VaultWizardDialog(VaultMiniWizardDialog):
 
     vault_created = Signal(object)
 
-    def __init__(self, repo: AssetRepository, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        parent: QWidget | None = None,
+        *,
+        skip_choice: bool = False,
+    ) -> None:
         self.repo = repo
         self.created_vault: LongTermVaultMeta | None = None
         self._imported_fact_meta: dict[str, tuple[str, int]] = {}
         self._imported_viewers: list[dict[str, Any]] = []
-        super().__init__(parent)
+        super().__init__(parent, skip_choice=skip_choice)
         self.name_edit.textChanged.connect(self._on_name_text_changed)
 
     def _apply_import_file(self, path: Path) -> None:
@@ -1086,21 +1242,22 @@ class VaultInspectorDialog(QDialog):
         v_layout.addWidget(self.viewers_list, 1)
 
         add_viewer_row = QHBoxLayout()
+        self.new_viewer_nickname_input = QLineEdit(viewers_tab)
+        self.new_viewer_nickname_input.setPlaceholderText("昵称 *")
+        self.new_viewer_nickname_input.setFixedWidth(110)
+        add_viewer_row.addWidget(self.new_viewer_nickname_input)
         self.new_viewer_platform_input = QLineEdit(viewers_tab)
         self.new_viewer_platform_input.setPlaceholderText("平台")
         self.new_viewer_platform_input.setText("手动")
         self.new_viewer_platform_input.setFixedWidth(72)
         add_viewer_row.addWidget(self.new_viewer_platform_input)
         self.new_viewer_uid_input = QLineEdit(viewers_tab)
-        self.new_viewer_uid_input.setPlaceholderText("观众ID")
-        self.new_viewer_uid_input.setFixedWidth(104)
+        self.new_viewer_uid_input.setPlaceholderText("观众ID（可不填）")
+        self.new_viewer_uid_input.setToolTip("不填会自动生成；填平台上的 ID 能让 AI 认出同一位观众")
+        self.new_viewer_uid_input.setFixedWidth(120)
         add_viewer_row.addWidget(self.new_viewer_uid_input)
-        self.new_viewer_nickname_input = QLineEdit(viewers_tab)
-        self.new_viewer_nickname_input.setPlaceholderText("昵称")
-        self.new_viewer_nickname_input.setFixedWidth(104)
-        add_viewer_row.addWidget(self.new_viewer_nickname_input)
         self.new_viewer_notes_input = QLineEdit(viewers_tab)
-        self.new_viewer_notes_input.setPlaceholderText("画像备注...")
+        self.new_viewer_notes_input.setPlaceholderText("备注（喜好、梗、注意事项）")
         self.new_viewer_notes_input.returnPressed.connect(self._on_add_viewer)
         add_viewer_row.addWidget(self.new_viewer_notes_input, 1)
         self.add_viewer_btn = PushButton("添加", viewers_tab)
@@ -1125,8 +1282,8 @@ class VaultInspectorDialog(QDialog):
         self.export_btn.setToolTip("导出为 .vault.json 记忆库文件")
         self.export_btn.clicked.connect(self._on_export)
         footer.addWidget(self.export_btn)
-        self.reset_btn = PushButton("恢复默认", self)
-        self.reset_btn.setToolTip("将内置记忆库还原为出厂默认内容")
+        self.reset_btn = PushButton("还原出厂记忆库", self)
+        self.reset_btn.setToolTip("把这个内置记忆库还原为出厂内容（会立即保存，不能撤销）")
         self.reset_btn.clicked.connect(self._on_reset)
         self.reset_btn.setVisible(vault_meta.is_builtin)
         footer.addWidget(self.reset_btn)
@@ -1243,8 +1400,12 @@ class VaultInspectorDialog(QDialog):
         self.is_builtin = meta.is_builtin
         self.description_label.setText(meta.description or "暂无用途说明。")
         mounted = self.repo.get_vault_mounted_presets(meta.id)
-        mounted_text = "、".join(p.name for p in mounted) if mounted else "暂未被任何预设挂载"
-        self.mounted_label.setText(f"挂载预设：{mounted_text}")
+        if mounted:
+            self.mounted_label.setText(
+                f"{len(mounted)} 个角色在用：" + "、".join(p.name for p in mounted)
+            )
+        else:
+            self.mounted_label.setText("暂时没有角色在用这个记忆库")
 
         all_facts = self.repo.list_vault_facts(meta.id, query=self.fact_search_input.text())
         counts: dict[str, int] = {
@@ -1311,6 +1472,9 @@ class VaultInspectorDialog(QDialog):
     ) -> bool:
         platform_clean = platform.strip()
         user_id_clean = user_id.strip()
+        if not user_id_clean and nickname.strip():
+            # Nickname is enough for a hand-written profile; the ID is generated.
+            user_id_clean = self.repo.generate_id("viewer")
         if not platform_clean or not user_id_clean:
             return False
         existing = next(
@@ -1347,10 +1511,10 @@ class VaultInspectorDialog(QDialog):
 
     def _on_add_viewer(self) -> None:
         platform = self.new_viewer_platform_input.text().strip() or "手动"
-        if not self.new_viewer_uid_input.text().strip():
+        if not self.new_viewer_nickname_input.text().strip():
             InfoBar.warning(
-                title="请填写观众ID",
-                content="请填写平台和观众 ID 后再添加档案。",
+                title="请填写昵称",
+                content="至少填一个观众昵称；观众 ID 可以不填，会自动生成。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1451,9 +1615,9 @@ class VaultInspectorDialog(QDialog):
             return
         if not ask_confirm(
             self,
-            "恢复默认",
+            FACTORY_RESET_TITLE,
             f"确定将「{self.vault_meta.filename}」恢复为出厂默认内容？当前修改将被覆盖。",
-            confirm_text="恢复默认",
+            confirm_text="还原并保存",
         ):
             return
         try:
@@ -1479,10 +1643,12 @@ class VaultInspectorDialog(QDialog):
         )
 
 
-class PresetEditDialog(QDialog):
+class PresetEditDialog(_DiscardGuardMixin, QDialog):
     """Spacious preset editor dialog with copy, export, and built-in factory reset."""
 
     preset_saved = Signal(object)
+    persona_saved = Signal(object)
+    persona_created = Signal(object)
     asset_copied = Signal(object)
     asset_reset = Signal(object)
 
@@ -1521,10 +1687,23 @@ class PresetEditDialog(QDialog):
         layout.addWidget(self.name_edit)
 
         layout.addWidget(QLabel("角色人设", card))
+        persona_row = QHBoxLayout()
+        persona_row.setSpacing(6)
         self.persona_combo = QComboBox(card)
         personas = [(item.id, item.name) for item in self.repo.list_personas()]
         _select_or_add(self.persona_combo, personas, preset.persona_id)
-        layout.addWidget(self.persona_combo)
+        persona_row.addWidget(self.persona_combo, 1)
+        self.edit_persona_btn = PushButton("编辑人设…", card)
+        self.edit_persona_btn.setToolTip("直接修改当前选中的人设，保存后马上生效")
+        self.edit_persona_btn.clicked.connect(lambda: self.open_persona_editor())
+        persona_row.addWidget(self.edit_persona_btn)
+        self.new_persona_btn = PushButton("＋ 新建人设", card)
+        self.new_persona_btn.setToolTip("新建一个人设，建好后自动选上")
+        self.new_persona_btn.clicked.connect(lambda: self.open_new_persona_wizard())
+        persona_row.addWidget(self.new_persona_btn)
+        layout.addLayout(persona_row)
+        self.persona_combo.currentIndexChanged.connect(self._sync_persona_buttons)
+        self._sync_persona_buttons()
 
         layout.addWidget(QLabel("声线", card))
         self.voice_combo = QComboBox(card)
@@ -1556,16 +1735,16 @@ class PresetEditDialog(QDialog):
 
         short_row = QHBoxLayout()
         short_lbl = QLabel("记忆自动整理时机", card)
-        short_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆（例如 32K 约 3 万字）")
+        short_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆")
         short_row.addWidget(short_lbl)
         self._short_term_kb_group = QButtonGroup(self)
         self.short_term_kb_buttons: dict[int, PushButton] = {}
         for size_kb in SHORT_TERM_SIZE_OPTIONS_KB:
-            btn = PushButton(f"{size_kb}K", card)
+            btn = PushButton(short_term_size_label(size_kb), card)
             btn.setCheckable(True)
             btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
             btn.setChecked(size_kb == preset.short_term_max_kb)
-            btn.setToolTip(f"每攒满约 {size_kb}KB 对话文字自动整理一次")
+            btn.setToolTip(short_term_size_tooltip(size_kb))
             btn.clicked.connect(lambda checked=False, s=size_kb: self.set_short_term_max_kb(s))
             self._short_term_kb_group.addButton(btn, size_kb)
             self.short_term_kb_buttons[size_kb] = btn
@@ -1582,8 +1761,9 @@ class PresetEditDialog(QDialog):
         self._refresh_consol_models(selected=preset.consolidation_model_override)
 
         hint_lbl = QLabel(
-            "聊满对应文字量后会自动整理进长期记忆。此处选了具体模型时优先用它；"
-            "选「跟随全局」则使用「设置 → 大模型」里配置的模型。",
+            "聊满对应文字量后会自动整理进长期记忆。"
+            f"选「{CONSOLIDATION_FOLLOW_GLOBAL_TEXT}」就是{CONSOLIDATION_FOLLOW_GLOBAL_HINT}；"
+            "也可以单独指定一个 AI 来整理。",
             card,
         )
         hint_lbl.setWordWrap(True)
@@ -1597,11 +1777,11 @@ class PresetEditDialog(QDialog):
         self.copy_btn.clicked.connect(self._on_copy)
         footer.addWidget(self.copy_btn)
         self.export_btn = PushButton("导出", self)
-        self.export_btn.setToolTip("导出为 .preset.yaml 预设文件")
+        self.export_btn.setToolTip("导出为预设文件，可以分享给别人导入")
         self.export_btn.clicked.connect(self._on_export)
         footer.addWidget(self.export_btn)
-        self.reset_btn = PushButton("恢复默认", self)
-        self.reset_btn.setToolTip("将内置预设还原为出厂默认内容")
+        self.reset_btn = PushButton("还原出厂预设", self)
+        self.reset_btn.setToolTip("把这个内置预设还原为出厂内容（会立即保存，不能撤销）")
         self.reset_btn.clicked.connect(self._on_reset)
         self.reset_btn.setVisible(preset.is_builtin)
         footer.addWidget(self.reset_btn)
@@ -1612,6 +1792,65 @@ class PresetEditDialog(QDialog):
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
         root.addLayout(footer)
+        self.mark_clean()
+
+    def dirty_snapshot(self) -> Any:
+        return self.build_preset().model_dump(mode="json")
+
+    # ------------------------------------------------------------------
+    # Inline persona editing / creation next to the persona dropdown
+    # ------------------------------------------------------------------
+
+    def _current_persona(self) -> RolePersona | None:
+        persona_id = self.persona_combo.currentData()
+        return self.repo.get_persona(str(persona_id)) if persona_id else None
+
+    def _sync_persona_buttons(self, *_args: Any) -> None:
+        self.edit_persona_btn.setEnabled(self._current_persona() is not None)
+
+    def _refresh_persona_combo(self, select_id: str | None = None) -> None:
+        target = select_id or self.persona_combo.currentData() or self.preset.persona_id
+        personas = [(item.id, item.name) for item in self.repo.list_personas()]
+        self.persona_combo.blockSignals(True)
+        try:
+            _select_or_add(self.persona_combo, personas, str(target or ""))
+        finally:
+            self.persona_combo.blockSignals(False)
+        self._sync_persona_buttons()
+
+    def open_persona_editor(self, *, exec_dialog: bool = True) -> PersonaEditDialog | None:
+        """「编辑人设…」: reuse :class:`PersonaEditDialog`, then refresh the dropdown."""
+        persona = self._current_persona()
+        if persona is None:
+            return None
+        dialog = PersonaEditDialog(self.repo, persona, self)
+        dialog.persona_saved.connect(
+            lambda saved: (self._refresh_persona_combo(saved.id), self.persona_saved.emit(saved))
+        )
+        dialog.asset_reset.connect(
+            lambda restored: (
+                self._refresh_persona_combo(restored.id),
+                self.persona_saved.emit(restored),
+            )
+        )
+        if exec_dialog:
+            dialog.exec()
+            dialog.deleteLater()
+        return dialog
+
+    def open_new_persona_wizard(self, *, exec_dialog: bool = True) -> PersonaWizardDialog:
+        """「＋ 新建人设」: create a persona and select it in the dropdown."""
+        dialog = PersonaWizardDialog(self.repo, self, skip_choice=True)
+        dialog.persona_created.connect(
+            lambda created: (
+                self._refresh_persona_combo(created.id),
+                self.persona_created.emit(created),
+            )
+        )
+        if exec_dialog:
+            dialog.exec()
+            dialog.deleteLater()
+        return dialog
 
     def _on_pitch_changed(self, slider_val: int) -> None:
         shift = slider_val / 2.0
@@ -1633,7 +1872,10 @@ class PresetEditDialog(QDialog):
         cfg = self.repo.load_config()
         override = (selected or "").strip() or None
         self.consol_model_combo.clear()
-        self.consol_model_combo.addItem("跟随全局", None)
+        self.consol_model_combo.addItem(CONSOLIDATION_FOLLOW_GLOBAL_TEXT, None)
+        self.consol_model_combo.setItemData(
+            0, CONSOLIDATION_FOLLOW_GLOBAL_HINT, Qt.ItemDataRole.ToolTipRole
+        )
         for model_name in collect_available_llm_models(cfg, current_override=override):
             self.consol_model_combo.addItem(model_name, model_name)
         target_index = 0
@@ -1663,7 +1905,8 @@ class PresetEditDialog(QDialog):
             notes=self.preset.notes,
         )
 
-    def _on_save(self) -> None:
+    def save_changes(self) -> bool:
+        """Validate and save without closing; True when the preset was written."""
         name = self.name_edit.text().strip()
         if not name:
             InfoBar.warning(
@@ -1672,7 +1915,7 @@ class PresetEditDialog(QDialog):
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
-            return
+            return False
         lowered = name.lower()
         for existing in self.repo.list_presets():
             if existing.id != self.preset.id and existing.name.strip().lower() == lowered:
@@ -1682,28 +1925,51 @@ class PresetEditDialog(QDialog):
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
-                return
+                return False
         preset = self.build_preset()
         try:
             self.repo.save_preset(preset)
         except (OSError, ValueError) as exc:
             InfoBar.error(
                 title="保存失败",
-                content=str(exc),
+                content=friendly_error_zh(exc, fallback=str(exc)),
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
-            return
+            return False
         self.saved_preset = preset
         self.preset = preset
         self.setWindowTitle(f"编辑预设 · {preset.name}")
+        self.mark_clean()
         self.preset_saved.emit(preset)
-        self.accept()
+        return True
 
-    def export_to(self, dest_path: str | Path) -> Path:
-        return self.repo.export_preset_yaml(self.preset.id, dest_path)
+    def _on_save(self) -> None:
+        if self.save_changes():
+            self.accept()
+
+    def export_to(self, dest_path: str | Path, *, include_memory: bool = True) -> Path:
+        return self.repo.export_preset_yaml(
+            self.preset.id, dest_path, include_memory=include_memory
+        )
+
+    def _vault_has_memory(self) -> bool:
+        try:
+            stats = self.repo.vault_stats(self.preset.long_term_vault_id)
+        except Exception:
+            return False
+        return bool(stats.get("facts", 0) or stats.get("viewers", 0))
 
     def _on_export(self) -> None:
+        if not self._resolve_unsaved_before("导出", self.save_changes):
+            return
+        include_memory = True
+        # Only a visible dialog can be clicked by a user; programmatic calls skip the prompt.
+        if self.isVisible() and self._vault_has_memory():
+            answer = ask_include_memory(self)
+            if answer is None:
+                return
+            include_memory = answer
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出预设文件",
@@ -1713,7 +1979,7 @@ class PresetEditDialog(QDialog):
         if not file_path:
             return
         try:
-            self.export_to(file_path)
+            self.export_to(file_path, include_memory=include_memory)
         except Exception as exc:
             InfoBar.error(
                 title="导出失败",
@@ -1730,6 +1996,8 @@ class PresetEditDialog(QDialog):
         )
 
     def _on_copy(self) -> None:
+        if not self._resolve_unsaved_before("拷贝", self.save_changes):
+            return
         dialog = CopyAssetDialog(self.repo, "preset", self.preset.id, self)
         dialog.copied.connect(self._on_copied)
         dialog.exec()
@@ -1761,15 +2029,17 @@ class PresetEditDialog(QDialog):
         self._on_pitch_changed(self.pitch_slider.value())
         self.set_short_term_max_kb(preset.short_term_max_kb)
         self._refresh_consol_models(selected=preset.consolidation_model_override)
+        self._sync_persona_buttons()
+        self.mark_clean()
 
     def _on_reset(self) -> None:
         if not self.preset.is_builtin:
             return
         if not ask_confirm(
             self,
-            "恢复默认",
+            FACTORY_RESET_TITLE,
             f"确定将「{self.preset.name}」恢复为出厂默认内容？当前修改将被覆盖。",
-            confirm_text="恢复默认",
+            confirm_text="还原并保存",
         ):
             return
         try:
@@ -1804,13 +2074,16 @@ def _select_or_add(
         if item_id == current_id:
             current_index = combo.count() - 1
     if current_index < 0 and current_id:
-        combo.addItem(f"（未找到）{current_id}", current_id)
+        combo.addItem(MISSING_ASSET_LABEL, current_id)
+        combo.setItemData(combo.count() - 1, current_id, Qt.ItemDataRole.ToolTipRole)
         current_index = combo.count() - 1
     if current_index >= 0:
         combo.setCurrentIndex(current_index)
 
 
 __all__ = [
+    "EXPORT_MEMORY_QUESTION",
+    "FACTORY_RESET_TITLE",
     "PersonaEditDialog",
     "PersonaWizardDialog",
     "PresetEditDialog",
@@ -1821,6 +2094,7 @@ __all__ = [
     "VoiceMixerPanel",
     "VoiceWizardDialog",
     "ask_confirm",
+    "ask_include_memory",
     "voice_gender_from_label",
     "voice_gender_label",
     "voice_gender_option",

@@ -2,31 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
 import os
 import tempfile
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import SIGNAL, QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import PrimaryPushButton, PushButton
 
-from openvts_live.llm.sniffer import normalize_endpoint_url, redact_secret
+from openvts_live.llm.sniffer import (
+    PingResult,
+    normalize_endpoint_url,
+    redact_secret,
+    sniff_and_ping_llm,
+)
 from openvts_live.logging_setup import get_logger
-from openvts_live.models.config import AppConfig, LLMProtocol
+from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig, LLMProtocol
 from openvts_live.storage.model_downloader import get_voice_model_readiness
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
@@ -39,6 +49,7 @@ VTS_AUTH_GUIDE = (
     "打开 VTube Studio → 设置 → 开启「插件 API」（端口 8001）"
     "→ 回到这里点「重新连接」，并在 VTS 弹窗里 30 秒内点「允许」。"
 )
+REQUIRED_PREFLIGHT_KEYS: tuple[str, ...] = ("llm", "tts", "stt", "vts", "mic")
 
 _STATUS_ICON = {
     "ok": "✅",
@@ -180,8 +191,51 @@ def shorten_error_reason(text: str, *, max_len: int = 28) -> str:
     return cleaned
 
 
+def format_probe_age(
+    checked_at: str | float | int | None,
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Format a persisted probe timestamp as ``（刚刚测试）`` or ``（N 分钟前测试）``."""
+    if checked_at is None or checked_at == "":
+        return ""
+    checked_dt: datetime | None = None
+    if isinstance(checked_at, (int, float)):
+        try:
+            checked_dt = datetime.fromtimestamp(float(checked_at), tz=UTC)
+        except (OSError, OverflowError, ValueError):
+            return ""
+    else:
+        raw = str(checked_at).strip()
+        if not raw:
+            return ""
+        try:
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            checked_dt = datetime.fromisoformat(normalized)
+            if checked_dt.tzinfo is None:
+                checked_dt = checked_dt.replace(tzinfo=UTC)
+        except ValueError:
+            try:
+                checked_dt = datetime.fromtimestamp(float(raw), tz=UTC)
+            except (OSError, OverflowError, ValueError):
+                return ""
+    ref_now = now if now is not None else datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    elapsed = max(0.0, (ref_now - checked_dt).total_seconds())
+    if elapsed < 60.0:
+        return "（刚刚测试）"
+    minutes = max(1, int(elapsed // 60.0))
+    return f"（{minutes} 分钟前测试）"
+
+
+def is_preflight_required_ready(statuses: dict[str, str]) -> bool:
+    """Return True when every required preflight item (excluding optional rows) is ``ok``."""
+    return all(statuses.get(key) == "ok" for key in REQUIRED_PREFLIGHT_KEYS)
+
+
 _MAX_LLM_PROBES = 12
-_ACTIVE_PREFLIGHT_WORKERS: set[_PreflightWorker] = set()
+_ACTIVE_PREFLIGHT_WORKERS: set[Any] = set()
 
 
 class _PreflightWorker(QThread):
@@ -211,27 +265,173 @@ class _PreflightWorker(QThread):
         self.snapshot_ready.emit(self._gen, snapshot)
 
 
+class _LLMPingWorker(QObject):
+    """Daemon-thread worker running ``sniff_and_ping_llm`` with real asyncio cancellation.
+
+    Uses a Python daemon ``threading.Thread`` instead of ``QThread`` so closing the dialog
+    or exiting the process while a network socket hangs can never abort with ``0xC0000409``
+    (``QThread: Destroyed while thread is still running``).
+    """
+
+    probe_finished = Signal(int, object, object)
+    finished = Signal()
+
+    def __init__(
+        self,
+        *,
+        gen: int,
+        cfg: AppConfig,
+        ping_handler: Callable[..., PingResult] | None = None,
+    ) -> None:
+        super().__init__(None)
+        self._gen = gen
+        self._cfg = cfg
+        self._ping_handler = ping_handler
+        self._state_lock = threading.Lock()
+        self._cancelled = False
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._task: asyncio.Task[Any] | None = None
+
+    def start(self) -> None:
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run_thread,
+                name="openvts-llm-ping",
+                daemon=True,
+            )
+            self._thread = thread
+        thread.start()
+
+    def isRunning(self) -> bool:  # noqa: N802
+        with self._state_lock:
+            thread = self._thread
+        return bool(thread is not None and thread.is_alive())
+
+    def wait(self, timeout_ms: int = -1) -> bool:
+        with self._state_lock:
+            thread = self._thread
+        if thread is None:
+            return True
+        if timeout_ms < 0:
+            thread.join()
+        else:
+            thread.join(timeout=max(0, int(timeout_ms)) / 1000.0)
+        return not thread.is_alive()
+
+    def request_cancel(self) -> None:
+        with self._state_lock:
+            self._cancelled = True
+            loop = self._loop
+            task = self._task
+        if loop is not None and task is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
+
+    def _run_thread(self) -> None:
+        llm = self._cfg.llm
+        model = (llm.chat.model or "").strip()
+        result: PingResult | None = None
+        try:
+            with self._state_lock:
+                cancelled = self._cancelled
+            if cancelled:
+                return
+            if self._ping_handler is not None:
+                result = self._ping_handler(
+                    base_url=llm.base_url,
+                    api_key=llm.api_key,
+                    protocol=llm.protocol,
+                    model=model,
+                    provider_id=llm.provider_id,
+                )
+            else:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    task = loop.create_task(
+                        sniff_and_ping_llm(
+                            base_url=llm.base_url,
+                            api_key=llm.api_key,
+                            protocol=llm.protocol,
+                            model=model,
+                            provider_id=llm.provider_id,
+                        )
+                    )
+                    with self._state_lock:
+                        self._loop = loop
+                        self._task = task
+                        already_cancelled = self._cancelled
+                    if already_cancelled:
+                        task.cancel()
+                    result = loop.run_until_complete(task)
+                finally:
+                    with self._state_lock:
+                        self._task = None
+                        self._loop = None
+                    with contextlib.suppress(Exception):
+                        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            loop.run_until_complete(
+                                asyncio.gather(*pending, return_exceptions=True)
+                            )
+                    with contextlib.suppress(Exception):
+                        loop.close()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            with self._state_lock:
+                if self._cancelled:
+                    return
+            logger.warning("Preflight LLM probe failed: %s", exc)
+            result = PingResult(
+                ok=False,
+                normalized_url=llm.base_url,
+                message=f"测试失败：{redact_secret(str(exc), llm.api_key)}",
+            )
+        finally:
+            with self._state_lock:
+                cancelled = self._cancelled
+            if (not cancelled) and result is not None:
+                with contextlib.suppress(RuntimeError):
+                    self.probe_finished.emit(self._gen, self._cfg, result)
+            with contextlib.suppress(RuntimeError):
+                self.finished.emit()
+
+
 def drain_active_preflight_workers(*, wait_ms: int = 1500) -> int:
-    """Wait briefly for in-flight preflight check workers to exit cleanly."""
+    """Wait briefly for in-flight preflight check/ping workers to exit cleanly.
+
+    Returns the number of non-daemon ``QThread`` workers still running after the wait
+    window. Cancelled daemon ``_LLMPingWorker`` threads cannot abort Qt on process exit
+    and are detached from ``_ACTIVE_PREFLIGHT_WORKERS`` once the wait window elapses.
+    """
     import time as _time
 
     from PySide6.QtWidgets import QApplication
 
-    workers: list[_PreflightWorker] = []
+    workers: list[Any] = []
     for w in list(_ACTIVE_PREFLIGHT_WORKERS):
         try:
             if w.isRunning():
                 workers.append(w)
+            else:
+                _ACTIVE_PREFLIGHT_WORKERS.discard(w)
         except RuntimeError:
             _ACTIVE_PREFLIGHT_WORKERS.discard(w)
     for w in workers:
         with contextlib.suppress(RuntimeError):
-            w.request_cancel()
+            if hasattr(w, "request_cancel"):
+                w.request_cancel()
     deadline = _time.monotonic() + max(0, int(wait_ms)) / 1000.0
     for w in workers:
         rem = max(0, int((deadline - _time.monotonic()) * 1000))
-        if w.isRunning():
-            with contextlib.suppress(RuntimeError):
+        with contextlib.suppress(RuntimeError):
+            if w.isRunning():
                 w.wait(rem)
     app = QApplication.instance()
     if app is not None:
@@ -239,10 +439,14 @@ def drain_active_preflight_workers(*, wait_ms: int = 1500) -> int:
     remaining = 0
     for w in list(_ACTIVE_PREFLIGHT_WORKERS):
         try:
-            if w.isRunning():
-                remaining += 1
-            else:
+            if not w.isRunning():
                 _ACTIVE_PREFLIGHT_WORKERS.discard(w)
+            elif isinstance(w, _LLMPingWorker):
+                # Daemon thread was already cancelled; detach so it never blocks shutdown
+                # or leaks in the global active set.
+                _ACTIVE_PREFLIGHT_WORKERS.discard(w)
+            else:
+                remaining += 1
         except RuntimeError:
             _ACTIVE_PREFLIGHT_WORKERS.discard(w)
     return remaining
@@ -251,7 +455,7 @@ def drain_active_preflight_workers(*, wait_ms: int = 1500) -> int:
 def collect_preflight_snapshot(repo: AssetRepository, *, vts_ready: bool) -> dict[str, Any]:
     """Run all local preflight probes (safe to call from a background thread)."""
     cfg = repo.load_config()
-    llm_state, llm_reason = get_llm_probe_state(repo, cfg)
+    llm_state, llm_reason, llm_checked_at = get_llm_probe_info(repo, cfg)
     readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
     try:
         in_devices = list_input_devices()
@@ -261,6 +465,7 @@ def collect_preflight_snapshot(repo: AssetRepository, *, vts_ready: bool) -> dic
     return {
         "llm_state": llm_state,
         "llm_reason": llm_reason,
+        "llm_checked_at": llm_checked_at,
         "tts_ready": bool(readiness.get("tts_ready")),
         "stt_ready": bool(
             readiness.get(
@@ -331,14 +536,14 @@ def record_llm_probe_result(
     return sig
 
 
-def get_llm_probe_state(repo: AssetRepository, cfg: AppConfig) -> tuple[str, str]:
-    """Return ``(state, reason)`` where state is unconfigured / untested / ok / failed."""
+def get_llm_probe_info(repo: AssetRepository, cfg: AppConfig) -> tuple[str, str, str]:
+    """Return ``(state, reason, checked_at)`` where state is unconfigured/untested/ok/failed."""
     if not is_llm_fields_configured(
         provider_id=cfg.llm.provider_id,
         base_url=cfg.llm.base_url,
         api_key=cfg.llm.api_key,
     ):
-        return "unconfigured", "还没有填写大模型地址或 API Key"
+        return "unconfigured", "还没有填写大模型地址或 API Key", ""
     sig = config_llm_signature(cfg)
     prefs = load_ui_prefs(repo)
     entry: dict[str, Any] | None = None
@@ -352,10 +557,17 @@ def get_llm_probe_state(repo: AssetRepository, cfg: AppConfig) -> tuple[str, str
         if isinstance(legacy, dict) and str(legacy.get("signature") or "") == sig:
             entry = legacy
     if entry is None:
-        return "untested", "尚未测试连接"
+        return "untested", "尚未测试连接", ""
+    checked_at = str(entry.get("checked_at") or "")
     if bool(entry.get("ok")):
-        return "ok", ""
-    return "failed", str(entry.get("reason") or "上次连接测试未通过")
+        return "ok", "", checked_at
+    return "failed", str(entry.get("reason") or "上次连接测试未通过"), checked_at
+
+
+def get_llm_probe_state(repo: AssetRepository, cfg: AppConfig) -> tuple[str, str]:
+    """Return ``(state, reason)`` where state is unconfigured / untested / ok / failed."""
+    state, reason, _checked_at = get_llm_probe_info(repo, cfg)
+    return state, reason
 
 
 def detect_virtual_cable_devices(output_devices: list[Any] | None = None) -> list[str]:
@@ -398,6 +610,7 @@ class _CheckRow(QFrame):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(12)
+        self._layout = layout
 
         self.icon_label = QLabel("⚠", self)
         self.icon_label.setFixedWidth(26)
@@ -425,6 +638,14 @@ class _CheckRow(QFrame):
         self.action_btn.setVisible(False)
         layout.addWidget(self.action_btn)
 
+    def insert_secondary_widget(self, widget: QWidget) -> None:
+        """Insert an auxiliary widget immediately to the left of ``action_btn``."""
+        idx = self._layout.indexOf(self.action_btn)
+        if idx >= 0:
+            self._layout.insertWidget(idx, widget)
+        else:
+            self._layout.addWidget(widget)
+
     def set_result(
         self,
         status: str,
@@ -447,10 +668,15 @@ class _CheckRow(QFrame):
 
 
 class PreflightCheckPanel(QWidget):
-    """Non-blocking 「开播前检查」 checklist with live refresh and fix actions."""
+    """Non-blocking 「开播前检查」 checklist with live refresh and inline fix actions."""
 
     open_settings_requested = Signal(str)
     reconnect_vts_requested = Signal()
+    install_tts_requested = Signal()
+    install_stt_requested = Signal()
+    install_all_voice_requested = Signal()
+    llm_quick_config_submitted = Signal(str, str)
+    llm_probe_finished = Signal(bool, str)
 
     def __init__(
         self,
@@ -459,15 +685,21 @@ class PreflightCheckPanel(QWidget):
         *,
         vts_controller: Any | None = None,
         async_check: bool = True,
+        route_to_settings: bool = False,
+        ping_handler: Callable[..., PingResult] | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self._vts_controller = vts_controller
         self._async_check = bool(async_check)
+        self._route_to_settings = bool(route_to_settings)
+        self._ping_handler = ping_handler
         self._rows: dict[str, _CheckRow] = {}
         self._last_results: dict[str, str] = {}
         self._recheck_gen = 0
+        self._llm_probe_gen = 0
         self._worker: _PreflightWorker | None = None
+        self._llm_ping_worker: _LLMPingWorker | None = None
         self._build_ui()
         self.recheck(sync=not self._async_check)
 
@@ -475,6 +707,30 @@ class PreflightCheckPanel(QWidget):
         """Attach or update the live ``VTSController``."""
         self._vts_controller = controller
         self.recheck(sync=not self._async_check)
+
+    def _has_receivers(self, signature: str) -> bool:
+        try:
+            return int(self.receivers(SIGNAL(signature))) > 0
+        except Exception:
+            return False
+
+    def _on_tts_action_clicked(self) -> None:
+        if not self._route_to_settings and self._has_receivers("install_tts_requested()"):
+            self.install_tts_requested.emit()
+            return
+        self.open_settings_requested.emit("voice:tts")
+
+    def _on_stt_action_clicked(self) -> None:
+        if not self._route_to_settings and self._has_receivers("install_stt_requested()"):
+            self.install_stt_requested.emit()
+            return
+        self.open_settings_requested.emit("voice:stt")
+
+    def _on_install_all_voice_clicked(self) -> None:
+        if not self._route_to_settings and self._has_receivers("install_all_voice_requested()"):
+            self.install_all_voice_requested.emit()
+            return
+        self.open_settings_requested.emit("voice:both")
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -507,8 +763,8 @@ class PreflightCheckPanel(QWidget):
 
         row_specs = (
             ("llm", "大模型", lambda: self.open_settings_requested.emit("llm")),
-            ("tts", "说话声音", lambda: self.open_settings_requested.emit("voice:tts")),
-            ("stt", "听音识别", lambda: self.open_settings_requested.emit("voice:stt")),
+            ("tts", "说话声音", self._on_tts_action_clicked),
+            ("stt", "听音识别", self._on_stt_action_clicked),
             ("vts", "VTube Studio", lambda: self.reconnect_vts_requested.emit()),
             ("mic", "麦克风", lambda: self.open_settings_requested.emit("voice:stt")),
             (
@@ -523,11 +779,240 @@ class PreflightCheckPanel(QWidget):
             self._rows[key] = row
             card_layout.addWidget(row)
 
+            if key == "llm":
+                self.llm_test_btn = PushButton("测试连接", row)
+                self.llm_test_btn.setVisible(False)
+                self.llm_test_btn.clicked.connect(self._on_llm_test_clicked)
+                row.insert_secondary_widget(self.llm_test_btn)
+
+                self.llm_quick_config_bar = self._build_llm_quick_config_bar(card)
+                self.llm_quick_config_bar.setVisible(False)
+                card_layout.addWidget(self.llm_quick_config_bar)
+            elif key == "stt":
+                self.install_all_voice_banner = self._build_install_all_voice_banner(card)
+                self.install_all_voice_banner.setVisible(False)
+                card_layout.addWidget(self.install_all_voice_banner)
+
         root.addWidget(card)
+
+    def _build_llm_quick_config_bar(self, parent: QWidget) -> QFrame:
+        bar = QFrame(parent)
+        bar.setObjectName("LLMQuickConfigBar")
+        bar.setStyleSheet(
+            "QFrame#LLMQuickConfigBar { background-color: #f8fafc; "
+            "border: 1px dashed #cbd5e1; border-radius: 8px; }"
+        )
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(8)
+
+        self.llm_quick_provider_combo = QComboBox(bar)
+        for preset_id, preset in LATEST_2026_PROVIDER_PRESETS.items():
+            if preset_id == "custom":
+                continue
+            self.llm_quick_provider_combo.addItem(preset.display_name, preset_id)
+        self.llm_quick_provider_combo.currentIndexChanged.connect(
+            self._on_quick_provider_changed
+        )
+        layout.addWidget(self.llm_quick_provider_combo)
+
+        self.llm_quick_api_key_edit = QLineEdit(bar)
+        self.llm_quick_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.llm_quick_api_key_edit.setPlaceholderText("粘贴 API Key…")
+        self.llm_quick_api_key_edit.returnPressed.connect(self._on_llm_quick_save_clicked)
+        layout.addWidget(self.llm_quick_api_key_edit, 1)
+
+        self.llm_quick_save_btn = PrimaryPushButton("保存并测试", bar)
+        self.llm_quick_save_btn.clicked.connect(self._on_llm_quick_save_clicked)
+        layout.addWidget(self.llm_quick_save_btn)
+
+        self.llm_quick_advanced_btn = PushButton("高级设置", bar)
+        self.llm_quick_advanced_btn.setToolTip("打开完整大模型设置（支持自定义接口地址与模型）")
+        self.llm_quick_advanced_btn.clicked.connect(
+            lambda: self.open_settings_requested.emit("llm")
+        )
+        layout.addWidget(self.llm_quick_advanced_btn)
+        self._on_quick_provider_changed()
+        return bar
+
+    def _build_install_all_voice_banner(self, parent: QWidget) -> QFrame:
+        banner = QFrame(parent)
+        banner.setObjectName("InstallAllVoiceBanner")
+        banner.setStyleSheet(
+            "QFrame#InstallAllVoiceBanner { background-color: #eff6ff; "
+            "border: 1px solid #bfdbfe; border-radius: 8px; }"
+        )
+        layout = QHBoxLayout(banner)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(10)
+
+        label = QLabel("「说话声音」和「听音识别」都尚未准备，可以一次全部安装。", banner)
+        label.setWordWrap(True)
+        label.setStyleSheet(
+            "font-size: 12px; color: #1e40af; font-weight: 600; "
+            "border: none; background: transparent;"
+        )
+        layout.addWidget(label, 1)
+
+        self.install_all_voice_btn = PrimaryPushButton("一键安装声音组件", banner)
+        self.install_all_voice_btn.setToolTip("同时安装「说话声音」与「听音识别」两个组件")
+        self.install_all_voice_btn.clicked.connect(self._on_install_all_voice_clicked)
+        layout.addWidget(self.install_all_voice_btn)
+        return banner
+
+    def _on_quick_provider_changed(self) -> None:
+        provider_id = str(self.llm_quick_provider_combo.currentData() or "deepseek")
+        preset = LATEST_2026_PROVIDER_PRESETS.get(provider_id)
+        if preset is not None and not preset.api_key_required:
+            self.llm_quick_api_key_edit.setPlaceholderText("本地运行无需 API Key（可留空）")
+        else:
+            self.llm_quick_api_key_edit.setPlaceholderText("粘贴 API Key…")
+
+    def _on_llm_quick_save_clicked(self) -> None:
+        provider_id = str(self.llm_quick_provider_combo.currentData() or "deepseek")
+        api_key = self.llm_quick_api_key_edit.text().strip()
+        preset = LATEST_2026_PROVIDER_PRESETS.get(provider_id)
+        if preset is None:
+            return
+        if preset.api_key_required and not api_key:
+            self._rows["llm"].set_result(
+                "error",
+                "请先填写 API Key，再点击「保存并测试」。",
+                action_text="去设置",
+            )
+            return
+
+        cfg = self.repo.load_config()
+        cfg.llm.provider_id = preset.id
+        cfg.llm.protocol = preset.protocol
+        cfg.llm.base_url = preset.base_url
+        cfg.llm.api_key = api_key
+        if preset.models:
+            default_model = preset.models[0]
+            cfg.llm.chat.model = default_model
+            cfg.llm.role_and_ingest.model = default_model
+            cfg.llm.consolidation.model = default_model
+        self.repo.save_config(cfg)
+        self.llm_quick_api_key_edit.clear()
+        self.llm_quick_config_bar.setVisible(False)
+        prev_gen = self._llm_probe_gen
+        self.llm_quick_config_submitted.emit(provider_id, api_key)
+        # PreflightDialog unconditionally forwards llm_quick_config_submitted, so check
+        # whether a host handler actually started a probe during emit to avoid duplicates.
+        if self._llm_probe_gen == prev_gen:
+            self._start_llm_probe(cfg)
+
+    def _on_llm_test_clicked(self) -> None:
+        cfg = self.repo.load_config()
+        if not is_llm_fields_configured(
+            provider_id=cfg.llm.provider_id,
+            base_url=cfg.llm.base_url,
+            api_key=cfg.llm.api_key,
+        ):
+            self.llm_quick_config_bar.setVisible(True)
+            return
+        self._start_llm_probe(cfg)
+
+    def _stop_llm_ping_worker(self) -> None:
+        worker = self._llm_ping_worker
+        self._llm_ping_worker = None
+        if worker is None:
+            return
+        worker.request_cancel()
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.probe_finished.disconnect(self._on_llm_probe_finished)
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.finished.disconnect(self._on_llm_ping_worker_finished)
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                if not worker.wait(500):
+                    _ACTIVE_PREFLIGHT_WORKERS.add(worker)
+            else:
+                _ACTIVE_PREFLIGHT_WORKERS.discard(worker)
+
+    def _start_llm_probe(self, cfg: AppConfig) -> None:
+        self._stop_llm_ping_worker()
+        self._llm_probe_gen += 1
+        gen = self._llm_probe_gen
+        self.llm_test_btn.setVisible(True)
+        self.llm_test_btn.setEnabled(False)
+        self.llm_test_btn.setText("测试中…")
+        self._rows["llm"].set_result(
+            "warn",
+            "正在测试大模型连接，请稍候…",
+            action_text="查看设置",
+        )
+        worker = _LLMPingWorker(
+            gen=gen,
+            cfg=cfg,
+            ping_handler=self._ping_handler,
+        )
+        _ACTIVE_PREFLIGHT_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_PREFLIGHT_WORKERS.discard(w))
+        worker.finished.connect(self._on_llm_ping_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.probe_finished.connect(self._on_llm_probe_finished)
+        self._llm_ping_worker = worker
+        worker.start()
+
+    def _on_llm_ping_worker_finished(self) -> None:
+        worker = self.sender()
+        if not isinstance(worker, _LLMPingWorker) or self._llm_ping_worker is not worker:
+            return
+        self._llm_ping_worker = None
+        self.llm_test_btn.setEnabled(True)
+        self.llm_test_btn.setText("测试连接")
+
+    def _on_llm_probe_finished(self, gen: int, cfg_obj: object, result_obj: object) -> None:
+        if gen != self._llm_probe_gen:
+            return
+        self._llm_ping_worker = None
+        self.llm_test_btn.setEnabled(True)
+        self.llm_test_btn.setText("测试连接")
+        if not isinstance(cfg_obj, AppConfig):
+            return
+        ok = bool(getattr(result_obj, "ok", False))
+        msg = str(getattr(result_obj, "message", "") or "")
+        record_llm_probe_result(
+            self.repo,
+            provider_id=cfg_obj.llm.provider_id,
+            protocol=cfg_obj.llm.protocol,
+            base_url=cfg_obj.llm.base_url,
+            api_key=cfg_obj.llm.api_key,
+            model=cfg_obj.llm.chat.model,
+            ok=ok,
+            message=msg,
+        )
+        state, reason, checked_at = get_llm_probe_info(self.repo, cfg_obj)
+        self._apply_llm_row(state, reason, checked_at)
+        self._update_summary_label()
+        if config_llm_signature(self.repo.load_config()) == config_llm_signature(cfg_obj):
+            self.llm_probe_finished.emit(ok, msg)
+
+    def wait_for_llm_probe(self, timeout_ms: int = 3000) -> bool:
+        """Wait for an in-flight inline LLM probe and pump Qt events (helpful in tests)."""
+        from PySide6.QtWidgets import QApplication
+
+        worker = self._llm_ping_worker
+        if worker is None:
+            return True
+        ok = True
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                ok = worker.wait(max(0, int(timeout_ms)))
+        app = QApplication.instance()
+        if app is not None:
+            for _ in range(5):
+                app.processEvents()
+        return ok
 
     def statuses(self) -> dict[str, str]:
         """Return the latest ``{key: ok|warn|error}`` snapshot."""
         return dict(self._last_results)
+
+    def all_required_ready(self) -> bool:
+        """Return True when all required rows (excluding optional rows) are ready."""
+        return is_preflight_required_ready(self._last_results)
 
     def _stop_worker(self) -> None:
         worker = self._worker
@@ -542,10 +1027,13 @@ class PreflightCheckPanel(QWidget):
                 _ACTIVE_PREFLIGHT_WORKERS.add(worker)
 
     def shutdown_worker(self) -> None:
-        """Cancel any in-flight background preflight worker."""
+        """Cancel any in-flight background preflight or LLM ping workers."""
         self._stop_worker()
+        self._stop_llm_ping_worker()
         self.recheck_btn.setEnabled(True)
         self.recheck_btn.setText("重新检查")
+        self.llm_test_btn.setEnabled(True)
+        self.llm_test_btn.setText("测试连接")
 
     def wait_for_recheck(self, timeout_ms: int = 3000) -> bool:
         """Wait for an in-flight async recheck and pump Qt events (helpful in tests)."""
@@ -620,12 +1108,63 @@ class PreflightCheckPanel(QWidget):
         if isinstance(snapshot, dict):
             self._apply_snapshot(snapshot)
 
+    def _apply_llm_row(self, llm_state: str, llm_reason: str, llm_checked_at: str = "") -> str:
+        age_suffix = format_probe_age(llm_checked_at)
+        if llm_state == "ok":
+            self._rows["llm"].set_result(
+                "ok",
+                f"已填写并测试通过{age_suffix}。",
+                action_text="查看设置",
+            )
+            self.llm_test_btn.setVisible(True)
+            self.llm_quick_config_bar.setVisible(False)
+            self._last_results["llm"] = "ok"
+            return "ok"
+        if llm_state == "untested":
+            self._rows["llm"].set_result(
+                "warn",
+                "已经填写，还没测试能不能连上。点「测试连接」验证。",
+                action_text="查看设置",
+            )
+            self.llm_test_btn.setVisible(True)
+            self.llm_quick_config_bar.setVisible(False)
+            self._last_results["llm"] = "warn"
+            return "warn"
+        if llm_state == "failed":
+            self._rows["llm"].set_result(
+                "error",
+                f"上次没连上：{shorten_error_reason(llm_reason)}{age_suffix}",
+                action_text="去修改",
+            )
+            self.llm_test_btn.setVisible(True)
+            self.llm_quick_config_bar.setVisible(False)
+            self._last_results["llm"] = "error"
+            return "error"
+        self._rows["llm"].set_result(
+            "error",
+            "还没填写大模型地址或密钥，AI 暂时无法回复。可在下方快速填写。",
+            action_text="去设置",
+        )
+        self.llm_test_btn.setVisible(False)
+        self.llm_quick_config_bar.setVisible(True)
+        self._last_results["llm"] = "error"
+        return "error"
+
+    def _update_summary_label(self) -> None:
+        if not self._last_results:
+            return
+        ok_count = sum(1 for v in self._last_results.values() if v == "ok")
+        self.summary_label.setText(f"已就绪 {ok_count}/{len(self._last_results)}")
+
     def _apply_snapshot(self, snapshot: dict[str, Any]) -> dict[str, str]:
         if snapshot.get("error"):
             notice = "检查没完成，请稍后再试"
             results = {key: "warn" for key in self._rows}
             for row in self._rows.values():
                 row.set_result("warn", notice)
+            self.llm_test_btn.setVisible(False)
+            self.llm_quick_config_bar.setVisible(False)
+            self.install_all_voice_banner.setVisible(False)
             self._last_results = results
             self.summary_label.setText(notice)
             return dict(results)
@@ -634,30 +1173,8 @@ class PreflightCheckPanel(QWidget):
         # 1. 大模型
         llm_state = str(snapshot.get("llm_state") or "unconfigured")
         llm_reason = str(snapshot.get("llm_reason") or "")
-        if llm_state == "ok":
-            self._rows["llm"].set_result("ok", "已填写并测试通过。", action_text="查看设置")
-            results["llm"] = "ok"
-        elif llm_state == "untested":
-            self._rows["llm"].set_result(
-                "warn",
-                "已经填写，还没测试能不能连上。点右侧去测试并保存。",
-                action_text="去测试",
-            )
-            results["llm"] = "warn"
-        elif llm_state == "failed":
-            self._rows["llm"].set_result(
-                "error",
-                f"上次没连上：{shorten_error_reason(llm_reason)}",
-                action_text="去修改",
-            )
-            results["llm"] = "error"
-        else:
-            self._rows["llm"].set_result(
-                "error",
-                "还没填写大模型地址或密钥，AI 暂时无法回复。",
-                action_text="去设置",
-            )
-            results["llm"] = "error"
+        llm_checked_at = str(snapshot.get("llm_checked_at") or "")
+        results["llm"] = self._apply_llm_row(llm_state, llm_reason, llm_checked_at)
 
         # 2. 说话声音 & 3. 听音识别
         tts_ready = bool(snapshot.get("tts_ready"))
@@ -684,6 +1201,8 @@ class PreflightCheckPanel(QWidget):
                 action_text="下载听音识别",
             )
             results["stt"] = "warn"
+
+        self.install_all_voice_banner.setVisible((not tts_ready) and (not stt_ready))
 
         # 4. VTube Studio
         if bool(snapshot.get("vts_ready")):
@@ -740,8 +1259,7 @@ class PreflightCheckPanel(QWidget):
             results["virtual_cable"] = "warn"
 
         self._last_results = results
-        ok_count = sum(1 for v in results.values() if v == "ok")
-        self.summary_label.setText(f"已就绪 {ok_count}/{len(results)}")
+        self._update_summary_label()
         return dict(results)
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -754,6 +1272,12 @@ class PreflightDialog(QDialog):
 
     open_settings_requested = Signal(str)
     reconnect_vts_requested = Signal()
+    install_tts_requested = Signal()
+    install_stt_requested = Signal()
+    install_all_voice_requested = Signal()
+    llm_quick_config_submitted = Signal(str, str)
+    llm_probe_finished = Signal(bool, str)
+    start_live_requested = Signal()
 
     def __init__(
         self,
@@ -761,11 +1285,14 @@ class PreflightDialog(QDialog):
         parent: QWidget | None = None,
         *,
         vts_controller: Any | None = None,
+        async_check: bool = True,
+        route_to_settings: bool = False,
+        ping_handler: Callable[..., PingResult] | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self.setWindowTitle("开播前检查")
-        self.resize(680, 560)
+        self.resize(700, 600)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -774,9 +1301,21 @@ class PreflightDialog(QDialog):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.panel = PreflightCheckPanel(repo, scroll, vts_controller=vts_controller)
+        self.panel = PreflightCheckPanel(
+            repo,
+            scroll,
+            vts_controller=vts_controller,
+            async_check=async_check,
+            route_to_settings=route_to_settings,
+            ping_handler=ping_handler,
+        )
         self.panel.open_settings_requested.connect(self._on_open_settings)
         self.panel.reconnect_vts_requested.connect(self.reconnect_vts_requested.emit)
+        self.panel.install_tts_requested.connect(self._on_install_tts)
+        self.panel.install_stt_requested.connect(self._on_install_stt)
+        self.panel.install_all_voice_requested.connect(self._on_install_all_voice)
+        self.panel.llm_quick_config_submitted.connect(self.llm_quick_config_submitted.emit)
+        self.panel.llm_probe_finished.connect(self.llm_probe_finished.emit)
         scroll.setWidget(self.panel)
         root.addWidget(scroll, 1)
 
@@ -786,18 +1325,61 @@ class PreflightDialog(QDialog):
         footer.addWidget(self.dont_show_cb)
         footer.addStretch(1)
 
-        self.close_btn = PrimaryPushButton("开始使用", self)
-        self.close_btn.clicked.connect(self._on_close)
-        footer.addWidget(self.close_btn)
+        self.later_btn = PushButton("稍后再说", self)
+        self.later_btn.clicked.connect(self._on_later)
+        footer.addWidget(self.later_btn)
+
+        self.start_live_btn = PrimaryPushButton("开始直播", self)
+        self.start_live_btn.clicked.connect(self._on_start_live)
+        footer.addWidget(self.start_live_btn)
+        # Backward-compatible aliases for callers/tests inspecting start_btn or close_btn.
+        self.start_btn = self.start_live_btn
+        self.close_btn = self.start_live_btn
         root.addLayout(footer)
+
+    def _has_receivers(self, signature: str) -> bool:
+        try:
+            return int(self.receivers(SIGNAL(signature))) > 0
+        except Exception:
+            return False
+
+    def _on_install_tts(self) -> None:
+        if self._has_receivers("install_tts_requested()"):
+            self.install_tts_requested.emit()
+            return
+        self._on_open_settings("voice:tts")
+
+    def _on_install_stt(self) -> None:
+        if self._has_receivers("install_stt_requested()"):
+            self.install_stt_requested.emit()
+            return
+        self._on_open_settings("voice:stt")
+
+    def _on_install_all_voice(self) -> None:
+        if self._has_receivers("install_all_voice_requested()"):
+            self.install_all_voice_requested.emit()
+            return
+        self._on_open_settings("voice:both")
 
     def _on_open_settings(self, tab: str) -> None:
         self.open_settings_requested.emit(tab)
         self.panel.recheck()
 
-    def _on_close(self) -> None:
+    def _on_start_live(self) -> None:
         set_preflight_dismissed(self.repo, self.dont_show_cb.isChecked())
+        self.start_live_requested.emit()
         self.accept()
+
+    def _on_later(self) -> None:
+        set_preflight_dismissed(self.repo, self.dont_show_cb.isChecked())
+        self.reject()
+
+    def _on_close(self) -> None:
+        self._on_start_live()
+
+    def all_required_ready(self) -> bool:
+        """Return True when all required preflight checks are ready."""
+        return self.panel.all_required_ready()
 
     def done(self, result: int) -> None:
         self.panel.shutdown_worker()
@@ -811,6 +1393,7 @@ class PreflightDialog(QDialog):
 
 
 __all__ = [
+    "REQUIRED_PREFLIGHT_KEYS",
     "VTS_AUTH_GUIDE",
     "PreflightCheckPanel",
     "PreflightDialog",
@@ -818,9 +1401,12 @@ __all__ = [
     "config_llm_signature",
     "detect_virtual_cable_devices",
     "drain_active_preflight_workers",
+    "format_probe_age",
+    "get_llm_probe_info",
     "get_llm_probe_state",
     "is_llm_fields_configured",
     "is_preflight_dismissed",
+    "is_preflight_required_ready",
     "llm_connection_signature",
     "load_ui_prefs",
     "record_llm_probe_result",

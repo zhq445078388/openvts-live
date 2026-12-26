@@ -1482,8 +1482,14 @@ class AssetRepository:
         preset_id: str,
         *,
         include_components: bool = True,
+        include_memory: bool = True,
     ) -> str:
-        """Render a self-contained .preset.yaml bundle without writing to disk."""
+        """Render a self-contained .preset.yaml bundle without writing to disk.
+
+        ``include_memory=False`` keeps the embedded memory library's name and
+        description but drops its fan memories (facts) and viewer profiles, so a
+        shared preset never leaks the audience's personal notes.
+        """
         preset = self.get_preset(preset_id)
         if preset is None:
             raise FileNotFoundError(f"找不到预设：{preset_id}")
@@ -1525,8 +1531,8 @@ class AssetRepository:
                 {
                     "name": vault_bundle["name"],
                     "description": vault_bundle["description"],
-                    "facts": vault_bundle["facts"],
-                    "viewers": vault_bundle["viewers"],
+                    "facts": vault_bundle["facts"] if include_memory else [],
+                    "viewers": vault_bundle["viewers"] if include_memory else [],
                 }
                 if vault_bundle is not None
                 else None
@@ -1540,9 +1546,17 @@ class AssetRepository:
         dest_path: str | Path,
         *,
         include_components: bool = True,
+        include_memory: bool = True,
     ) -> Path:
-        """Export a self-contained .preset.yaml bundle with optional embedded components."""
-        rendered = self.render_preset_yaml(preset_id, include_components=include_components)
+        """Export a self-contained .preset.yaml bundle with optional embedded components.
+
+        Pass ``include_memory=False`` to omit fan memories and viewer profiles.
+        """
+        rendered = self.render_preset_yaml(
+            preset_id,
+            include_components=include_components,
+            include_memory=include_memory,
+        )
         return _atomic_write_text(Path(dest_path), rendered)
 
     def parse_preset_bundle(self, src_path: str | Path) -> dict[str, Any]:

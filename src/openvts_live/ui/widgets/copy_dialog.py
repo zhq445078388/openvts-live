@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +32,36 @@ _KIND_LABELS: dict[str, str] = {
     "voice": "声线",
     "vault": "记忆库",
 }
+
+SaveFirstChoice = Literal["save", "saved", "cancel"]
+SAVE_AND_CONTINUE_TEXT = "保存并继续"
+USE_SAVED_TEXT = "使用已保存版本"
+
+
+def ask_save_before_continue(parent: QWidget | None, action: str) -> SaveFirstChoice:
+    """Ask whether unsaved edits should be saved before 「拷贝」/「导出」.
+
+    Returns ``"save"`` (save first, then continue), ``"saved"`` (continue with the
+    last saved version) or ``"cancel"``. Cancel is the default / Esc button.
+    """
+    box = QMessageBox(parent)
+    box.setWindowTitle("有未保存的修改")
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText(
+        f"你有还没保存的修改。{action}会使用最近一次保存的内容，要先保存吗？"
+    )
+    save_btn = box.addButton(SAVE_AND_CONTINUE_TEXT, QMessageBox.ButtonRole.AcceptRole)
+    saved_btn = box.addButton(USE_SAVED_TEXT, QMessageBox.ButtonRole.DestructiveRole)
+    cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel_btn)
+    box.setEscapeButton(cancel_btn)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is save_btn:
+        return "save"
+    if clicked is saved_btn:
+        return "saved"
+    return "cancel"
 
 
 class CopyAssetDialog(QDialog):
@@ -93,7 +124,8 @@ class CopyAssetDialog(QDialog):
         root.addWidget(title)
 
         subtitle = QLabel(
-            f"为「{self._original_name}」创建一份独立副本，原资产不会被修改。",
+            f"为「{self._original_name}」创建一份独立副本（按最近一次保存的内容），"
+            "原来的不会被修改。",
             self,
         )
         subtitle.setStyleSheet(MUTED_TEXT_STYLE)
@@ -110,7 +142,9 @@ class CopyAssetDialog(QDialog):
         layout.addWidget(self.name_edit)
 
         if self.asset_kind == "vault":
-            vault_hint = QLabel("记忆库将以该名称保存为独立的 .db 文件。", card)
+            vault_hint = QLabel(
+                "会用这个名字另存一个独立的记忆库，全部记忆和观众档案一起复制。", card
+            )
             vault_hint.setStyleSheet(MUTED_TEXT_STYLE)
             vault_hint.setWordWrap(True)
             layout.addWidget(vault_hint)
@@ -256,4 +290,10 @@ class CopyAssetDialog(QDialog):
         self.accept()
 
 
-__all__ = ["CopyAssetDialog"]
+__all__ = [
+    "SAVE_AND_CONTINUE_TEXT",
+    "USE_SAVED_TEXT",
+    "CopyAssetDialog",
+    "SaveFirstChoice",
+    "ask_save_before_continue",
+]

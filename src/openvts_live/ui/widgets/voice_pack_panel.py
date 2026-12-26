@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import SIGNAL, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -41,6 +42,8 @@ BANNER_BOTH_MISSING = "AI 现在既不能说话，也听不到你：需要准备
 BANNER_TTS_MISSING = "AI 还不能发出声音：需要先安装「说话声音」组件。"
 BANNER_STT_MISSING = "AI 还听不到你说话：需要下载「听音识别」组件。"
 BANNER_TEXT = BANNER_BOTH_MISSING
+TTS_DIRECT_INSTALL_TOOLTIP = "直接安装「说话声音」组件，安装完成后即可开口说话。"
+TTS_SETTINGS_TOOLTIP = "打开设置并定位到「说话声音」安装区域。"
 STT_BUTTON_TOOLTIP = "下载后 AI 才能听懂你对着麦克风说的话。"
 FRIENDLY_FAILURE_TEXT = "听音识别组件下载失败，请检查网络连接后重试。"
 
@@ -97,12 +100,14 @@ class _ModelDownloadWorker(QThread):
         tts_dir: str,
         stt_dir: str,
         cancel_event: threading.Event,
+        only: str = "all",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._tts_dir = tts_dir
         self._stt_dir = stt_dir
         self._cancel_event = cancel_event
+        self._only = str(only or "all")
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
@@ -112,7 +117,7 @@ class _ModelDownloadWorker(QThread):
             report = download_missing_voice_models(
                 tts_dir=self._tts_dir,
                 stt_dir=self._stt_dir,
-                only="all",
+                only=self._only,
                 cancel_event=self._cancel_event,
                 progress_callback=self._on_progress,
             )
@@ -145,6 +150,7 @@ class VoicePackPanel(QWidget):
     """Compact banner/row that checks voice component readiness and downloads or routes."""
 
     download_finished = Signal(bool)
+    install_tts_requested = Signal()
     open_settings_requested = Signal()
     open_settings_focus_requested = Signal(str)
 
@@ -155,14 +161,20 @@ class VoicePackPanel(QWidget):
         *,
         show_badges: bool = False,
         route_to_settings: bool = False,
+        direct_install: bool = True,
         hide_voice_badge: bool = False,
+        tier_ready_checker: Callable[[], tuple[bool, str]] | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self._show_badges = bool(show_badges)
         self._route_to_settings = bool(route_to_settings)
+        self._direct_install = bool(direct_install)
         self._hide_voice_badge = bool(hide_voice_badge)
+        self._tier_ready_checker = tier_ready_checker
+        self._tier_readiness_override: tuple[str, bool, str] | None = None
         self._action_opens_settings = False
+        self._action_installs_tts = False
         self._recommended_focus = ""
         self._worker: _ModelDownloadWorker | None = None
         self._downloading = False
@@ -257,17 +269,75 @@ class VoicePackPanel(QWidget):
         cfg = self.repo.load_config()
         return Path(cfg.audio.tts_runtime_dir), Path(cfg.audio.stt_models_dir)
 
-    def _apply_readiness(self, readiness: dict[str, Any]) -> None:
-        self._readiness = readiness
+    def _has_install_tts_receivers(self) -> bool:
+        try:
+            return int(self.receivers(SIGNAL("install_tts_requested()"))) > 0
+        except Exception:
+            return False
+
+    def _resolve_tts_tier_readiness(self, readiness: dict[str, Any]) -> tuple[bool, str]:
         tts_ready = bool(readiness.get("tts_ready"))
+        default_status = "已就绪" if tts_ready else "尚未安装"
+        tts_status_zh = str(readiness.get("tts_status_zh") or default_status)
+        if self._tier_readiness_override is not None:
+            _tier, override_ready, override_detail = self._tier_readiness_override
+            tts_ready = bool(override_ready)
+            tts_status_zh = override_detail or ("已就绪" if tts_ready else "尚未安装")
+            return tts_ready, tts_status_zh
+        if self._tier_ready_checker is not None:
+            try:
+                checked_ready, checked_detail = self._tier_ready_checker()
+                tts_ready = bool(checked_ready)
+                cleaned = str(checked_detail or "").strip()
+                tts_status_zh = cleaned or ("已就绪" if tts_ready else "尚未安装")
+            except Exception as exc:
+                logger.warning("VoicePackPanel tier_ready_checker failed: %s", exc)
+        return tts_ready, tts_status_zh
+
+    def set_tier_readiness(self, tier: str, ready: bool, detail: str = "") -> None:
+        """Override active TTS tier readiness so badges reflect the selected tier."""
+        self._tier_readiness_override = (
+            str(tier or "").strip().lower(),
+            bool(ready),
+            str(detail or "").strip(),
+        )
+        if not self._downloading:
+            if self._readiness:
+                self._apply_readiness(dict(self._readiness))
+            else:
+                self.refresh_state()
+
+    def clear_tier_readiness(self) -> None:
+        """Clear any manual tier readiness override and re-evaluate from disk/checker."""
+        self._tier_readiness_override = None
+        self.refresh_state()
+
+    def set_tier_ready_checker(
+        self, checker: Callable[[], tuple[bool, str]] | None
+    ) -> None:
+        """Attach/clear a callable returning ``(ready, status_zh)`` for the active tier."""
+        self._tier_ready_checker = checker
+        self.refresh_state()
+
+    def _apply_readiness(self, readiness: dict[str, Any]) -> None:
+        tts_ready, tts_status_zh = self._resolve_tts_tier_readiness(readiness)
         stt_fallback = bool(readiness.get("stt_ready") and readiness.get("vad_ready"))
         stt_ready = bool(readiness.get("stt_all_ready", stt_fallback))
-        all_ready = bool(readiness.get("all_ready", stt_ready and tts_ready))
-        self.voice_badge.setText(f"说话声音：{readiness.get('tts_status_zh', '尚未安装')}")
+        all_ready = bool(stt_ready and tts_ready)
+        effective = dict(readiness)
+        effective["tts_ready"] = tts_ready
+        effective["tts_status_zh"] = tts_status_zh
+        effective["all_ready"] = all_ready
+        if self._tier_readiness_override is not None:
+            effective["tts_tier"] = self._tier_readiness_override[0]
+        self._readiness = effective
+
+        self.voice_badge.setText(f"说话声音：{tts_status_zh}")
         self.hearing_badge.setText(f"听音识别：{readiness.get('stt_status_zh', '未下载')}")
         self.voice_badge.setStyleSheet(READY_BADGE_STYLE if tts_ready else MISSING_BADGE_STYLE)
         self.hearing_badge.setStyleSheet(READY_BADGE_STYLE if stt_ready else MISSING_BADGE_STYLE)
 
+        self._action_installs_tts = False
         if self._show_badges:
             self.badges_widget.setVisible(True)
             self.voice_badge.setVisible(not self._hide_voice_badge)
@@ -290,12 +360,16 @@ class VoicePackPanel(QWidget):
             self.action_btn.setVisible(False)
             self.setVisible(False)
         elif stt_ready and not tts_ready:
-            self._action_opens_settings = True
+            use_direct = self._direct_install and not self._route_to_settings
+            self._action_installs_tts = use_direct
+            self._action_opens_settings = not use_direct
             self._recommended_focus = "tts"
             self.banner_label.setText(BANNER_TTS_MISSING)
             self.banner_label.setVisible(True)
             self.action_btn.setText("安装说话声音")
-            self.action_btn.setToolTip("打开设置并定位到「说话声音」安装区域。")
+            self.action_btn.setToolTip(
+                TTS_DIRECT_INSTALL_TOOLTIP if use_direct else TTS_SETTINGS_TOOLTIP
+            )
             self.action_btn.setVisible(True)
             self.setVisible(True)
         elif tts_ready and not stt_ready:
@@ -347,6 +421,17 @@ class VoicePackPanel(QWidget):
         self.refresh_state()
 
     def _on_download_clicked(self) -> None:
+        if self._action_installs_tts:
+            if (
+                self._direct_install
+                and not self._route_to_settings
+                and self._has_install_tts_receivers()
+            ):
+                self.install_tts_requested.emit()
+                return
+            self.open_settings_focus_requested.emit(self._recommended_focus or "tts")
+            self.open_settings_requested.emit()
+            return
         if self._action_opens_settings:
             self.open_settings_focus_requested.emit(self._recommended_focus or "both")
             self.open_settings_requested.emit()
@@ -483,6 +568,8 @@ __all__ = [
     "BANNER_TTS_MISSING",
     "FRIENDLY_FAILURE_TEXT",
     "STT_BUTTON_TOOLTIP",
+    "TTS_DIRECT_INSTALL_TOOLTIP",
+    "TTS_SETTINGS_TOOLTIP",
     "VoicePackPanel",
     "drain_active_model_workers",
 ]

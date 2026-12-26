@@ -49,6 +49,7 @@ class LLMProviderPreset(BaseModel):
     protocol: LLMProtocol
     models: list[str] = Field(default_factory=list)
     api_key_required: bool = True
+    api_key_url: str = ""
     notes: str = ""
 
 
@@ -58,13 +59,15 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
         display_name="DeepSeek",
         base_url="https://api.deepseek.com/v1",
         protocol=LLMProtocol.OPENAI_CHAT,
+        api_key_url="https://platform.deepseek.com/api_keys",
         models=["deepseek-flash", "deepseek-v4-pro"],
     ),
     "dashscope": LLMProviderPreset(
         id="dashscope",
-        display_name="Alibaba DashScope (Qwen)",
+        display_name="阿里通义千问",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         protocol=LLMProtocol.OPENAI_CHAT,
+        api_key_url="https://bailian.console.aliyun.com/?apiKey=1",
         models=["qwen3.8-flash", "qwen3.7-plus", "qwen4-max"],
     ),
     "openai": LLMProviderPreset(
@@ -72,13 +75,15 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
         display_name="OpenAI",
         base_url="https://api.openai.com/v1",
         protocol=LLMProtocol.OPENAI_CHAT,
+        api_key_url="https://platform.openai.com/api-keys",
         models=["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"],
     ),
     "anthropic": LLMProviderPreset(
         id="anthropic",
-        display_name="Anthropic",
+        display_name="Anthropic (Claude)",
         base_url="https://api.anthropic.com",
         protocol=LLMProtocol.ANTHROPIC_MESSAGES,
+        api_key_url="https://console.anthropic.com/settings/keys",
         models=[
             "claude-haiku-5-5",
             "claude-sonnet-5-5",
@@ -88,9 +93,10 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
     ),
     "gemini": LLMProviderPreset(
         id="gemini",
-        display_name="Google Gemini (OpenAI-Compatible)",
+        display_name="Google Gemini",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         protocol=LLMProtocol.OPENAI_CHAT,
+        api_key_url="https://aistudio.google.com/apikey",
         models=[
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
@@ -100,9 +106,10 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
     ),
     "siliconflow": LLMProviderPreset(
         id="siliconflow",
-        display_name="SiliconFlow",
+        display_name="硅基流动（SiliconFlow）",
         base_url="https://api.siliconflow.cn/v1",
         protocol=LLMProtocol.OPENAI_CHAT,
+        api_key_url="https://cloud.siliconflow.cn/account/ak",
         models=[
             "deepseek-ai/DeepSeek-V4.1-Flash",
             "Qwen/Qwen3.8-Flash",
@@ -111,7 +118,7 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
     ),
     "ollama": LLMProviderPreset(
         id="ollama",
-        display_name="Ollama (Local)",
+        display_name="本机模型（Ollama）",
         base_url="http://127.0.0.1:11434/v1",
         protocol=LLMProtocol.OPENAI_CHAT,
         api_key_required=False,
@@ -119,7 +126,7 @@ LATEST_2026_PROVIDER_PRESETS: dict[str, LLMProviderPreset] = {
     ),
     "custom": LLMProviderPreset(
         id="custom",
-        display_name="Custom OpenAI-Compatible",
+        display_name="其他服务（自定义）",
         base_url="",
         protocol=LLMProtocol.OPENAI_CHAT,
         models=[],
@@ -210,6 +217,7 @@ class AudioConfig(BaseModel):
         default_factory=lambda: dict(_DEFAULT_POSTPROCESS_MAP)
     )
     tts_speed_multiplier: float = Field(default=1.0, ge=0.5, le=2.0)
+    speech_style: str = ""
     stt_models_dir: str = "./data/models/stt"
     echo_cooldown_ms: int = Field(default=350, ge=0, le=5000)
     barge_in_enabled: bool = False

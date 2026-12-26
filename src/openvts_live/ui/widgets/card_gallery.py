@@ -300,6 +300,7 @@ class AssetCardWidget(QFrame):
     clicked = Signal(str)
     primary_requested = Signal(str)
     edit_requested = Signal(str)
+    copy_requested = Signal(str)
     delete_requested = Signal(str)
 
     def __init__(
@@ -314,6 +315,8 @@ class AssetCardWidget(QFrame):
         show_edit: bool = True,
         show_delete: bool = True,
         parent: QWidget | None = None,
+        *,
+        show_copy: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("AssetCard")
@@ -326,6 +329,7 @@ class AssetCardWidget(QFrame):
         self._primary_text = primary_text
         self._show_edit = show_edit
         self._show_delete = show_delete
+        self._show_copy = show_copy
         self._hovered = False
         self._selected = False
 
@@ -410,6 +414,16 @@ class AssetCardWidget(QFrame):
         self.edit_btn.setStyleSheet(CARD_GHOST_BTN_STYLE)
         self.edit_btn.clicked.connect(lambda: self.edit_requested.emit(self.asset_id))
         footer.addWidget(self.edit_btn)
+
+        # Compact one-click copy (hidden unless the host page opts in and wires
+        # ``copy_requested`` to "copy + open the copy's editor").
+        self.copy_btn = QPushButton("拷贝", self.footer_container)
+        self.copy_btn.setFixedHeight(28)
+        self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_btn.setStyleSheet(CARD_GHOST_BTN_STYLE)
+        self.copy_btn.setToolTip("生成一份独立副本，原来的不会被修改")
+        self.copy_btn.clicked.connect(lambda: self.copy_requested.emit(self.asset_id))
+        footer.addWidget(self.copy_btn)
 
         self.delete_btn = QPushButton("删除", self.footer_container)
         self.delete_btn.setFixedHeight(28)
@@ -522,8 +536,9 @@ class AssetCardWidget(QFrame):
             self.primary_btn.setText(self._primary_text)
             self.primary_btn.setStyleSheet(build_card_primary_btn_style(self.category))
         self.edit_btn.setVisible(self._show_edit)
+        self.copy_btn.setVisible(self._show_copy)
         self.delete_btn.setVisible(self._show_delete)
-        has_footer = has_primary or self._show_edit or self._show_delete
+        has_footer = has_primary or self._show_edit or self._show_copy or self._show_delete
         self.divider.setVisible(has_footer)
         self.footer_container.setVisible(has_footer)
         root_layout = self.layout()
@@ -550,6 +565,14 @@ class AssetCardWidget(QFrame):
     @property
     def primary_text(self) -> str | None:
         return self._primary_text
+
+    def show_copy(self) -> bool:
+        return self._show_copy
+
+    def set_show_copy(self, visible: bool) -> None:
+        """Show or hide the footer 「拷贝」 action (emits ``copy_requested``)."""
+        self._show_copy = bool(visible)
+        self._apply_content()
 
     def is_selected(self) -> bool:
         return self._selected

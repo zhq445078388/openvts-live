@@ -79,6 +79,128 @@ PREVIEW_BUTTON_LABELS: dict[SpeechStyle, str] = {
 }
 
 _ACTIVE_PREVIEW_WORKERS: set[_VoicePreviewWorker] = set()
+_PREVIEW_ENGINE_CACHE_LOCK = threading.Lock()
+
+
+@dataclass
+class _CachedPreviewEngineEntry:
+    key: tuple[Any, ...]
+    engine: Any
+    refcount: int = 0
+    retired: bool = False
+
+
+_PREVIEW_ENGINE_CACHE: _CachedPreviewEngineEntry | None = None
+
+
+def _close_engine_safe(engine: Any | None) -> None:
+    if engine is None:
+        return
+    with contextlib.suppress(Exception):
+        engine.close()
+
+
+def _build_preview_engine_cache_key(
+    *,
+    audio_config: Any | None,
+    models_dir: str | Path,
+    speed_multiplier: float,
+    hardware_report: Any | None = None,
+) -> tuple[Any, ...]:
+    if audio_config is not None:
+        tier = normalize_tts_tier(str(getattr(audio_config, "tts_tier", "low") or "low"))
+        runtime_dir = str(getattr(audio_config, "tts_runtime_dir", "") or models_dir or "")
+        qwen_venv = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip()
+        device_pref = str(
+            getattr(audio_config, "tts_device", "")
+            or getattr(audio_config, "tts_device_mode", "")
+            or ""
+        )
+        speed_mul = round(
+            float(getattr(audio_config, "tts_speed_multiplier", speed_multiplier)), 4
+        )
+        language = str(getattr(audio_config, "tts_language", "") or "")
+        if isinstance(hardware_report, dict):
+            best_gpu = hardware_report.get("best_gpu")
+            hw_key = str(best_gpu.get("name", "")) if isinstance(best_gpu, dict) else ""
+        else:
+            hw_key = str(hardware_report) if hardware_report is not None else ""
+        return ("config", tier, runtime_dir, qwen_venv, device_pref, speed_mul, language, hw_key)
+    return ("direct", "low", str(models_dir or ""), round(float(speed_multiplier), 4))
+
+
+def _acquire_cached_preview_engine(
+    key: tuple[Any, ...],
+    factory: Callable[[], Any],
+) -> _CachedPreviewEngineEntry:
+    global _PREVIEW_ENGINE_CACHE
+    with _PREVIEW_ENGINE_CACHE_LOCK:
+        current = _PREVIEW_ENGINE_CACHE
+        if current is not None and not current.retired and current.key == key:
+            current.refcount += 1
+            return current
+
+    created = factory()
+    to_close: Any | None = None
+    with _PREVIEW_ENGINE_CACHE_LOCK:
+        current = _PREVIEW_ENGINE_CACHE
+        if current is not None and not current.retired and current.key == key:
+            current.refcount += 1
+            to_close = created
+            chosen = current
+        else:
+            if current is not None:
+                current.retired = True
+                if current.refcount <= 0:
+                    to_close = current.engine
+            chosen = _CachedPreviewEngineEntry(key=key, engine=created, refcount=1)
+            _PREVIEW_ENGINE_CACHE = chosen
+    _close_engine_safe(to_close)
+    return chosen
+
+
+def _release_cached_preview_engine(
+    entry: _CachedPreviewEngineEntry,
+    *,
+    invalidate: bool = False,
+) -> None:
+    global _PREVIEW_ENGINE_CACHE
+    to_close: Any | None = None
+    with _PREVIEW_ENGINE_CACHE_LOCK:
+        entry.refcount = max(0, entry.refcount - 1)
+        if invalidate:
+            entry.retired = True
+            if _PREVIEW_ENGINE_CACHE is entry:
+                _PREVIEW_ENGINE_CACHE = None
+        if entry.retired and entry.refcount <= 0:
+            to_close = entry.engine
+            entry.engine = None
+    _close_engine_safe(to_close)
+
+
+def invalidate_cached_preview_engine() -> None:
+    """Drop any cached preview synthesizer (e.g. after install/repair or tier change)."""
+    global _PREVIEW_ENGINE_CACHE
+    to_close: Any | None = None
+    with _PREVIEW_ENGINE_CACHE_LOCK:
+        current = _PREVIEW_ENGINE_CACHE
+        _PREVIEW_ENGINE_CACHE = None
+        if current is not None:
+            current.retired = True
+            if current.refcount <= 0:
+                to_close = current.engine
+                current.engine = None
+    _close_engine_safe(to_close)
+
+
+def _split_preview_status(message: str) -> tuple[str, str]:
+    """Split ``试听完成（detail）`` into plain display text and tooltip detail."""
+    raw = str(message or "")
+    prefix = "试听完成（"
+    if raw.startswith(prefix) and raw.endswith("）"):
+        detail = raw[len(prefix) : -1].strip()
+        return "试听完成", detail
+    return raw, ""
 
 
 def drain_active_preview_workers(timeout_ms: int = 3000) -> int:
@@ -161,6 +283,7 @@ class _VoicePreviewWorker(QObject):
         shared_engine: Any | None = None,
         hardware_report: Any | None = None,
         preview_text: str = "你好，这是当前混合声音的试听效果。",
+        use_engine_cache: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -177,6 +300,7 @@ class _VoicePreviewWorker(QObject):
         self._shared_engine = shared_engine
         self._hardware_report = hardware_report
         self._preview_text = preview_text
+        self._use_engine_cache = bool(use_engine_cache)
         self._stop_requested = threading.Event()
         self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -271,6 +395,8 @@ class _VoicePreviewWorker(QObject):
     def run(self) -> None:
         loop: asyncio.AbstractEventLoop | None = None
         engine: Any | None = None
+        cached_entry: _CachedPreviewEngineEntry | None = None
+        invalidate_cache_on_exit = False
         owns_engine = False
         active_tier = self._resolve_active_tier()
         try:
@@ -283,26 +409,40 @@ class _VoicePreviewWorker(QObject):
             from openvts_live.tts.playback import AudioPlayer
             from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
-            if self._shared_engine is not None:
-                engine = self._shared_engine
-                owns_engine = False
-            elif self._audio_config is not None:
-                if self._hardware_report is not None:
-                    engine = create_tts_engine(
-                        self._audio_config,
-                        hardware_report=self._hardware_report,
-                    )
-                else:
-                    engine = create_tts_engine(self._audio_config)
-                owns_engine = True
-            else:
-                engine = OpenVoiceMixerTTSEngine(
+            def _create_preview_engine() -> Any:
+                if self._audio_config is not None:
+                    if self._hardware_report is not None:
+                        return create_tts_engine(
+                            self._audio_config,
+                            hardware_report=self._hardware_report,
+                        )
+                    return create_tts_engine(self._audio_config)
+                return OpenVoiceMixerTTSEngine(
                     runtime_dir=self._models_dir,
                     speed_multiplier=self._speed_multiplier,
                 )
+
+            if self._shared_engine is not None:
+                engine = self._shared_engine
+                owns_engine = False
+            elif self._use_engine_cache:
+                cache_key = _build_preview_engine_cache_key(
+                    audio_config=self._audio_config,
+                    models_dir=self._models_dir,
+                    speed_multiplier=self._speed_multiplier,
+                    hardware_report=self._hardware_report,
+                )
+                cached_entry = _acquire_cached_preview_engine(
+                    cache_key, _create_preview_engine
+                )
+                engine = cached_entry.engine
+                owns_engine = False
+            else:
+                engine = _create_preview_engine()
                 owns_engine = True
             active_tier = self._resolve_active_tier(engine)
             if not self._headless and not engine.is_real_model_ready():
+                invalidate_cache_on_exit = True
                 tier_label = VOICE_TIER_NAMES_ZH.get(active_tier, "说话声音")
                 reason = f"「{tier_label}」组件尚未安装或未就绪。"
                 self.install_needed.emit(active_tier, reason)
@@ -332,6 +472,7 @@ class _VoicePreviewWorker(QObject):
             if not self._headless and (
                 audio.engine_name == ENGINE_NAME_FALLBACK or audio.samples.size == 0
             ):
+                invalidate_cache_on_exit = True
                 detail = (
                     audio.synthesis_mode_detail
                     or "语音模型未能正常加载，请检查语音运行时是否完整。"
@@ -375,6 +516,7 @@ class _VoicePreviewWorker(QObject):
                 else:
                     self.finished_preview.emit(True, "试听完成")
         except (ModuleNotFoundError, ImportError) as exc:
+            invalidate_cache_on_exit = True
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
             else:
@@ -385,15 +527,19 @@ class _VoicePreviewWorker(QObject):
                     )
                 self.finished_preview.emit(False, f"试听失败：{friendly_error_zh(exc)}")
         except Exception as exc:
+            invalidate_cache_on_exit = True
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
             else:
                 logger.warning("Voice preview failed: %s", exc)
                 self.finished_preview.emit(False, f"试听失败：{friendly_error_zh(exc)}")
         finally:
-            if engine is not None and owns_engine:
-                with contextlib.suppress(Exception):
-                    engine.close()
+            if cached_entry is not None:
+                _release_cached_preview_engine(
+                    cached_entry, invalidate=invalidate_cache_on_exit
+                )
+            elif engine is not None and owns_engine:
+                _close_engine_safe(engine)
             with self._state_lock:
                 self._player = None
                 self._loop = None
@@ -450,12 +596,27 @@ class _RatioBarWidget(QWidget):
 
 
 class TrackVoicePickerDialog(QDialog):
-    """Independent secondary modal to pick a built-in MeloTTS voice (7) or local audio files."""
+    """Independent secondary modal to pick a built-in voice (7) or local audio files."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        repo: AssetRepository | None = None,
+        audio_config: Any | None = None,
+        models_dir: str | Path | None = None,
+        synthesizer_provider: Callable[[], Any] | None = None,
+        hardware_report: Any | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("添加音色")
+        self.setWindowTitle("添加素材声音")
         self.resize(640, 500)
+        self._repo = repo
+        self._audio_config = audio_config
+        self._models_dir = models_dir
+        self._synthesizer_provider = synthesizer_provider
+        self._hardware_report = hardware_report
+        self._preview_worker: _VoicePreviewWorker | None = None
         self._gender_filter: VoiceMixerGenderHint = "female"
         self._style_filter: str = "全部"
         self._lang_filter: VoiceMixerLanguage | None = None
@@ -465,15 +626,20 @@ class TrackVoicePickerDialog(QDialog):
         self._build_ui()
         self._refresh_catalog()
 
+    def set_synthesizer_provider(self, provider: Callable[[], Any] | None) -> None:
+        """Inject or clear a live synthesizer provider used for candidate auditions."""
+        self._synthesizer_provider = provider
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
         self.tabs = QTabWidget(self)
+        self.tabs.currentChanged.connect(lambda _idx: self._stop_preview_worker())
         root.addWidget(self.tabs, 1)
 
-        # Tab 1: Built-in 7 MeloTTS speakers
+        # Tab 1: Built-in 7 speakers
         builtin_tab = QWidget(self.tabs)
         b_layout = QVBoxLayout(builtin_tab)
         b_layout.setSpacing(8)
@@ -497,7 +663,7 @@ class TrackVoicePickerDialog(QDialog):
         b_layout.addLayout(lang_row)
 
         self.search_input = QLineEdit(builtin_tab)
-        self.search_input.setPlaceholderText("搜索内置音色，例如：中文、日语、美式英语")
+        self.search_input.setPlaceholderText("搜索素材声音，例如：中文、日语、美式英语")
         self.search_input.textChanged.connect(self._refresh_catalog)
         b_layout.addWidget(self.search_input)
 
@@ -514,8 +680,8 @@ class TrackVoicePickerDialog(QDialog):
         f_layout.setSpacing(8)
 
         file_hint = QLabel(
-            "选择一个或多个清晰干声片段作为混音素材（推荐 10–30 秒）。"
-            "请仅使用本人或已获明确授权的录音。",
+            "选择没有背景音乐、没有杂音的清晰说话录音（每段 10–30 秒最好）。"
+            "只用你自己或已获授权的录音。",
             file_tab,
         )
         file_hint.setWordWrap(True)
@@ -540,7 +706,15 @@ class TrackVoicePickerDialog(QDialog):
 
         # Footer buttons
         footer = QHBoxLayout()
-        footer.addStretch(1)
+        self.preview_btn = PushButton("试听", self)
+        self.preview_btn.setToolTip("先听一下当前选中的候选声音")
+        self.preview_btn.clicked.connect(self._on_preview_clicked)
+        footer.addWidget(self.preview_btn)
+
+        self.preview_status_label = QLabel("", self)
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        footer.addWidget(self.preview_status_label, 1)
+
         self.cancel_btn = PushButton("取消", self)
         self.cancel_btn.clicked.connect(self.reject)
         footer.addWidget(self.cancel_btn)
@@ -550,6 +724,173 @@ class TrackVoicePickerDialog(QDialog):
         footer.addWidget(self.confirm_btn)
         root.addLayout(footer)
 
+    def _is_headless_mode(self) -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+
+    def _build_preview_request(self) -> tuple[VoicePack, str] | None:
+        if self.tabs.currentIndex() == 0:
+            entry = self._selected_entry
+            if entry is None:
+                return None
+            pack = VoicePack(
+                id=f"preview_{entry.id}",
+                name=entry.name,
+                is_builtin=True,
+                gender=(
+                    VoiceGender.FEMALE
+                    if entry.gender == "female"
+                    else VoiceGender.MALE
+                    if entry.gender == "male"
+                    else VoiceGender.MIXED
+                ),
+                tracks=[
+                    VoiceTrack(
+                        index=0,
+                        source_type=VoiceTrackSourceType.BUILTIN,
+                        voice_id=entry.id,
+                        weight=1.0,
+                    )
+                ],
+            )
+            sample_text = (
+                entry.preview_text.strip()
+                if getattr(entry, "preview_text", "")
+                else "你好，这是当前候选声音的试听效果。"
+            )
+            return pack, sample_text
+
+        if not self._selected_files:
+            return None
+        pack = VoicePack(
+            id="preview_files",
+            name="文件参考声音",
+            is_builtin=False,
+            gender=VoiceGender.MIXED,
+            tracks=[
+                VoiceTrack(
+                    index=0,
+                    source_type=VoiceTrackSourceType.FILES,
+                    file_paths=list(self._selected_files),
+                    weight=1.0,
+                )
+            ],
+        )
+        return pack, "你好，这是当前参考录音的试听效果。"
+
+    def _on_preview_clicked(self) -> None:
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._stop_preview_worker()
+            self.preview_status_label.setText("试听已取消")
+            self.preview_status_label.setToolTip("")
+            return
+
+        req = self._build_preview_request()
+        if req is None:
+            self.preview_status_label.setText("请先选择一个素材声音")
+            self.preview_status_label.setToolTip("")
+            return
+        pack, preview_text = req
+
+        audio_config = self._audio_config
+        models_dir: str | Path = self._models_dir or ""
+        output_device: str | None = None
+        speed_multiplier = 1.0
+        if audio_config is None and self._repo is not None:
+            cfg = self._repo.load_config()
+            audio_config = cfg.audio
+        if audio_config is not None:
+            models_dir = models_dir or getattr(audio_config, "tts_runtime_dir", "")
+            output_device = getattr(audio_config, "output_device", None) or None
+            speed_multiplier = float(getattr(audio_config, "tts_speed_multiplier", 1.0))
+
+        shared_engine = (
+            self._synthesizer_provider()
+            if callable(self._synthesizer_provider)
+            else None
+        )
+        self.preview_btn.setText("停止试听")
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.preview_status_label.setText("正在试听…")
+        self.preview_status_label.setToolTip("")
+        worker = _VoicePreviewWorker(
+            pack,
+            models_dir=models_dir,
+            output_device=output_device,
+            headless=self._is_headless_mode(),
+            speed_multiplier=speed_multiplier,
+            audio_config=audio_config,
+            shared_engine=shared_engine,
+            hardware_report=self._hardware_report,
+            preview_text=preview_text,
+            parent=None,
+        )
+        _ACTIVE_PREVIEW_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_PREVIEW_WORKERS.discard(w))
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            status_sig.connect(
+                lambda message, w=worker: self._on_preview_status(message, w)
+            )
+        worker.finished_preview.connect(
+            lambda ok, message, w=worker: self._on_preview_finished(ok, message, w)
+        )
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_status(
+        self,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self.preview_status_label.setText(message)
+
+    def _on_preview_finished(
+        self,
+        ok: bool,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self._preview_worker = None
+        self.preview_btn.setText("试听")
+        display_text, tooltip_detail = _split_preview_status(message) if ok else (message, "")
+        self.preview_status_label.setStyleSheet(
+            "color: #b45309; font-size: 12px;"
+            if display_text.startswith("⚠")
+            else MUTED_TEXT_STYLE
+        )
+        self.preview_status_label.setText(display_text)
+        self.preview_status_label.setToolTip(tooltip_detail)
+
+    def _stop_preview_worker(self) -> None:
+        worker = self._preview_worker
+        self._preview_worker = None
+        self.preview_btn.setText("试听")
+        if worker is None:
+            return
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                status_sig.disconnect()
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.finished_preview.disconnect()
+        worker.request_stop()
+        if worker.isRunning() and not worker.wait(3000):
+            logger.warning("Track preview worker still finishing after 3s; detaching safely.")
+            worker.setParent(None)
+            _ACTIVE_PREVIEW_WORKERS.add(worker)
+
+    def done(self, result: int) -> None:
+        self._stop_preview_worker()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_preview_worker()
+        super().closeEvent(event)
+
     def _set_lang(self, lang: VoiceMixerLanguage | None) -> None:
         self._lang_filter = lang
         mapping = {"全部": None, "中文": "ZH", "日语": "JP", "英文": "EN"}
@@ -558,6 +899,7 @@ class TrackVoicePickerDialog(QDialog):
         self._refresh_catalog()
 
     def _refresh_catalog(self) -> None:
+        self._stop_preview_worker()
         self.voice_list.clear()
         entries = filter_voicemixer_presets(
             language=self._lang_filter,
@@ -582,6 +924,8 @@ class TrackVoicePickerDialog(QDialog):
         previous: QListWidgetItem | None,
     ) -> None:
         del previous
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._stop_preview_worker()
         if current is None:
             self._selected_entry = None
             return
@@ -625,8 +969,8 @@ class TrackVoicePickerDialog(QDialog):
         if self.tabs.currentIndex() == 0:
             if self._selected_entry is None:
                 InfoBar.warning(
-                    title="未选择音色",
-                    content="请先选择一个内置音色。",
+                    title="未选择素材声音",
+                    content="请先选择一个内置声音。",
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
@@ -703,6 +1047,12 @@ class VoiceMixerDialog(QDialog):
 
         self._tracks: list[_MixerTrackState] = []
         self._track_widgets: list[tuple[QFrame, QLabel, QSlider, PushButton]] = []
+        self._is_new_mix: bool = initial_pack is None
+        self._name_auto_managed: bool = initial_pack is None
+        self._updating_name_programmatically: bool = False
+        self._initial_snapshot: tuple[
+            str, tuple[tuple[str, str | None, tuple[str, ...], int], ...]
+        ] = ("", ())
 
         self._build_ui()
         if initial_pack is not None:
@@ -710,6 +1060,71 @@ class VoiceMixerDialog(QDialog):
         else:
             self._tracks = [_MixerTrackState(weight=50), _MixerTrackState(weight=50)]
             self._rebuild_track_rows()
+            self._initial_snapshot = self._draft_snapshot()
+
+    def set_synthesizer_provider(self, provider: Callable[[], Any] | None) -> None:
+        """Inject or clear a live synthesizer provider used for auditions."""
+        self._synthesizer_provider = provider
+
+    def _draft_snapshot(
+        self,
+    ) -> tuple[str, tuple[tuple[str, str | None, tuple[str, ...], int], ...]]:
+        tracks_sig = tuple(
+            (
+                t.source_type.value,
+                t.voice_id,
+                tuple(t.file_paths),
+                int(t.weight),
+            )
+            for t in self._tracks
+        )
+        return (self.name_edit.text().strip(), tracks_sig)
+
+    def has_unsaved_changes(self) -> bool:
+        """Return True if the user changed the name, tracks, or weights since opening."""
+        return self._draft_snapshot() != self._initial_snapshot
+
+    @staticmethod
+    def _short_track_display_name(track: _MixerTrackState) -> str:
+        if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
+            if len(track.file_paths) == 1:
+                return Path(track.file_paths[0]).stem
+            return track.label or Path(track.file_paths[0]).stem
+        raw = (track.label or "").strip()
+        if raw.startswith("默认") and len(raw) > 2:
+            raw = raw[2:].strip()
+        return raw
+
+    def _suggest_default_voice_name(self) -> str:
+        names: list[str] = []
+        for track in self._tracks:
+            if track.source_type == VoiceTrackSourceType.EMPTY:
+                continue
+            label = self._short_track_display_name(track)
+            if label and label not in names:
+                names.append(label)
+        if not names:
+            return ""
+        if len(names) == 1:
+            return f"{names[0]} 混音"
+        if len(names) == 2:
+            return f"{names[0]} + {names[1]}"
+        return f"{names[0]} + {names[1]} 等 {len(names)} 种声音"
+
+    def _refresh_auto_voice_name(self) -> None:
+        if not (self._is_new_mix and self._name_auto_managed):
+            return
+        suggested = self._suggest_default_voice_name()
+        self._updating_name_programmatically = True
+        try:
+            self.name_edit.setText(suggested)
+        finally:
+            self._updating_name_programmatically = False
+
+    def _on_name_edited(self, _text: str) -> None:
+        if self._updating_name_programmatically:
+            return
+        self._name_auto_managed = False
 
     @staticmethod
     def _resolve_track_label(track: VoiceTrack) -> str:
@@ -730,6 +1145,8 @@ class VoiceMixerDialog(QDialog):
         self._editing_id = pack.id
         self._existing_gender = pack.gender
         self._existing_builtin = bool(pack.is_builtin)
+        self._is_new_mix = False
+        self._name_auto_managed = False
         self._tracks = []
         if pack.tracks:
             for track in pack.tracks:
@@ -747,8 +1164,13 @@ class VoiceMixerDialog(QDialog):
                 _MixerTrackState(weight=50),
                 _MixerTrackState(weight=50),
             ]
-        self.name_edit.setText(pack.name)
+        self._updating_name_programmatically = True
+        try:
+            self.name_edit.setText(pack.name)
+        finally:
+            self._updating_name_programmatically = False
         self._rebuild_track_rows()
+        self._initial_snapshot = self._draft_snapshot()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -756,9 +1178,10 @@ class VoiceMixerDialog(QDialog):
         root.setSpacing(12)
 
         name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("声线名称", self))
+        name_row.addWidget(QLabel("声音名称", self))
         self.name_edit = QLineEdit(self)
-        self.name_edit.setPlaceholderText("例如：清甜晚安音")
+        self.name_edit.setPlaceholderText("例如：清甜晚安音（留空会根据素材声音自动命名）")
+        self.name_edit.textEdited.connect(self._on_name_edited)
         name_row.addWidget(self.name_edit, 1)
         root.addLayout(name_row)
 
@@ -769,8 +1192,7 @@ class VoiceMixerDialog(QDialog):
         self.ratio_bar = _RatioBarWidget(ratio_card)
         ratio_layout.addWidget(self.ratio_bar)
         self.blend_tip_label = QLabel(
-            "支持最多 12 轨声音混合与中/英/日三语输出。"
-            "合规提示：请仅使用本人或已获明确授权的录音。",
+            "最多混合 12 种声音（12 轨）；只用你自己或已获授权的录音",
             ratio_card,
         )
         self.blend_tip_label.setToolTip(
@@ -795,7 +1217,7 @@ class VoiceMixerDialog(QDialog):
 
         add_row = QHBoxLayout()
         add_row.setSpacing(6)
-        self.add_track_btn = PushButton("＋ 添加轨道", self)
+        self.add_track_btn = PushButton("＋ 添加素材声音", self)
         self.add_track_btn.clicked.connect(self._on_add_track)
         add_row.addWidget(self.add_track_btn)
         add_row.addStretch(1)
@@ -829,7 +1251,7 @@ class VoiceMixerDialog(QDialog):
         self.cancel_btn = PushButton("取消", self)
         self.cancel_btn.clicked.connect(self.reject)
         footer.addWidget(self.cancel_btn)
-        self.save_btn = PrimaryPushButton("保存声线", self)
+        self.save_btn = PrimaryPushButton("保存声音", self)
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
         root.addLayout(footer)
@@ -859,18 +1281,18 @@ class VoiceMixerDialog(QDialog):
             dot.setStyleSheet(f"background-color: {color}; border-radius: 5px;")
             top.addWidget(dot)
 
-            title = QLabel(f"轨道 {idx + 1}", row_card)
+            title = QLabel(f"素材声音 {idx + 1}", row_card)
             title.setStyleSheet("font-weight: 600; color: #111827;")
             top.addWidget(title)
 
-            source_label = QLabel(track.label or "未选择音色", row_card)
+            source_label = QLabel(track.label or "未选择素材声音", row_card)
             source_label.setStyleSheet(
                 MUTED_TEXT_STYLE if not track.label else "color: #1f2937; font-size: 12px;"
             )
             top.addWidget(source_label, 1)
 
             # Compact button with NO extra subtext!
-            pick_btn = PushButton("＋ 添加音色" if not track.label else "更换音色", row_card)
+            pick_btn = PushButton("＋ 添加音色" if not track.label else "更换素材声音", row_card)
             pick_btn.clicked.connect(lambda checked=False, i=idx: self._on_pick_track_voice(i))
             top.addWidget(pick_btn)
 
@@ -930,9 +1352,18 @@ class VoiceMixerDialog(QDialog):
             return
         self._tracks.pop(index)
         self._rebuild_track_rows()
+        self._refresh_auto_voice_name()
 
     def _on_pick_track_voice(self, index: int) -> None:
-        dialog = TrackVoicePickerDialog(self)
+        cfg = self.repo.load_config()
+        dialog = TrackVoicePickerDialog(
+            self,
+            repo=self.repo,
+            audio_config=cfg.audio,
+            models_dir=cfg.audio.tts_runtime_dir,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         chosen = dialog.selected_source()
@@ -944,6 +1375,7 @@ class VoiceMixerDialog(QDialog):
         track.file_paths = chosen["file_paths"]
         track.label = chosen["label"]
         self._rebuild_track_rows()
+        self._refresh_auto_voice_name()
 
     def _infer_gender(self, tracks: list[VoiceTrack]) -> VoiceGender:
         genders: set[str] = set()
@@ -1018,10 +1450,11 @@ class VoiceMixerDialog(QDialog):
 
         pack = self._build_pack_from_state(
             voice_id=self._editing_id or "preview_voice",
-            name=self.name_edit.text().strip() or "试听声线",
+            name=self.name_edit.text().strip() or "试听声音",
         )
         if pack is None:
-            self.preview_status_label.setText("请先在至少一条轨道添加音色")
+            self.preview_status_label.setText("请先在至少一个素材声音里添加声音")
+            self.preview_status_label.setToolTip("")
             return
 
         cfg = self.repo.load_config()
@@ -1130,6 +1563,7 @@ class VoiceMixerDialog(QDialog):
         )
         self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         if install_ok:
+            invalidate_cached_preview_engine()
             self._last_install_needed = None
             self._install_retry_attempted = False
             self.preview_status_label.setText("语音组件安装完成，可以点击试听了。")
@@ -1143,7 +1577,6 @@ class VoiceMixerDialog(QDialog):
         message: str,
         worker: _VoicePreviewWorker | None = None,
     ) -> None:
-        del ok
         if worker is not None and worker is not self._preview_worker:
             return
         retry_style = self._active_preview_style or self._speech_style
@@ -1169,13 +1602,16 @@ class VoiceMixerDialog(QDialog):
                 ).strip(),
             )
             if install_ok:
+                invalidate_cached_preview_engine()
                 self._last_install_needed = None
                 self._refresh_install_engine_btn()
                 self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+                self.preview_status_label.setToolTip("")
                 self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
                 self._on_preview(retry_style, _is_retry=True)
                 return
             self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setToolTip("")
             self.preview_status_label.setText(
                 install_msg
                 if install_msg and "失败" in install_msg
@@ -1183,11 +1619,13 @@ class VoiceMixerDialog(QDialog):
             )
             self.install_engine_btn.setVisible(True)
             return
-        if message.startswith("⚠"):
+        display_text, tooltip_detail = _split_preview_status(message) if ok else (message, "")
+        if display_text.startswith("⚠"):
             self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
         else:
             self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
-        self.preview_status_label.setText(message)
+        self.preview_status_label.setText(display_text)
+        self.preview_status_label.setToolTip(tooltip_detail)
 
     def _stop_preview_worker(self) -> None:
         worker = self._preview_worker
@@ -1212,6 +1650,18 @@ class VoiceMixerDialog(QDialog):
             worker.setParent(None)
             _ACTIVE_PREVIEW_WORKERS.add(worker)
 
+    def reject(self) -> None:
+        if self.has_unsaved_changes() and not ask_confirm(
+            self,
+            "放弃未保存的声音修改？",
+            "你修改的内容还没有保存，关闭后会丢失这些修改。",
+            confirm_text="放弃修改",
+            cancel_text="继续编辑",
+        ):
+            return
+        self._stop_preview_worker()
+        super().reject()
+
     def done(self, result: int) -> None:
         self._stop_preview_worker()
         super().done(result)
@@ -1222,10 +1672,19 @@ class VoiceMixerDialog(QDialog):
 
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
+        if not name and self._is_new_mix:
+            suggested = self._suggest_default_voice_name()
+            if suggested:
+                name = suggested
+                self._updating_name_programmatically = True
+                try:
+                    self.name_edit.setText(suggested)
+                finally:
+                    self._updating_name_programmatically = False
         if not name:
             InfoBar.warning(
                 title="请填写名称",
-                content="请先输入声线名称。",
+                content="请先输入声音名称。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1237,8 +1696,8 @@ class VoiceMixerDialog(QDialog):
         )
         if pack is None:
             InfoBar.warning(
-                title="还没有音色",
-                content="请至少在一条轨道里添加音色。",
+                title="还没有素材声音",
+                content="请至少选择一个素材声音。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1246,6 +1705,7 @@ class VoiceMixerDialog(QDialog):
 
         self.repo.save_voice_pack(pack)
         self.saved_pack = pack
+        self._initial_snapshot = self._draft_snapshot()
         self.accept()
 
 
@@ -1272,8 +1732,13 @@ class VoicePickerWidget(QWidget):
         self._hardware_report = hardware_report
         self._selected_voice_id: str = DEFAULT_FEMALE_VOICE_ID
         self._staged_pack: VoicePack | None = None
+        self._preview_worker: _VoicePreviewWorker | None = None
         self._build_ui()
         self.refresh()
+
+    def set_synthesizer_provider(self, provider: Callable[[], Any] | None) -> None:
+        """Inject or clear a live synthesizer provider shared with auditions and mixer."""
+        self._synthesizer_provider = provider
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -1282,7 +1747,7 @@ class VoicePickerWidget(QWidget):
 
         card, layout = make_card(self)
         top_row = QHBoxLayout()
-        title = QLabel("选择声线", card)
+        title = QLabel("选择声音", card)
         title.setStyleSheet(SUBTITLE_TEXT_STYLE)
         top_row.addWidget(title)
         top_row.addStretch(1)
@@ -1302,7 +1767,7 @@ class VoicePickerWidget(QWidget):
 
         # Built-in quick pair (ids kept for compatibility): builtin_female = Chinese,
         # builtin_male = Japanese; both are female voices, so label by language.
-        base_label = QLabel("基础声线", card)
+        base_label = QLabel("基础声音", card)
         base_label.setStyleSheet(MUTED_TEXT_STYLE)
         layout.addWidget(base_label)
 
@@ -1321,7 +1786,7 @@ class VoicePickerWidget(QWidget):
         base_row.addStretch(1)
         layout.addLayout(base_row)
 
-        self.more_builtin_label = QLabel("内置声线", card)
+        self.more_builtin_label = QLabel("内置声音", card)
         self.more_builtin_label.setStyleSheet(MUTED_TEXT_STYLE)
         layout.addWidget(self.more_builtin_label)
 
@@ -1332,7 +1797,7 @@ class VoicePickerWidget(QWidget):
 
         # Custom section
         custom_header = QHBoxLayout()
-        custom_label = QLabel("我的原创声线", card)
+        custom_label = QLabel("我的声音", card)
         custom_label.setStyleSheet(MUTED_TEXT_STYLE)
         custom_header.addWidget(custom_label)
         custom_header.addStretch(1)
@@ -1347,12 +1812,159 @@ class VoicePickerWidget(QWidget):
         layout.addWidget(self.custom_list)
 
         self.empty_custom_label = QLabel(
-            "还没有原创声线，点击右上角「＋ 创建声音」开始混合。", card
+            "还没有自定义声音，点击右上角「＋ 创建声音」开始混合。", card
         )
         self.empty_custom_label.setStyleSheet(MUTED_TEXT_STYLE)
         layout.addWidget(self.empty_custom_label)
 
+        # Inline selection actions: direct audition & edit without leaving the picker
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        self.preview_status_label = QLabel("", card)
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        action_row.addWidget(self.preview_status_label, 1)
+
+        self.preview_btn = PushButton("试听", card)
+        self.preview_btn.setToolTip("直接试听当前选中的声音")
+        self.preview_btn.clicked.connect(self._on_preview_clicked)
+        action_row.addWidget(self.preview_btn)
+
+        self.edit_btn = PushButton("编辑", card)
+        self.edit_btn.setToolTip("编辑当前选中的声音")
+        self.edit_btn.clicked.connect(self._on_edit_selected)
+        action_row.addWidget(self.edit_btn)
+        layout.addLayout(action_row)
+
         root.addWidget(card)
+
+    def _is_headless_mode(self) -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+
+    def _get_selected_pack(self) -> VoicePack | None:
+        if self._selected_voice_id == STAGED_VOICE_ID:
+            return self._staged_pack
+        if not self._selected_voice_id or self._selected_voice_id.startswith("__"):
+            return None
+        return self.repo.get_voice_pack(self._selected_voice_id)
+
+    def _update_action_buttons(self) -> None:
+        if self._selected_voice_id == STAGED_VOICE_ID and self._staged_pack is not None:
+            self.delete_btn.setEnabled(False)
+            self.preview_btn.setEnabled(True)
+            self.edit_btn.setEnabled(False)
+            self.edit_btn.setToolTip("导入的声音尚未保存，完成创建后再编辑")
+            return
+        pack = self._get_selected_pack()
+        has_pack = pack is not None
+        is_custom = pack is not None and not pack.is_builtin
+        self.delete_btn.setEnabled(is_custom)
+        self.preview_btn.setEnabled(has_pack)
+        self.edit_btn.setEnabled(has_pack)
+        if pack is None:
+            self.edit_btn.setToolTip("请先选择一个声音")
+        elif pack.is_builtin:
+            self.edit_btn.setToolTip("基于这个内置声音创建可编辑副本")
+        else:
+            self.edit_btn.setToolTip("编辑当前选中的声音")
+
+    def _on_preview_clicked(self) -> None:
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._stop_preview_worker()
+            self.preview_status_label.setText("试听已取消")
+            self.preview_status_label.setToolTip("")
+            return
+        pack = self._get_selected_pack()
+        if pack is None:
+            self.preview_status_label.setText("请先选择一个声音")
+            self.preview_status_label.setToolTip("")
+            return
+        cfg = self.repo.load_config()
+        shared_engine = (
+            self._synthesizer_provider()
+            if callable(self._synthesizer_provider)
+            else None
+        )
+        self.preview_btn.setText("停止试听")
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.preview_status_label.setText("正在试听…")
+        self.preview_status_label.setToolTip("")
+        worker = _VoicePreviewWorker(
+            pack,
+            models_dir=cfg.audio.tts_runtime_dir,
+            output_device=cfg.audio.output_device or None,
+            headless=self._is_headless_mode(),
+            speed_multiplier=float(getattr(cfg.audio, "tts_speed_multiplier", 1.0)),
+            audio_config=cfg.audio,
+            shared_engine=shared_engine,
+            hardware_report=self._hardware_report,
+            parent=None,
+        )
+        _ACTIVE_PREVIEW_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_PREVIEW_WORKERS.discard(w))
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            status_sig.connect(
+                lambda message, w=worker: self._on_preview_status(message, w)
+            )
+        worker.finished_preview.connect(
+            lambda ok, message, w=worker: self._on_preview_finished(ok, message, w)
+        )
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_status(
+        self,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self.preview_status_label.setText(message)
+
+    def _on_preview_finished(
+        self,
+        ok: bool,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+    ) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
+        self._preview_worker = None
+        self.preview_btn.setText("试听")
+        display_text, tooltip_detail = _split_preview_status(message) if ok else (message, "")
+        self.preview_status_label.setStyleSheet(
+            "color: #b45309; font-size: 12px;"
+            if display_text.startswith("⚠")
+            else MUTED_TEXT_STYLE
+        )
+        self.preview_status_label.setText(display_text)
+        self.preview_status_label.setToolTip(tooltip_detail)
+
+    def _stop_preview_worker(self) -> None:
+        worker = self._preview_worker
+        self._preview_worker = None
+        self.preview_btn.setText("试听")
+        if worker is None:
+            return
+        status_sig = getattr(worker, "status_changed", None)
+        if status_sig is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                status_sig.disconnect()
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.finished_preview.disconnect()
+        worker.request_stop()
+        if worker.isRunning() and not worker.wait(3000):
+            logger.warning("Picker preview worker still finishing after 3s; detaching safely.")
+            worker.setParent(None)
+            _ACTIVE_PREVIEW_WORKERS.add(worker)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_preview_worker()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_preview_worker()
+        super().closeEvent(event)
 
     def refresh(self) -> None:
         packs = self.repo.list_voice_packs()
@@ -1368,7 +1980,7 @@ class VoicePickerWidget(QWidget):
             active_tracks = sum(
                 1 for t in pack.tracks if t.source_type != VoiceTrackSourceType.EMPTY
             )
-            item = QListWidgetItem(f"{pack.name}  （内置 · {active_tracks} 条音色）")
+            item = QListWidgetItem(f"{pack.name}  （内置 · {active_tracks} 种素材声音）")
             item.setData(256, pack.id)
             self.builtin_list.addItem(item)
         has_extra_builtin = len(extra_builtin) > 0
@@ -1383,7 +1995,7 @@ class VoicePickerWidget(QWidget):
                 if track.source_type != VoiceTrackSourceType.EMPTY
             )
             staged_item = QListWidgetItem(
-                f"{self._staged_pack.name}  （导入待保存 · {active_tracks} 条音色）"
+                f"{self._staged_pack.name}  （导入待保存 · {active_tracks} 种素材声音）"
             )
             staged_item.setData(256, STAGED_VOICE_ID)
             self.custom_list.addItem(staged_item)
@@ -1391,7 +2003,7 @@ class VoicePickerWidget(QWidget):
             active_tracks = sum(
                 1 for t in pack.tracks if t.source_type != VoiceTrackSourceType.EMPTY
             )
-            item = QListWidgetItem(f"{pack.name}  （{active_tracks} 条音色）")
+            item = QListWidgetItem(f"{pack.name}  （{active_tracks} 种素材声音）")
             item.setData(256, pack.id)
             self.custom_list.addItem(item)
 
@@ -1410,6 +2022,8 @@ class VoicePickerWidget(QWidget):
         return self._selected_voice_id
 
     def select_voice(self, voice_id: str) -> None:
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            self._stop_preview_worker()
         self._selected_voice_id = voice_id
         self._sync_selection_ui()
         self.voice_selected.emit(voice_id)
@@ -1418,12 +2032,12 @@ class VoicePickerWidget(QWidget):
         self.female_card_btn.setChecked(self._selected_voice_id == "builtin_female")
         self.male_card_btn.setChecked(self._selected_voice_id == "builtin_male")
         if self._selected_voice_id == STAGED_VOICE_ID and self._staged_pack is not None:
-            self.delete_btn.setEnabled(False)
             self.builtin_list.clearSelection()
             for idx in range(self.custom_list.count()):
                 if self.custom_list.item(idx).data(256) == STAGED_VOICE_ID:
                     self.custom_list.setCurrentRow(idx)
                     break
+            self._update_action_buttons()
             return
         selected_pack = (
             self.repo.get_voice_pack(self._selected_voice_id)
@@ -1431,7 +2045,6 @@ class VoicePickerWidget(QWidget):
             else None
         )
         is_custom = selected_pack is not None and not selected_pack.is_builtin
-        self.delete_btn.setEnabled(is_custom)
         if not is_custom:
             self.custom_list.clearSelection()
         else:
@@ -1446,6 +2059,7 @@ class VoicePickerWidget(QWidget):
                 self.female_card_btn.setChecked(False)
                 self.male_card_btn.setChecked(False)
                 break
+        self._update_action_buttons()
 
     def _on_custom_selected(
         self,
@@ -1457,10 +2071,12 @@ class VoicePickerWidget(QWidget):
             return
         voice_id = current.data(256)
         if isinstance(voice_id, str):
+            if self._preview_worker is not None and self._preview_worker.isRunning():
+                self._stop_preview_worker()
             self._selected_voice_id = voice_id
             self.female_card_btn.setChecked(False)
             self.male_card_btn.setChecked(False)
-            self.delete_btn.setEnabled(voice_id != STAGED_VOICE_ID)
+            self._update_action_buttons()
             self.voice_selected.emit(voice_id)
 
     def _on_builtin_selected(
@@ -1473,14 +2089,55 @@ class VoicePickerWidget(QWidget):
             return
         voice_id = current.data(256)
         if isinstance(voice_id, str):
+            if self._preview_worker is not None and self._preview_worker.isRunning():
+                self._stop_preview_worker()
             self._selected_voice_id = voice_id
             self.female_card_btn.setChecked(False)
             self.male_card_btn.setChecked(False)
-            self.delete_btn.setEnabled(False)
             self.custom_list.clearSelection()
+            self._update_action_buttons()
             self.voice_selected.emit(voice_id)
 
+    def _on_edit_selected(self) -> None:
+        if self._selected_voice_id == STAGED_VOICE_ID:
+            return
+        pack = self._get_selected_pack()
+        if pack is None:
+            return
+        self._stop_preview_worker()
+        if pack.is_builtin:
+            initial_pack = pack.model_copy(
+                update={
+                    "id": self.repo.generate_id("voice"),
+                    "name": f"{pack.name} 副本",
+                    "is_builtin": False,
+                },
+                deep=True,
+            )
+            title = "基于内置声音创建副本"
+        else:
+            initial_pack = pack
+            title = f"编辑声音 · {pack.name}"
+        dialog = VoiceMixerDialog(
+            self.repo,
+            self,
+            initial_pack=initial_pack,
+            synthesizer_provider=self._synthesizer_provider,
+            hardware_report=self._hardware_report,
+        )
+        dialog.setWindowTitle(title)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.saved_pack is not None:
+            self.refresh()
+            self.select_voice(dialog.saved_pack.id)
+            InfoBar.success(
+                title="已保存",
+                content=f"声音「{dialog.saved_pack.name}」已保存。",
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+
     def _on_create_voice(self) -> None:
+        self._stop_preview_worker()
         dialog = VoiceMixerDialog(
             self.repo,
             self,
@@ -1492,7 +2149,7 @@ class VoicePickerWidget(QWidget):
             self.select_voice(dialog.saved_pack.id)
             InfoBar.success(
                 title="已创建",
-                content=f"声线「{dialog.saved_pack.name}」已保存。",
+                content=f"声音「{dialog.saved_pack.name}」已保存。",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -1500,9 +2157,9 @@ class VoicePickerWidget(QWidget):
     def _on_import(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "导入声线包",
+            "导入声音包",
             "",
-            "声线包 (*.voicepack *.zip *.json);;所有文件 (*)",
+            "声音包 (*.voicepack *.zip *.json);;所有文件 (*)",
         )
         if not file_path:
             return
@@ -1520,7 +2177,7 @@ class VoicePickerWidget(QWidget):
         self.select_voice(pack.id)
         InfoBar.success(
             title="已导入",
-            content=f"声线「{pack.name}」已加入列表。",
+            content=f"声音「{pack.name}」已加入列表。",
             position=InfoBarPosition.TOP,
             parent=self,
         )
@@ -1533,9 +2190,9 @@ class VoicePickerWidget(QWidget):
             return
         file_path, _ = QFileDialog.getSaveFileName(
             self,
-            "导出声线包",
+            "导出声音包",
             f"{pack.name}.voicepack",
-            "声线包 (*.voicepack);;JSON (*.json)",
+            "声音包 (*.voicepack);;JSON (*.json)",
         )
         if not file_path:
             return
@@ -1570,12 +2227,12 @@ class VoicePickerWidget(QWidget):
         if refs:
             names = "、".join(preset.name for preset in refs)
             prompt = (
-                f"声线「{pack.name}」正被 {len(refs)} 个预设引用（{names}）。"
-                "删除后这些预设将找不到该声线，仍要删除吗？"
+                f"声音「{pack.name}」正被 {len(refs)} 个预设引用（{names}）。"
+                "删除后这些预设将找不到这个声音，仍要删除吗？"
             )
         else:
-            prompt = f"确定删除声线「{pack.name}」吗？此操作无法撤销。"
-        if not ask_confirm(self, "删除声线", prompt, confirm_text="删除"):
+            prompt = f"确定删除声音「{pack.name}」吗？此操作无法撤销。"
+        if not ask_confirm(self, "删除声音", prompt, confirm_text="删除"):
             return
         try:
             self.repo.delete_voice_pack(pack.id)
@@ -1599,4 +2256,5 @@ __all__ = [
     "VoiceMixerDialog",
     "VoicePickerWidget",
     "drain_active_preview_workers",
+    "invalidate_cached_preview_engine",
 ]

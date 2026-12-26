@@ -499,13 +499,13 @@ async def test_v021_streaming_tts_first_audio_voice_state_and_cancel() -> None:
         rv = RunningViewWidget(AssetRepository(base_dir=Path(td)))
         try:
             rv._apply_voice_state("synthesizing")
-            assert "正在准备语音" in rv.status_voice.text()
+            assert "说话声音：准备中" in rv.status_voice.text()
             rv._apply_voice_state("speaking")
-            assert "正在说话" in rv.status_voice.text()
+            assert "说话声音：正在说话" in rv.status_voice.text()
             rv._apply_voice_state("idle")
-            assert "语音" in rv.status_voice.text()
+            assert "说话声音：" in rv.status_voice.text()
             assert "正在说话" not in rv.status_voice.text()
-            assert "正在准备语音" not in rv.status_voice.text()
+            assert "准备中" not in rv.status_voice.text()
         finally:
             rv.close()
 

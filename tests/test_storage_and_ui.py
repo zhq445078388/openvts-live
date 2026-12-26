@@ -289,13 +289,12 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
     # VoicePickerWidget / VoiceLibraryPage has NO pitch slider
     assert win.voice_page.voice_picker.findChildren(QSlider) == []
 
-    # Wizard Step 0 choice, then Step 1 picker visible and editor hidden initially
+    # Wizard opens directly on Step 1 (skip_choice=True); landing choice is hidden
     win.home_page.open_wizard()
     assert win.home_page.stack.currentWidget() is win.home_page.wizard
-    assert win.home_page.wizard.current_step() == 0
-    assert win.home_page.wizard.choice_step.isHidden() is False
-    win.home_page.wizard.choose_create()
+    assert win.home_page.wizard.is_choice_skipped() is True
     assert win.home_page.wizard.current_step() == 1
+    assert win.home_page.wizard.choice_step.isHidden() is True
     assert win.home_page.wizard.persona_picker_container.isHidden() is False
     assert win.home_page.wizard.persona_editor.isHidden() is True
 
@@ -407,8 +406,9 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
     assert running.advanced_panel.isHidden() is True
     running.test_input.setText("晚上好")
     running.send_test_btn.click()
-    assert "收到：晚上好" in running.subtitle_label.text()
-    assert len(repo.load_short_term_buffer("ps1")) == 1
+    assert "还没配置大模型" in running.hint_label.text()
+    assert "收到：晚上好" not in running.subtitle_label.text()
+    assert len(repo.load_short_term_buffer("ps1")) == 0
     running.advanced_toggle_btn.click()
     assert running.advanced_panel.isHidden() is False
     running.close()

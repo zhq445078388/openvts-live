@@ -291,7 +291,7 @@ def test_all_four_library_pages_render_cards_and_trailing_add_card(qt_app, tmp_p
     assert vault_card.status_badge == "共享"
     assert "事实 1 条" in vault_card.badges
     assert "观众 1 位" in vault_card.badges
-    assert "已挂载 1 预设" in vault_card.badges
+    assert "1 个角色在用" in vault_card.badges
     assert win.vault_page.add_card.isHidden() is False
 
     win.persona_page.search_input.setText("不存在的人设")
@@ -505,7 +505,7 @@ def test_vault_mini_wizard_conflict_check_and_initial_facts(qt_app, tmp_path: Pa
     fresh_card = next(card for card in cards if card.asset_id == "fresh_vault")
     assert fresh_card.title == "fresh_vault.db"
     assert "事实 3 条" in fresh_card.badges
-    assert "未挂载" in fresh_card.badges
+    assert "未使用" in fresh_card.badges
 
 
 def test_preset_edit_and_delete_from_cards(qt_app, tmp_path: Path, monkeypatch) -> None:
@@ -606,17 +606,27 @@ def test_persona_edit_yaml_export_import_and_delete(qt_app, tmp_path: Path, monk
     assert len(page.gallery.cards()) == 2
     wizard.close()
 
-    captured: list[str] = []
-    monkeypatch.setattr(
-        window_mod,
-        "ask_confirm",
-        lambda parent, title, text, **kwargs: captured.append(text) or False,
-    )
+    from PySide6.QtWidgets import QDialog
+
+    captured_refs: list[str] = []
+
+    class _CancelDeleteDlg(window_mod._SafeDeleteReferenceDialog):
+        def exec(self) -> int:
+            captured_refs.extend(btn.text() for btn in self.open_preset_buttons)
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(window_mod, "_SafeDeleteReferenceDialog", _CancelDeleteDlg)
     assert page._request_delete_persona("star") is False
-    assert "小星 · 温柔夜聊" in captured[-1]
+    assert any("小星 · 温柔夜聊" in label for label in captured_refs)
     assert repo.get_persona("star") is not None
 
-    monkeypatch.setattr(window_mod, "ask_confirm", lambda *args, **kwargs: True)
+    class _ReplaceDeleteDlg(window_mod._SafeDeleteReferenceDialog):
+        def exec(self) -> int:
+            self.replacement_combo.setCurrentIndex(0)
+            self._on_replace_and_delete()
+            return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(window_mod, "_SafeDeleteReferenceDialog", _ReplaceDeleteDlg)
     assert page._request_delete_persona("star") is True
     assert repo.get_persona("star") is None
     assert len(page.gallery.cards()) == 1
@@ -717,8 +727,18 @@ def test_vault_inspector_and_safe_delete(qt_app, tmp_path: Path, monkeypatch) ->
     assert "观众 0 位" in page.gallery.cards()[0].badges
     dialog.close()
 
-    monkeypatch.setattr(window_mod, "ask_confirm", lambda *args, **kwargs: True)
+    from PySide6.QtWidgets import QDialog
+
+    disabled_states: list[bool] = []
+
+    class _NoReplacementVaultDlg(window_mod._SafeDeleteReferenceDialog):
+        def exec(self) -> int:
+            disabled_states.append(self.replace_and_delete_btn.isEnabled())
+            return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(window_mod, "_SafeDeleteReferenceDialog", _NoReplacementVaultDlg)
     assert page._request_delete_vault("main_vault") is False
+    assert disabled_states == [False]
     assert repo.get_long_term_vault("main_vault") is not None
     assert page.refresh() is None
     mounted_card = page.gallery.cards()[0]
