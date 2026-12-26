@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from PySide6.QtCore import QThread, QTimer, Signal
-from PySide6.QtGui import QIcon, QStandardItemModel
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -53,6 +53,7 @@ from openvts_live.models.assets import (
     VoicePack,
     VoiceTrackSourceType,
 )
+from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
 from openvts_live.storage.repository import (
@@ -60,7 +61,6 @@ from openvts_live.storage.repository import (
     BuiltinAssetError,
     _unique_copy_name,
 )
-from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.asset_dialogs import (
     PersonaEditDialog,
@@ -91,17 +91,16 @@ from openvts_live.ui.widgets.preflight_panel import (
     is_llm_fields_configured,
     is_preflight_dismissed,
     is_preflight_required_ready,
+    populate_tts_tier_combo,
     record_llm_probe_result,
+    tts_tier_runtime_ready,
 )
 from openvts_live.ui.widgets.running_view import RunningViewWidget, format_tts_tier_badge
 from openvts_live.ui.widgets.settings_dialog import (
     SettingsDialog,
     drain_active_settings_workers,
 )
-from openvts_live.ui.widgets.voice_install_dialog import (
-    prompt_and_install_voice_engine,
-    tier_friendly_tooltip,
-)
+from openvts_live.ui.widgets.voice_install_dialog import prompt_and_install_voice_engine
 from openvts_live.ui.widgets.voice_pack_panel import (
     _ACTIVE_MODEL_WORKERS,
     FRIENDLY_FAILURE_TEXT,
@@ -124,13 +123,6 @@ if TYPE_CHECKING:
 logger = get_logger("ui.window")
 
 _ACTIVE_VOICE_RELOAD_WORKERS: set[_VoiceReloadWorker] = set()
-# "low" reads 「标准」 so the combo matches the 「声音：标准 · 中文」 badge next to it.
-_MAIN_TIER_SHORT_LABELS: dict[str, str] = {
-    "low": "标准",
-    "medium": "中档",
-    "high": "高档",
-    "xhigh": "超高档",
-}
 _FRIENDLY_TOOL_ACTION_NAMES: dict[str, str] = {
     "vts_get_state": "查看形象状态",
     "vts_set_emotion": "切换表情",
@@ -439,6 +431,41 @@ def resolve_initial_desktop_config(
     return cfg, was_fresh
 
 
+def apply_llm_draft_to_config(
+    cfg: AppConfig,
+    llm_draft: tuple[str, str] | None,
+) -> bool:
+    """Apply unsaved preflight provider/key selections to an in-memory config copy.
+
+    Returns True when cfg was modified. Never writes to disk; the user still has
+    to confirm Save/Apply inside SettingsDialog for the draft to persist.
+    """
+    if not llm_draft:
+        return False
+    provider_id = str(llm_draft[0] or "").strip().lower()
+    draft_key = str(llm_draft[1] or "").strip()
+    preset = LATEST_2026_PROVIDER_PRESETS.get(provider_id)
+    if preset is None:
+        return False
+    current_provider = str(cfg.llm.provider_id or "").strip().lower()
+    if preset.id != current_provider:
+        cfg.llm.provider_id = preset.id
+        cfg.llm.protocol = preset.protocol
+        cfg.llm.base_url = preset.base_url
+        if preset.models:
+            default_model = preset.models[0]
+            cfg.llm.chat.model = default_model
+            cfg.llm.role_and_ingest.model = default_model
+            cfg.llm.consolidation.model = default_model
+        # Never leak the previous provider's saved key into a different provider.
+        cfg.llm.api_key = draft_key
+        return True
+    if draft_key:
+        cfg.llm.api_key = draft_key
+        return True
+    return False
+
+
 def _populate_main_tts_tier_combo(
     combo: QComboBox,
     *,
@@ -453,41 +480,12 @@ def _populate_main_tts_tier_combo(
         if raw_allowed:
             allowed_tiers = {str(t).strip().lower() for t in raw_allowed}
         restrictions = dict(hardware_report.get("tier_restrictions") or {})
-
-    combo.blockSignals(True)
-    try:
-        combo.clear()
-        model = combo.model()
-        for idx, tier_key in enumerate(TTS_TIER_ORDER):
-            caps = TTS_CAPABILITIES[tier_key]
-            short = _MAIN_TIER_SHORT_LABELS.get(tier_key, tier_key)
-            allowed = True if allowed_tiers is None else (tier_key in allowed_tiers)
-            if not caps.implemented:
-                label = f"{short}（即将推出）"
-                tip = "该档位将在后续版本开放。"
-                enabled = False
-            elif not allowed:
-                label = f"{short}（受限）"
-                tip = restrictions.get(tier_key, "当前硬件不满足该语音档位要求。")
-                enabled = False
-            else:
-                label = short
-                tip = tier_friendly_tooltip(tier_key)
-                enabled = True
-            combo.addItem(label, tier_key)
-            if isinstance(model, QStandardItemModel):
-                item = model.item(idx)
-                if item is not None:
-                    item.setEnabled(enabled)
-                    item.setToolTip(tip)
-        norm = str(current_tier or "low").strip().lower()
-        target_idx = combo.findData(norm)
-        if target_idx < 0:
-            target_idx = combo.findData("low")
-        if target_idx >= 0:
-            combo.setCurrentIndex(target_idx)
-    finally:
-        combo.blockSignals(False)
+    populate_tts_tier_combo(
+        combo,
+        allowed_tiers=allowed_tiers,
+        tier_restrictions=restrictions,
+        current_tier=current_tier,
+    )
 
 
 def _create_main_tts_tier_combo(
@@ -3196,34 +3194,7 @@ class OpenVTSMainWindow(FluentWindow):
                         refresh_status()
 
     def _is_tier_runtime_ready(self, tier: str, audio_cfg: Any) -> tuple[bool, str]:
-        runtime_dir = str(getattr(audio_cfg, "tts_runtime_dir", "") or "")
-        if tier == "xhigh":
-            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
-
-            venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
-            qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
-            if qst.get("ready"):
-                return True, ""
-            return False, "超高档声音还没安装好，现在安装吗？"
-        from openvts_live.storage.model_downloader import voicelab_runtime_status
-
-        st = voicelab_runtime_status(runtime_dir)
-        vl_ready = bool(st.get("ready"))
-        gpu_ready = bool(st.get("gpu_available"))
-        cosy_ready = bool(st.get("cosyvoice_ready"))
-        if tier == "high":
-            if vl_ready and cosy_ready:
-                return True, ""
-            return False, "高档声音还没安装好，现在安装吗？"
-        if tier == "medium":
-            if not vl_ready:
-                return False, "中档声音还没安装好，现在安装吗？"
-            if not gpu_ready:
-                return False, "中档声音还没开启显卡加速，现在安装加速组件吗？"
-            return True, ""
-        if vl_ready:
-            return True, ""
-        return False, "标准声音还没安装好，现在安装吗？"
+        return tts_tier_runtime_ready(tier, audio_cfg)
 
     def switch_tts_tier_from_main_ui(self, tier: str) -> str:
         """Persist, hot-switch, and synchronize the voice tier from main-page selectors."""
@@ -3282,8 +3253,11 @@ class OpenVTSMainWindow(FluentWindow):
         exec_dialog: bool = True,
         tab: str | int | None = None,
         focus: str | None = None,
+        llm_draft: tuple[str, str] | None = None,
     ) -> SettingsDialog:
         initial_cfg = self.repo.load_config()
+        if llm_draft:
+            apply_llm_draft_to_config(initial_cfg, llm_draft)
         if self.vts_controller is not None:
             initial_cfg.vts.tracking_profile = self.vts_controller.tracking_profile
         dialog = SettingsDialog(
@@ -3315,9 +3289,16 @@ class OpenVTSMainWindow(FluentWindow):
             self.repo,
             self,
             vts_controller=self.vts_controller,
+            hardware_report=self._hardware_report,
         )
         dialog.open_settings_requested.connect(
             lambda tab: self.open_settings_dialog(tab=tab)
+        )
+        dialog.llm_settings_requested.connect(
+            lambda pid, key, d=dialog: self._open_settings_from_preflight_llm(d, pid, key)
+        )
+        dialog.tts_tier_change_requested.connect(
+            lambda tier, d=dialog: self._on_preflight_tts_tier_change_requested(tier, d)
         )
         dialog.reconnect_vts_requested.connect(lambda: self._schedule_vts_reconnect(dialog))
         dialog.install_tts_requested.connect(
@@ -3345,6 +3326,41 @@ class OpenVTSMainWindow(FluentWindow):
                     self._open_preflight_dialog = None
                 dialog.deleteLater()
         return dialog
+
+    def _open_settings_from_preflight_llm(
+        self,
+        dialog: PreflightDialog | None,
+        provider_id: str,
+        api_key: str,
+    ) -> SettingsDialog:
+        settings = self.open_settings_dialog(
+            tab="llm",
+            llm_draft=(str(provider_id or ""), str(api_key or "")),
+        )
+        if dialog is not None and _is_qt_alive(dialog):
+            with contextlib.suppress(RuntimeError):
+                panel = getattr(dialog, "panel", None)
+                if panel is not None:
+                    reset_fn = getattr(
+                        panel, "reset_llm_quick_bar_from_saved_config", None
+                    )
+                    if callable(reset_fn):
+                        reset_fn()
+                    panel.recheck()
+        return settings
+
+    def _on_preflight_tts_tier_change_requested(
+        self,
+        tier: str,
+        dialog: PreflightDialog | None = None,
+    ) -> str:
+        effective_tier = self.switch_tts_tier_from_main_ui(
+            str(tier or "").strip().lower()
+        )
+        if dialog is not None and _is_qt_alive(dialog):
+            with contextlib.suppress(RuntimeError):
+                dialog.panel.recheck()
+        return effective_tier
 
     def _on_vts_connection_changed(self, connected: bool) -> None:
         """Update the live view and auto-recheck an open preflight once VTS connects."""
@@ -3378,8 +3394,6 @@ class OpenVTSMainWindow(FluentWindow):
         api_key: str,
         dialog: PreflightDialog | None = None,
     ) -> None:
-        from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS
-
         cfg = self.repo.load_config()
         preset = LATEST_2026_PROVIDER_PRESETS.get(str(provider_id or "").strip().lower())
         if preset is None:
@@ -3409,8 +3423,14 @@ class OpenVTSMainWindow(FluentWindow):
             vts_ready = bool(self.vts_controller is not None and self.vts_controller.is_vts_ready)
             snap = collect_preflight_snapshot(self.repo, vts_ready=vts_ready)
             cfg = self.repo.load_config()
-            tts_ready, _ = self._is_tier_runtime_ready(
+            from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+            eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
                 str(cfg.audio.tts_tier or "low").strip().lower(),
+                hardware_report=self._hardware_report,
+            )
+            tts_ready, _ = self._is_tier_runtime_ready(
+                eff_tier,
                 cfg.audio,
             )
             statuses = {

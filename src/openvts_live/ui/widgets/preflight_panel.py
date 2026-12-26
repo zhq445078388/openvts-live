@@ -9,12 +9,13 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import SIGNAL, QObject, Qt, QThread, Signal
+from PySide6.QtCore import SIGNAL, QMetaMethod, QObject, Qt, QThread, Signal
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -234,6 +235,246 @@ def is_preflight_required_ready(statuses: dict[str, str]) -> bool:
     return all(statuses.get(key) == "ok" for key in REQUIRED_PREFLIGHT_KEYS)
 
 
+TTS_TIER_SHORT_ZH: dict[str, str] = {
+    "low": "标准",
+    "medium": "中档",
+    "high": "高档",
+    "xhigh": "超高档",
+}
+_TTS_TIER_DESC_ZH: dict[str, str] = {
+    "low": "纯 CPU，无需独显",
+    "medium": "显卡加速，回复更快",
+    "high": "原生情感，声音更有感情",
+    "xhigh": "最自然，可模仿声音",
+}
+_TTS_TIER_SIZE_HINT_ZH: dict[str, str] = {
+    "low": "首次需联网下载语音组件",
+    "medium": "首次需联网下载显卡加速组件",
+    "high": "首次需联网下载约 3–5 GB",
+    "xhigh": "首次需联网下载约 7–10 GB",
+}
+
+
+def populate_tts_tier_combo(
+    combo: QComboBox,
+    *,
+    allowed_tiers: Any = None,
+    tier_restrictions: Mapping[str, str] | None = None,
+    current_tier: str = "low",
+) -> None:
+    """Populate a compact tier switcher respecting hardware allow-lists.
+
+    Shared by the main-page selectors and the preflight voice row so every
+    tier list shows the same labels, disabled states and tooltips.
+    """
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
+    from openvts_live.ui.widgets.voice_install_dialog import tier_friendly_tooltip
+
+    allowed_set: set[str] | None = None
+    if allowed_tiers is not None:
+        allowed_set = {
+            str(tier).strip().lower() for tier in allowed_tiers if str(tier).strip()
+        }
+        if not allowed_set:
+            allowed_set = None
+    restrictions = dict(tier_restrictions or {})
+
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        model = combo.model()
+        for idx, tier_key in enumerate(TTS_TIER_ORDER):
+            caps = TTS_CAPABILITIES[tier_key]
+            short = TTS_TIER_SHORT_ZH.get(tier_key, tier_key)
+            allowed = True if allowed_set is None else (tier_key in allowed_set)
+            if not caps.implemented:
+                label = f"{short}（即将推出）"
+                tip = "该档位将在后续版本开放。"
+                enabled = False
+            elif not allowed:
+                label = f"{short}（受限）"
+                tip = restrictions.get(tier_key, "当前硬件不满足该语音档位要求。")
+                enabled = False
+            else:
+                label = short
+                tip = tier_friendly_tooltip(tier_key)
+                enabled = True
+            combo.addItem(label, tier_key)
+            if isinstance(model, QStandardItemModel):
+                item = model.item(idx)
+                if item is not None:
+                    item.setEnabled(enabled)
+                    item.setToolTip(tip)
+        norm = str(current_tier or "low").strip().lower()
+        target_idx = combo.findData(norm)
+        if target_idx < 0:
+            target_idx = combo.findData("low")
+        if target_idx >= 0:
+            combo.setCurrentIndex(target_idx)
+    finally:
+        combo.blockSignals(False)
+
+
+def tts_tier_runtime_ready(tier: str, audio_cfg: Any) -> tuple[bool, str]:
+    """Return (ready, reason_zh) for tier matching the main-window checker."""
+    norm = str(tier or "low").strip().lower()
+    runtime_dir = str(getattr(audio_cfg, "tts_runtime_dir", "") or "")
+    if norm == "xhigh":
+        from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+        venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
+        qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+        if qst.get("ready"):
+            return True, ""
+        return False, "超高档声音还没安装好，现在安装吗？"
+    from openvts_live.storage.model_downloader import voicelab_runtime_status
+
+    st = voicelab_runtime_status(runtime_dir)
+    vl_ready = bool(st.get("ready"))
+    gpu_ready = bool(st.get("gpu_available"))
+    cosy_ready = bool(st.get("cosyvoice_ready"))
+    if norm == "high":
+        if vl_ready and cosy_ready:
+            return True, ""
+        return False, "高档声音还没安装好，现在安装吗？"
+    if norm == "medium":
+        if not vl_ready:
+            return False, "中档声音还没安装好，现在安装吗？"
+        if not gpu_ready:
+            return False, "中档声音还没开启显卡加速，现在安装加速组件吗？"
+        return True, ""
+    if vl_ready:
+        return True, ""
+    return False, "标准声音还没安装好，现在安装吗？"
+
+
+def _hardware_tier_gate(
+    hardware_report: Any | None,
+) -> tuple[list[str] | None, dict[str, str]]:
+    if not isinstance(hardware_report, Mapping):
+        return None, {}
+    raw_allowed = hardware_report.get("allowed_tiers")
+    allowed: list[str] | None = None
+    if isinstance(raw_allowed, (list, tuple, set)):
+        allowed = [
+            str(tier).strip().lower() for tier in raw_allowed if str(tier).strip()
+        ]
+    raw_restrictions = hardware_report.get("tier_restrictions")
+    restrictions = (
+        dict(raw_restrictions) if isinstance(raw_restrictions, Mapping) else {}
+    )
+    return allowed, restrictions
+
+
+def _resolve_gpu_vram_gb(hardware_report: Mapping[str, Any]) -> float:
+    candidates: list[Any] = [hardware_report.get("effective_vram_mb")]
+    best_gpu = hardware_report.get("best_gpu")
+    if isinstance(best_gpu, Mapping):
+        candidates.extend(
+            [
+                best_gpu.get("dedicated_vram_mb"),
+                best_gpu.get("vram_mb"),
+            ]
+        )
+        dedicated_bytes = best_gpu.get("dedicated_vram_bytes")
+        if dedicated_bytes is not None:
+            try:
+                bytes_val = float(dedicated_bytes)
+                if bytes_val > 0:
+                    return bytes_val / (1024.0 ** 3)
+            except (TypeError, ValueError):
+                pass
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            mb = float(value)
+        except (TypeError, ValueError):
+            continue
+        if mb > 0:
+            return mb / 1024.0
+    return 0.0
+
+
+def _format_gpu_hw_desc(gpu_name: str, gpu_vram_gb: float) -> str:
+    name = str(gpu_name or "").strip()
+    if name and gpu_vram_gb > 0:
+        return f"{name} · {gpu_vram_gb:.1f} GB"
+    if name:
+        return name
+    return ""
+
+
+def _normalize_tier_key(tier: str) -> str:
+    norm = str(tier or "low").strip().lower()
+    return norm if norm in TTS_TIER_SHORT_ZH else "low"
+
+
+def format_tts_tier_preflight_detail(
+    *,
+    tier: str,
+    tier_ready: bool,
+    recommended_tier: str,
+    gpu_name: str,
+    gpu_vram_gb: float,
+) -> str:
+    """Plain-Chinese line describing the selected voice tier and hardware recommendation."""
+    eff = _normalize_tier_key(tier)
+    rec = _normalize_tier_key(recommended_tier)
+    tier_zh = TTS_TIER_SHORT_ZH[eff]
+    tier_desc = _TTS_TIER_DESC_ZH[eff]
+    rec_zh = TTS_TIER_SHORT_ZH[rec]
+    size_hint = _TTS_TIER_SIZE_HINT_ZH.get(eff, "")
+    if tier_ready:
+        status = "已就绪"
+    elif size_hint:
+        status = f"尚未安装（{size_hint}）"
+    else:
+        status = "尚未安装"
+    hw_desc = _format_gpu_hw_desc(gpu_name, gpu_vram_gb)
+    if eff == rec:
+        if rec == "low":
+            return f"当前已按本机配置为你选择「{tier_zh}」（{tier_desc}）· {status}"
+        if hw_desc:
+            return (
+                f"当前已按你的显卡（{hw_desc}）为你选择「{tier_zh}」"
+                f"（{tier_desc}）· {status}"
+            )
+        return f"当前已按本机配置为你选择「{tier_zh}」（{tier_desc}）· {status}"
+    rec_gpu = f"（{hw_desc}）" if hw_desc else ""
+    return (
+        f"当前档位：「{tier_zh}」（{tier_desc}）· {status}；"
+        f"硬件推荐：「{rec_zh}」{rec_gpu}"
+    )
+
+
+def format_tts_tier_preflight_tooltip(
+    *,
+    tier: str,
+    recommended_tier: str,
+) -> str:
+    """Detailed tooltip (engine names and download size notes) for the voice row."""
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES
+
+    eff = _normalize_tier_key(tier)
+    rec = _normalize_tier_key(recommended_tier)
+    eff_caps = TTS_CAPABILITIES[eff]
+    lines = [
+        f"当前档位：{TTS_TIER_SHORT_ZH[eff]}（{_TTS_TIER_DESC_ZH[eff]}）",
+        f"技术细节：{eff_caps.label_zh}",
+    ]
+    size_hint = _TTS_TIER_SIZE_HINT_ZH.get(eff, "")
+    if size_hint:
+        lines.append(f"下载要求：{size_hint}")
+    if rec != eff:
+        rec_caps = TTS_CAPABILITIES[rec]
+        lines.append(
+            f"硬件推荐：{TTS_TIER_SHORT_ZH[rec]}（{_TTS_TIER_DESC_ZH[rec]}）"
+            f" · {rec_caps.label_zh}"
+        )
+    return "\n".join(lines)
+
+
 _MAX_LLM_PROBES = 12
 _ACTIVE_PREFLIGHT_WORKERS: set[Any] = set()
 
@@ -243,11 +484,21 @@ class _PreflightWorker(QThread):
 
     snapshot_ready = Signal(int, object)
 
-    def __init__(self, repo: AssetRepository, gen: int, *, vts_ready: bool) -> None:
+    def __init__(
+        self,
+        repo: AssetRepository,
+        gen: int,
+        *,
+        vts_ready: bool,
+        hardware_report: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(None)
         self._repo = repo
         self._gen = gen
         self._vts_ready = vts_ready
+        self._hardware_report = (
+            hardware_report if isinstance(hardware_report, Mapping) else None
+        )
         self._cancelled = False
 
     def request_cancel(self) -> None:
@@ -255,9 +506,16 @@ class _PreflightWorker(QThread):
 
     def run(self) -> None:
         try:
-            snapshot: dict[str, Any] = collect_preflight_snapshot(
-                self._repo, vts_ready=self._vts_ready
-            )
+            if self._hardware_report is not None:
+                snapshot: dict[str, Any] = collect_preflight_snapshot(
+                    self._repo,
+                    vts_ready=self._vts_ready,
+                    hardware_report=self._hardware_report,
+                )
+            else:
+                snapshot = collect_preflight_snapshot(
+                    self._repo, vts_ready=self._vts_ready
+                )
         except Exception as exc:
             logger.warning("Preflight check failed: %s", exc)
             snapshot = {"error": str(exc) or type(exc).__name__}
@@ -452,11 +710,42 @@ def drain_active_preflight_workers(*, wait_ms: int = 1500) -> int:
     return remaining
 
 
-def collect_preflight_snapshot(repo: AssetRepository, *, vts_ready: bool) -> dict[str, Any]:
+def collect_preflight_snapshot(
+    repo: AssetRepository,
+    *,
+    vts_ready: bool,
+    hardware_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Run all local preflight probes (safe to call from a background thread)."""
+    from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
     cfg = repo.load_config()
     llm_state, llm_reason, llm_checked_at = get_llm_probe_info(repo, cfg)
-    readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+    readiness = get_voice_model_readiness(
+        cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir
+    )
+    hw_report: Mapping[str, Any] = (
+        hardware_report if isinstance(hardware_report, Mapping) else probe_hardware()
+    )
+    raw_tier = str(cfg.audio.tts_tier or "low").strip().lower()
+    try:
+        effective_tier, _dg, _rsn = resolve_allowed_tts_tier(
+            raw_tier, hardware_report=hw_report
+        )
+    except Exception:
+        effective_tier = _normalize_tier_key(raw_tier)
+    recommended_tier = _normalize_tier_key(
+        str(hw_report.get("recommended_tier") or "low")
+    )
+    allowed_tiers, restrictions = _hardware_tier_gate(hw_report)
+    best_gpu = hw_report.get("best_gpu")
+    gpu_name = (
+        str(best_gpu.get("name") or "").strip()
+        if isinstance(best_gpu, Mapping)
+        else ""
+    )
+    gpu_vram_gb = _resolve_gpu_vram_gb(hw_report)
+    tts_tier_ready, _tts_tier_reason = tts_tier_runtime_ready(effective_tier, cfg.audio)
     try:
         in_devices = list_input_devices()
     except Exception:
@@ -466,7 +755,16 @@ def collect_preflight_snapshot(repo: AssetRepository, *, vts_ready: bool) -> dic
         "llm_state": llm_state,
         "llm_reason": llm_reason,
         "llm_checked_at": llm_checked_at,
-        "tts_ready": bool(readiness.get("tts_ready")),
+        "llm_provider_id": str(cfg.llm.provider_id or "").strip().lower(),
+        "tts_ready": bool(tts_tier_ready),
+        "tts_tier_ready": bool(tts_tier_ready),
+        "tts_tier_raw": raw_tier,
+        "tts_tier_effective": effective_tier,
+        "tts_recommended_tier": recommended_tier,
+        "tts_gpu_name": gpu_name,
+        "tts_gpu_vram_gb": gpu_vram_gb,
+        "tts_allowed_tiers": list(allowed_tiers or []),
+        "tts_tier_restrictions": restrictions,
         "stt_ready": bool(
             readiness.get(
                 "stt_all_ready",
@@ -671,6 +969,8 @@ class PreflightCheckPanel(QWidget):
     """Non-blocking 「开播前检查」 checklist with live refresh and inline fix actions."""
 
     open_settings_requested = Signal(str)
+    llm_settings_requested = Signal(str, str)
+    tts_tier_change_requested = Signal(str)
     reconnect_vts_requested = Signal()
     install_tts_requested = Signal()
     install_stt_requested = Signal()
@@ -687,6 +987,7 @@ class PreflightCheckPanel(QWidget):
         async_check: bool = True,
         route_to_settings: bool = False,
         ping_handler: Callable[..., PingResult] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
@@ -694,6 +995,8 @@ class PreflightCheckPanel(QWidget):
         self._async_check = bool(async_check)
         self._route_to_settings = bool(route_to_settings)
         self._ping_handler = ping_handler
+        self._hardware_report = hardware_report
+        self._llm_quick_dirty = False
         self._rows: dict[str, _CheckRow] = {}
         self._last_results: dict[str, str] = {}
         self._recheck_gen = 0
@@ -713,6 +1016,54 @@ class PreflightCheckPanel(QWidget):
             return int(self.receivers(SIGNAL(signature))) > 0
         except Exception:
             return False
+
+    def _has_llm_settings_receivers(self) -> bool:
+        try:
+            method = QMetaMethod.fromSignal(self.llm_settings_requested)
+        except Exception:
+            method = None
+        if method is not None and not method.isValid():
+            return False
+        return self._has_receivers("llm_settings_requested(QString,QString)")
+
+    def _on_llm_settings_action_clicked(self) -> None:
+        if self.llm_quick_config_bar.isHidden():
+            # Configured rows have no quick-edit draft; open Settings on the saved config.
+            provider_id = ""
+            api_key = ""
+        else:
+            provider_id = str(self.llm_quick_provider_combo.currentData() or "")
+            api_key = self.llm_quick_api_key_edit.text().strip()
+        if self._has_llm_settings_receivers():
+            self.llm_settings_requested.emit(provider_id, api_key)
+            return
+        self.open_settings_requested.emit("llm")
+
+    def _on_tts_tier_combo_changed(self, _index: int = -1) -> None:
+        tier = str(self.tts_tier_combo.currentData() or "").strip().lower()
+        if not tier:
+            return
+        self.tts_tier_change_requested.emit(tier)
+
+    def _initial_tts_tier_state(self) -> tuple[str, list[str] | None, dict[str, str]]:
+        allowed, restrictions = _hardware_tier_gate(self._hardware_report)
+        try:
+            raw_tier = str(
+                self.repo.load_config().audio.tts_tier or "low"
+            ).strip().lower()
+        except Exception:
+            raw_tier = "low"
+        if not isinstance(self._hardware_report, Mapping):
+            return _normalize_tier_key(raw_tier), allowed, restrictions
+        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+
+        try:
+            effective_tier, _dg, _rsn = resolve_allowed_tts_tier(
+                raw_tier, hardware_report=self._hardware_report
+            )
+        except Exception:
+            effective_tier = _normalize_tier_key(raw_tier)
+        return _normalize_tier_key(effective_tier), allowed, restrictions
 
     def _on_tts_action_clicked(self) -> None:
         if not self._route_to_settings and self._has_receivers("install_tts_requested()"):
@@ -762,7 +1113,7 @@ class PreflightCheckPanel(QWidget):
         card_layout.setSpacing(8)
 
         row_specs = (
-            ("llm", "大模型", lambda: self.open_settings_requested.emit("llm")),
+            ("llm", "大模型", self._on_llm_settings_action_clicked),
             ("tts", "说话声音", self._on_tts_action_clicked),
             ("stt", "听音识别", self._on_stt_action_clicked),
             ("vts", "VTube Studio", lambda: self.reconnect_vts_requested.emit()),
@@ -788,6 +1139,24 @@ class PreflightCheckPanel(QWidget):
                 self.llm_quick_config_bar = self._build_llm_quick_config_bar(card)
                 self.llm_quick_config_bar.setVisible(False)
                 card_layout.addWidget(self.llm_quick_config_bar)
+            elif key == "tts":
+                self.tts_tier_combo = QComboBox(row)
+                self.tts_tier_combo.setMinimumWidth(110)
+                self.tts_tier_combo.setMinimumHeight(28)
+                self.tts_tier_combo.setToolTip("直接切换说话声音档位（无需打开设置）")
+                init_tier, init_allowed, init_restrictions = (
+                    self._initial_tts_tier_state()
+                )
+                populate_tts_tier_combo(
+                    self.tts_tier_combo,
+                    allowed_tiers=init_allowed,
+                    tier_restrictions=init_restrictions,
+                    current_tier=init_tier,
+                )
+                self.tts_tier_combo.currentIndexChanged.connect(
+                    self._on_tts_tier_combo_changed
+                )
+                row.insert_secondary_widget(self.tts_tier_combo)
             elif key == "stt":
                 self.install_all_voice_banner = self._build_install_all_voice_banner(card)
                 self.install_all_voice_banner.setVisible(False)
@@ -812,13 +1181,14 @@ class PreflightCheckPanel(QWidget):
                 continue
             self.llm_quick_provider_combo.addItem(preset.display_name, preset_id)
         self.llm_quick_provider_combo.currentIndexChanged.connect(
-            self._on_quick_provider_changed
+            self._on_quick_provider_user_changed
         )
         layout.addWidget(self.llm_quick_provider_combo)
 
         self.llm_quick_api_key_edit = QLineEdit(bar)
         self.llm_quick_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.llm_quick_api_key_edit.setPlaceholderText("粘贴 API Key…")
+        self.llm_quick_api_key_edit.textEdited.connect(self._on_quick_api_key_edited)
         self.llm_quick_api_key_edit.returnPressed.connect(self._on_llm_quick_save_clicked)
         layout.addWidget(self.llm_quick_api_key_edit, 1)
 
@@ -828,9 +1198,7 @@ class PreflightCheckPanel(QWidget):
 
         self.llm_quick_advanced_btn = PushButton("高级设置", bar)
         self.llm_quick_advanced_btn.setToolTip("打开完整大模型设置（支持自定义接口地址与模型）")
-        self.llm_quick_advanced_btn.clicked.connect(
-            lambda: self.open_settings_requested.emit("llm")
-        )
+        self.llm_quick_advanced_btn.clicked.connect(self._on_llm_settings_action_clicked)
         layout.addWidget(self.llm_quick_advanced_btn)
         self._on_quick_provider_changed()
         return bar
@@ -868,6 +1236,43 @@ class PreflightCheckPanel(QWidget):
         else:
             self.llm_quick_api_key_edit.setPlaceholderText("粘贴 API Key…")
 
+    def _on_quick_provider_user_changed(self) -> None:
+        self._llm_quick_dirty = True
+        self._on_quick_provider_changed()
+
+    def _on_quick_api_key_edited(self, _text: str = "") -> None:
+        self._llm_quick_dirty = True
+
+    def _sync_llm_quick_provider(self, provider_id: str, *, force: bool = False) -> None:
+        pid = str(provider_id or "").strip().lower()
+        if not pid:
+            return
+        if self._llm_quick_dirty and not force:
+            return
+        idx = self.llm_quick_provider_combo.findData(pid)
+        if idx < 0:
+            return
+        changed = idx != self.llm_quick_provider_combo.currentIndex()
+        self.llm_quick_provider_combo.blockSignals(True)
+        try:
+            self.llm_quick_provider_combo.setCurrentIndex(idx)
+        finally:
+            self.llm_quick_provider_combo.blockSignals(False)
+        if changed or force:
+            self._on_quick_provider_changed()
+        if force:
+            self._llm_quick_dirty = False
+
+    def reset_llm_quick_bar_from_saved_config(self) -> None:
+        """Re-sync the quick LLM bar with the provider saved in config.yaml."""
+        self._llm_quick_dirty = False
+        try:
+            cfg = self.repo.load_config()
+        except Exception:
+            return
+        self._sync_llm_quick_provider(str(cfg.llm.provider_id or ""), force=True)
+        self.llm_quick_api_key_edit.clear()
+
     def _on_llm_quick_save_clicked(self) -> None:
         provider_id = str(self.llm_quick_provider_combo.currentData() or "deepseek")
         api_key = self.llm_quick_api_key_edit.text().strip()
@@ -893,6 +1298,7 @@ class PreflightCheckPanel(QWidget):
             cfg.llm.role_and_ingest.model = default_model
             cfg.llm.consolidation.model = default_model
         self.repo.save_config(cfg)
+        self._llm_quick_dirty = False
         self.llm_quick_api_key_edit.clear()
         self.llm_quick_config_bar.setVisible(False)
         prev_gen = self._llm_probe_gen
@@ -1066,9 +1472,16 @@ class PreflightCheckPanel(QWidget):
             self.recheck_btn.setEnabled(True)
             self.recheck_btn.setText("重新检查")
             try:
-                snapshot: dict[str, Any] = collect_preflight_snapshot(
-                    self.repo, vts_ready=vts_ready
-                )
+                if isinstance(self._hardware_report, Mapping):
+                    snapshot: dict[str, Any] = collect_preflight_snapshot(
+                        self.repo,
+                        vts_ready=vts_ready,
+                        hardware_report=self._hardware_report,
+                    )
+                else:
+                    snapshot = collect_preflight_snapshot(
+                        self.repo, vts_ready=vts_ready
+                    )
             except Exception as exc:
                 logger.warning("Preflight check failed: %s", exc)
                 snapshot = {"error": str(exc) or type(exc).__name__}
@@ -1078,7 +1491,12 @@ class PreflightCheckPanel(QWidget):
         self.recheck_btn.setEnabled(False)
         self.recheck_btn.setText("检查中…")
         self.summary_label.setText("正在检查…")
-        worker = _PreflightWorker(self.repo, gen, vts_ready=vts_ready)
+        worker = _PreflightWorker(
+            self.repo,
+            gen,
+            vts_ready=vts_ready,
+            hardware_report=self._hardware_report,
+        )
         _ACTIVE_PREFLIGHT_WORKERS.add(worker)
         worker.finished.connect(lambda w=worker: _ACTIVE_PREFLIGHT_WORKERS.discard(w))
         worker.finished.connect(self._on_worker_finished)
@@ -1175,18 +1593,68 @@ class PreflightCheckPanel(QWidget):
         llm_reason = str(snapshot.get("llm_reason") or "")
         llm_checked_at = str(snapshot.get("llm_checked_at") or "")
         results["llm"] = self._apply_llm_row(llm_state, llm_reason, llm_checked_at)
+        llm_provider_id = str(snapshot.get("llm_provider_id") or "").strip().lower()
+        if llm_provider_id:
+            if self.llm_quick_config_bar.isHidden():
+                self._llm_quick_dirty = False
+                self._sync_llm_quick_provider(llm_provider_id, force=True)
+            else:
+                self._sync_llm_quick_provider(llm_provider_id)
 
         # 2. 说话声音 & 3. 听音识别
-        tts_ready = bool(snapshot.get("tts_ready"))
+        tts_ready = bool(snapshot.get("tts_tier_ready", snapshot.get("tts_ready")))
         stt_ready = bool(snapshot.get("stt_ready"))
-
+        effective_tier = _normalize_tier_key(
+            str(
+                snapshot.get("tts_tier_effective")
+                or snapshot.get("tts_tier_raw")
+                or "low"
+            )
+        )
+        recommended_tier = _normalize_tier_key(
+            str(snapshot.get("tts_recommended_tier") or effective_tier)
+        )
+        gpu_name = str(snapshot.get("tts_gpu_name") or "").strip()
+        try:
+            gpu_vram_gb = float(snapshot.get("tts_gpu_vram_gb") or 0.0)
+        except (TypeError, ValueError):
+            gpu_vram_gb = 0.0
+        tts_detail = format_tts_tier_preflight_detail(
+            tier=effective_tier,
+            tier_ready=tts_ready,
+            recommended_tier=recommended_tier,
+            gpu_name=gpu_name,
+            gpu_vram_gb=gpu_vram_gb,
+        )
+        tts_tip = format_tts_tier_preflight_tooltip(
+            tier=effective_tier,
+            recommended_tier=recommended_tier,
+        )
+        self._rows["tts"].detail_label.setToolTip(tts_tip)
+        self.tts_tier_combo.setToolTip(tts_tip)
+        allowed_raw = snapshot.get("tts_allowed_tiers")
+        allowed_tiers: list[str] | None = None
+        if isinstance(allowed_raw, (list, tuple, set)):
+            allowed_tiers = [
+                str(tier).strip().lower() for tier in allowed_raw if str(tier).strip()
+            ]
+        restrictions_raw = snapshot.get("tts_tier_restrictions")
+        restrictions = (
+            dict(restrictions_raw) if isinstance(restrictions_raw, Mapping) else {}
+        )
+        populate_tts_tier_combo(
+            self.tts_tier_combo,
+            allowed_tiers=allowed_tiers,
+            tier_restrictions=restrictions,
+            current_tier=effective_tier,
+        )
         if tts_ready:
-            self._rows["tts"].set_result("ok", "「说话声音」组件已安装，可以正常开口说话。")
+            self._rows["tts"].set_result("ok", tts_detail)
             results["tts"] = "ok"
         else:
             self._rows["tts"].set_result(
                 "error",
-                "AI 还不能发出声音：需要先安装「说话声音」组件。",
+                tts_detail,
                 action_text="安装说话声音",
             )
             results["tts"] = "error"
@@ -1271,6 +1739,8 @@ class PreflightDialog(QDialog):
     """Modal/non-blocking wrapper hosting ``PreflightCheckPanel``."""
 
     open_settings_requested = Signal(str)
+    llm_settings_requested = Signal(str, str)
+    tts_tier_change_requested = Signal(str)
     reconnect_vts_requested = Signal()
     install_tts_requested = Signal()
     install_stt_requested = Signal()
@@ -1288,6 +1758,7 @@ class PreflightDialog(QDialog):
         async_check: bool = True,
         route_to_settings: bool = False,
         ping_handler: Callable[..., PingResult] | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
@@ -1308,8 +1779,11 @@ class PreflightDialog(QDialog):
             async_check=async_check,
             route_to_settings=route_to_settings,
             ping_handler=ping_handler,
+            hardware_report=hardware_report,
         )
         self.panel.open_settings_requested.connect(self._on_open_settings)
+        self.panel.llm_settings_requested.connect(self._on_panel_llm_settings_requested)
+        self.panel.tts_tier_change_requested.connect(self.tts_tier_change_requested.emit)
         self.panel.reconnect_vts_requested.connect(self.reconnect_vts_requested.emit)
         self.panel.install_tts_requested.connect(self._on_install_tts)
         self.panel.install_stt_requested.connect(self._on_install_stt)
@@ -1365,6 +1839,12 @@ class PreflightDialog(QDialog):
         self.open_settings_requested.emit(tab)
         self.panel.recheck()
 
+    def _on_panel_llm_settings_requested(self, provider_id: str, api_key: str) -> None:
+        if self._has_receivers("llm_settings_requested(QString,QString)"):
+            self.llm_settings_requested.emit(provider_id, api_key)
+            return
+        self._on_open_settings("llm")
+
     def _on_start_live(self) -> None:
         set_preflight_dismissed(self.repo, self.dont_show_cb.isChecked())
         self.start_live_requested.emit()
@@ -1394,6 +1874,7 @@ class PreflightDialog(QDialog):
 
 __all__ = [
     "REQUIRED_PREFLIGHT_KEYS",
+    "TTS_TIER_SHORT_ZH",
     "VTS_AUTH_GUIDE",
     "PreflightCheckPanel",
     "PreflightDialog",
@@ -1401,6 +1882,8 @@ __all__ = [
     "config_llm_signature",
     "detect_virtual_cable_devices",
     "drain_active_preflight_workers",
+    "format_tts_tier_preflight_detail",
+    "format_tts_tier_preflight_tooltip",
     "format_probe_age",
     "get_llm_probe_info",
     "get_llm_probe_state",
@@ -1409,8 +1892,10 @@ __all__ = [
     "is_preflight_required_ready",
     "llm_connection_signature",
     "load_ui_prefs",
+    "populate_tts_tier_combo",
     "record_llm_probe_result",
     "save_ui_prefs",
     "set_preflight_dismissed",
     "shorten_error_reason",
+    "tts_tier_runtime_ready",
 ]

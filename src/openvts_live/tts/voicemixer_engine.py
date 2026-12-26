@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -31,7 +32,7 @@ import sys
 import tempfile
 import threading
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,7 @@ DEFAULT_TAU = 0.3
 
 _STRONG_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])")
 _SOFT_SPLIT_RE = re.compile(r"(?<=[，、,:：])")
+_LANGUAGE_NAMES_ZH: dict[str, str] = {"ZH": "中文", "JP": "日语", "EN": "英语"}
 _GLOBAL_ENGINE_LOCK = GLOBAL_TTS_ENGINE_LOCK
 _LAST_ACTIVE_TORCH_DEVICE: str | None = None
 _LAST_ACTIVE_ENGINE_ID: int | None = None
@@ -94,6 +96,80 @@ _AUTO_INJECTED_HF_ENDPOINT: str | None = None
 
 class _EngineClosedError(RuntimeError):
     """Raised internally when a disposed engine attempts to recreate a backend."""
+
+
+class _SynthesisCancelled(Exception):
+    """Internal control flow for cooperative synthesis cancellation."""
+
+
+class _CancelledSynthesizedAudio(SynthesizedAudio):
+    """Cancelled synthesis result carrying structured cancellation metadata."""
+
+    __slots__ = ("metadata",)
+
+    def __init__(self, *, text: str, voice_id: str, sample_rate: int) -> None:
+        super().__init__(
+            samples=np.zeros(0, dtype=np.float32),
+            sample_rate=sample_rate,
+            duration_sec=0.0,
+            voice_id=voice_id,
+            text=text,
+            engine_name=ENGINE_NAME_OPENVOICE_MELO,
+            blend_applied=False,
+            blend_fallback_reason="",
+            synthesis_mode_detail="已取消",
+        )
+        object.__setattr__(self, "metadata", {"cancelled": True})
+
+
+def _cancel_requested(cancel_check: Callable[[], bool] | None) -> bool:
+    if cancel_check is None:
+        return False
+    try:
+        return bool(cancel_check())
+    except Exception:
+        logger.debug("Voice mixer cancel_check raised", exc_info=True)
+        return False
+
+
+def _raise_if_cancelled(cancel_check: Callable[[], bool] | None) -> None:
+    if _cancel_requested(cancel_check):
+        raise _SynthesisCancelled
+
+
+def _notify_progress(
+    progress_callback: Callable[[str], None] | None,
+    message: str,
+) -> None:
+    if progress_callback is None:
+        return
+    with contextlib.suppress(Exception):
+        progress_callback(message)
+
+
+def _call_with_optional_controls(
+    callback: Callable[..., Any],
+    *args: Any,
+    cancel_check: Callable[[], bool] | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+    **kwargs: Any,
+) -> Any:
+    call_kwargs = dict(kwargs)
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        call_kwargs["cancel_check"] = cancel_check
+        call_kwargs["progress_callback"] = progress_callback
+        return callback(*args, **call_kwargs)
+    params = signature.parameters
+    accepts_var_kw = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if accepts_var_kw or "cancel_check" in params:
+        call_kwargs["cancel_check"] = cancel_check
+    if accepts_var_kw or "progress_callback" in params:
+        call_kwargs["progress_callback"] = progress_callback
+    return callback(*args, **call_kwargs)
 
 _MELO_BERT_MODULES: tuple[str, ...] = (
     "melo.text.chinese_bert",
@@ -776,9 +852,17 @@ class OpenVoiceMixerTTSEngine:
         cfg_mod.CACHE_DIR = dirs["cache"]
         cfg_mod.EMBEDDING_CACHE_DIR = dirs["embedding_cache"]
 
-    def _ensure_backend(self) -> tuple[Any, Any, Any]:
+    def _ensure_backend(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
+    ) -> tuple[Any, Any, Any]:
         global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID, _AUTO_INJECTED_HF_ENDPOINT
+        _raise_if_cancelled(cancel_check)
+        _notify_progress(progress_callback, "正在准备语音引擎…")
         with _GLOBAL_ENGINE_LOCK, self._lock:
+            _raise_if_cancelled(cancel_check)
             if self._closed:
                 raise _EngineClosedError("语音引擎已关闭，无法重新初始化后端")
 
@@ -808,8 +892,10 @@ class OpenVoiceMixerTTSEngine:
                 if self._injected_engine is None:
                     _LAST_ACTIVE_ENGINE_ID = id(self)
                     _LAST_ACTIVE_TORCH_DEVICE = self._resolve_device().device
+                _raise_if_cancelled(cancel_check)
                 return self._engine, self._storage, self._embeddings
 
+            _raise_if_cancelled(cancel_check)
             if not (self.vendor_dir / "voicelab" / "engine.py").is_file():
                 raise RuntimeError(f"Vendored voicelab not found under: {self.vendor_dir}")
 
@@ -817,8 +903,10 @@ class OpenVoiceMixerTTSEngine:
             if vendor_str not in sys.path:
                 sys.path.insert(0, vendor_str)
 
+            _raise_if_cancelled(cancel_check)
             refresh_voicelab_import_paths(self.runtime_dir)
 
+            _raise_if_cancelled(cancel_check)
             from voicelab import config as vl_config  # noqa: PLC0415
             from voicelab import embeddings as vl_embeddings  # noqa: PLC0415
             from voicelab import storage as vl_storage  # noqa: PLC0415
@@ -827,6 +915,7 @@ class OpenVoiceMixerTTSEngine:
             if dirs is not None:
                 self._apply_voicelab_paths(vl_config, dirs)
 
+            _raise_if_cancelled(cancel_check)
             resolved = self._resolve_device()
             if resolved.used_cpu_fallback and not self._fallback_logged:
                 self._fallback_logged = True
@@ -851,9 +940,11 @@ class OpenVoiceMixerTTSEngine:
             self._voicelab_config = vl_config
             self._storage = vl_storage
             self._embeddings = vl_embeddings
+            _raise_if_cancelled(cancel_check)
             self._engine = OpenVoiceEngine(device=resolved.device)
             _LAST_ACTIVE_TORCH_DEVICE = resolved.device
             _LAST_ACTIVE_ENGINE_ID = id(self)
+            _raise_if_cancelled(cancel_check)
             return self._engine, self._storage, self._embeddings
 
     def _ensure_preset_recording(
@@ -861,7 +952,11 @@ class OpenVoiceMixerTTSEngine:
         engine: Any,
         storage_mod: Any,
         preset_id: str,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> str:
+        _raise_if_cancelled(cancel_check)
         if preset_id in self._preset_ready_cache:
             return preset_id
 
@@ -870,17 +965,23 @@ class OpenVoiceMixerTTSEngine:
             self._preset_ready_cache.add(preset_id)
             return preset_id
 
+        _raise_if_cancelled(cancel_check)
         preset = get_voicemixer_preset(preset_id) or get_voicemixer_preset(
             DEFAULT_VOICEMIXER_PRESET_ID
         )
         assert preset is not None
 
+        lang_zh = _LANGUAGE_NAMES_ZH.get(preset.language, preset.language)
+        _notify_progress(progress_callback, f"正在准备{lang_zh}参考音色（首次稍慢）…")
         resolved = self._resolve_device()
         for attempt in range(2):
+            _raise_if_cancelled(cancel_check)
             tmp_path: Path | None = None
             try:
                 with rocm_conv_inference_context(resolved.backend):
+                    _raise_if_cancelled(cancel_check)
                     model = engine._tts_model(preset.language)
+                    _raise_if_cancelled(cancel_check)
                     spk2id = model.hps.data.spk2id
                     if preset.speaker not in spk2id:
                         raise ValueError(
@@ -899,6 +1000,8 @@ class OpenVoiceMixerTTSEngine:
                         preset.speaker,
                     )
                     model.tts_to_file(preset.preview_text, speaker_id, str(tmp_path), speed=1.0)
+                    _raise_if_cancelled(cancel_check)
+                _raise_if_cancelled(cancel_check)
                 storage_mod.add_recording(
                     preset.id,
                     tmp_path,
@@ -908,6 +1011,11 @@ class OpenVoiceMixerTTSEngine:
                 )
                 tmp_path = None
                 break
+            except _SynthesisCancelled:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 if tmp_path is not None:
                     with contextlib.suppress(OSError):
@@ -1090,12 +1198,17 @@ class OpenVoiceMixerTTSEngine:
         embeddings_mod: Any,
         voice_profile: Any | None,
         voice_id: str | None,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> list[Any]:
+        _raise_if_cancelled(cancel_check)
         weighted: dict[str, float] = {}
 
         if voice_profile is not None:
             tracks = list(getattr(voice_profile, "tracks", None) or ())
             for track in tracks:
+                _raise_if_cancelled(cancel_check)
                 raw_weight = float(getattr(track, "weight", 0.0))
                 if raw_weight <= 0.0:
                     continue
@@ -1112,16 +1225,36 @@ class OpenVoiceMixerTTSEngine:
                         continue
                     per_file_w = raw_weight / float(len(valid_paths))
                     for fp in valid_paths:
+                        _raise_if_cancelled(cancel_check)
                         sid = self._register_file_recording(storage_mod, fp)
+                        _raise_if_cancelled(cancel_check)
                         weighted[sid] = weighted.get(sid, 0.0) + per_file_w
                 elif src_type in ("builtin", "voicetracksourcetype.builtin"):
+                    _raise_if_cancelled(cancel_check)
                     preset_id = resolve_legacy_voice_id(getattr(track, "voice_id", None))
-                    sid = self._ensure_preset_recording(engine, storage_mod, preset_id)
+                    sid = _call_with_optional_controls(
+                        self._ensure_preset_recording,
+                        engine,
+                        storage_mod,
+                        preset_id,
+                        cancel_check=cancel_check,
+                        progress_callback=progress_callback,
+                    )
+                    _raise_if_cancelled(cancel_check)
                     weighted[sid] = weighted.get(sid, 0.0) + raw_weight
 
         if not weighted:
+            _raise_if_cancelled(cancel_check)
             preset_id = resolve_legacy_voice_id(voice_id or DEFAULT_VOICEMIXER_PRESET_ID)
-            sid = self._ensure_preset_recording(engine, storage_mod, preset_id)
+            sid = _call_with_optional_controls(
+                self._ensure_preset_recording,
+                engine,
+                storage_mod,
+                preset_id,
+                cancel_check=cancel_check,
+                progress_callback=progress_callback,
+            )
+            _raise_if_cancelled(cancel_check)
             weighted[sid] = 1.0
 
         ordered = sorted(weighted.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -1158,6 +1291,13 @@ class OpenVoiceMixerTTSEngine:
             synthesis_mode_detail=reason,
         )
 
+    def _cancelled_result(self, text: str, voice_id: str) -> SynthesizedAudio:
+        return _CancelledSynthesizedAudio(
+            text=text,
+            voice_id=voice_id,
+            sample_rate=self.default_sample_rate,
+        )
+
     def supports_native_emotion_for(
         self,
         *,
@@ -1188,6 +1328,8 @@ class OpenVoiceMixerTTSEngine:
         speed: float = 1.0,
         pitch_shift: float = 0.0,
         emotion: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> SynthesizedAudio:
         """Synthesize ``text`` directly in-process with ``OpenVoice V2 + MeloTTS``.
 
@@ -1201,6 +1343,8 @@ class OpenVoiceMixerTTSEngine:
             if voice_profile is not None
             else resolve_legacy_voice_id(voice_id)
         )
+        if _cancel_requested(cancel_check):
+            return self._cancelled_result(text or "", resolved_voice_id)
         chunks = split_text_for_voicemixer(text, MAX_TEXT_CHARS)
         if not chunks:
             engine_name = (
@@ -1221,81 +1365,108 @@ class OpenVoiceMixerTTSEngine:
         effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
 
         with _GLOBAL_ENGINE_LOCK, self._lock:
-            if self._closed:
-                return self._fallback_result(
-                    text,
-                    resolved_voice_id,
-                    "语音引擎已关闭，本次合成已取消",
-                )
-            resolved = self._resolve_device()
-            for attempt in range(2):
-                try:
-                    with rocm_conv_inference_context(resolved.backend):
-                        engine, storage_mod, embeddings_mod = self._ensure_backend()
-                        mix_entries = self._resolve_mix_entries(
-                            engine, storage_mod, embeddings_mod, voice_profile, voice_id
-                        )
-                        blend_applied = len(mix_entries) > 1
-                        audio_parts: list[np.ndarray] = []
-                        sample_rate = self.default_sample_rate
-                        base_speaker_key = _BASE_SPEAKER_BY_LANGUAGE.get(
-                            self.language, self.language
-                        )
-                        for chunk in chunks:
-                            result = engine.synthesize(
-                                chunk,
-                                mix_entries,
-                                language=self.language,
-                                speed=effective_speed,
-                                tau=self.tau,
-                                base_speaker_key=base_speaker_key,
-                                backend="melo",
-                                postprocess=self.postprocess_options,
-                            )
-                            part, sr = _read_wav_file(Path(result.item.audio_path))
-                            sample_rate = sr
-                            if part.size > 0:
-                                audio_parts.append(part)
-
-                        samples = (
-                            np.concatenate(audio_parts)
-                            if audio_parts
-                            else np.zeros(0, dtype=np.float32)
-                        )
-                    break
-                except _EngineClosedError:
+            try:
+                _raise_if_cancelled(cancel_check)
+                if self._closed:
                     return self._fallback_result(
                         text,
                         resolved_voice_id,
                         "语音引擎已关闭，本次合成已取消",
                     )
-                except ModuleNotFoundError as exc:
-                    logger.warning(
-                        "In-process OpenVoice+Melo missing module: %s", exc
-                    )
-                    return self._fallback_result(
-                        text,
-                        resolved_voice_id,
-                        (
-                            f"语音运行环境缺少组件（{exc}），"
-                            "请到「设置 → 声音与弹幕」点击「重新检查 / 修复」，"
-                            "或在安装完成后重启软件再试。"
-                        ),
-                    )
-                except Exception as exc:
-                    if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
-                        continue
-                    logger.warning("In-process OpenVoice+Melo synthesis failed: %s", exc)
-                    return self._fallback_result(
-                        text,
-                        resolved_voice_id,
-                        f"语音引擎合成失败：{exc}",
-                    )
+                resolved = self._resolve_device()
+                for attempt in range(2):
+                    try:
+                        _raise_if_cancelled(cancel_check)
+                        with rocm_conv_inference_context(resolved.backend):
+                            engine, storage_mod, embeddings_mod = _call_with_optional_controls(
+                                self._ensure_backend,
+                                cancel_check=cancel_check,
+                                progress_callback=progress_callback,
+                            )
+                            _raise_if_cancelled(cancel_check)
+                            mix_entries = _call_with_optional_controls(
+                                self._resolve_mix_entries,
+                                engine,
+                                storage_mod,
+                                embeddings_mod,
+                                voice_profile,
+                                voice_id,
+                                cancel_check=cancel_check,
+                                progress_callback=progress_callback,
+                            )
+                            _raise_if_cancelled(cancel_check)
+                            blend_applied = len(mix_entries) > 1
+                            audio_parts: list[np.ndarray] = []
+                            sample_rate = self.default_sample_rate
+                            base_speaker_key = _BASE_SPEAKER_BY_LANGUAGE.get(
+                                self.language, self.language
+                            )
+                            for chunk in chunks:
+                                _raise_if_cancelled(cancel_check)
+                                _notify_progress(progress_callback, "正在合成试听音频…")
+                                result = engine.synthesize(
+                                    chunk,
+                                    mix_entries,
+                                    language=self.language,
+                                    speed=effective_speed,
+                                    tau=self.tau,
+                                    base_speaker_key=base_speaker_key,
+                                    backend="melo",
+                                    postprocess=self.postprocess_options,
+                                )
+                                part, sr = _read_wav_file(Path(result.item.audio_path))
+                                sample_rate = sr
+                                if part.size > 0:
+                                    audio_parts.append(part)
 
+                            _raise_if_cancelled(cancel_check)
+                            samples = (
+                                np.concatenate(audio_parts)
+                                if audio_parts
+                                else np.zeros(0, dtype=np.float32)
+                            )
+                        break
+                    except _SynthesisCancelled:
+                        return self._cancelled_result(text or "", resolved_voice_id)
+                    except _EngineClosedError:
+                        return self._fallback_result(
+                            text,
+                            resolved_voice_id,
+                            "语音引擎已关闭，本次合成已取消",
+                        )
+                    except ModuleNotFoundError as exc:
+                        logger.warning(
+                            "In-process OpenVoice+Melo missing module: %s", exc
+                        )
+                        return self._fallback_result(
+                            text,
+                            resolved_voice_id,
+                            (
+                                f"语音运行环境缺少组件（{exc}），"
+                                "请到「设置 → 声音与弹幕」点击「重新检查 / 修复」，"
+                                "或在安装完成后重启软件再试。"
+                            ),
+                        )
+                    except Exception as exc:
+                        if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
+                            continue
+                        logger.warning("In-process OpenVoice+Melo synthesis failed: %s", exc)
+                        return self._fallback_result(
+                            text,
+                            resolved_voice_id,
+                            f"语音引擎合成失败：{exc}",
+                        )
+            except _SynthesisCancelled:
+                return self._cancelled_result(text or "", resolved_voice_id)
+
+        if _cancel_requested(cancel_check):
+            return self._cancelled_result(text or "", resolved_voice_id)
         if samples.size > 0 and abs(float(pitch_shift)) >= 1e-3:
             samples = shift_pitch_formant_preserving(samples, sample_rate, float(pitch_shift))
             if any(self.postprocess_options.values()):
                 samples, _stats = postprocess_audio(samples, sample_rate, self.postprocess_options)
+            if _cancel_requested(cancel_check):
+                return self._cancelled_result(text or "", resolved_voice_id)
 
         samples = np.ascontiguousarray(
             np.clip(np.nan_to_num(samples, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0),
@@ -1338,6 +1509,8 @@ class OpenVoiceMixerTTSEngine:
         speed: float = 1.0,
         pitch_shift: float = 0.0,
         emotion: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> SynthesizedAudio:
         """Non-blocking wrapper around ``synthesize`` using ``asyncio.to_thread``."""
         return await asyncio.to_thread(
@@ -1348,6 +1521,8 @@ class OpenVoiceMixerTTSEngine:
             speed=speed,
             pitch_shift=pitch_shift,
             emotion=emotion,
+            cancel_check=cancel_check,
+            progress_callback=progress_callback,
         )
 
     def set_language(self, language: str) -> str:

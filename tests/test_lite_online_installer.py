@@ -293,9 +293,12 @@ def test_nsis_script_lite_branch_and_safety_guards() -> None:
     assert "!define PRODUCT_OUTFILE" in text
     assert 'OutFile "${OUTPUT_DIR}\\${PRODUCT_OUTFILE}"' in text
     assert "轻量在线安装版：安装包极小，首次启动将自动从国内镜像下载运行环境（只需一次）" in text
-    assert "完成后运行 OpenVTS-Live（首次启动会自动准备运行环境）" in text
+    assert "完成后运行 OpenVTS-Live" in text
+    assert "首次启动会自动准备运行环境，只需一次。" in text
+    assert "点击「完成」关闭安装程序。" in text
     assert text.count('MUI_WELCOMEPAGE_TEXT "') == 2
-    assert text.count('MUI_FINISHPAGE_RUN_TEXT "') == 2
+    assert text.count('MUI_FINISHPAGE_RUN_TEXT "') == 1
+    assert text.count('MUI_FINISHPAGE_TEXT "') == 2
 
     # Shared safety guards must remain identical in both full and Lite builds.
     assert "Unicode True" in text
