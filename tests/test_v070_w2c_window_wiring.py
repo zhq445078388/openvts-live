@@ -138,6 +138,10 @@ def test_w1b_synthesizer_provider_and_preview_cache_invalidation(
 
         invalidations: list[int] = []
         monkeypatch.setattr(
+            "openvts_live.storage.hardware.probe_hardware",
+            lambda **_kw: _HW_FULL,
+        )
+        monkeypatch.setattr(
             win_mod,
             "invalidate_cached_preview_engine",
             lambda: invalidations.append(1),
@@ -167,6 +171,10 @@ def test_p2_2_main_tier_combo_never_saves_uninstalled_tier_on_cancel(
         win._sync_main_tier_combos("low")
 
         invalidations: list[int] = []
+        monkeypatch.setattr(
+            "openvts_live.storage.hardware.probe_hardware",
+            lambda **_kw: _HW_FULL,
+        )
         monkeypatch.setattr(
             win_mod,
             "invalidate_cached_preview_engine",
