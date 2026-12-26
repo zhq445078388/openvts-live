@@ -640,7 +640,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.7.0";
+            return "0.7.1";
         }
     }
 
