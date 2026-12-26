@@ -424,7 +424,7 @@ def test_launcher_cs_first_run_setup_contract() -> None:
         "internal sealed class FirstRunSetupForm",
         "OpenVTS-Live 首次运行准备",
         "这是第一次启动，需要联网准备运行环境",
-        "自动从国内镜像下载运行环境（约 100–120 MB），只需一次，之后启动即可秒开",
+        "自动下载运行环境（约 100–120 MB），完成后将引导语音设置，之后启动即可直接进入。",
         'psi.EnvironmentVariables["OPENVTS_APP_ROOT"] = layout.RootDir',
         'psi.EnvironmentVariables["OPENVTS_MIRROR_MODE"] = mirrorMode',
         "ProcessUtil.QuoteArg(layout.BootstrapPs1Path)",

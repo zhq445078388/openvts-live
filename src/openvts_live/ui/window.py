@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -1847,12 +1848,16 @@ class HomePresetsPage(QWidget):
             return
         timer = QTimer(self)
         timer.setInterval(3000)
+        self_ref = weakref.ref(self)
 
         def _tick() -> None:
-            if self._orchestrator is not orch:
-                self._stop_model_poll()
+            owner = self_ref()
+            if owner is None:
                 return
-            current_task = getattr(self, "_model_poll_task", None)
+            if owner._orchestrator is not orch:
+                owner._stop_model_poll()
+                return
+            current_task = getattr(owner, "_model_poll_task", None)
             if current_task is not None and not current_task.done():
                 return
             try:
@@ -1860,11 +1865,12 @@ class HomePresetsPage(QWidget):
             except RuntimeError:
                 return
             task = loop.create_task(orch._read_avatar_snapshot(warn=False))
-            self._model_poll_task = task
+            owner._model_poll_task = task
 
             def _clear_task(done_task: asyncio.Task[object]) -> None:
-                if getattr(self, "_model_poll_task", None) is done_task:
-                    self._model_poll_task = None
+                target = self_ref()
+                if target is not None and getattr(target, "_model_poll_task", None) is done_task:
+                    target._model_poll_task = None
 
             task.add_done_callback(_clear_task)
 
@@ -1878,6 +1884,10 @@ class HomePresetsPage(QWidget):
         if timer is not None:
             with contextlib.suppress(RuntimeError):
                 timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                timer.setParent(None)
                 timer.deleteLater()
             self._model_poll_timer = None
         task = getattr(self, "_model_poll_task", None)

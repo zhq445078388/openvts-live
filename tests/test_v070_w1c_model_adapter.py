@@ -248,8 +248,20 @@ def test_p2_10_reconnect_and_save_and_return_signals(tmp_path: Path) -> None:
     adapter.close()
 
 
+def _wait_until(predicate: Any, *, timeout_ms: int = 2000, step_ms: int = 25) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        QTest.qWait(step_ms)
+    return bool(predicate())
+
+
 def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
-    _app()
+    app = _app()
+    app.processEvents()
     repo = _make_repo(tmp_path)
     pushes: list[tuple[float, float]] = []
 
@@ -263,7 +275,8 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     assert adapter.mouth_scale_spin.value() == pytest.approx(1.30)
     assert pushes == []
 
-    QTest.qWait(160)
+    assert _wait_until(lambda: bool(pushes))
+    QTest.qWait(120)
     assert pushes == [(pytest.approx(0.55), pytest.approx(1.30))]
 
     # Disconnected VTSController fallback is a safe no-op
@@ -280,14 +293,15 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     offline_ctrl = _MockCtrl(ready=False)
     adapter.set_vts_controller(offline_ctrl)
     adapter.eye_open_spin.setValue(0.80)
-    QTest.qWait(160)
+    assert _wait_until(lambda: not adapter._preview_timer.isActive())
     assert ctrl_pushes == []
 
     # Ready VTSController receives debounced update
     online_ctrl = _MockCtrl(ready=True)
     adapter.set_vts_controller(online_ctrl)
     adapter.mouth_scale_spin.setValue(1.50)
-    QTest.qWait(160)
+    assert _wait_until(lambda: bool(ctrl_pushes))
+    QTest.qWait(120)
     assert ctrl_pushes == [(pytest.approx(0.80), pytest.approx(1.50))]
     adapter.close()
 

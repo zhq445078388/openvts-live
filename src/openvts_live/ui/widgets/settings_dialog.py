@@ -404,6 +404,10 @@ class SettingsDialog(QDialog):
         if self._highlight_timer is not None:
             with contextlib.suppress(RuntimeError):
                 self._highlight_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._highlight_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._highlight_timer.setParent(None)
                 self._highlight_timer.deleteLater()
             self._highlight_timer = None
         for card, orig_style in self._highlighted_cards:
@@ -1200,6 +1204,10 @@ class SettingsDialog(QDialog):
         if self._obs_browser_copy_reset_timer is not None:
             with contextlib.suppress(RuntimeError):
                 self._obs_browser_copy_reset_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._obs_browser_copy_reset_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._obs_browser_copy_reset_timer.setParent(None)
                 self._obs_browser_copy_reset_timer.deleteLater()
         timer = QTimer(self)
         timer.setSingleShot(True)
@@ -1228,6 +1236,10 @@ class SettingsDialog(QDialog):
         if self._subtitle_copy_reset_timer is not None:
             with contextlib.suppress(RuntimeError):
                 self._subtitle_copy_reset_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._subtitle_copy_reset_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._subtitle_copy_reset_timer.setParent(None)
                 self._subtitle_copy_reset_timer.deleteLater()
         timer = QTimer(self)
         timer.setSingleShot(True)

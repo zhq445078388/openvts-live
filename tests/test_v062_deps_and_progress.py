@@ -200,8 +200,9 @@ def test_open_vts_launcher_cs_handles_dl_and_pip_dl() -> None:
     assert 'TryParseKvLine(trimmed, "[PIP_DL] ", out pipKv)' in cs
     assert "FormatBytes(" in cs
     assert "FormatSpeed(" in cs
-    assert "正在下载依赖 {0}（{1}）..." in cs
-    assert "正在下载 {0}：{1} / {2}（{3}）" in cs
+    assert "正在安装组件（{0}/{1}）" in cs
+    assert "正在下载运行组件：{0} / {1}（{2}）" in cs
+    assert "正在下载运行组件：{0}（{1}）" in cs
     assert "progressRuntime.Indeterminate = false;" in cs
     assert r"([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)" in cs
     assert "MapMaintenanceDownloadProgress(" in cs
@@ -210,9 +211,11 @@ def test_open_vts_launcher_cs_handles_dl_and_pip_dl() -> None:
     assert "82.0 + (clamped * 14.0 / 100.0)" in cs
     assert 'btnClose.Text = showPrompt ? "退出程序" : "关闭";' in cs
     assert "稍后再说" not in cs
-    assert "打开日志目录查看详情" in cs
-    assert "pipDownloadCount = 0;\n            maintenanceStage = 0;" in cs or (
-        "pipDownloadCount = 0;\r\n            maintenanceStage = 0;" in cs
+    assert "是否打开日志目录查看启动失败详情？" in cs
+    normalized = cs.replace("\r\n", "\n")
+    assert (
+        "pipDownloadCount = 0;\n            pipTotalCount = 15;\n            maintenanceStage = 0;"
+        in normalized
     )
 
 
