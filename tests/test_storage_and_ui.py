@@ -260,8 +260,9 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
     assert len(set(nav_texts)) == 5
     assert win.stackedWidget.count() == 5
 
-    # Home header exposes ZipVoiceToggleBar + search box; other library headers search box only.
-    from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit
+    # Home header exposes tier badge + tier switcher + preflight + search box;
+    # Voice header exposes tier switcher + search box; other library headers search box only.
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLabel, QLineEdit
 
     for page in (win.home_page, win.persona_page, win.voice_page, win.vault_page):
         header_widgets = [
@@ -269,11 +270,16 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
             for index in range(page.gallery.header_actions_layout.count())
         ]
         if page is win.home_page:
-            assert len(header_widgets) == 3
+            assert len(header_widgets) == 4
             assert isinstance(header_widgets[0], QLabel)
-            assert isinstance(header_widgets[1], QAbstractButton)
-            assert header_widgets[1].text() == "开播前检查"
-            assert isinstance(header_widgets[2], QLineEdit)
+            assert isinstance(header_widgets[1], QComboBox)
+            assert isinstance(header_widgets[2], QAbstractButton)
+            assert header_widgets[2].text() == "开播前检查"
+            assert isinstance(header_widgets[3], QLineEdit)
+        elif page is win.voice_page:
+            assert len(header_widgets) == 2
+            assert isinstance(header_widgets[0], QComboBox)
+            assert isinstance(header_widgets[1], QLineEdit)
         else:
             assert len(header_widgets) == 1
             assert isinstance(header_widgets[0], QLineEdit)
@@ -283,13 +289,12 @@ def test_main_window_empty_home_nav_and_wizard_step1(qt_app, tmp_path: Path) -> 
     # VoicePickerWidget / VoiceLibraryPage has NO pitch slider
     assert win.voice_page.voice_picker.findChildren(QSlider) == []
 
-    # Wizard Step 0 choice, then Step 1 picker visible and editor hidden initially
+    # Wizard opens directly on Step 1 (skip_choice=True); landing choice is hidden
     win.home_page.open_wizard()
     assert win.home_page.stack.currentWidget() is win.home_page.wizard
-    assert win.home_page.wizard.current_step() == 0
-    assert win.home_page.wizard.choice_step.isHidden() is False
-    win.home_page.wizard.choose_create()
+    assert win.home_page.wizard.is_choice_skipped() is True
     assert win.home_page.wizard.current_step() == 1
+    assert win.home_page.wizard.choice_step.isHidden() is True
     assert win.home_page.wizard.persona_picker_container.isHidden() is False
     assert win.home_page.wizard.persona_editor.isHidden() is True
 
@@ -401,8 +406,9 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
     assert running.advanced_panel.isHidden() is True
     running.test_input.setText("晚上好")
     running.send_test_btn.click()
-    assert "收到：晚上好" in running.subtitle_label.text()
-    assert len(repo.load_short_term_buffer("ps1")) == 1
+    assert "还没配置大模型" in running.hint_label.text()
+    assert "收到：晚上好" not in running.subtitle_label.text()
+    assert len(repo.load_short_term_buffer("ps1")) == 0
     running.advanced_toggle_btn.click()
     assert running.advanced_panel.isHidden() is False
     running.close()

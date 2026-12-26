@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import SIGNAL, Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -48,9 +48,21 @@ from openvts_live.ui.theme import (
     TITLE_TEXT_STYLE,
     make_card,
 )
-from openvts_live.ui.widgets.mini_wizards import WizardChoiceStep
+from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
+from openvts_live.ui.widgets.mini_wizards import (
+    DISCARD_TEXT,
+    DISCARD_TITLE,
+    HEADER_IMPORT_TEXT,
+    WizardChoiceStep,
+)
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
-from openvts_live.ui.widgets.vault_picker import STAGED_VAULT_ID, LongTermVaultPickerWidget
+from openvts_live.ui.widgets.vault_picker import (
+    EXISTING_MODE_LABEL,
+    STAGED_VAULT_ID,
+    LongTermVaultPickerWidget,
+    default_vault_name_for,
+)
 from openvts_live.ui.widgets.voice_picker import (
     _ACTIVE_PREVIEW_WORKERS,
     STAGED_VOICE_ID,
@@ -67,21 +79,54 @@ STEP_LABELS: tuple[str, ...] = (
     "4. 声音与音调",
     "5. 确认保存",
 )
+CONSOLIDATION_FOLLOW_GLOBAL_TEXT = "跟随全局"
+CONSOLIDATION_FOLLOW_GLOBAL_HINT = "和聊天用同一个 AI（推荐）"
+QUICK_FINISH_TEXT = "使用默认值，直接到确认页"
+SAVE_AND_GO_LIVE_TEXT = "保存并开播"
+_REVIEW_STEP = 4
+_GO_LIVE_SIGNAL = SIGNAL("preset_saved_and_go_live(PyObject)")
+
+
+def short_term_size_label(size_kb: int) -> str:
+    """Plain-language size for the memory-consolidation buttons (32K → 「约 3 万字」)."""
+    wan = size_kb * 3 / 32
+    text = f"{wan:.2f}".rstrip("0").rstrip(".")
+    return f"约 {text} 万字"
+
+
+def short_term_size_tooltip(size_kb: int) -> str:
+    return f"直播里大约聊满 {short_term_size_label(size_kb)[2:]} 后，自动整理成长期记忆"
 
 
 class PresetWizardWidget(QWidget):
-    """5-step wizard creating a CharacterPreset from independent assets."""
+    """5-step wizard creating a CharacterPreset from independent assets.
+
+    Signals for the host page:
+
+    * ``preset_saved(preset)`` — emitted on every successful save.
+    * ``preset_saved_and_go_live(preset)`` — additionally emitted (right after
+      ``preset_saved``) when the user clicked 「保存并开播」. The button only shows
+      once something is connected to this signal.
+    * ``cancelled()`` — the user left the wizard (after confirming if dirty).
+    """
 
     preset_saved = Signal(object)
+    preset_saved_and_go_live = Signal(object)
     cancelled = Signal()
 
     def __init__(
         self,
         repo: AssetRepository,
         parent: QWidget | None = None,
+        *,
+        skip_choice: bool = False,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
+        self._skip_choice = bool(skip_choice)
+        self._clean_snapshot: tuple[Any, ...] | None = None
+        self._auto_preset_name: str | None = None
+        self._created_vault_ids: list[str] = []
         self._current_step = 0
         self._selected_persona_id: str | None = None
         self._selected_vault_id: str | None = None
@@ -106,8 +151,13 @@ class PresetWizardWidget(QWidget):
         header_row.addWidget(title)
         header_row.addStretch(1)
 
+        self.import_btn = PushButton(HEADER_IMPORT_TEXT, self)
+        self.import_btn.setToolTip("读取别人分享给你的预设文件，自动填好后直接到确认页")
+        self.import_btn.clicked.connect(self.choose_import_to_review)
+        header_row.addWidget(self.import_btn)
+
         self.cancel_btn = PushButton("返回预设列表", self)
-        self.cancel_btn.clicked.connect(self.cancelled.emit)
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
         header_row.addWidget(self.cancel_btn)
         root.addLayout(header_row)
 
@@ -154,10 +204,20 @@ class PresetWizardWidget(QWidget):
         self.prev_btn.clicked.connect(self._on_prev)
         footer.addWidget(self.prev_btn)
         footer.addStretch(1)
+        self.quick_finish_btn = PushButton(QUICK_FINISH_TEXT, self)
+        self.quick_finish_btn.setToolTip("人设、记忆库、声音都已帮你选好默认值，可以直接确认保存")
+        self.quick_finish_btn.clicked.connect(self.quick_finish)
+        footer.addWidget(self.quick_finish_btn)
+        self.go_live_btn = PushButton(SAVE_AND_GO_LIVE_TEXT, self)
+        self.go_live_btn.setToolTip("保存这个预设后立刻开始直播")
+        self.go_live_btn.clicked.connect(self._on_save_and_go_live)
+        self.go_live_btn.setVisible(False)
+        footer.addWidget(self.go_live_btn)
         self.next_btn = PrimaryPushButton("下一步", self)
         self.next_btn.clicked.connect(self._on_next)
         footer.addWidget(self.next_btn)
         root.addLayout(footer)
+        self._apply_step_label_texts()
 
     def _build_step1(self) -> QWidget:
         page = QWidget(self)
@@ -232,16 +292,16 @@ class PresetWizardWidget(QWidget):
 
         limit_row = QHBoxLayout()
         limit_lbl = QLabel("记忆自动整理时机", mem_card)
-        limit_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆（例如 32K 约 3 万字）")
+        limit_lbl.setToolTip("聊满对应文字量后自动整理成长期记忆")
         limit_row.addWidget(limit_lbl)
         self._short_term_kb_group = QButtonGroup(self)
         self.short_term_kb_buttons: dict[int, PushButton] = {}
         for size_kb in SHORT_TERM_SIZE_OPTIONS_KB:
-            btn = PushButton(f"{size_kb}K", mem_card)
+            btn = PushButton(short_term_size_label(size_kb), mem_card)
             btn.setCheckable(True)
             btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
             btn.setChecked(size_kb == DEFAULT_SHORT_TERM_MAX_KB)
-            btn.setToolTip(f"每攒满约 {size_kb}KB 对话文字自动整理一次")
+            btn.setToolTip(short_term_size_tooltip(size_kb))
             btn.clicked.connect(lambda checked=False, s=size_kb: self.set_short_term_max_kb(s))
             self._short_term_kb_group.addButton(btn, size_kb)
             self.short_term_kb_buttons[size_kb] = btn
@@ -257,8 +317,9 @@ class PresetWizardWidget(QWidget):
         mem_layout.addLayout(model_row)
 
         hint_lbl = QLabel(
-            "聊满对应文字量后会自动整理进长期记忆。此处选了具体模型时优先用它；"
-            "选「跟随全局」则使用「设置 → 大模型」里配置的模型。",
+            "聊满对应文字量后会自动整理进长期记忆。"
+            f"选「{CONSOLIDATION_FOLLOW_GLOBAL_TEXT}」就是{CONSOLIDATION_FOLLOW_GLOBAL_HINT}；"
+            "也可以单独指定一个 AI 来整理。",
             mem_card,
         )
         hint_lbl.setWordWrap(True)
@@ -368,13 +429,132 @@ class PresetWizardWidget(QWidget):
         self.vault_picker.clear_staged_vault()
         self.voice_picker.clear_staged_voice()
         self.vault_picker.refresh()
+        # A new preset gets its own memory library by default; sharing is opt-in.
+        self.vault_picker.name_input.clear()
+        self.vault_picker.set_create_mode(True)
         self._selected_vault_id = self.vault_picker.selected_vault_id()
         self.voice_picker.refresh()
         self.voice_picker.select_voice(DEFAULT_FEMALE_VOICE_ID)
-        self._go_to_step(0)
+        self._auto_preset_name = None
+        self._created_vault_ids = []
+        self._go_to_step(self._min_step())
+        self.mark_clean()
 
     def current_step(self) -> int:
         return self._current_step
+
+    # ------------------------------------------------------------------
+    # Fast paths: skip the landing page, quick finish, header import
+    # ------------------------------------------------------------------
+
+    def _min_step(self) -> int:
+        return 1 if self._skip_choice else 0
+
+    def is_choice_skipped(self) -> bool:
+        return self._skip_choice
+
+    def set_skip_choice(self, enabled: bool = True) -> None:
+        """Open straight on 「选择人设」 (import lives in the header) instead of Step 0."""
+        self._skip_choice = bool(enabled)
+        self._apply_step_label_texts()
+        if self._current_step < self._min_step():
+            self._go_to_step(self._min_step())
+        else:
+            self._go_to_step(self._current_step)
+
+    def _apply_step_label_texts(self) -> None:
+        offset = self._min_step()
+        for idx, lbl in enumerate(self._step_labels):
+            visible = idx >= offset
+            lbl.setVisible(visible)
+            if visible:
+                title = STEP_LABELS[idx].split(". ", 1)[-1]
+                lbl.setText(f"{idx - offset + 1}. {title}")
+
+    def quick_finish(self) -> None:
+        """「使用默认值，直接到确认页」: commit every remaining step, then show the review."""
+        start = max(1, self._current_step)
+        for step in range(start, _REVIEW_STEP):
+            if not self._complete_step(step):
+                self._go_to_step(step)
+                return
+        self._go_to_step(_REVIEW_STEP)
+
+    def choose_import_to_review(self) -> None:
+        """Header 「从文件导入…」: pick a .preset.yaml and jump straight to the review step."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入预设文件",
+            "",
+            "预设文件 (*.preset.yaml *.yaml *.yml);;所有文件 (*)",
+        )
+        if file_path:
+            self.import_from_file(file_path, review=True)
+
+    # ------------------------------------------------------------------
+    # Unsaved-changes safety net
+    # ------------------------------------------------------------------
+
+    def _dirty_snapshot(self) -> tuple[Any, ...]:
+        vault_name = self.vault_picker.name_input.text().strip()
+        if self.vault_picker.is_name_auto_filled():
+            vault_name = ""
+        preset_name = self.preset_name_input.text().strip()
+        if preset_name and preset_name == self._auto_preset_name:
+            preset_name = ""
+        editor_name = (
+            self.persona_editor.name_edit.text().strip()
+            if not self.persona_editor_scroll.isHidden()
+            else ""
+        )
+        return (
+            self._selected_persona_id,
+            editor_name,
+            self.vault_picker.has_pending_create(),
+            vault_name,
+            self.vault_picker.selected_vault_id(),
+            self.voice_picker.selected_voice_id(),
+            self.pitch_slider.value(),
+            self.selected_short_term_max_kb(),
+            self.selected_consolidation_model(),
+            preset_name,
+        )
+
+    def mark_clean(self) -> None:
+        self._clean_snapshot = self._dirty_snapshot()
+
+    def has_unsaved_changes(self) -> bool:
+        if self._clean_snapshot is None:
+            return False
+        return self._dirty_snapshot() != self._clean_snapshot
+
+    def _on_cancel_clicked(self) -> None:
+        if (
+            self.isVisible()
+            and self.has_unsaved_changes()
+            and not ask_confirm(
+                self,
+                DISCARD_TITLE,
+                DISCARD_TEXT,
+                confirm_text="放弃修改",
+                cancel_text="继续编辑",
+            )
+        ):
+            return
+        self._discard_created_vaults()
+        self.cancelled.emit()
+
+    def _discard_created_vaults(self) -> None:
+        """Remove still-empty, unused memory libraries this wizard auto-created."""
+        for vault_id in self._created_vault_ids:
+            with contextlib.suppress(Exception):
+                stats = self.repo.vault_stats(vault_id)
+                if stats.get("facts", 0) or stats.get("viewers", 0):
+                    continue
+                if self.repo.get_vault_mounted_presets(vault_id):
+                    continue
+                self.repo.delete_long_term_vault(vault_id)
+        self._created_vault_ids = []
 
     def _refresh_personas(self) -> None:
         personas = self.repo.list_personas()
@@ -445,6 +625,24 @@ class PresetWizardWidget(QWidget):
 
     def _on_vault_created(self, meta: LongTermVaultMeta) -> None:
         self._selected_vault_id = meta.id
+        self._created_vault_ids.append(meta.id)
+
+    def _current_persona_name(self) -> str:
+        staged = (self._staged_import or {}).get("persona")
+        if staged is not None and staged.id == self._selected_persona_id:
+            return staged.name
+        if self._selected_persona_id:
+            persona = self.repo.get_persona(self._selected_persona_id)
+            if persona is not None:
+                return persona.name
+        return ""
+
+    def _suggest_vault_name_for_persona(self) -> None:
+        """Pre-fill 「<人设名>的记忆」 while the user is in create-new mode."""
+        if self.vault_picker.has_pending_create():
+            self.vault_picker.suggest_new_vault_name(
+                default_vault_name_for(self._current_persona_name())
+            )
 
     def selected_short_term_max_kb(self) -> int:
         checked_id = self._short_term_kb_group.checkedId()
@@ -460,7 +658,10 @@ class PresetWizardWidget(QWidget):
         cfg = self.repo.load_config()
         override = (selected or "").strip() or None
         self.consol_model_combo.clear()
-        self.consol_model_combo.addItem("跟随全局", None)
+        self.consol_model_combo.addItem(CONSOLIDATION_FOLLOW_GLOBAL_TEXT, None)
+        self.consol_model_combo.setItemData(
+            0, CONSOLIDATION_FOLLOW_GLOBAL_HINT, Qt.ItemDataRole.ToolTipRole
+        )
         for model_name in collect_available_llm_models(cfg, current_override=override):
             self.consol_model_combo.addItem(model_name, model_name)
         target_index = 0
@@ -557,24 +758,33 @@ class PresetWizardWidget(QWidget):
         self.pitch_slider.setValue(int(round(clamped * 2.0)))
 
     def _go_to_step(self, step: int) -> None:
-        next_step = max(0, min(4, step))
+        next_step = max(self._min_step(), min(_REVIEW_STEP, step))
         if next_step != 3:
             self._stop_preview_worker()
         self._current_step = next_step
         self.stack.setCurrentIndex(self._current_step)
+        if self._current_step == 2:
+            self._suggest_vault_name_for_persona()
         if self._current_step == 0:
             self.prev_btn.setVisible(False)
             self.next_btn.setVisible(False)
             self.prev_btn.setEnabled(False)
             self.next_btn.setEnabled(False)
+            self.quick_finish_btn.setVisible(False)
+            self.go_live_btn.setVisible(False)
         else:
             self.prev_btn.setVisible(True)
             self.next_btn.setVisible(True)
-            self.prev_btn.setEnabled(self._current_step > 0)
+            self.prev_btn.setEnabled(self._current_step > self._min_step())
             self.next_btn.setEnabled(True)
-            self.next_btn.setText("保存预设" if self._current_step == 4 else "下一步")
+            is_review = self._current_step == _REVIEW_STEP
+            self.next_btn.setText("保存" if is_review else "下一步")
+            self.quick_finish_btn.setVisible(not is_review)
+            self.go_live_btn.setVisible(is_review and self._go_live_connected())
 
         for idx, lbl in enumerate(self._step_labels):
+            if idx < self._min_step():
+                continue
             if idx == self._current_step:
                 lbl.setStyleSheet(
                     "background-color: #dbeafe; color: #1d4ed8; "
@@ -585,8 +795,14 @@ class PresetWizardWidget(QWidget):
             else:
                 lbl.setStyleSheet("background-color: #f3f4f6; color: #6b7280; border-radius: 6px;")
 
-        if self._current_step == 4:
+        if self._current_step == _REVIEW_STEP:
             self._update_summary()
+
+    def _go_live_connected(self) -> bool:
+        try:
+            return self.receivers(_GO_LIVE_SIGNAL) > 0
+        except (RuntimeError, TypeError):
+            return False
 
     def _update_summary(self) -> None:
         staged = self._staged_import or {}
@@ -617,18 +833,20 @@ class PresetWizardWidget(QWidget):
         else:
             vault_name = vault.filename
         voice_name = voice.name if voice else self._selected_voice_id
-        consol_model = self.selected_consolidation_model() or "跟随全局"
+        consol_model = self.selected_consolidation_model() or CONSOLIDATION_FOLLOW_GLOBAL_HINT
         pitch_text = (
             f"{self._pitch_shift:+.1f} 半音" if self._pitch_shift != 0 else "0.0 半音（原声）"
         )
 
         if not self.preset_name_input.text().strip() and persona:
             self.preset_name_input.setText(persona.name)
+            self._auto_preset_name = persona.name
 
+        size_text = short_term_size_label(self.selected_short_term_max_kb())
         self.summary_label.setText(
             f"人设：{persona_name}\n"
             f"长期记忆库：{vault_name}\n"
-            f"记忆自动整理：{self.selected_short_term_max_kb()}K（整理用 AI：{consol_model}）\n"
+            f"记忆自动整理：每聊{size_text}（整理用 AI：{consol_model}）\n"
             f"声线：{voice_name}\n"
             f"音调微调：{pitch_text}"
         )
@@ -638,8 +856,47 @@ class PresetWizardWidget(QWidget):
             return
         self._go_to_step(self._current_step - 1)
 
-    def _on_next(self) -> None:
-        if self._current_step == 1:
+    def _autosave_typed_persona(self) -> bool:
+        """Save a persona typed into the embedded editor instead of silently dropping it.
+
+        Returns False only when saving failed (the user stays on this step).
+        """
+        if self.persona_editor_scroll.isHidden():
+            return True
+        name = self.persona_editor.name_edit.text().strip()
+        if not name:
+            return True
+        lowered = name.casefold()
+        current_id = self.persona_editor._current_id
+        for existing in self.repo.list_personas():
+            if existing.id != current_id and existing.name.strip().casefold() == lowered:
+                InfoBar.warning(
+                    title="名称重复",
+                    content=f"已存在同名人设「{existing.name}」，请换一个名字避免混淆。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                return False
+        try:
+            # Emits persona_saved -> _on_new_persona_saved selects the new persona.
+            if self.persona_editor._on_save() is False:
+                return False
+        except Exception as exc:
+            logger.warning("Wizard persona autosave failed: %s", exc)
+            InfoBar.error(
+                title="人设没能保存",
+                content=friendly_error_zh(exc),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return False
+        return True
+
+    def _complete_step(self, step: int) -> bool:
+        """Validate and commit one step (no navigation). False keeps the user there."""
+        if step == 1:
+            if not self._autosave_typed_persona():
+                return False
             if not self._selected_persona_id:
                 InfoBar.warning(
                     title="请选择人设",
@@ -647,27 +904,45 @@ class PresetWizardWidget(QWidget):
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
-                return
-            self._go_to_step(2)
-            return
+                return False
+            return True
 
-        if self._current_step == 2:
+        if step == 2:
+            self._suggest_vault_name_for_persona()
+            # Typed a new blank vault but didn't press 「创建并使用」: create it now
+            # instead of linking the preset to another character's memory library.
+            if (
+                self.vault_picker.has_pending_create()
+                and not self.vault_picker.commit_pending_create()
+            ):
+                InfoBar.warning(
+                    title="新记忆库还没建好",
+                    content=f"请检查记忆库名称，或切回「{EXISTING_MODE_LABEL}」。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+                return False
             selected_vault = self.vault_picker.selected_vault_id()
             if not selected_vault:
                 InfoBar.warning(
                     title="请选择记忆库",
-                    content="请挂载已有记忆库，或先新建一个空白记忆库。",
+                    content="请新建一个专属记忆库，或选择一个已有的记忆库。",
                     position=InfoBarPosition.TOP,
                     parent=self,
                 )
-                return
+                return False
             self._selected_vault_id = selected_vault
-            self._go_to_step(3)
-            return
+            return True
 
-        if self._current_step == 3:
+        if step == 3:
             self._selected_voice_id = self.voice_picker.selected_voice_id()
-            self._go_to_step(4)
+            return True
+        return True
+
+    def _on_next(self) -> None:
+        if self._current_step in (1, 2, 3):
+            if self._complete_step(self._current_step):
+                self._go_to_step(self._current_step + 1)
             return
 
         self._on_save_preset()
@@ -692,8 +967,12 @@ class PresetWizardWidget(QWidget):
         if file_path:
             self.import_from_file(file_path)
 
-    def import_from_file(self, path: str | Path) -> bool:
-        """Parse a .preset.yaml bundle, pre-fill the wizard, and continue at Step 1."""
+    def import_from_file(self, path: str | Path, *, review: bool = False) -> bool:
+        """Parse a .preset.yaml bundle and pre-fill the wizard.
+
+        Continues at Step 1 by default; ``review=True`` (header 「从文件导入…」) jumps to
+        the review step, stopping at the first step that still needs the user.
+        """
         try:
             bundle = self.repo.parse_preset_bundle(path)
             self._apply_import_bundle(bundle)
@@ -706,6 +985,9 @@ class PresetWizardWidget(QWidget):
             )
             return False
         self._go_to_step(1)
+        self.mark_clean()
+        if review:
+            self.quick_finish()
         return True
 
     @staticmethod
@@ -846,7 +1128,10 @@ class PresetWizardWidget(QWidget):
             self.voice_picker.refresh()
         self._selected_voice_id = self.voice_picker.selected_voice_id()
 
-    def _on_save_preset(self) -> None:
+    def _on_save_and_go_live(self) -> None:
+        self._on_save_preset(go_live=True)
+
+    def _on_save_preset(self, *, go_live: bool = False) -> None:
         self._stop_preview_worker()
         name = self.preset_name_input.text().strip()
         if not name:
@@ -953,15 +1238,23 @@ class PresetWizardWidget(QWidget):
             return
 
         self._staged_import = None
+        self._created_vault_ids = []
         self.vault_picker.clear_staged_vault()
         self.voice_picker.clear_staged_voice()
+        self.mark_clean()
+        # The host page hides this wizard on preset_saved and shows the
+        # confirmation (with 「立即开播」) on the visible home page instead.
         self.preset_saved.emit(preset)
-        InfoBar.success(
-            title="已保存",
-            content=f"预设「{preset.name}」已创建。",
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
+        if go_live:
+            self.preset_saved_and_go_live.emit(preset)
 
 
-__all__ = ["PresetWizardWidget"]
+__all__ = [
+    "CONSOLIDATION_FOLLOW_GLOBAL_HINT",
+    "CONSOLIDATION_FOLLOW_GLOBAL_TEXT",
+    "QUICK_FINISH_TEXT",
+    "SAVE_AND_GO_LIVE_TEXT",
+    "PresetWizardWidget",
+    "short_term_size_label",
+    "short_term_size_tooltip",
+]

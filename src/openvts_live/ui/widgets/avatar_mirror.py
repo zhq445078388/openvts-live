@@ -9,6 +9,8 @@ from collections.abc import Callable
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
+    QFont,
+    QFontMetricsF,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -77,6 +79,9 @@ def _four_point_star(center: QPointF, outer_r: float, inner_r: float) -> QPainte
     return path
 
 
+PREVIEW_OFFLINE_BADGE_TEXT = "仅预览 · 未连接 VTube Studio"
+
+
 class AvatarMirrorWidget(QWidget):
     """Smooth 60Hz QPainter 2D anime bust preview synced to VTS parameter dicts."""
 
@@ -91,6 +96,7 @@ class AvatarMirrorWidget(QWidget):
         self.setMinimumSize(240, 260)
         self._frame_provider = frame_provider
         self._idle_demo = idle_demo
+        self._vts_connected = False
         self._external_frame_active = False
         self._target: dict[str, float] = dict(DEFAULT_FRAME)
         self._current: dict[str, float] = dict(DEFAULT_FRAME)
@@ -102,6 +108,17 @@ class AvatarMirrorWidget(QWidget):
         self._timer.setInterval(16)  # ~60Hz
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
+
+    def set_vts_connected(self, connected: bool) -> None:
+        """Toggle the offline preview overlay badge based on VTS connection state."""
+        state = bool(connected)
+        if self._vts_connected != state:
+            self._vts_connected = state
+            self.update()
+
+    def is_vts_connected(self) -> bool:
+        """Return whether VTube Studio is currently reported as connected."""
+        return self._vts_connected
 
     def set_frame(self, frame: dict[str, float]) -> None:
         """Apply an external parameter frame (e.g. from ``VTSController.get_current_frame``)."""
@@ -290,12 +307,43 @@ class AvatarMirrorWidget(QWidget):
         self._draw_brows(painter, s, feat_dx, feat_dy, smile, mouth_open)
         painter.restore()
 
+        if not self._vts_connected:
+            self._draw_offline_overlay(painter, rect)
+
         painter.restore()
 
         # Crisp outer glass border
         painter.setPen(QPen(QColor("#d8e2f0"), 1.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(rect, 14.0, 14.0)
+
+    def _draw_offline_overlay(self, painter: QPainter, rect: QRectF) -> None:
+        """Render a crisp semi-transparent bottom pill when VTube Studio is disconnected."""
+        painter.save()
+        font = QFont(self.font())
+        font.setPointSizeF(9.0)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+
+        metrics = QFontMetricsF(font)
+        text = PREVIEW_OFFLINE_BADGE_TEXT
+        pad_x = 12.0
+        pad_y = 5.0
+        text_w = metrics.horizontalAdvance(text)
+        text_h = metrics.height()
+        pill_w = min(rect.width() - 20.0, text_w + pad_x * 2.0)
+        pill_h = text_h + pad_y * 2.0
+        pill_x = rect.center().x() - pill_w / 2.0
+        pill_y = rect.bottom() - pill_h - 10.0
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+        painter.setPen(QPen(QColor(255, 255, 255, 70), 1.0))
+        painter.setBrush(QColor(15, 23, 42, 168))
+        painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+
+        painter.setPen(QColor(248, 250, 252, 240))
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
 
     def _draw_backdrop(
         self,
@@ -955,4 +1003,4 @@ class AvatarMirrorWidget(QWidget):
         painter.restore()
 
 
-__all__ = ["AvatarMirrorWidget", "DEFAULT_FRAME"]
+__all__ = ["AvatarMirrorWidget", "DEFAULT_FRAME", "PREVIEW_OFFLINE_BADGE_TEXT"]

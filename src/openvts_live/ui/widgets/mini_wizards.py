@@ -42,7 +42,12 @@ from openvts_live.ui.widgets.card_gallery import (
     AssetCardWidget,
     FlowLayout,
 )
+from openvts_live.ui.widgets.confirm import ask_confirm
 from openvts_live.ui.widgets.mbti_sliders import MBTISlidersWidget
+
+HEADER_IMPORT_TEXT = "从文件导入…"
+DISCARD_TITLE = "放弃未保存的修改？"
+DISCARD_TEXT = "关闭后，这次填写的内容不会保存。"
 
 _STAGE_HINT_STYLE = (
     "color: #64748b; font-size: 12px; font-weight: 500; border: none; background: transparent;"
@@ -355,6 +360,7 @@ class MiniWizardDialog(QDialog):
         *,
         finish_text: str = "完成创建",
         parent: QWidget | None = None,
+        skip_choice: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -365,6 +371,11 @@ class MiniWizardDialog(QDialog):
         self._current_step = 0
         self._validator: Callable[[int], str | None] | None = None
         self._choice_step_enabled = False
+        # Fast path: open straight on the first "create" step; import lives in the header.
+        self._skip_choice = bool(skip_choice)
+        self._clean_snapshot: Any = None
+        self._has_clean_snapshot = False
+        self._bypass_discard_guard = False
 
         self.setStyleSheet("QDialog { background-color: #f8fafc; }")
         self._build_shell(title, subtitle)
@@ -381,9 +392,18 @@ class MiniWizardDialog(QDialog):
         header_layout.setContentsMargins(24, 18, 24, 14)
         header_layout.setSpacing(10)
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
         self.header_title_label = QLabel(title, header)
         self.header_title_label.setStyleSheet("color: #111827; font-size: 18px; font-weight: 600;")
-        header_layout.addWidget(self.header_title_label)
+        title_row.addWidget(self.header_title_label, 1)
+        self.header_import_btn = PushButton(HEADER_IMPORT_TEXT, header)
+        self.header_import_btn.setToolTip("读取别人分享给你的文件，自动填好后直接到确认页")
+        self.header_import_btn.clicked.connect(self.choose_import_to_review)
+        self.header_import_btn.setVisible(False)
+        title_row.addWidget(self.header_import_btn)
+        header_layout.addLayout(title_row)
 
         self.header_subtitle_label = QLabel(subtitle, header)
         self.header_subtitle_label.setStyleSheet(MUTED_TEXT_STYLE)
@@ -474,9 +494,89 @@ class MiniWizardDialog(QDialog):
         """Append a named step widget and return its zero-based index."""
         idx = self.stack.addWidget(widget)
         self._step_titles.append(title)
-        self.step_bar.set_steps(self._step_titles)
+        self._refresh_step_bar()
         self._sync_nav_buttons()
         return idx
+
+    def _choice_skipped(self) -> bool:
+        return self._skip_choice and self._choice_step_enabled and len(self._step_titles) > 1
+
+    def _min_step(self) -> int:
+        return 1 if self._choice_skipped() else 0
+
+    def _refresh_step_bar(self) -> None:
+        offset = self._min_step()
+        self.step_bar.set_steps(self._step_titles[offset:])
+        self.step_bar.set_current_step(max(0, self._current_step - offset))
+
+    def is_choice_skipped(self) -> bool:
+        """True when the wizard opens straight on the create step (no Step-0 landing)."""
+        return self._choice_skipped()
+
+    def set_skip_choice(self, enabled: bool = True) -> None:
+        """Skip (or restore) the Step-0 「选择开始方式」 landing page."""
+        self._skip_choice = bool(enabled)
+        self._refresh_step_bar()
+        if self._current_step < self._min_step():
+            self.go_to_step(self._min_step())
+        else:
+            self._sync_nav_buttons()
+
+    def go_to_initial_step(self) -> None:
+        """Land on Step 0 (choice) or, in skip mode, directly on the first create step."""
+        self.go_to_step(self._min_step())
+
+    # ------------------------------------------------------------------
+    # Unsaved-changes safety net
+    # ------------------------------------------------------------------
+
+    def dirty_snapshot(self) -> Any:
+        """Comparable view of everything the user can type; subclasses extend it."""
+        payload_fn = getattr(self, "get_payload", None)
+        return payload_fn() if callable(payload_fn) else None
+
+    def mark_clean(self) -> None:
+        """Treat the current field values as the untouched baseline."""
+        self._clean_snapshot = self.dirty_snapshot()
+        self._has_clean_snapshot = True
+
+    def has_unsaved_changes(self) -> bool:
+        if not self._has_clean_snapshot:
+            return False
+        return self.dirty_snapshot() != self._clean_snapshot
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if not self._has_clean_snapshot:
+            self.mark_clean()
+        super().showEvent(event)
+
+    def reject(self) -> None:
+        """Cancel / Esc / window ✕: confirm only when something was actually changed."""
+        if (
+            not self._bypass_discard_guard
+            and self.isVisible()
+            and self.has_unsaved_changes()
+            and not ask_confirm(
+                self,
+                DISCARD_TITLE,
+                DISCARD_TEXT,
+                confirm_text="放弃修改",
+                cancel_text="继续编辑",
+            )
+        ):
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # Programmatic close() (host teardown, tests) never prompts; the window ✕ does.
+        if event.spontaneous():
+            super().closeEvent(event)
+            return
+        self._bypass_discard_guard = True
+        try:
+            super().closeEvent(event)
+        finally:
+            self._bypass_discard_guard = False
 
     def current_step(self) -> int:
         return self._current_step
@@ -495,6 +595,7 @@ class MiniWizardDialog(QDialog):
     def set_choice_mode(self, enabled: bool = True) -> None:
         """Hide footer navigation on Step 0 when it is the twin-card entry choice."""
         self._choice_step_enabled = enabled
+        self._refresh_step_bar()
         self._sync_nav_buttons()
 
     def choose_create(self) -> None:
@@ -506,15 +607,42 @@ class MiniWizardDialog(QDialog):
         """Open the file picker from the Step-0 choice."""
         self._on_choose_import()
 
-    def import_from_file(self, path: str | Path, *, advance: bool = True) -> bool:
-        """Parse a file into the wizard fields; step forward to review when valid."""
+    def choose_import_to_review(self) -> None:
+        """Header 「从文件导入…」: pick a file, pre-fill everything, jump to the review step."""
+        file_path = self._pick_import_path()
+        if file_path:
+            self.import_from_file(file_path, review=True)
+
+    def import_from_file(
+        self,
+        path: str | Path,
+        *,
+        advance: bool = True,
+        review: bool = False,
+    ) -> bool:
+        """Parse a file into the wizard fields.
+
+        ``advance`` moves to the first editable step; ``review`` jumps straight to the
+        final review step (falling back to the first step that still needs fixing).
+        """
         try:
             self._apply_import_file(Path(path))
         except Exception as exc:
             self.set_error(f"导入失败：{exc}")
             return False
         self.set_error(None)
-        if advance:
+        # Imported values are the new baseline: cancelling right away is not "unsaved work".
+        self.mark_clean()
+        if review:
+            last = len(self._step_titles) - 1
+            for step in range(1, last):
+                error = self._validator(step) if self._validator is not None else None
+                if error:
+                    self.go_to_step(step)
+                    self.set_error(error)
+                    return True
+            self.go_to_step(last)
+        elif advance:
             self.go_to_step(1)
         return True
 
@@ -522,8 +650,19 @@ class MiniWizardDialog(QDialog):
         del path
         raise NotImplementedError
 
-    def _on_choose_import(self) -> None:
+    def _import_dialog_spec(self) -> tuple[str, str]:
+        """(dialog title, name filter) for the import file picker."""
         raise NotImplementedError
+
+    def _pick_import_path(self) -> str:
+        title, name_filter = self._import_dialog_spec()
+        file_path, _ = QFileDialog.getOpenFileName(self, title, "", name_filter)
+        return file_path
+
+    def _on_choose_import(self) -> None:
+        file_path = self._pick_import_path()
+        if file_path:
+            self.import_from_file(file_path)
 
     def set_error(self, message: str | None) -> None:
         """Show or hide the inline validation alert banner."""
@@ -540,10 +679,10 @@ class MiniWizardDialog(QDialog):
     def go_to_step(self, index: int) -> None:
         if not self._step_titles:
             return
-        clamped = max(0, min(len(self._step_titles) - 1, index))
+        clamped = max(self._min_step(), min(len(self._step_titles) - 1, index))
         self._current_step = clamped
         self.stack.setCurrentIndex(clamped)
-        self.step_bar.set_current_step(clamped)
+        self.step_bar.set_current_step(clamped - self._min_step())
         self.set_error(None)
         self._sync_nav_buttons()
         self.step_changed.emit(clamped)
@@ -562,6 +701,10 @@ class MiniWizardDialog(QDialog):
 
     def _sync_nav_buttons(self) -> None:
         total = len(self._step_titles)
+        # The Step-0 landing page already has its own import card.
+        self.header_import_btn.setVisible(
+            self._choice_step_enabled and not (self._current_step == 0 and total > 1)
+        )
         if self._choice_step_enabled and self._current_step == 0:
             self.prev_btn.setVisible(False)
             self.next_btn.setVisible(False)
@@ -570,7 +713,7 @@ class MiniWizardDialog(QDialog):
             return
         self.prev_btn.setVisible(True)
         self.next_btn.setVisible(True)
-        self.prev_btn.setEnabled(self._current_step > 0)
+        self.prev_btn.setEnabled(self._current_step > self._min_step())
         is_last = total > 0 and self._current_step == total - 1
         self.next_btn.setEnabled(True)
         self.next_btn.setText(self._finish_text if is_last else "下一步")
@@ -649,12 +792,13 @@ def _make_tag_chip(text: str, parent: QWidget | None = None) -> QPushButton:
 class PersonaMiniWizardDialog(MiniWizardDialog):
     """4-step mini-wizard for creating a new persona with MBTI sliders and live preview."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, skip_choice: bool = False) -> None:
         super().__init__(
             "创建新人设",
             "按步骤完成角色设定，创建后可随时在人设库中继续编辑。",
             finish_text="创建人设",
             parent=parent,
+            skip_choice=skip_choice,
         )
         self._tag_buttons: dict[str, QPushButton] = {}
         self._embedded_editor: QWidget | None = None
@@ -671,7 +815,7 @@ class PersonaMiniWizardDialog(MiniWizardDialog):
 
         self.step_changed.connect(self._on_step_changed)
         self.set_step_validator(self._default_validate_step)
-        self.go_to_step(0)
+        self.go_to_initial_step()
 
     def _build_step1(self) -> QWidget:
         page = QWidget(self)
@@ -877,15 +1021,8 @@ class PersonaMiniWizardDialog(MiniWizardDialog):
             return "请先填写人设名称再继续。"
         return None
 
-    def _on_choose_import(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "导入人设文件",
-            "",
-            "人设文件 (*.role.yaml *.yaml *.yml);;所有文件 (*)",
-        )
-        if file_path:
-            self.import_from_file(file_path)
+    def _import_dialog_spec(self) -> tuple[str, str]:
+        return "导入人设文件", "人设文件 (*.role.yaml *.yaml *.yml);;所有文件 (*)"
 
     def _on_step_changed(self, step: int) -> None:
         if step == self.step_count() - 1:
@@ -950,12 +1087,13 @@ class PersonaMiniWizardDialog(MiniWizardDialog):
 class VoiceMiniWizardDialog(MiniWizardDialog):
     """3-step mini-wizard for creating a new original voice pack with live card preview."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, skip_choice: bool = False) -> None:
         super().__init__(
             "创建新声音",
             "填写基础信息并配置声线混合，打造独一无二的角色声音。",
             finish_text="创建声音",
             parent=parent,
+            skip_choice=skip_choice,
         )
         self._embedded_mixer: QWidget | None = None
 
@@ -970,7 +1108,7 @@ class VoiceMiniWizardDialog(MiniWizardDialog):
 
         self.step_changed.connect(self._on_step_changed)
         self.set_step_validator(self._default_validate_step)
-        self.go_to_step(0)
+        self.go_to_initial_step()
 
     def _build_step1(self) -> QWidget:
         page = QWidget(self)
@@ -1086,15 +1224,11 @@ class VoiceMiniWizardDialog(MiniWizardDialog):
             return "请先填写声音名称再继续。"
         return None
 
-    def _on_choose_import(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
+    def _import_dialog_spec(self) -> tuple[str, str]:
+        return (
             "导入声线文件",
-            "",
             "声线文件 (*.voice.json *.json *.voicepack *.zip);;所有文件 (*)",
         )
-        if file_path:
-            self.import_from_file(file_path)
 
     def _on_step_changed(self, step: int) -> None:
         if step == self.step_count() - 1:
@@ -1128,12 +1262,13 @@ class VoiceMiniWizardDialog(MiniWizardDialog):
 class VaultMiniWizardDialog(MiniWizardDialog):
     """2-step mini-wizard for creating a new shared long-term memory vault."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, skip_choice: bool = False) -> None:
         super().__init__(
             "创建新记忆库",
-            "创建一个独立的长期记忆库，后续可自由挂载到多个主播预设。",
+            "创建一个独立的长期记忆库，之后可以给一个或多个角色使用。",
             finish_text="创建记忆库",
             parent=parent,
+            skip_choice=skip_choice,
         )
         self._conflict_message: str | None = None
         self._import_viewer_count = 0
@@ -1148,7 +1283,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
 
         self.step_changed.connect(self._on_step_changed)
         self.set_step_validator(self._default_validate_step)
-        self.go_to_step(0)
+        self.go_to_initial_step()
 
     def _build_step1(self) -> QWidget:
         page = QWidget(self)
@@ -1164,7 +1299,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         name_row.setSpacing(6)
         self.name_edit = QLineEdit(card)
         self.name_edit.setPlaceholderText("例如：小星直播记忆、深夜电台")
-        self.name_edit.setToolTip("自动保存为独立记忆库文件（.db）")
+        self.name_edit.setToolTip("会自动保存为一个独立的记忆库")
         self.name_edit.setMinimumHeight(34)
         name_row.addWidget(self.name_edit, 1)
         layout.addLayout(name_row)
@@ -1191,7 +1326,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         layout.addWidget(self.description_edit)
 
         tip = QLabel(
-            "建议使用简洁的英文或数字名称，不同记忆库之间相互隔离、互不覆盖。",
+            "起一个好认的名字即可（中文也可以）；不同记忆库之间相互隔离、互不覆盖。",
             card,
         )
         tip.setStyleSheet(MUTED_TEXT_STYLE)
@@ -1268,15 +1403,8 @@ class VaultMiniWizardDialog(MiniWizardDialog):
                 return self._conflict_message
         return None
 
-    def _on_choose_import(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "导入记忆库文件",
-            "",
-            "记忆库文件 (*.vault.json *.json);;所有文件 (*)",
-        )
-        if file_path:
-            self.import_from_file(file_path)
+    def _import_dialog_spec(self) -> tuple[str, str]:
+        return "导入记忆库文件", "记忆库文件 (*.vault.json *.json);;所有文件 (*)"
 
     def _on_step_changed(self, step: int) -> None:
         if step == self.step_count() - 1:
@@ -1286,7 +1414,7 @@ class VaultMiniWizardDialog(MiniWizardDialog):
         payload = self.get_payload()
         raw_name = payload["name"] or "未命名"
         display_name = raw_name[:-3] if raw_name.lower().endswith(".db") else raw_name
-        desc = payload["description"] or "独立长期记忆库，可按需挂载到多个预设。"
+        desc = payload["description"] or "独立长期记忆库，可以给一个或多个角色使用。"
         lines = [line.strip() for line in payload["initial_content"].splitlines() if line.strip()]
         badges = [f"初始 {len(lines)} 条" if lines else "空白记忆库", "独立存储"]
         if self._import_viewer_count > 0:
@@ -1308,7 +1436,10 @@ class VaultMiniWizardDialog(MiniWizardDialog):
 
 __all__ = [
     "DEFAULT_PERSONA_TAGS",
+    "DISCARD_TEXT",
+    "DISCARD_TITLE",
     "GENDER_OPTIONS",
+    "HEADER_IMPORT_TEXT",
     "MiniWizardDialog",
     "PersonaMiniWizardDialog",
     "VaultMiniWizardDialog",

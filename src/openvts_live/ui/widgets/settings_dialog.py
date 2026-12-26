@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import re
-import subprocess
 import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QStandardItemModel
+from PySide6.QtCore import QMetaMethod, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QStandardItemModel
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -55,18 +56,42 @@ from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
 from openvts_live.tts.playback import list_output_devices
 from openvts_live.tts.postprocess import DEFAULT_POSTPROCESS_OPTIONS, STAGE_ORDER
 from openvts_live.ui.theme import CHECKABLE_BUTTON_STYLE, MUTED_TEXT_STYLE, make_card
+from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
 from openvts_live.ui.widgets.confirm import ask_confirm
+from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 from openvts_live.ui.widgets.preflight_panel import (
     llm_connection_signature,
     record_llm_probe_result,
     shorten_error_reason,
+)
+from openvts_live.ui.widgets.voice_install_dialog import (
+    _ACTIVE_VOICE_INSTALL_WORKERS,
+    TIER_FRIENDLY_ZH,
+    VOICE_TIER_NAMES_ZH,
+    VoiceEngineInstallWorker,
+    _format_voicelab_install_error,
+    _is_voicelab_noise_line,
+    build_voice_install_confirm_copy,
+    prompt_and_install_voice_engine,
 )
 from openvts_live.ui.widgets.voice_pack_panel import (
     MISSING_BADGE_STYLE,
     READY_BADGE_STYLE,
     VoicePackPanel,
 )
+
+logger = logging.getLogger(__name__)
+_REPAIR_BADGE_SUFFIX = "文件不完整，点「重新检查 / 修复」即可"
+
+
+def _set_hint(label: Any, text: str, tooltip: str = "") -> None:
+    """Set a plain-Chinese hint; technical detail goes into the tooltip when supported."""
+    label.setText(text)
+    set_tip = getattr(label, "setToolTip", None)
+    if callable(set_tip):
+        set_tip(tooltip)
+
 
 _PROTOCOL_LABELS: tuple[tuple[LLMProtocol, str], ...] = (
     (LLMProtocol.OPENAI_CHAT, "OpenAI Chat 兼容"),
@@ -130,74 +155,8 @@ _TAB_NAME_TO_INDEX: dict[str, int] = {
 
 # Retain unparented QThread workers until finished to avoid Qt abort on early close.
 _ACTIVE_PING_WORKERS: set[_PingWorker] = set()
-_ACTIVE_VOICELAB_WORKERS: set[_VoiceLabInstallWorker] = set()
+_ACTIVE_VOICELAB_WORKERS: set[VoiceEngineInstallWorker] = _ACTIVE_VOICE_INSTALL_WORKERS
 _ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
-
-
-_TRACEBACK_HEADER_RE = re.compile(r"^traceback \(most recent call last\):?$", re.IGNORECASE)
-_REMOTE_EXCEPTION_RE = re.compile(
-    r"^system\.management\.automation\.remoteexception$", re.IGNORECASE
-)
-_VOICELAB_ERROR_LINE_RE = re.compile(
-    r"^(?:ERROR:|CRITICAL:|FATAL:|[A-Za-z_][\w.]*(?:Error|Exception):)",
-    re.IGNORECASE,
-)
-
-
-def _is_voicelab_noise_line(text: str) -> bool:
-    s = text.strip()
-    if not s:
-        return True
-    if _TRACEBACK_HEADER_RE.match(s) or _REMOTE_EXCEPTION_RE.match(s):
-        return True
-    return s.startswith(("During handling of the above", "The above exception"))
-
-
-def _format_voicelab_install_error(
-    lines: list[str],
-    *,
-    last_error: str,
-    exit_code: int,
-    runtime_dir: str,
-) -> str:
-    """Extract an actionable failure summary without stopping at 'Traceback (...):'."""
-    def _clean(raw: str) -> str:
-        s = raw.strip()
-        if s.startswith("[ERROR]"):
-            s = s.removeprefix("[ERROR]").strip()
-        return s
-
-    chosen = _clean(last_error)
-    if _is_voicelab_noise_line(chosen):
-        chosen = ""
-        # Prefer explicit exception / pip ERROR lines from the bottom up.
-        for raw in reversed(lines):
-            cand = _clean(raw)
-            if _is_voicelab_noise_line(cand):
-                continue
-            if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
-                continue
-            if _VOICELAB_ERROR_LINE_RE.match(cand):
-                chosen = cand
-                break
-        if not chosen:
-            for raw in reversed(lines):
-                cand = _clean(raw)
-                if _is_voicelab_noise_line(cand):
-                    continue
-                if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]")):
-                    continue
-                chosen = cand
-                break
-    if not chosen:
-        chosen = f"退出码 {exit_code}"
-
-    rt = str(runtime_dir or "").strip()
-    if rt and "install.log" not in chosen.lower():
-        log_path = Path(rt) / "install.log"
-        if log_path.is_file():
-            chosen = f"{chosen}（详看日志：{log_path}）"
-    return f"安装失败：{chosen}"
 
 
 def _resolve_bootstrap_voicelab_script() -> Path | None:
@@ -206,9 +165,14 @@ def _resolve_bootstrap_voicelab_script() -> Path | None:
     return resolve_bootstrap_voicelab_script()
 
 
-class _VoiceLabInstallWorker(QThread):
-    progress = Signal(int, str)
-    completed = Signal(object)
+def _resolve_bootstrap_qwen_tts_script() -> Path | None:
+    from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
+
+    return resolve_bootstrap_qwen_tts_script()
+
+
+class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
+    """Backward-compatible wrapper resolving bootstrap scripts through module hooks."""
 
     def __init__(
         self,
@@ -216,145 +180,27 @@ class _VoiceLabInstallWorker(QThread):
         runtime_dir: str,
         python_exe: str,
         cancel_event: threading.Event,
+        tier: str | None = None,
         device_mode: str = "auto",
         with_cosyvoice: bool = False,
+        qwen_venv_dir: str = "",
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
-        self._runtime_dir = runtime_dir
-        self._python_exe = python_exe
-        self._cancel_event = cancel_event
-        self._device_mode = (
-            device_mode
-            if device_mode in ("auto", "cpu", "gpu", "cuda", "rocm")
-            else "auto"
+        super().__init__(
+            runtime_dir=runtime_dir,
+            python_exe=python_exe,
+            cancel_event=cancel_event,
+            tier=tier,
+            device_mode=device_mode,
+            with_cosyvoice=with_cosyvoice,
+            qwen_venv_dir=qwen_venv_dir,
+            script_resolver=lambda t: (
+                _resolve_bootstrap_qwen_tts_script()
+                if t == "xhigh"
+                else _resolve_bootstrap_voicelab_script()
+            ),
+            parent=parent,
         )
-        self._with_cosyvoice = bool(with_cosyvoice)
-        self._proc: subprocess.Popen[str] | None = None
-
-    def request_cancel(self) -> None:
-        self._cancel_event.set()
-        proc = self._proc
-        if proc is None or proc.poll() is not None:
-            return
-        if os.name == "nt":
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-
-    def _build_command(self, script: Path, python_exe: str) -> list[str]:
-        shell = "powershell.exe" if os.name == "nt" else "pwsh"
-        cmd = [
-            shell,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-TargetDir",
-            self._runtime_dir,
-            "-PythonExe",
-            python_exe,
-            "-DeviceMode",
-            self._device_mode,
-            "-MirrorMode",
-            "auto",
-        ]
-        if self._with_cosyvoice:
-            cmd.append("-WithCosyVoice")
-        return cmd
-
-    def run(self) -> None:
-        script = _resolve_bootstrap_voicelab_script()
-        if script is None:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "message_zh": "未找到安装脚本 scripts/bootstrap_voicelab.ps1。",
-                    "status": voicelab_runtime_status(self._runtime_dir),
-                }
-            )
-            return
-        from openvts_live.storage.runtime_paths import resolve_console_python_exe
-
-        python_exe = resolve_console_python_exe(self._python_exe)
-        cmd = self._build_command(script, python_exe)
-        kwargs: dict[str, Any] = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(cmd, **kwargs)
-            self._proc = proc
-            assert proc.stdout is not None
-            last_error = ""
-            recent_lines: list[str] = []
-            pct_re = re.compile(r"\[PROGRESS\]\s*(\d+)%\s*(.*)")
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                recent_lines.append(line)
-                if len(recent_lines) > 120:
-                    recent_lines.pop(0)
-                match = pct_re.match(line)
-                if match:
-                    self.progress.emit(int(match.group(1)), match.group(2).strip())
-                elif line.startswith("[ERROR]"):
-                    err_text = line.removeprefix("[ERROR]").strip()
-                    if err_text and not _is_voicelab_noise_line(err_text):
-                        last_error = err_text
-                        self.progress.emit(0, last_error)
-                elif line.startswith("[STAGE]"):
-                    self.progress.emit(-1, line.removeprefix("[STAGE]").strip())
-            code = proc.wait()
-            status = voicelab_runtime_status(self._runtime_dir)
-            if self._cancel_event.is_set():
-                msg = "已取消安装。"
-                ok = False
-            elif code == 0 and status.get("ready"):
-                msg = "内置语音引擎已就绪！"
-                ok = True
-            else:
-                msg = _format_voicelab_install_error(
-                    recent_lines,
-                    last_error=last_error,
-                    exit_code=code,
-                    runtime_dir=self._runtime_dir,
-                )
-                ok = False
-            self.completed.emit(
-                {
-                    "success": ok,
-                    "cancelled": self._cancel_event.is_set(),
-                    "message_zh": msg,
-                    "status": status,
-                }
-            )
-        except Exception as exc:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": self._cancel_event.is_set(),
-                    "message_zh": f"安装启动失败：{exc}",
-                    "status": voicelab_runtime_status(self._runtime_dir),
-                }
-            )
 
 
 class _PingWorker(QThread):
@@ -395,10 +241,11 @@ class _PingWorker(QThread):
         except Exception as exc:
             safe_err = redact_secret(str(exc), self._api_key)
             safe_url = redact_secret(self._base_url, self._api_key)
+            logger.warning("LLM ping failed: %s", safe_err)
             result = PingResult(
                 ok=False,
                 normalized_url=safe_url,
-                message=f"测试失败：{safe_err}",
+                message=f"测试失败：{friendly_error_zh(safe_err)}",
                 error_detail=safe_err,
             )
         if not self._cancelled:
@@ -470,6 +317,9 @@ class SettingsDialog(QDialog):
     """Three-tab dialog: 大模型 / VTube Studio / 声音与弹幕."""
 
     config_saved = Signal(object)
+    settings_applied = Signal(object)
+    tts_tier_persisted = Signal(str)
+    test_vts_connection_requested = Signal(str, int)
     voice_pack_changed = Signal(bool)
     llm_probe_changed = Signal(bool, str, str)
 
@@ -481,10 +331,12 @@ class SettingsDialog(QDialog):
         initial_config: AppConfig | None = None,
         ping_handler: Callable[..., PingResult] | None = None,
         vts_controller: Any | None = None,
+        on_tier_persisted: Callable[[str], None] | None = None,
         initial_tab: str | int | None = None,
         initial_focus: str | None = None,
     ) -> None:
         super().__init__(parent)
+        install_global_wheel_guard()
         self.repo = repo
         self._config: AppConfig = (
             initial_config.model_copy(deep=True)
@@ -493,10 +345,13 @@ class SettingsDialog(QDialog):
         )
         self._ping_handler = ping_handler
         self._vts_controller = vts_controller
+        self._on_tier_persisted = on_tier_persisted
         self._ping_worker: _PingWorker | None = None
         self._save_after_ping = False
+        self._close_after_save = True
         self._pending_ping: dict[str, Any] | None = None
         self._voicelab_worker: _VoiceLabInstallWorker | None = None
+        self._install_interrupt_confirmed = False
         self._audio_worker: _AudioDevicesWorker | None = None
         self._output_devices: list[Any] | None = None
         self._input_devices: list[Any] | None = None
@@ -507,6 +362,12 @@ class SettingsDialog(QDialog):
         self._highlight_timer: QTimer | None = None
         self._highlighted_cards: list[tuple[QWidget, str]] = []
         self._last_focus_target: str | None = None
+        self._loading_ui = False
+        self._switching_tts_tier = False
+        self._prev_tts_tier = "low"
+        self._llm_adv_manual_override = False
+        self._subtitle_copy_reset_timer: QTimer | None = None
+        self._obs_browser_copy_reset_timer: QTimer | None = None
         self.setWindowTitle("连接与设置")
         self.resize(740, 780)
         self._build_ui()
@@ -543,6 +404,10 @@ class SettingsDialog(QDialog):
         if self._highlight_timer is not None:
             with contextlib.suppress(RuntimeError):
                 self._highlight_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._highlight_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._highlight_timer.setParent(None)
                 self._highlight_timer.deleteLater()
             self._highlight_timer = None
         for card, orig_style in self._highlighted_cards:
@@ -609,6 +474,10 @@ class SettingsDialog(QDialog):
         self.cancel_btn.clicked.connect(self.reject)
         footer.addWidget(self.cancel_btn)
 
+        self.apply_btn = PushButton("应用", self)
+        self.apply_btn.clicked.connect(self._on_apply)
+        footer.addWidget(self.apply_btn)
+
         self.save_btn = PrimaryPushButton("保存设置", self)
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
@@ -629,26 +498,18 @@ class SettingsDialog(QDialog):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         form.addRow("服务商", self.provider_combo)
 
-        self.protocol_combo = QComboBox(conn_card)
-        for proto, label in _PROTOCOL_LABELS:
-            self.protocol_combo.addItem(label, proto.value)
-        self.protocol_combo.currentIndexChanged.connect(self._update_url_preview)
-        form.addRow("接口协议", self.protocol_combo)
-
-        self.base_url_edit = QLineEdit(conn_card)
-        self.base_url_edit.setPlaceholderText("例如：https://api.deepseek.com/v1")
-        self.base_url_edit.textChanged.connect(self._update_url_preview)
-        form.addRow("接口地址", self.base_url_edit)
-
-        self.normalized_hint = QLabel("", conn_card)
-        self.normalized_hint.setWordWrap(True)
-        self.normalized_hint.setStyleSheet(MUTED_TEXT_STYLE)
-        form.addRow("", self.normalized_hint)
-
+        api_key_row = QHBoxLayout()
+        api_key_row.setSpacing(8)
         self.api_key_edit = QLineEdit(conn_card)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("填入 API Key（本地 Ollama 可留空）")
-        form.addRow("API Key", self.api_key_edit)
+        self.api_key_edit.setPlaceholderText(
+            "在服务商官网的「API Keys」页面创建后粘贴到这里"
+        )
+        api_key_row.addWidget(self.api_key_edit, 1)
+        self.api_key_link_btn = PushButton("去获取密钥", conn_card)
+        self.api_key_link_btn.clicked.connect(self._on_open_api_key_url)
+        api_key_row.addWidget(self.api_key_link_btn)
+        form.addRow("密钥（API Key）", api_key_row)
 
         self.chat_model_combo = QComboBox(conn_card)
         self.chat_model_combo.setEditable(True)
@@ -668,8 +529,45 @@ class SettingsDialog(QDialog):
         conn_layout.addLayout(ping_row)
         layout.addWidget(conn_card)
 
+        # Collapsible Advanced section (protocol, base URL, effective URL, thinking effort)
+        llm_adv_bar = QHBoxLayout()
+        self.llm_adv_toggle_btn = PushButton("高级 ▸", page)
+        self.llm_adv_toggle_btn.setCheckable(True)
+        self.llm_adv_toggle_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
+        self.llm_adv_toggle_btn.clicked.connect(self._on_toggle_llm_advanced_clicked)
+        llm_adv_bar.addWidget(self.llm_adv_toggle_btn)
+        llm_adv_bar.addStretch(1)
+        layout.addLayout(llm_adv_bar)
+
+        self.llm_advanced_widget = QWidget(page)
+        adv_layout = QVBoxLayout(self.llm_advanced_widget)
+        adv_layout.setContentsMargins(0, 0, 0, 0)
+        adv_layout.setSpacing(12)
+
+        endpoint_card, endpoint_layout = make_card(self.llm_advanced_widget)
+        endpoint_form = QFormLayout()
+        endpoint_form.setSpacing(10)
+
+        self.protocol_combo = QComboBox(endpoint_card)
+        for proto, label in _PROTOCOL_LABELS:
+            self.protocol_combo.addItem(label, proto.value)
+        self.protocol_combo.currentIndexChanged.connect(self._update_url_preview)
+        endpoint_form.addRow("接口协议", self.protocol_combo)
+
+        self.base_url_edit = QLineEdit(endpoint_card)
+        self.base_url_edit.setPlaceholderText("例如：https://api.deepseek.com/v1")
+        self.base_url_edit.textChanged.connect(self._update_url_preview)
+        endpoint_form.addRow("接口地址", self.base_url_edit)
+
+        self.normalized_hint = QLabel("", endpoint_card)
+        self.normalized_hint.setWordWrap(True)
+        self.normalized_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        endpoint_form.addRow("", self.normalized_hint)
+        endpoint_layout.addLayout(endpoint_form)
+        adv_layout.addWidget(endpoint_card)
+
         # Per-task Thinking Effort selectors
-        effort_card, effort_layout = make_card(page)
+        effort_card, effort_layout = make_card(self.llm_advanced_widget)
         effort_form = QFormLayout()
         effort_form.setSpacing(8)
 
@@ -688,7 +586,10 @@ class SettingsDialog(QDialog):
         effort_layout.addLayout(effort_form)
         effort_layout.addWidget(self.reuse_chat_checkbox)
         effort_layout.addWidget(self.stream_replies_cb)
-        layout.addWidget(effort_card)
+        adv_layout.addWidget(effort_card)
+
+        self.llm_advanced_widget.setVisible(False)
+        layout.addWidget(self.llm_advanced_widget)
 
         self.agent_guide_card = AgentGuideCard(self.repo, page, compact=True)
         layout.addWidget(self.agent_guide_card)
@@ -731,6 +632,17 @@ class SettingsDialog(QDialog):
         vts_layout.addLayout(vts_form)
         vts_layout.addWidget(self.vts_profile_hint)
         vts_layout.addWidget(self.vts_reconnect_cb)
+
+        vts_test_row = QHBoxLayout()
+        self.vts_test_btn = PushButton("连接 / 测试 VTube Studio", vts_card)
+        self.vts_test_btn.clicked.connect(self._on_vts_test_clicked)
+        vts_test_row.addWidget(self.vts_test_btn)
+
+        self.vts_test_status_label = QLabel("尚未测试", vts_card)
+        self.vts_test_status_label.setWordWrap(True)
+        self.vts_test_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        vts_test_row.addWidget(self.vts_test_status_label, 1)
+        vts_layout.addLayout(vts_test_row)
         layout.addWidget(vts_card)
 
         # Collapsed-by-default Advanced section for external AI assistant access (MCP)
@@ -762,16 +674,83 @@ class SettingsDialog(QDialog):
         self.mcp_host_edit = QLineEdit(mcp_card)
         self.mcp_port_spin = QSpinBox(mcp_card)
         self.mcp_port_spin.setRange(1, 65535)
+        mcp_port_row = QHBoxLayout()
+        mcp_port_row.setSpacing(8)
+        mcp_port_row.addWidget(self.mcp_port_spin)
+        self.mcp_port_hint = QLabel("修改端口后重启软件生效", mcp_card)
+        self.mcp_port_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        mcp_port_row.addWidget(self.mcp_port_hint)
+        mcp_port_row.addStretch(1)
         mcp_layout.addWidget(self.mcp_enabled_cb)
         mcp_form.addRow("连接方式", self.mcp_transport_combo)
         mcp_form.addRow("监听地址", self.mcp_host_edit)
-        mcp_form.addRow("监听端口", self.mcp_port_spin)
+        mcp_form.addRow("监听端口", mcp_port_row)
         mcp_layout.addLayout(mcp_form)
         mcp_card.setVisible(False)
         layout.addWidget(mcp_card)
 
         layout.addStretch(1)
         return page
+
+    def _on_toggle_llm_advanced_clicked(self) -> None:
+        self._llm_adv_manual_override = True
+        self._set_llm_advanced_expanded(self.llm_adv_toggle_btn.isChecked())
+
+    def _set_llm_advanced_expanded(self, expanded: bool) -> None:
+        self.llm_advanced_widget.setVisible(expanded)
+        self.llm_adv_toggle_btn.blockSignals(True)
+        self.llm_adv_toggle_btn.setChecked(expanded)
+        self.llm_adv_toggle_btn.setText("高级 ▾" if expanded else "高级 ▸")
+        self.llm_adv_toggle_btn.blockSignals(False)
+
+    def _on_open_api_key_url(self) -> None:
+        provider_id = str(self.provider_combo.currentData())
+        preset = LATEST_2026_PROVIDER_PRESETS.get(provider_id)
+        url = str(getattr(preset, "api_key_url", "") or "").strip() if preset else ""
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _refresh_api_key_controls(self, provider_id: str | None = None) -> None:
+        pid = provider_id if provider_id is not None else str(self.provider_combo.currentData())
+        preset = LATEST_2026_PROVIDER_PRESETS.get(pid)
+        api_key_url = str(getattr(preset, "api_key_url", "") or "").strip() if preset else ""
+        self.api_key_link_btn.setVisible(bool(api_key_url))
+        self.api_key_link_btn.setEnabled(bool(api_key_url))
+        self.api_key_link_btn.setToolTip(api_key_url)
+
+        key_required = bool(getattr(preset, "api_key_required", True)) if preset else True
+        if key_required:
+            self.api_key_edit.setEnabled(True)
+            self.api_key_edit.setPlaceholderText(
+                "在服务商官网的「API Keys」页面创建后粘贴到这里"
+            )
+        else:
+            self.api_key_edit.setEnabled(False)
+            self.api_key_edit.setPlaceholderText("本地模型无需密钥")
+
+    def _on_vts_test_clicked(self) -> None:
+        host = self.vts_host_edit.text().strip() or "127.0.0.1"
+        port = int(self.vts_port_spin.value())
+        sig = QMetaMethod.fromSignal(self.test_vts_connection_requested)
+        if not self.isSignalConnected(sig):
+            self.vts_test_status_label.setText("当前未挂载连接服务，保存后将在主窗口生效。")
+            self.vts_test_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            return
+        self.vts_test_btn.setEnabled(False)
+        self.vts_test_status_label.setText("正在连接测试…")
+        self.vts_test_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.test_vts_connection_requested.emit(host, port)
+
+    def set_vts_test_result(self, ok: bool, message: str) -> None:
+        """Display the result of a VTube Studio connection test requested from this dialog."""
+        self.vts_test_btn.setEnabled(True)
+        self.vts_test_status_label.setText(str(message or ("连接成功" if ok else "连接失败")))
+        if ok:
+            self.vts_test_status_label.setStyleSheet(
+                "color: #047857; font-size: 12px; font-weight: 600;"
+            )
+        else:
+            self.vts_test_status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
 
     def _on_toggle_mcp_advanced(self, expanded: bool) -> None:
         self.mcp_advanced_card.setVisible(expanded)
@@ -900,11 +879,50 @@ class SettingsDialog(QDialog):
         self.subtitle_port_spin = QSpinBox(audio_card)
         self.subtitle_port_spin.setRange(1024, 65535)
         self.subtitle_port_spin.setValue(8765)
+        self.subtitle_port_spin.valueChanged.connect(self._update_subtitle_url)
+        subtitle_port_row = QHBoxLayout()
+        subtitle_port_row.setSpacing(8)
+        subtitle_port_row.addWidget(self.subtitle_port_spin)
+        self.subtitle_port_hint = QLabel("修改端口后重启软件生效", audio_card)
+        self.subtitle_port_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        subtitle_port_row.addWidget(self.subtitle_port_hint)
+        subtitle_port_row.addStretch(1)
+
+        obs_browser_url_row = QHBoxLayout()
+        obs_browser_url_row.setSpacing(8)
+        self.obs_browser_url_edit = QLineEdit(audio_card)
+        self.obs_browser_url_edit.setReadOnly(True)
+        self.obs_browser_url_edit.setText("http://127.0.0.1:8766/obs-subtitle")
+        self.obs_browser_url_edit.setToolTip(
+            "运行 openvts-live web 后，将此 HTTP 地址填入 OBS「浏览器源」即可；"
+            "页面会自动连接下方字幕 WebSocket 端口。"
+            "也可运行 openvts-live subtitle-html 导出单文件 HTML。"
+        )
+        obs_browser_url_row.addWidget(self.obs_browser_url_edit, 1)
+        self.obs_browser_copy_btn = PushButton("复制", audio_card)
+        self.obs_browser_copy_btn.clicked.connect(self._on_copy_obs_browser_url)
+        obs_browser_url_row.addWidget(self.obs_browser_copy_btn)
+
+        subtitle_url_row = QHBoxLayout()
+        subtitle_url_row.setSpacing(8)
+        self.subtitle_url_edit = QLineEdit(audio_card)
+        self.subtitle_url_edit.setReadOnly(True)
+        self.subtitle_url_edit.setToolTip(
+            "桌面端自带的实时字幕 WebSocket 地址（非网页地址，不能直接填入 OBS 浏览器源）；"
+            "仅供 /obs-subtitle 字幕页或导出的单文件 HTML 连接使用。"
+        )
+        subtitle_url_row.addWidget(self.subtitle_url_edit, 1)
+        self.subtitle_copy_btn = PushButton("复制", audio_card)
+        self.subtitle_copy_btn.clicked.connect(self._on_copy_subtitle_url)
+        subtitle_url_row.addWidget(self.subtitle_copy_btn)
+
         audio_form.addRow("语音输出设备", self.audio_device_combo)
         audio_form.addRow("麦克风输入设备", self.mic_device_combo)
         audio_form.addRow("回声冷却时间", self.echo_cooldown_spin)
         audio_form.addRow("主播说完后先应一声", self.ack_filler_delay_spin)
-        audio_form.addRow("OBS 字幕端口", self.subtitle_port_spin)
+        audio_form.addRow("OBS 字幕端口", subtitle_port_row)
+        audio_form.addRow("OBS 浏览器源地址", obs_browser_url_row)
+        audio_form.addRow("字幕 WebSocket 地址（高级）", subtitle_url_row)
         audio_layout.addLayout(audio_form)
         audio_layout.addWidget(self.barge_in_checkbox)
         self.voice_pack_panel = VoicePackPanel(
@@ -932,12 +950,11 @@ class SettingsDialog(QDialog):
         self.tts_tier_combo = QComboBox(tts_card)
         for tier_key in TTS_TIER_ORDER:
             caps = TTS_CAPABILITIES[tier_key]
-            if tier_key == "low":
-                self.tts_tier_combo.addItem(f"{caps.label_zh}（默认）", tier_key)
-            elif caps.implemented:
-                self.tts_tier_combo.addItem(caps.label_zh, tier_key)
+            friendly = TIER_FRIENDLY_ZH.get(tier_key, caps.label_zh)
+            if caps.implemented or tier_key == "low":
+                self.tts_tier_combo.addItem(friendly, tier_key)
             else:
-                self.tts_tier_combo.addItem(f"{caps.label_zh}（即将推出）", tier_key)
+                self.tts_tier_combo.addItem(f"{friendly}（即将推出）", tier_key)
         self._apply_hardware_tier_gate()
         self.tts_tier_combo.currentIndexChanged.connect(self._on_tts_tier_changed)
         tts_form.addRow("语音档位", self.tts_tier_combo)
@@ -1041,16 +1058,19 @@ class SettingsDialog(QDialog):
 
         dm_form = QFormLayout()
         dm_form.setSpacing(8)
+        self.dm_form = dm_form
 
         self.dm_enabled_cb = QCheckBox("启用弹幕接入", dm_card)
         dm_form.addRow("", self.dm_enabled_cb)
 
         self.bili_enabled_cb = QCheckBox("启用 B站 直播间弹幕", dm_card)
+        self.bili_enabled_cb.toggled.connect(self._on_danmaku_platform_toggled)
         dm_form.addRow("B站", self.bili_enabled_cb)
 
         self.bili_mode_combo = QComboBox(dm_card)
         self.bili_mode_combo.addItem("网页协议（免密）", "web")
         self.bili_mode_combo.addItem("开放平台官方模式", "open_live")
+        self.bili_mode_combo.currentIndexChanged.connect(self._update_danmaku_visibility)
         dm_form.addRow("B站 接入方式", self.bili_mode_combo)
 
         self.bili_room_id_spin = QSpinBox(dm_card)
@@ -1078,6 +1098,7 @@ class SettingsDialog(QDialog):
         dm_form.addRow("身份码", self.bili_auth_code_edit)
 
         self.douyin_enabled_cb = QCheckBox("启用抖音直播间弹幕", dm_card)
+        self.douyin_enabled_cb.toggled.connect(self._on_danmaku_platform_toggled)
         dm_form.addRow("抖音", self.douyin_enabled_cb)
 
         self.douyin_mode_combo = QComboBox(dm_card)
@@ -1086,6 +1107,7 @@ class SettingsDialog(QDialog):
         self.douyin_mode_combo.setToolTip(
             "relay_ws 为本地转发服务；cdp_bridge 为浏览器只读模式（CDP）"
         )
+        self.douyin_mode_combo.currentIndexChanged.connect(self._update_danmaku_visibility)
         dm_form.addRow("抖音接入方式", self.douyin_mode_combo)
 
         self.douyin_ws_url_edit = QLineEdit(dm_card)
@@ -1164,105 +1186,217 @@ class SettingsDialog(QDialog):
         scroll.setWidget(page)
         return scroll
 
+    def _update_subtitle_url(self) -> None:
+        host = str(getattr(self._config.audio, "subtitle_host", "127.0.0.1") or "127.0.0.1").strip()
+        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+            host = f"[{host}]"
+        port = int(self.subtitle_port_spin.value())
+        self.subtitle_url_edit.setText(f"ws://{host}:{port}")
+
+    def _on_copy_obs_browser_url(self) -> None:
+        url = self.obs_browser_url_edit.text().strip()
+        if not url:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+        self.obs_browser_copy_btn.setText("已复制")
+        if self._obs_browser_copy_reset_timer is not None:
+            with contextlib.suppress(RuntimeError):
+                self._obs_browser_copy_reset_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._obs_browser_copy_reset_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._obs_browser_copy_reset_timer.setParent(None)
+                self._obs_browser_copy_reset_timer.deleteLater()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._reset_obs_browser_copy_btn)
+        self._obs_browser_copy_reset_timer = timer
+        timer.start(1500)
+        InfoBar.success(
+            title="已复制",
+            content=f"已复制 OBS 浏览器源地址：{url}",
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+
+    def _reset_obs_browser_copy_btn(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            self.obs_browser_copy_btn.setText("复制")
+
+    def _on_copy_subtitle_url(self) -> None:
+        url = self.subtitle_url_edit.text().strip()
+        if not url:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+        self.subtitle_copy_btn.setText("已复制")
+        if self._subtitle_copy_reset_timer is not None:
+            with contextlib.suppress(RuntimeError):
+                self._subtitle_copy_reset_timer.stop()
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._subtitle_copy_reset_timer.timeout.disconnect()
+            with contextlib.suppress(RuntimeError):
+                self._subtitle_copy_reset_timer.setParent(None)
+                self._subtitle_copy_reset_timer.deleteLater()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._reset_subtitle_copy_btn)
+        self._subtitle_copy_reset_timer = timer
+        timer.start(1500)
+        InfoBar.success(
+            title="已复制",
+            content=f"已复制字幕 WebSocket 地址：{url}",
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+
+    def _reset_subtitle_copy_btn(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            self.subtitle_copy_btn.setText("复制")
+
+    def _on_danmaku_platform_toggled(self, checked: bool) -> None:
+        if checked and not self._loading_ui and not self.dm_enabled_cb.isChecked():
+            self.dm_enabled_cb.setChecked(True)
+        self._update_danmaku_visibility()
+
+    def _update_danmaku_visibility(self) -> None:
+        bili_on = self.bili_enabled_cb.isChecked()
+        bili_mode = str(self.bili_mode_combo.currentData() or "web")
+        self.dm_form.setRowVisible(self.bili_mode_combo, bili_on)
+        self.dm_form.setRowVisible(self.bili_room_id_spin, bili_on and bili_mode == "web")
+        bili_open = bili_on and bili_mode == "open_live"
+        self.dm_form.setRowVisible(self.bili_app_id_edit, bili_open)
+        self.dm_form.setRowVisible(self.bili_access_key_id_edit, bili_open)
+        self.dm_form.setRowVisible(self.bili_access_key_secret_edit, bili_open)
+        self.dm_form.setRowVisible(self.bili_auth_code_edit, bili_open)
+
+        dy_on = self.douyin_enabled_cb.isChecked()
+        dy_mode = str(self.douyin_mode_combo.currentData() or "relay_ws")
+        self.dm_form.setRowVisible(self.douyin_mode_combo, dy_on)
+        self.dm_form.setRowVisible(self.douyin_ws_url_edit, dy_on and dy_mode == "relay_ws")
+        self.dm_form.setRowVisible(self.douyin_cdp_url_edit, dy_on and dy_mode == "cdp_bridge")
+
     def _load_values(self, cfg: AppConfig) -> None:
-        p_idx = self.provider_combo.findData(cfg.llm.provider_id)
-        if p_idx >= 0:
-            self.provider_combo.blockSignals(True)
-            self.provider_combo.setCurrentIndex(p_idx)
-            self.provider_combo.blockSignals(False)
+        self._loading_ui = True
+        try:
+            p_idx = self.provider_combo.findData(cfg.llm.provider_id)
+            if p_idx >= 0:
+                self.provider_combo.blockSignals(True)
+                self.provider_combo.setCurrentIndex(p_idx)
+                self.provider_combo.blockSignals(False)
 
-        self._populate_models_for_provider(cfg.llm.provider_id)
-        proto_idx = self.protocol_combo.findData(cfg.llm.protocol.value)
-        if proto_idx >= 0:
-            self.protocol_combo.setCurrentIndex(proto_idx)
+            self._populate_models_for_provider(cfg.llm.provider_id)
+            proto_idx = self.protocol_combo.findData(cfg.llm.protocol.value)
+            if proto_idx >= 0:
+                self.protocol_combo.setCurrentIndex(proto_idx)
 
-        self.base_url_edit.setText(cfg.llm.base_url)
-        self.api_key_edit.setText(cfg.llm.api_key)
-        self.chat_model_combo.setCurrentText(cfg.llm.chat.model)
+            self.base_url_edit.setText(cfg.llm.base_url)
+            self.api_key_edit.setText(cfg.llm.api_key)
+            self.chat_model_combo.setCurrentText(cfg.llm.chat.model)
 
-        self._set_combo_data(self.chat_effort_combo, cfg.llm.chat.thinking_effort.value)
-        self._set_combo_data(self.role_effort_combo, cfg.llm.role_and_ingest.thinking_effort.value)
-        self._set_combo_data(self.consol_effort_combo, cfg.llm.consolidation.thinking_effort.value)
-        self.reuse_chat_checkbox.setChecked(cfg.llm.reuse_chat_model)
-        self.stream_replies_cb.setChecked(bool(getattr(cfg.llm, "stream_replies", True)))
+            self._set_combo_data(self.chat_effort_combo, cfg.llm.chat.thinking_effort.value)
+            self._set_combo_data(
+                self.role_effort_combo, cfg.llm.role_and_ingest.thinking_effort.value
+            )
+            self._set_combo_data(
+                self.consol_effort_combo, cfg.llm.consolidation.thinking_effort.value
+            )
+            self.reuse_chat_checkbox.setChecked(cfg.llm.reuse_chat_model)
+            self.stream_replies_cb.setChecked(bool(getattr(cfg.llm, "stream_replies", True)))
+            self._llm_adv_manual_override = False
+            self._set_llm_advanced_expanded(cfg.llm.provider_id == "custom")
+            self._refresh_api_key_controls(cfg.llm.provider_id)
 
-        self.vts_host_edit.setText(cfg.vts.host)
-        self.vts_port_spin.setValue(cfg.vts.port)
-        self.vts_plugin_edit.setText(cfg.vts.plugin_name)
-        self._set_combo_data(self.vts_profile_combo, cfg.vts.tracking_profile)
-        self.vts_reconnect_cb.setChecked(cfg.vts.auto_reconnect)
+            self.vts_host_edit.setText(cfg.vts.host)
+            self.vts_port_spin.setValue(cfg.vts.port)
+            self.vts_plugin_edit.setText(cfg.vts.plugin_name)
+            self._set_combo_data(self.vts_profile_combo, cfg.vts.tracking_profile)
+            self.vts_reconnect_cb.setChecked(cfg.vts.auto_reconnect)
 
-        self.mcp_enabled_cb.setChecked(cfg.mcp.enabled)
-        self._set_combo_data(self.mcp_transport_combo, cfg.mcp.transport)
-        self.mcp_host_edit.setText(cfg.mcp.host)
-        self.mcp_port_spin.setValue(cfg.mcp.port)
+            self.mcp_enabled_cb.setChecked(cfg.mcp.enabled)
+            self._set_combo_data(self.mcp_transport_combo, cfg.mcp.transport)
+            self.mcp_host_edit.setText(cfg.mcp.host)
+            self.mcp_port_spin.setValue(cfg.mcp.port)
 
-        self._populate_audio_devices(cfg.audio.output_device)
-        self._set_combo_data(self.audio_device_combo, cfg.audio.output_device)
-        self._populate_input_devices(cfg.audio.input_device)
-        self._set_combo_data(self.mic_device_combo, cfg.audio.input_device)
-        self.echo_cooldown_spin.setValue(max(0, min(5000, int(cfg.audio.echo_cooldown_ms))))
-        self.ack_filler_delay_spin.setValue(
-            max(0, min(10000, int(getattr(cfg.audio, "ack_filler_delay_ms", 700))))
-        )
-        self.barge_in_checkbox.setChecked(bool(cfg.audio.barge_in_enabled))
-        self.subtitle_port_spin.setValue(max(1024, min(65535, int(cfg.audio.subtitle_port))))
+            self._populate_audio_devices(cfg.audio.output_device)
+            self._set_combo_data(self.audio_device_combo, cfg.audio.output_device)
+            self._populate_input_devices(cfg.audio.input_device)
+            self._set_combo_data(self.mic_device_combo, cfg.audio.input_device)
+            self.echo_cooldown_spin.setValue(max(0, min(5000, int(cfg.audio.echo_cooldown_ms))))
+            self.ack_filler_delay_spin.setValue(
+                max(0, min(10000, int(getattr(cfg.audio, "ack_filler_delay_ms", 700))))
+            )
+            self.barge_in_checkbox.setChecked(bool(cfg.audio.barge_in_enabled))
+            self.subtitle_port_spin.setValue(max(1024, min(65535, int(cfg.audio.subtitle_port))))
+            self._update_subtitle_url()
 
-        self.data_dir_edit.setText(str(self.repo.base_dir.resolve()))
-        self._set_combo_data(self.log_level_combo, cfg.log_level)
-        self.voice_pack_panel.refresh_state()
+            self.data_dir_edit.setText(str(self.repo.base_dir.resolve()))
+            self._set_combo_data(self.log_level_combo, cfg.log_level)
+            self.voice_pack_panel.refresh_state()
 
-        dm = cfg.danmaku
-        self.dm_enabled_cb.setChecked(bool(dm.enabled))
-        self.bili_enabled_cb.setChecked(bool(dm.bilibili_enabled))
-        self._set_combo_data(self.bili_mode_combo, dm.bilibili_mode)
-        self.bili_room_id_spin.setValue(max(0, min(2_147_483_647, int(dm.bilibili_room_id))))
-        self.bili_app_id_edit.setText(str(dm.bilibili_app_id) if dm.bilibili_app_id else "")
-        self.bili_access_key_id_edit.setText(dm.bilibili_access_key_id)
-        self.bili_access_key_secret_edit.setText(dm.bilibili_access_key_secret)
-        self.bili_auth_code_edit.setText(dm.bilibili_auth_code)
-        self.douyin_enabled_cb.setChecked(bool(dm.douyin_enabled))
-        self._set_combo_data(self.douyin_mode_combo, dm.douyin_mode)
-        self.douyin_ws_url_edit.setText(dm.douyin_ws_url)
-        self.douyin_cdp_url_edit.setText(dm.douyin_cdp_http_url)
-        self.dm_blocked_words_edit.setText(", ".join(dm.blocked_words))
-        self.dm_idle_heartbeat_spin.setValue(max(0.0, min(600.0, float(dm.idle_heartbeat_seconds))))
-        self._set_danmaku_position_ui(str(getattr(dm, "danmaku_position", "top_right")))
+            dm = cfg.danmaku
+            self.dm_enabled_cb.setChecked(bool(dm.enabled))
+            self.bili_enabled_cb.setChecked(bool(dm.bilibili_enabled))
+            self._set_combo_data(self.bili_mode_combo, dm.bilibili_mode)
+            self.bili_room_id_spin.setValue(max(0, min(2_147_483_647, int(dm.bilibili_room_id))))
+            self.bili_app_id_edit.setText(str(dm.bilibili_app_id) if dm.bilibili_app_id else "")
+            self.bili_access_key_id_edit.setText(dm.bilibili_access_key_id)
+            self.bili_access_key_secret_edit.setText(dm.bilibili_access_key_secret)
+            self.bili_auth_code_edit.setText(dm.bilibili_auth_code)
+            self.douyin_enabled_cb.setChecked(bool(dm.douyin_enabled))
+            self._set_combo_data(self.douyin_mode_combo, dm.douyin_mode)
+            self.douyin_ws_url_edit.setText(dm.douyin_ws_url)
+            self.douyin_cdp_url_edit.setText(dm.douyin_cdp_http_url)
+            self.dm_blocked_words_edit.setText(", ".join(dm.blocked_words))
+            self.dm_idle_heartbeat_spin.setValue(
+                max(0.0, min(600.0, float(dm.idle_heartbeat_seconds)))
+            )
+            self._set_danmaku_position_ui(str(getattr(dm, "danmaku_position", "top_right")))
+            self._update_danmaku_visibility()
 
-        hw_report = self._apply_hardware_tier_gate()
-        raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
-        from openvts_live.storage.hardware import resolve_allowed_tts_tier
+            hw_report = self._apply_hardware_tier_gate()
+            raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
+            from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
-        effective_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
-            raw_tier, hardware_report=hw_report
-        )
-        self._set_combo_data(self.tts_tier_combo, effective_tier)
-        if downgraded:
-            self.tts_tier_notice_label.setText(f"{downgrade_reason}（保存后生效）")
-            self.tts_tier_notice_label.setVisible(True)
-        else:
-            restrictions = dict(hw_report.get("tier_restrictions") or {})
-            if restrictions:
-                summary_parts = [f"{t}：{msg}" for t, msg in restrictions.items()]
-                self.tts_tier_notice_label.setText(
-                    "部分高档位因硬件显存限制已禁用：" + "；".join(summary_parts)
-                )
+            effective_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
+                raw_tier, hardware_report=hw_report
+            )
+            self._prev_tts_tier = effective_tier
+            self._set_combo_data(self.tts_tier_combo, effective_tier)
+            if downgraded:
+                self.tts_tier_notice_label.setText(f"{downgrade_reason}（保存后生效）")
                 self.tts_tier_notice_label.setVisible(True)
             else:
-                self.tts_tier_notice_label.clear()
-                self.tts_tier_notice_label.setVisible(False)
-        self._refresh_tts_device_hint()
-        self._set_combo_data(
-            self.tts_language_combo, str(getattr(cfg.audio, "tts_language", "ZH"))
-        )
-        self.tts_speed_mult_spin.setValue(
-            max(0.50, min(2.00, float(getattr(cfg.audio, "tts_speed_multiplier", 1.00))))
-        )
-        pp_cfg = getattr(cfg.audio, "tts_postprocess", None) or DEFAULT_POSTPROCESS_OPTIONS
-        for key, cb in self._postprocess_checks.items():
-            cb.setChecked(bool(pp_cfg.get(key, True)))
-        self._refresh_voicelab_status(cfg.audio.tts_runtime_dir)
-        self._update_url_preview()
+                restrictions = dict(hw_report.get("tier_restrictions") or {})
+                if restrictions:
+                    summary_parts = [
+                        f"「{VOICE_TIER_NAMES_ZH.get(str(t), str(t))}」：{msg}"
+                        for t, msg in restrictions.items()
+                    ]
+                    self.tts_tier_notice_label.setText(
+                        "你的显卡暂时用不了这些档位：" + "；".join(summary_parts)
+                    )
+                    self.tts_tier_notice_label.setVisible(True)
+                else:
+                    self.tts_tier_notice_label.clear()
+                    self.tts_tier_notice_label.setVisible(False)
+            self._refresh_tts_device_hint()
+            self._set_combo_data(
+                self.tts_language_combo, str(getattr(cfg.audio, "tts_language", "ZH"))
+            )
+            self.tts_speed_mult_spin.setValue(
+                max(0.50, min(2.00, float(getattr(cfg.audio, "tts_speed_multiplier", 1.00))))
+            )
+            pp_cfg = getattr(cfg.audio, "tts_postprocess", None) or DEFAULT_POSTPROCESS_OPTIONS
+            for key, cb in self._postprocess_checks.items():
+                cb.setChecked(bool(pp_cfg.get(key, True)))
+            self._refresh_voicelab_status(cfg.audio.tts_runtime_dir)
+            self._update_url_preview()
+        finally:
+            self._loading_ui = False
 
     def _set_danmaku_position_ui(self, position: str) -> None:
         key = position if position in self._danmaku_pos_buttons else "top_right"
@@ -1297,14 +1431,16 @@ class SettingsDialog(QDialog):
         for idx, tier_key in enumerate(TTS_TIER_ORDER):
             caps = TTS_CAPABILITIES[tier_key]
             allowed = tier_key in allowed_tiers
+            friendly = TIER_FRIENDLY_ZH.get(tier_key, caps.label_zh)
+            tech_tip = f"技术细节：{caps.label_zh}"
             if tier_key == "low":
-                label = f"{caps.label_zh}（默认）"
+                label = friendly
             elif not caps.implemented:
-                label = f"{caps.label_zh}（即将推出）"
+                label = f"{friendly}（即将推出）"
             elif not allowed:
-                label = f"{caps.label_zh}（硬件受限）"
+                label = f"{friendly}（硬件受限）"
             else:
-                label = caps.label_zh
+                label = friendly
             self.tts_tier_combo.setItemText(idx, label)
             if isinstance(tier_model, QStandardItemModel):
                 item = tier_model.item(idx)
@@ -1318,11 +1454,94 @@ class SettingsDialog(QDialog):
                     elif not caps.implemented:
                         item.setToolTip("该档位将在后续版本开放。")
                     else:
-                        item.setToolTip("")
+                        item.setToolTip(tech_tip)
         return hw_report
 
-    def _on_tts_tier_changed(self) -> None:
+    def _is_tier_runtime_ready(self, tier: str) -> tuple[bool, str]:
+        runtime_dir = str(getattr(self._config.audio, "tts_runtime_dir", "") or "")
+        if tier == "xhigh":
+            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+            venv_dir = str(getattr(self._config.audio, "tts_qwen_venv_dir", "") or "").strip()
+            qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+            if qst.get("ready"):
+                return True, ""
+            return False, "超高档声音还没安装好，现在安装吗？"
+        st = voicelab_runtime_status(runtime_dir)
+        vl_ready = bool(st.get("ready"))
+        gpu_ready = bool(st.get("gpu_available"))
+        cosy_ready = bool(st.get("cosyvoice_ready"))
+        if tier == "high":
+            if vl_ready and cosy_ready:
+                return True, ""
+            return False, "高档声音还没安装好，现在安装吗？"
+        if tier == "medium":
+            if not vl_ready:
+                return False, "中档声音还没安装好，现在安装吗？"
+            if not gpu_ready:
+                return False, "中档声音还没开启显卡加速，现在安装加速组件吗？"
+            return True, ""
+        if vl_ready:
+            return True, ""
+        return False, "标准声音还没安装好，现在安装吗？"
+
+    def _revert_tts_tier_combo(self, tier: str) -> None:
+        idx = self.tts_tier_combo.findData(tier)
+        if idx >= 0:
+            self.tts_tier_combo.blockSignals(True)
+            self.tts_tier_combo.setCurrentIndex(idx)
+            self.tts_tier_combo.blockSignals(False)
         self._refresh_tts_device_hint()
+        self._refresh_voicelab_status()
+
+    def _persist_installed_tier(self, tier: str) -> None:
+        cfg = self.repo.load_config()
+        cfg.audio.tts_tier = tier  # type: ignore[assignment]
+        self.repo.save_config(cfg)
+        self._config.audio.tts_tier = tier  # type: ignore[assignment]
+        self._prev_tts_tier = tier
+        self.tts_tier_persisted.emit(tier)
+        self.voice_pack_changed.emit(True)
+        if callable(self._on_tier_persisted):
+            self._on_tier_persisted(tier)
+
+    def _on_tts_tier_changed(self) -> None:
+        if self._switching_tts_tier:
+            return
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        self._refresh_tts_device_hint()
+        self._refresh_voicelab_status()
+        if self._loading_ui or not self.isVisible():
+            return
+        if selected_tier == self._prev_tts_tier:
+            return
+        ready, reason = self._is_tier_runtime_ready(selected_tier)
+        if ready:
+            self._prev_tts_tier = selected_tier
+            return
+        self._switching_tts_tier = True
+        try:
+            qwen_venv_dir = str(
+                getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
+            ).strip()
+            ok, _msg = prompt_and_install_voice_engine(
+                self,
+                tier=selected_tier,
+                runtime_dir=self._config.audio.tts_runtime_dir,
+                reason=reason,
+                qwen_venv_dir=qwen_venv_dir,
+            )
+            if ok:
+                from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
+
+                invalidate_gpu_runtime_cache()
+                self._persist_installed_tier(selected_tier)
+                self._refresh_tts_device_hint()
+                self._refresh_voicelab_status()
+            else:
+                self._revert_tts_tier_combo(self._prev_tts_tier)
+        finally:
+            self._switching_tts_tier = False
 
     def _refresh_tts_device_hint(self) -> None:
         from openvts_live.storage.hardware import probe_hardware
@@ -1335,7 +1554,6 @@ class SettingsDialog(QDialog):
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
         gpu_rt = detect_torch_gpu_runtime()
         if selected_tier == "xhigh":
-            from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
             from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
             qwen_venv_dir = str(getattr(self._config.audio, "tts_qwen_venv_dir", "") or "").strip()
@@ -1343,20 +1561,20 @@ class SettingsDialog(QDialog):
                 self._config.audio.tts_runtime_dir,
                 qwen_venv_dir or None,
             )
-            script_path = resolve_bootstrap_qwen_tts_script()
-            script_hint = (
-                str(script_path) if script_path is not None else "scripts/bootstrap_qwen_tts.ps1"
-            )
-            ready_text = (
-                "Qwen3-TTS 1.7B 独立环境已就绪"
-                if qwen_status["ready"]
-                else f"Qwen3-TTS 1.7B 独立环境尚未安装（请运行 {script_hint}）"
-            )
+            if not qwen_status.get("ready"):
+                _set_hint(
+                    self.tts_device_status_label,
+                    "超高档声音还没安装；点下方「一键安装超高档语音」即可自动下载并配置。",
+                    "超高档引擎：Qwen3-TTS 1.7B（独立运行环境）",
+                )
+                return
+            ready_text = "Qwen3-TTS 1.7B 独立环境已就绪"
             stamp_backend = str(qwen_status.get("gpu_backend") or "").strip().lower()
             stamp_gpu_name = str(qwen_status.get("gpu_name") or "").strip()
-            if qwen_status["ready"] and stamp_backend:
+            if stamp_backend:
                 if stamp_backend == "cpu":
-                    self.tts_device_status_label.setText(
+                    _set_hint(
+                        self.tts_device_status_label,
                         f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                         "Qwen3-TTS 独立环境后端：CPU（未启用 GPU 加速，运行将非常缓慢；"
                         "需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB）。"
@@ -1364,7 +1582,8 @@ class SettingsDialog(QDialog):
                 else:
                     backend_label = format_gpu_backend_label(stamp_backend, "")
                     gpu_name_part = f" · {stamp_gpu_name}" if stamp_gpu_name else ""
-                    self.tts_device_status_label.setText(
+                    _set_hint(
+                        self.tts_device_status_label,
                         f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                         f"Qwen3-TTS 独立环境后端：{backend_label}{gpu_name_part}"
                         "（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB / 标称 12 GB+）"
@@ -1377,12 +1596,14 @@ class SettingsDialog(QDialog):
                     else ""
                 )
                 gpu_desc = f"{backend_label} · {gpu_rt.gpu_name or 'GPU'}{vram_text}"
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                     f"GPU：{gpu_desc}（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB / 标称 12 GB+）"
                 )
             else:
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"超高档引擎（Qwen3-TTS 1.7B）：{ready_text}；"
                     "未检测到 GPU，运行将非常缓慢（需 RTX 20 系 / RDNA 3+ 且可用显存 ≥ 11.0 GB）。"
                 )
@@ -1402,16 +1623,21 @@ class SettingsDialog(QDialog):
                     runtime=gpu_rt,
                 )
             except ValueError as exc:
-                self.tts_device_status_label.setText(
-                    f"当前推理设备配置无效（{exc}），将自动回退到 CPU 运行。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    "设置里填的显卡设备不对，会先用电脑处理器说话（回退到 CPU，稍慢）。",
+                    f"推理设备配置无效：{exc}",
                 )
                 return
 
             if selected_tier == "high" and resolved.backend == "directml":
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
+                    "你的显卡暂时不能给「高档」声音加速，会先用电脑处理器说话（稍慢）。"
+                    "建议改用「中档」。",
                     "高档 CosyVoice2-0.5B 暂不支持 DirectML"
                     f"（{resolved.gpu_name or resolved.device}），"
-                    "将自动回退到 CPU 运行（建议使用 NVIDIA CUDA 或 AMD ROCm）。"
+                    "建议使用 NVIDIA CUDA 或 AMD ROCm。",
                 )
                 return
 
@@ -1423,25 +1649,30 @@ class SettingsDialog(QDialog):
                     else ""
                 )
                 gpu_desc = f"{backend_label} · {resolved.gpu_name or 'GPU'}{vram_text}"
+                tech = f"推理设备：{gpu_desc}"
                 if selected_tier == "high":
-                    self.tts_device_status_label.setText(
-                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}，自动 FP16）"
-                    )
-                else:
-                    self.tts_device_status_label.setText(
-                        f"当前推理设备：GPU 加速已就绪（{gpu_desc}）"
-                    )
+                    tech += "，自动 FP16"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"显卡加速：已开启（{resolved.gpu_name or '显卡'}）",
+                    tech,
+                )
                 return
 
             if resolved.used_cpu_fallback and gpu_rt.available:
-                self.tts_device_status_label.setText(
+                _set_hint(
+                    self.tts_device_status_label,
                     f"当前配置的推理设备（{resolved.requested}）不可用："
                     f"{resolved.fallback_reason}，将自动回退到 CPU 运行。"
                 )
                 return
 
             if resolved.backend == "cpu" and resolved.requested == "cpu":
-                self.tts_device_status_label.setText("当前推理设备：CPU（已手动指定为 cpu）")
+                _set_hint(
+                    self.tts_device_status_label,
+                    "已设置为只用电脑处理器说话（CPU，稍慢）。",
+                    "推理设备已手动指定为 cpu",
+                )
                 return
         elif gpu_rt.available:
             backend_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
@@ -1451,8 +1682,11 @@ class SettingsDialog(QDialog):
                 else ""
             )
             gpu_desc = f"{backend_label} · {gpu_rt.gpu_name or 'GPU'}{vram_text}"
-            self.tts_device_status_label.setText(
-                f"当前推理设备：CPU（已检测到可用 GPU：{gpu_desc}，可切换到中档加速）"
+            _set_hint(
+                self.tts_device_status_label,
+                f"标准档用电脑处理器说话；你的显卡（{gpu_rt.gpu_name or '显卡'}）可用，"
+                "换成「中档」会更快。",
+                f"可用 GPU：{gpu_desc}",
             )
             return
 
@@ -1478,78 +1712,137 @@ class SettingsDialog(QDialog):
                     if hw_vendor == "AMD"
                     else ("NVIDIA CUDA" if hw_vendor == "NVIDIA" else "GPU")
                 )
-                self.tts_device_status_label.setText(
-                    f"检测到独立显卡 {hw_name}，当前环境尚未启用 {accel} 版 PyTorch；"
-                    "点击下方「安装/修复说话声音」可自动配置 GPU，未就绪前将自动回退 CPU。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"显卡加速：还没开启（检测到 {hw_name}），现在会先用电脑处理器说话（稍慢）。"
+                    "点下方安装按钮即可开启。",
+                    f"当前环境尚未启用 {accel} 版 PyTorch；未就绪前自动回退 CPU。",
                 )
             else:
-                self.tts_device_status_label.setText(
-                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，"
-                    "选择中/高档时将自动回退到 CPU 运行。"
+                _set_hint(
+                    self.tts_device_status_label,
+                    "这台电脑没有合适的独立显卡，会用电脑处理器说话（稍慢）。"
+                    "建议使用「标准」档。",
+                    "未检测到可用的 NVIDIA CUDA / AMD ROCm GPU，中/高档将自动回退到 CPU。",
                 )
         else:
             if hw_gpu is not None:
                 hw_name = str(hw_gpu.get("name") or "独立显卡")
-                self.tts_device_status_label.setText(
-                    f"当前推理设备：CPU（检测到独立显卡 {hw_name}，可切换到中档启用 GPU 加速）"
+                _set_hint(
+                    self.tts_device_status_label,
+                    f"标准档用电脑处理器说话；检测到独立显卡 {hw_name}，"
+                    "换成「中档」可开启显卡加速。",
+                    "推理设备：CPU（低档默认）",
                 )
             else:
-                self.tts_device_status_label.setText("当前推理设备：CPU（低档默认）")
+                _set_hint(
+                    self.tts_device_status_label,
+                    "标准档：用电脑处理器说话，任何电脑都能用。",
+                    "推理设备：CPU（低档默认）",
+                )
 
     def _refresh_voicelab_status(self, runtime_dir: str | None = None) -> dict[str, Any]:
         target = (
             runtime_dir if runtime_dir is not None else self._config.audio.tts_runtime_dir
         )
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        if selected_tier == "xhigh":
+            try:
+                from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+                qwen_venv_dir = str(
+                    getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
+                ).strip()
+                qwen_status = qwen_tts_runtime_status(target, qwen_venv_dir or None)
+            except Exception:
+                qwen_status = {"ready": False}
+            if qwen_status.get("ready"):
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：尚未安装")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("一键安装超高档语音")
+            return qwen_status
+
         try:
             status = voicelab_runtime_status(target)
         except Exception:
             status = {"ready": False}
         ready = bool(status.get("ready"))
-        if ready:
-            self.voicelab_status_badge.setText("说话声音：已就绪")
-            self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
-            self.voicelab_install_btn.setText("重新检查 / 修复")
-        elif status.get("missing_deps"):
-            self.voicelab_status_badge.setText("说话声音：依赖缺失，请修复")
-            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-            self.voicelab_install_btn.setText("重新检查 / 修复")
+        gpu_ready = bool(status.get("gpu_available"))
+        cosy_ready = bool(status.get("cosyvoice_ready"))
+        missing_deps = bool(status.get("missing_deps"))
+
+        if selected_tier == "medium":
+            if not ready:
+                if missing_deps:
+                    self.voicelab_status_badge.setText(
+                        f"说话声音 · 中档语音：{_REPAIR_BADGE_SUFFIX}"
+                    )
+                    self.voicelab_install_btn.setText("重新检查 / 修复")
+                else:
+                    self.voicelab_status_badge.setText("说话声音 · 中档语音：尚未安装")
+                    self.voicelab_install_btn.setText("安装中档语音")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            elif not gpu_ready:
+                self.voicelab_status_badge.setText("说话声音 · 中档语音：未启用显卡加速")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装显卡加速组件")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 中档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+        elif selected_tier == "high":
+            if not ready or not cosy_ready:
+                if not ready and missing_deps:
+                    self.voicelab_status_badge.setText(
+                        f"说话声音 · 高档语音：{_REPAIR_BADGE_SUFFIX}"
+                    )
+                    self.voicelab_install_btn.setText("重新检查 / 修复")
+                else:
+                    self.voicelab_status_badge.setText("说话声音 · 高档语音：尚未安装")
+                    self.voicelab_install_btn.setText("安装高档语音")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            elif not gpu_ready:
+                self.voicelab_status_badge.setText("说话声音 · 高档语音：未启用显卡加速")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装显卡加速组件")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 高档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
         else:
-            self.voicelab_status_badge.setText("说话声音：尚未安装")
-            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-            self.voicelab_install_btn.setText("安装说话声音")
+            if ready:
+                self.voicelab_status_badge.setText("说话声音 · 低档语音：已就绪")
+                self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            elif missing_deps:
+                self.voicelab_status_badge.setText(f"说话声音 · 低档语音：{_REPAIR_BADGE_SUFFIX}")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("重新检查 / 修复")
+            else:
+                self.voicelab_status_badge.setText("说话声音 · 低档语音：尚未安装")
+                self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+                self.voicelab_install_btn.setText("安装低档语音")
         return status
 
     def _on_voicelab_install_clicked(self) -> None:
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        if selected_tier == "xhigh":
-            from openvts_live.storage.runtime_paths import resolve_bootstrap_qwen_tts_script
-
-            script_path = resolve_bootstrap_qwen_tts_script()
-            script_hint = (
-                str(script_path) if script_path is not None else "scripts/bootstrap_qwen_tts.ps1"
-            )
-            QMessageBox.information(
-                self,
-                "超高档引擎需使用独立安装脚本",
-                "超高档 Qwen3-TTS 1.7B 使用独立 venv，避免影响内置 Python 依赖。\n\n"
-                f"请在 PowerShell 中运行：\n{script_hint}",
-            )
-            return
+        title, body = build_voice_install_confirm_copy(selected_tier)
         confirmed = ask_confirm(
             self,
-            "安装内置语音引擎",
-            "即将下载并安装内置语音引擎（含多语种词典与声音权重，文件较大，请保持联网）。\n\n"
-            "许可声明：内置语音权重（OpenVoice V2）仅限个人非商用。\n"
-            "如需商业直播或商用分发，请取消。\n\n"
-            "确定要开始安装或检查吗？",
+            title,
+            body,
             confirm_text="同意并安装",
             cancel_text="取消",
         )
         if not confirmed:
             return
-        self._start_voicelab_install()
+        self._start_voicelab_install(tier=selected_tier)
 
-    def _start_voicelab_install(self) -> None:
+    def _start_voicelab_install(self, *, tier: str | None = None) -> None:
         self._stop_voicelab_worker()
         cancel_event = threading.Event()
         self.voicelab_install_btn.setEnabled(False)
@@ -1565,14 +1858,20 @@ class SettingsDialog(QDialog):
         runtime_dir = (
             str(Path(raw_rt).expanduser().resolve()) if raw_rt else raw_rt
         )
-        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        device_mode = "gpu" if selected_tier in ("medium", "high") else "cpu"
+        selected_tier = (
+            str(tier).strip().lower()
+            if tier is not None
+            else str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        )
+        qwen_venv_dir = str(
+            getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
+        ).strip()
         worker = _VoiceLabInstallWorker(
             runtime_dir=runtime_dir,
             python_exe=resolve_console_python_exe(sys.executable),
             cancel_event=cancel_event,
-            device_mode=device_mode,
-            with_cosyvoice=(selected_tier == "high"),
+            tier=selected_tier,
+            qwen_venv_dir=qwen_venv_dir,
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)
@@ -1608,19 +1907,30 @@ class SettingsDialog(QDialog):
             from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
 
             refresh_voicelab_import_paths(self._config.audio.tts_runtime_dir)
-        status = self._refresh_voicelab_status()
+        self._refresh_voicelab_status()
         self._refresh_tts_device_hint()
-        if data.get("success") or status.get("ready"):
-            self.voicelab_progress_label.setText(
-                "语音引擎已就绪，保存设置后立即生效。"
-            )
+        if data.get("success"):
+            done_msg = str(data.get("message_zh") or "语音引擎已就绪，保存设置后立即生效。")
+            self.voicelab_progress_label.setText(done_msg)
+            tier = str(data.get("tier") or "")
+            if tier and tier == str(self.tts_tier_combo.currentData() or "").strip().lower():
+                self._prev_tts_tier = tier
             self.voice_pack_changed.emit(True)
-            InfoBar.success(
-                title="安装完成",
-                content="内置语音引擎已就绪。",
-                position=InfoBarPosition.TOP,
-                parent=self,
-            )
+            status = data.get("status") if isinstance(data.get("status"), dict) else {}
+            if tier in ("medium", "high") and not bool(status.get("gpu_available")):
+                InfoBar.warning(
+                    title="已安装，但还没用上显卡加速",
+                    content="现在会先用电脑处理器说话（稍慢）。",
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
+            else:
+                InfoBar.success(
+                    title="安装完成",
+                    content=done_msg,
+                    position=InfoBarPosition.TOP,
+                    parent=self,
+                )
         else:
             msg = "已取消安装。" if data.get("cancelled") else str(
                 data.get("message_zh") or "安装失败，请检查网络后重试。"
@@ -1666,6 +1976,11 @@ class SettingsDialog(QDialog):
             self.base_url_edit.setText(preset.base_url)
         if preset.models:
             self.chat_model_combo.setCurrentText(preset.models[0])
+        if provider_id == "custom":
+            self._set_llm_advanced_expanded(True)
+        elif not self._llm_adv_manual_override:
+            self._set_llm_advanced_expanded(False)
+        self._refresh_api_key_controls(provider_id)
         self._update_url_preview()
 
     def _current_protocol(self) -> LLMProtocol:
@@ -1754,17 +2069,30 @@ class SettingsDialog(QDialog):
 
     def _set_ping_busy(self, busy: bool, *, saving: bool = False) -> None:
         self.save_btn.setEnabled(not busy)
+        self.apply_btn.setEnabled(not busy)
         self.test_btn.setEnabled(not busy)
-        self.save_btn.setText("正在测试连接…" if (busy and saving) else "保存设置")
+        if busy and saving and not self._close_after_save:
+            self.apply_btn.setText("正在测试连接…")
+            self.save_btn.setText("保存设置")
+        elif busy and saving:
+            self.save_btn.setText("正在测试连接…")
+            self.apply_btn.setText("应用")
+        else:
+            self.save_btn.setText("保存设置")
+            self.apply_btn.setText("应用")
         enabled = not busy
         for widget in (
             self.provider_combo,
             self.protocol_combo,
             self.base_url_edit,
-            self.api_key_edit,
             self.chat_model_combo,
         ):
             widget.setEnabled(enabled)
+        if busy:
+            self.api_key_edit.setEnabled(False)
+            self.api_key_link_btn.setEnabled(False)
+        else:
+            self._refresh_api_key_controls()
 
     def _set_save_testing_busy(self, busy: bool) -> None:
         self._set_ping_busy(busy, saving=True)
@@ -1786,7 +2114,40 @@ class SettingsDialog(QDialog):
                 worker.setParent(None)
                 _ACTIVE_PING_WORKERS.add(worker)
 
+    def _has_running_install(self) -> bool:
+        worker = self._voicelab_worker
+        if worker is not None:
+            with contextlib.suppress(RuntimeError):
+                if worker.isRunning():
+                    return True
+        panel_running = getattr(self.voice_pack_panel, "is_download_running", None)
+        return bool(callable(panel_running) and panel_running())
+
+    def _confirm_close_during_install(self) -> bool:
+        """Ask before a close/save would cancel a running multi-GB voice download.
+
+        Returns True when closing may proceed. Only prompts once per close attempt
+        and only for a visible dialog (programmatic teardown never blocks).
+        """
+        if self._install_interrupt_confirmed:
+            return True
+        if not self.isVisible() or not self._has_running_install():
+            return True
+        ok = ask_confirm(
+            self,
+            "语音组件还在下载",
+            "语音组件正在下载安装中，确定中断并关闭吗？\n"
+            "现在关闭会中断下载，已下载的部分可能需要重来。",
+            confirm_text="中断并关闭",
+            cancel_text="继续下载",
+        )
+        if ok:
+            self._install_interrupt_confirmed = True
+        return ok
+
     def done(self, result: int) -> None:
+        if not self._confirm_close_during_install():
+            return
         self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
@@ -1799,6 +2160,9 @@ class SettingsDialog(QDialog):
         super().done(result)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._confirm_close_during_install():
+            event.ignore()
+            return
         self._clear_section_highlight()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
@@ -1819,6 +2183,10 @@ class SettingsDialog(QDialog):
         self._set_save_testing_busy(False)
 
         changed_mid_ping = self._current_llm_signature() != pinged["signature"]
+        raw_detail = str(result.error_detail or "").strip()
+        detail = redact_secret(raw_detail, pinged["api_key"]) if raw_detail else ""
+        if detail:
+            logger.warning("LLM probe detail: %s", detail)
 
         if changed_mid_ping:
             # The fields changed while the test was running: never attribute this result
@@ -1829,6 +2197,7 @@ class SettingsDialog(QDialog):
                 else "配置在测试期间已更改，请重新测试。"
             )
             self.ping_status_label.setText(notice)
+            self.ping_status_label.setToolTip("")
             self.ping_status_label.setStyleSheet(
                 "color: #b45309; font-size: 12px; font-weight: 600;"
             )
@@ -1846,11 +2215,13 @@ class SettingsDialog(QDialog):
             if candidate and candidate != current:
                 self.base_url_edit.setText(candidate)
             self.ping_status_label.setText(result.message)
+            self.ping_status_label.setToolTip("")
             self.ping_status_label.setStyleSheet(
                 "color: #047857; font-size: 12px; font-weight: 600;"
             )
         else:
             self.ping_status_label.setText(result.message)
+            self.ping_status_label.setToolTip(detail)
             self.ping_status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
 
         record_llm_probe_result(
@@ -1866,12 +2237,18 @@ class SettingsDialog(QDialog):
         self.llm_probe_changed.emit(bool(result.ok), result.message, pinged["signature"])
 
         if save_after:
+            close_dialog = self._close_after_save
             if changed_mid_ping:
+                # Dialog stays open: a later close must ask about the install again.
+                if close_dialog:
+                    self._install_interrupt_confirmed = False
                 self.open_tab(TAB_LLM)
                 return
             if result.ok or self._confirm_save_despite_ping_failure(result.message):
-                self._commit_save()
+                self._commit_save(close_dialog=close_dialog)
             else:
+                if close_dialog:
+                    self._install_interrupt_confirmed = False
                 self.open_tab(TAB_LLM)
 
     def _confirm_save_despite_ping_failure(self, message: str) -> bool:
@@ -1979,30 +2356,44 @@ class SettingsDialog(QDialog):
         cfg.log_level = str(self.log_level_combo.currentData())
         return cfg
 
-    def _commit_save(self) -> None:
+    def _commit_save(self, *, close_dialog: bool = True) -> None:
         cfg = self.build_config()
         self.repo.save_config(cfg)
+        self._config = cfg.model_copy(deep=True)
         self._initial_llm_sig = self._current_llm_signature()
-        self.config_saved.emit(cfg)
-        InfoBar.success(
-            title="已保存",
-            content="连接与设置已更新。",
-            position=InfoBarPosition.TOP,
-            parent=self,
-        )
-        self.accept()
+        if close_dialog:
+            self.config_saved.emit(cfg)
+            InfoBar.success(
+                title="已保存",
+                content="连接与设置已更新。",
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            self.accept()
+        else:
+            self.settings_applied.emit(cfg)
+            InfoBar.success(
+                title="设置已应用",
+                content="修改已生效，你可以继续调整其他设置。",
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
 
-    def _on_save(self) -> None:
+    def _start_save(self, *, close_on_complete: bool) -> None:
         if self._save_after_ping:
             return
+        if close_on_complete and not self._confirm_close_during_install():
+            return
+        self._close_after_save = close_on_complete
         if self._current_llm_signature() == self._initial_llm_sig:
-            self._commit_save()
+            self._commit_save(close_dialog=close_on_complete)
             return
 
         self._stop_ping_worker()
         identity = self._capture_ping_identity()
         self._pending_ping = identity
         self._save_after_ping = True
+        self._close_after_save = close_on_complete
 
         if self._ping_handler is not None:
             self._set_save_testing_busy(True)
@@ -2017,7 +2408,9 @@ class SettingsDialog(QDialog):
             return
 
         self._set_save_testing_busy(True)
-        self.ping_status_label.setText("保存前正在测试大模型连接…")
+        self.ping_status_label.setText(
+            "保存前正在测试大模型连接…" if close_on_complete else "应用前正在测试大模型连接…"
+        )
         self.ping_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         worker = _PingWorker(
             base_url=identity["base_url"],
@@ -2034,11 +2427,19 @@ class SettingsDialog(QDialog):
         self._ping_worker = worker
         worker.start()
 
+    def _on_apply(self) -> None:
+        self._start_save(close_on_complete=False)
+
+    def _on_save(self) -> None:
+        self._start_save(close_on_complete=True)
+
 
 __all__ = [
     "TAB_LLM",
     "TAB_VOICE",
     "TAB_VTS",
     "SettingsDialog",
+    "_format_voicelab_install_error",
+    "_is_voicelab_noise_line",
     "drain_active_settings_workers",
 ]

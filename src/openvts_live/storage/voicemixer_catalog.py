@@ -46,8 +46,8 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         language="ZH",
         speaker="ZH",
         gender="female",
-        description="自然清亮的中文默认音色（MeloTTS ZH）",
-        preview_text="你好，我是 MeloTTS 内置的中文音色。很高兴认识你。",
+        description="自然清亮的中文默认声音",
+        preview_text="你好，我是内置的中文声音。很高兴认识你。",
     ),
     VoiceMixerPreset(
         id="melo_jp_JP",
@@ -55,8 +55,8 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         language="JP",
         speaker="JP",
         gender="female",
-        description="自然柔和的日语默认音色（MeloTTS JP）",
-        preview_text="こんにちは。私は MeloTTS の日本語音色です。よろしくお願いします。",
+        description="自然柔和的日语默认声音",
+        preview_text="こんにちは。私は内蔵の日本語の声です。よろしくお願いします。",
     ),
     VoiceMixerPreset(
         id="melo_en_EN-Default",
@@ -65,7 +65,7 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         speaker="EN-Default",
         gender="neutral",
         description="标准通用英文音色，可作为跨语言融合源",
-        preview_text="Hello, I am a built-in MeloTTS voice. Nice to meet you.",
+        preview_text="Hello, I am a built-in voice. Nice to meet you.",
     ),
     VoiceMixerPreset(
         id="melo_en_EN-US",
@@ -74,7 +74,7 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         speaker="EN-US",
         gender="neutral",
         description="美式口音英文音色，可作为跨语言融合源",
-        preview_text="Hello, I am a built-in MeloTTS voice. Nice to meet you.",
+        preview_text="Hello, I am a built-in voice. Nice to meet you.",
     ),
     VoiceMixerPreset(
         id="melo_en_EN-BR",
@@ -83,7 +83,7 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         speaker="EN-BR",
         gender="neutral",
         description="英式口音英文音色，可作为跨语言融合源",
-        preview_text="Hello, I am a built-in MeloTTS voice. Nice to meet you.",
+        preview_text="Hello, I am a built-in voice. Nice to meet you.",
     ),
     VoiceMixerPreset(
         id="melo_en_EN-AU",
@@ -92,7 +92,7 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         speaker="EN-AU",
         gender="neutral",
         description="澳式口音英文音色，可作为跨语言融合源",
-        preview_text="Hello, I am a built-in MeloTTS voice. Nice to meet you.",
+        preview_text="Hello, I am a built-in voice. Nice to meet you.",
     ),
     VoiceMixerPreset(
         id="melo_en_EN_INDIA",
@@ -101,7 +101,7 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         speaker="EN_INDIA",
         gender="neutral",
         description="印度口音英文音色，可作为跨语言融合源",
-        preview_text="Hello, I am a built-in MeloTTS voice. Nice to meet you.",
+        preview_text="Hello, I am a built-in voice. Nice to meet you.",
     ),
 )
 
@@ -165,7 +165,7 @@ BUILTIN_VOICE_PACKS: tuple[VoicePack, ...] = (
         name="默认中文音色",
         is_builtin=True,
         gender=VoiceGender.FEMALE,
-        description="OpenVoice V2 + MeloTTS 默认中文音色",
+        description="默认中文声音",
         tracks=[
             VoiceTrack(
                 index=0,
@@ -180,7 +180,7 @@ BUILTIN_VOICE_PACKS: tuple[VoicePack, ...] = (
         name="默认日语音色",
         is_builtin=True,
         gender=VoiceGender.FEMALE,
-        description="OpenVoice V2 + MeloTTS 默认日语音色",
+        description="默认日语声音",
         tracks=[
             VoiceTrack(
                 index=0,

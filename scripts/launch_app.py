@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import platform
+import queue
 import re
 import signal
 import subprocess
@@ -1252,6 +1253,8 @@ def build_pip_install_command(
             "install",
             "--disable-pip-version-check",
             "--no-input",
+            "--progress-bar",
+            "off",
             "--index-url",
             str(index_url),
             *requirements,
@@ -1264,6 +1267,8 @@ def build_pip_install_command(
         "install",
         "--disable-pip-version-check",
         "--no-input",
+        "--progress-bar",
+        "off",
         "--index-url",
         str(index_url),
         "-e",
@@ -1289,6 +1294,319 @@ def build_maintain_commands(
     ]
 
 
+_PIP_DOWNLOADING_RE = re.compile(
+    r"^\s*Downloading\s+(?P<target>\S+)(?:\s+\((?P<size>[^)]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def _format_pip_dl_line(line: str) -> str | None:
+    """Convert a raw pip output line into a concise live status marker."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    match = _PIP_DOWNLOADING_RE.match(stripped)
+    if match:
+        raw_target = match.group("target").split("?", 1)[0].split("#", 1)[0]
+        fname = raw_target.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] or raw_target
+        size_str = (match.group("size") or "").strip()
+        if size_str:
+            return f"[PIP_DL] file={fname} size={size_str}"
+        return f"[PIP_DL] file={fname} size="
+    if stripped.startswith("Collecting "):
+        return stripped[:120]
+    if stripped.startswith("Installing collected packages:"):
+        return stripped[:160]
+    return None
+
+
+class _ProcessTreeGuard:
+    """Best-effort OS job object (Windows) or process group (POSIX) for killing descendants."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lock = threading.Lock()
+        self._job: int | None = None
+        self._pgid: int | None = None
+        if os.name == "nt":
+            self._job = _attach_windows_job_object(proc)
+        else:
+            with contextlib.suppress(OSError, AttributeError):
+                self._pgid = os.getpgid(proc.pid)
+
+    def terminate(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+            pgid = self._pgid
+        if os.name == "nt":
+            if job is not None:
+                _terminate_and_close_windows_job(job)
+            else:
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(self._proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        **_subprocess_extra_kwargs(),
+                    )
+        else:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            if self._proc.poll() is None:
+                self._proc.kill()
+
+    def close(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+        if os.name == "nt" and job is not None:
+            _close_windows_job_handle(job)
+
+
+def _windows_job_api() -> Any | None:
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
+    if os.name != "nt":
+        return None
+    raw_handle = getattr(proc, "_handle", None)
+    if not isinstance(raw_handle, int):
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = _windows_job_api()
+        if kernel32 is None:
+            return None
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(raw_handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _terminate_and_close_windows_job(job: int) -> None:
+    try:
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            handle = wintypes.HANDLE(job)
+            kernel32.TerminateJobObject(handle, 1)
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _close_windows_job_handle(job: int) -> None:
+    try:
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
+
+def _kill_process_tree(
+    proc: subprocess.Popen[str],
+    guard: _ProcessTreeGuard | None = None,
+) -> None:
+    """Terminate proc and any descendants holding inherited pipes open."""
+    if guard is not None:
+        guard.terminate()
+        return
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                **_subprocess_extra_kwargs(),
+            )
+    else:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _run_streaming_pip(
+    command: list[str],
+    *,
+    cwd: str,
+    timeout: float,
+    say: Callable[[str], None],
+) -> tuple[int, str]:
+    """Run pip with live line-by-line stdout streaming and timeout enforcement."""
+    child_env = os.environ.copy()
+    child_env["PYTHONUNBUFFERED"] = "1"
+    extra_kwargs = _subprocess_extra_kwargs()
+    if os.name != "nt":
+        extra_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **extra_kwargs,
+    )
+    guard = _ProcessTreeGuard(proc)
+    lines: list[str] = []
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    timed_out = False
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line_queue.put(raw_line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            line_queue.put(None)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    killed = False
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                raw_line = line_queue.get(timeout=remaining)
+            except queue.Empty:
+                timed_out = True
+                break
+            if raw_line is None:
+                break
+            lines.append(raw_line)
+            status_line = _format_pip_dl_line(raw_line)
+            if status_line is not None:
+                say(status_line)
+        if timed_out:
+            killed = True
+            _kill_process_tree(proc, guard)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+        else:
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                killed = True
+                _kill_process_tree(proc, guard)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+    except BaseException:
+        if not killed:
+            killed = True
+            _kill_process_tree(proc, guard)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        raise
+    finally:
+        if (timed_out or proc.poll() is None) and not killed:
+            _kill_process_tree(proc, guard)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+        else:
+            guard.close()
+        reader.join(timeout=0.2)
+        if not reader.is_alive():
+            with contextlib.suppress(Exception):
+                if proc.stdout is not None:
+                    proc.stdout.close()
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout, output="".join(lines))
+    return int(proc.returncode or 0), "".join(lines)
+
+
 def run_pip_install_with_fallback(
     *,
     python_executable: str | Path | None = None,
@@ -1296,7 +1614,7 @@ def run_pip_install_with_fallback(
     mirror_mode: str | None = None,
     explicit_index: str | None = None,
     probe_fn: Callable[[str], bool] | None = None,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     emit: Callable[[str], None] | None = None,
     timeout: float = 1800.0,
     stamp_path: str | Path | None = None,
@@ -1332,27 +1650,38 @@ def run_pip_install_with_fallback(
         )
         say(f"正在准备运行依赖（下载源 {position}/{len(indexes)}：{index}）...")
         try:
-            result = run_fn(
-                command,
-                cwd=str(ROOT),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                **_subprocess_extra_kwargs(),
-            )
+            if run_fn is not None:
+                result = run_fn(
+                    command,
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    **_subprocess_extra_kwargs(),
+                )
+                rc = int(getattr(result, "returncode", 1))
+                output_text = str(
+                    getattr(result, "stderr", "") or getattr(result, "stdout", "") or ""
+                )
+            else:
+                rc, output_text = _run_streaming_pip(
+                    command,
+                    cwd=str(ROOT),
+                    timeout=timeout,
+                    say=say,
+                )
         except Exception as exc:
             errors.append(f"{index}: {exc}")
             say("该下载源不可用，正在尝试备用镜像...")
             continue
-        if int(getattr(result, "returncode", 1)) == 0:
+        if rc == 0:
             selected_index = index
             succeeded = True
             break
-        stderr_text = str(getattr(result, "stderr", "") or getattr(result, "stdout", "") or "")
-        tail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else ""
-        errors.append(f"{index}: exit={getattr(result, 'returncode', '?')} {tail}".strip())
+        tail = output_text.strip().splitlines()[-1] if output_text.strip() else ""
+        errors.append(f"{index}: exit={rc} {tail}".strip())
         say("当前镜像下载失败，正在尝试下一个镜像...")
     if not succeeded:
         summary = " | ".join(errors[-3:]) if errors else "未知网络错误"

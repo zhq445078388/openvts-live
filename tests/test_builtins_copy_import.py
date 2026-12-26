@@ -573,6 +573,10 @@ def test_preset_wizard_step0_import_prefills_and_saves_new_preset(
     page = HomePresetsPage(repo)
     page.open_wizard()
     wizard = page.wizard
+    assert wizard.is_choice_skipped() is True
+    assert wizard.current_step() == 1
+    wizard.set_skip_choice(False)
+    wizard._go_to_step(0)
     assert wizard.current_step() == 0
     assert wizard.choice_step.isHidden() is False
 
@@ -667,6 +671,10 @@ def test_persona_wizard_step0_import_prefills_mbti_and_filter(
     repo.export_persona_yaml(BUILTIN_PERSONA_LIVELY_FEMALE_ID, exported)
     page = PersonaLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -721,6 +729,10 @@ def test_voice_wizard_step0_import_prefills_tracks(
     repo.export_voice_pack(BUILTIN_VOICE_LIVELY_FEMALE_ID, exported)
     page = VoiceLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -767,6 +779,10 @@ def test_vault_wizard_step0_import_prefills_facts_and_viewers(
     repo.export_vault_json(BUILTIN_VAULT_LIVELY_FEMALE_ID, exported)
     page = VaultLibraryPage(repo)
     dialog = page.open_create_wizard(exec_dialog=False)
+    assert dialog.is_choice_skipped() is True
+    assert dialog.current_step() == 1
+    dialog.set_skip_choice(False)
+    dialog.go_to_step(0)
     assert dialog.current_step() == 0
 
     monkeypatch.setattr(
@@ -1147,7 +1163,7 @@ def test_copy_asset_dialog_validation_checkboxes_and_deep_copy_wiring(
         assert all(card.delete_btn.isHidden() for card in builtin_cards)
         assert all(card.primary_text == "启动" for card in builtin_cards)
 
-        from PySide6.QtWidgets import QLabel
+        from PySide6.QtWidgets import QComboBox, QLabel
 
         for page in (win.home_page, win.persona_page, win.voice_page, win.vault_page):
             header_widgets = [
@@ -1155,10 +1171,17 @@ def test_copy_asset_dialog_validation_checkboxes_and_deep_copy_wiring(
                 for index in range(page.gallery.header_actions_layout.count())
             ]
             if page is win.home_page:
-                assert len(header_widgets) == 3
+                assert len(header_widgets) == 4
                 assert isinstance(header_widgets[0], QLabel)
-                assert header_widgets[1] is page.preflight_btn
-                assert header_widgets[2] is page.search_input
+                assert isinstance(header_widgets[1], QComboBox)
+                assert header_widgets[1] is page.tts_tier_combo
+                assert header_widgets[2] is page.preflight_btn
+                assert header_widgets[3] is page.search_input
+            elif page is win.voice_page:
+                assert len(header_widgets) == 2
+                assert isinstance(header_widgets[0], QComboBox)
+                assert header_widgets[0] is page.tts_tier_combo
+                assert header_widgets[1] is page.search_input
             else:
                 assert len(header_widgets) == 1
                 assert header_widgets[0] is page.search_input
@@ -1615,9 +1638,12 @@ def test_preset_wizard_import_cancel_writes_nothing_and_save_failure_rolls_back(
         len(repo.list_long_term_vaults()),
     ) == counts_before
     page.open_wizard()
-    assert wizard.current_step() == 0
+    assert wizard.is_choice_skipped() is True
+    assert wizard.current_step() == 1
     assert wizard._staged_import is None
 
+    wizard.set_skip_choice(False)
+    wizard._go_to_step(0)
     wizard.choice_step.import_card.click()
     assert wizard.current_step() == 1
     staged = wizard._staged_import

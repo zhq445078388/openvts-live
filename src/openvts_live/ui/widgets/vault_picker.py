@@ -27,8 +27,17 @@ from openvts_live.ui.theme import (
     WARNING_BANNER_STYLE,
     make_card,
 )
+from openvts_live.ui.widgets.friendly_errors import friendly_name_error_zh
 
 STAGED_VAULT_ID = "__staged_vault__"
+EXISTING_MODE_LABEL = "使用已有记忆库（和其他角色共用）"
+CREATE_MODE_LABEL = "新建专属记忆库（推荐）"
+
+
+def default_vault_name_for(persona_name: str) -> str:
+    """Suggested dedicated memory-library name for a character, e.g. ``小星的记忆``."""
+    cleaned = persona_name.strip()
+    return f"{cleaned}的记忆" if cleaned else "新角色的记忆"
 
 
 class LongTermVaultPickerWidget(QWidget):
@@ -36,6 +45,8 @@ class LongTermVaultPickerWidget(QWidget):
 
     Enforces live duplicate-name detection, blocks confirmation on conflict,
     and offers one-click recovery buttons (use suggested name / mount existing).
+    Hosts can call :meth:`suggest_new_vault_name` to pre-fill a dedicated
+    「<人设名>的记忆」 library; a user-typed name is never overwritten.
     """
 
     vault_selected = Signal(str)
@@ -56,6 +67,7 @@ class LongTermVaultPickerWidget(QWidget):
         self._conflict_existing_filename: str | None = None
         self._conflict_suggested_name: str | None = None
         self._conflict_vault_key: str | None = None
+        self._auto_name: str | None = None
         self._build_ui()
         self.refresh()
 
@@ -69,7 +81,11 @@ class LongTermVaultPickerWidget(QWidget):
         title.setStyleSheet(SUBTITLE_TEXT_STYLE)
         layout.addWidget(title)
 
-        hint = QLabel("可多个预设共享同一个记忆库，或新建一个独立空白库。", card)
+        hint = QLabel(
+            "推荐给每个角色新建专属记忆库，观众记忆不会串；"
+            "也可以和其他角色共用一个已有的记忆库。",
+            card,
+        )
         hint.setStyleSheet(MUTED_TEXT_STYLE)
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -77,8 +93,8 @@ class LongTermVaultPickerWidget(QWidget):
         # Mode switch
         mode_row = QHBoxLayout()
         self._mode_group = QButtonGroup(self)
-        self.existing_radio = QRadioButton("挂载已有记忆库", card)
-        self.create_radio = QRadioButton("新建空白记忆库", card)
+        self.existing_radio = QRadioButton(EXISTING_MODE_LABEL, card)
+        self.create_radio = QRadioButton(CREATE_MODE_LABEL, card)
         self._mode_group.addButton(self.existing_radio)
         self._mode_group.addButton(self.create_radio)
         mode_row.addWidget(self.existing_radio)
@@ -104,7 +120,7 @@ class LongTermVaultPickerWidget(QWidget):
         existing_layout.addWidget(self.vault_list)
 
         self.empty_existing_label = QLabel(
-            "当前还没有记忆库，请切换到「新建空白记忆库」。", self.existing_panel
+            f"当前还没有记忆库，请切换到「{CREATE_MODE_LABEL}」。", self.existing_panel
         )
         self.empty_existing_label.setStyleSheet(MUTED_TEXT_STYLE)
         existing_layout.addWidget(self.empty_existing_label)
@@ -118,13 +134,9 @@ class LongTermVaultPickerWidget(QWidget):
 
         name_row = QHBoxLayout()
         self.name_input = QLineEdit(self.create_panel)
-        self.name_input.setPlaceholderText("输入记忆库名称，例如：star_memory")
+        self.name_input.setPlaceholderText("例如：小星的粉丝记忆")
         self.name_input.textChanged.connect(self._on_name_changed)
         name_row.addWidget(self.name_input, 1)
-
-        suffix_label = QLabel(".db", self.create_panel)
-        suffix_label.setStyleSheet("color: #6b7280; font-weight: 600;")
-        name_row.addWidget(suffix_label)
         create_layout.addLayout(name_row)
 
         self.desc_input = QLineEdit(self.create_panel)
@@ -186,7 +198,7 @@ class LongTermVaultPickerWidget(QWidget):
         if self._staged_vault is not None:
             staged = self._staged_vault
             staged_item = QListWidgetItem(
-                f"{staged['name']}.db（导入待保存）  |  "
+                f"{staged['name']}（导入待保存）  |  "
                 f"{int(staged.get('facts_count', 0))} 条记忆 · "
                 f"{int(staged.get('viewers_count', 0))} 位观众"
             )
@@ -199,7 +211,7 @@ class LongTermVaultPickerWidget(QWidget):
             parts = [vault.filename]
             parts.append(f"{stats['facts']} 条记忆 · {stats['viewers']} 位观众")
             if mounted:
-                parts.append(f"已挂载 {len(mounted)} 个预设")
+                parts.append(f"{len(mounted)} 个角色在用")
             item = QListWidgetItem("  |  ".join(parts))
             item.setData(256, vault.id)  # Qt.UserRole
             self.vault_list.addItem(item)
@@ -302,7 +314,7 @@ class LongTermVaultPickerWidget(QWidget):
         self._conflict_vault_key = vault_key
         self.warning_label.setText(
             f"已存在同名记忆库「{existing_filename}」，为避免覆盖原有记忆已禁用创建。"
-            f"建议改用「{suggested_name}.db」，或直接挂载已有库。"
+            f"建议改用「{suggested_name}」，或直接使用这个已有的库。"
         )
         self.duplicate_warning_banner.setVisible(True)
         self.create_confirm_btn.setEnabled(False)
@@ -325,7 +337,8 @@ class LongTermVaultPickerWidget(QWidget):
             vault_key = normalize_vault_key(raw)
         except ValueError as exc:
             self._clear_conflict()
-            self.validation_label.setText(f"名称不可用：{exc}")
+            self.validation_label.setText(friendly_name_error_zh(exc))
+            self.validation_label.setToolTip(str(exc))
             self.validation_label.setVisible(True)
             self.create_confirm_btn.setEnabled(False)
             return
@@ -351,6 +364,55 @@ class LongTermVaultPickerWidget(QWidget):
         self.refresh()
         self.select_vault(target)
 
+    def has_pending_create(self) -> bool:
+        """True when 「新建专属记忆库」 is chosen (typed name or not, nothing created yet)."""
+        return bool(self._allow_create and self.create_radio.isChecked())
+
+    def suggest_new_vault_name(self, name: str) -> bool:
+        """Pre-fill the create-new name (made unique) unless the user already typed one.
+
+        Returns True when the field was (re)filled.
+        """
+        current = self.name_input.text().strip()
+        if current and current != self._auto_name:
+            return False
+        candidate = name.strip()
+        if not candidate:
+            return False
+        try:
+            conflict = self.repo.vault_name_conflict(candidate)
+        except ValueError:
+            return False
+        if conflict is not None:
+            candidate = conflict[1]
+        self._auto_name = candidate
+        if candidate != current:
+            self.name_input.setText(candidate)
+        return True
+
+    def is_name_auto_filled(self) -> bool:
+        current = self.name_input.text().strip()
+        return bool(current) and current == self._auto_name
+
+    def commit_pending_create(self) -> bool:
+        """Create the typed new vault (same path as 「创建并使用」).
+
+        Returns True when a vault was created and selected; False when the name is
+        empty/invalid/conflicting (the inline validation explains why).
+        """
+        if not self.name_input.text().strip():
+            self.validation_label.setText(
+                f"请先输入新记忆库的名称，或切回「{EXISTING_MODE_LABEL}」。"
+            )
+            self.validation_label.setVisible(True)
+            return False
+        before = self._selected_vault_id
+        self._validate_new_name()
+        if not self.create_confirm_btn.isEnabled():
+            return False
+        self._on_create_confirm()
+        return bool(self._selected_vault_id) and self._selected_vault_id != before
+
     def _on_create_confirm(self) -> None:
         raw = self.name_input.text().strip()
         desc = self.desc_input.text().strip()
@@ -360,12 +422,14 @@ class LongTermVaultPickerWidget(QWidget):
             self._show_conflict(exc.existing_filename, exc.suggested_name, exc.vault_key)
             return
         except ValueError as exc:
-            self.validation_label.setText(f"名称不可用：{exc}")
+            self.validation_label.setText(friendly_name_error_zh(exc))
+            self.validation_label.setToolTip(str(exc))
             self.validation_label.setVisible(True)
             self.create_confirm_btn.setEnabled(False)
             return
 
         self._selected_vault_id = meta.id
+        self._auto_name = None
         self.name_input.clear()
         self.desc_input.clear()
         self.refresh()
@@ -379,4 +443,10 @@ class LongTermVaultPickerWidget(QWidget):
         )
 
 
-__all__ = ["LongTermVaultPickerWidget"]
+__all__ = [
+    "CREATE_MODE_LABEL",
+    "EXISTING_MODE_LABEL",
+    "STAGED_VAULT_ID",
+    "LongTermVaultPickerWidget",
+    "default_vault_name_for",
+]

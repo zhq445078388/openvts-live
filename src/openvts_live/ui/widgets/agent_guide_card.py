@@ -177,13 +177,13 @@ class AgentGuideCard(QFrame):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(8)
 
-        title = QLabel("让你的 AI Agent 帮你做", self)
+        title = QLabel("让 AI 助手帮你操作（进阶）", self)
         title.setStyleSheet(SUBTITLE_TEXT_STYLE)
         root.addWidget(title)
 
         intro = QLabel(
-            "不需要在软件里折腾设置，把下面的说明发给你常用的 AI 助手，"
-            "就能直接帮你建角色、调声音、配接口和整理记忆。",
+            "不想一项项手动填？把下面的内容复制给你常用的 AI 聊天助手，"
+            "它就能帮你建角色、调声音、配置 AI 服务和整理记忆。",
             self,
         )
         intro.setWordWrap(True)
@@ -191,7 +191,9 @@ class AgentGuideCard(QFrame):
         root.addWidget(intro)
 
         skill_heading = self._make_label("给 AI 看的操作说明文件")
-        skill_heading.setToolTip("本地 Skill 文件路径")
+        skill_heading.setToolTip(
+            "本地 Skill 文件路径：粘贴给 AI 助手，让它先读这份说明再动手。"
+        )
         root.addWidget(skill_heading)
         skill_row = QHBoxLayout()
         skill_row.setSpacing(8)
@@ -214,7 +216,10 @@ class AgentGuideCard(QFrame):
         root.addLayout(skill_row)
 
         mcp_heading = self._make_label("外部 AI 助手接入命令")
-        mcp_heading.setToolTip("MCP stdio 启动命令")
+        mcp_heading.setToolTip(
+            "MCP（stdio）启动命令：粘贴到支持 MCP 的 AI 助手的「工具 / 连接器」设置里，"
+            "它就能直接操作本软件。"
+        )
         root.addWidget(mcp_heading)
         mcp_row = QHBoxLayout()
         mcp_row.setSpacing(8)
@@ -233,9 +238,17 @@ class AgentGuideCard(QFrame):
         mcp_row.addWidget(self.mcp_copy_btn)
         root.addLayout(mcp_row)
 
+        paste_hint = QLabel(
+            "接入命令要粘贴到 AI 助手的「工具 / 连接器」设置里；说明文件路径直接发给它即可。",
+            self,
+        )
+        paste_hint.setWordWrap(True)
+        paste_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(paste_hint)
+
         if self.compact:
             hint = QLabel(
-                "新建或编辑人设时，可以在这里直接复制 4 个现成提示词发给 AI 助手。",
+                "完整的现成提示词在「人设库 → 新建/编辑人设 → 进阶：让其他 AI 帮你写人设」里。",
                 self,
             )
             hint.setWordWrap(True)

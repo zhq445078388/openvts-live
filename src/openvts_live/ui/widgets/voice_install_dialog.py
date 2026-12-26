@@ -1,0 +1,972 @@
+"""Unified four-tier voice engine installer worker, confirm copy, and modal progress dialog."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QThread, Signal
+from PySide6.QtWidgets import (
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import PushButton
+
+from openvts_live.storage.model_downloader import voicelab_runtime_status
+from openvts_live.storage.runtime_paths import (
+    resolve_bootstrap_qwen_tts_script,
+    resolve_bootstrap_voicelab_script,
+    resolve_console_python_exe,
+)
+from openvts_live.tts.capabilities import normalize_tts_tier
+from openvts_live.ui.theme import MUTED_TEXT_STYLE
+from openvts_live.ui.wheel_guard import install_global_wheel_guard
+from openvts_live.ui.widgets.confirm import ask_confirm
+
+# Shared active worker pool so shutdown draining catches both SettingsDialog and modal installs.
+_ACTIVE_VOICE_INSTALL_WORKERS: set[VoiceEngineInstallWorker] = set()
+
+VOICE_TIER_NAMES_ZH: dict[str, str] = {
+    "low": "低档语音",
+    "medium": "中档语音",
+    "high": "高档语音",
+    "xhigh": "超高档语音",
+}
+
+# UI-only plain-language tier names shared by Settings and the main-page switchers.
+# ``TTS_CAPABILITIES[...].label_zh`` stays untouched for contract tests; the raw
+# model names appear only in the secondary tooltip line (see ``tier_friendly_tooltip``).
+TIER_FRIENDLY_ZH: dict[str, str] = {
+    "low": "标准 · 任何电脑都能用（默认）",
+    "medium": "中档 · 用显卡（GPU）加速，回复更快",
+    "high": "高档 · 声音更有感情（需要独立显卡 · CosyVoice2）",
+    "xhigh": "超高档 · 最自然，可模仿声音（需要 12 GB 显存显卡）",
+}
+
+
+def tier_friendly_tooltip(tier_key: str) -> str:
+    """Plain-Chinese tier description with the technical engine name on a second line."""
+    from openvts_live.tts.capabilities import TTS_CAPABILITIES
+
+    friendly = TIER_FRIENDLY_ZH.get(tier_key, tier_key)
+    caps = TTS_CAPABILITIES.get(tier_key)  # type: ignore[call-overload]
+    tech = str(getattr(caps, "label_zh", "") or "")
+    return f"{friendly}\n技术细节：{tech}" if tech else friendly
+
+
+_TIER_DESCRIPTIONS_ZH: dict[str, str] = {
+    "low": (
+        "即将下载并安装低档语音引擎（纯 CPU，含多语种词典与声音权重，首次需联网下载）。\n\n"
+        "许可声明：OpenVoice V2 预训练权重仅限个人非商用。"
+    ),
+    "medium": (
+        "即将下载并安装中档显卡加速语音引擎（支持 NVIDIA / AMD 显卡加速，"
+        "含多语种词典与声音权重，首次需联网下载）。\n\n"
+        "许可声明：OpenVoice V2 预训练权重仅限个人非商用。"
+    ),
+    "high": (
+        "即将下载并安装高档原生情感语音引擎（含 CosyVoice2-0.5B 与基础语音组件，"
+        "支持原生情绪与强度控制，首次需联网下载约 3–5 GB，请保持联网）。\n\n"
+        "许可声明：内置 OpenVoice V2 预训练权重仅限个人非商用。"
+    ),
+    "xhigh": (
+        "即将下载并安装超高档语音引擎（Qwen3-TTS 1.7B，支持中/英/日三语细腻情感演绎"
+        "与参考音色克隆，首次需联网下载约 7–10 GB，可能需要数分钟，请保持联网）。"
+    ),
+}
+
+_TRACEBACK_HEADER_RE = re.compile(r"^traceback \(most recent call last\):?$", re.IGNORECASE)
+_REMOTE_EXCEPTION_RE = re.compile(
+    r"^system\.management\.automation\.remoteexception$", re.IGNORECASE
+)
+_VOICELAB_ERROR_LINE_RE = re.compile(
+    r"^(?:ERROR:|CRITICAL:|FATAL:|[A-Za-z_][\w.]*(?:Error|Exception):)",
+    re.IGNORECASE,
+)
+_PROGRESS_RE = re.compile(r"\[PROGRESS\]\s*(\d+)%\s*(.*)")
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+INSTALL_RETRY_HINT_ZH = "下载遇到问题，正在自动重试…"
+_DL_KV_RE = re.compile(r"(\w+)=([^\s]+)")
+
+
+def _is_voicelab_noise_line(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return True
+    if _TRACEBACK_HEADER_RE.match(s) or _REMOTE_EXCEPTION_RE.match(s):
+        return True
+    return s.startswith(("During handling of the above", "The above exception"))
+
+
+def _format_voicelab_install_error(
+    lines: list[str],
+    *,
+    last_error: str,
+    exit_code: int,
+    runtime_dir: str,
+) -> str:
+    """Extract an actionable failure summary without stopping at 'Traceback (...):'."""
+
+    def _clean(raw: str) -> str:
+        s = raw.strip()
+        if s.startswith("[ERROR]"):
+            s = s.removeprefix("[ERROR]").strip()
+        return s
+
+    chosen = _clean(last_error)
+    if _is_voicelab_noise_line(chosen):
+        chosen = ""
+        for raw in reversed(lines):
+            cand = _clean(raw)
+            if _is_voicelab_noise_line(cand):
+                continue
+            if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]", "[DL]")):
+                continue
+            if _VOICELAB_ERROR_LINE_RE.match(cand):
+                chosen = cand
+                break
+        if not chosen:
+            for raw in reversed(lines):
+                cand = _clean(raw)
+                if _is_voicelab_noise_line(cand):
+                    continue
+                if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]", "[DL]")):
+                    continue
+                chosen = cand
+                break
+    if not chosen:
+        chosen = f"退出码 {exit_code}"
+
+    rt = str(runtime_dir or "").strip()
+    if rt and "install.log" not in chosen.lower():
+        log_path = Path(rt) / "install.log"
+        if log_path.is_file():
+            chosen = f"{chosen}（详看日志：{log_path}）"
+    return f"安装失败：{chosen}"
+
+
+def _format_speed_bps(speed_bps: int) -> str:
+    if speed_bps >= 1024 * 1024:
+        return f"{speed_bps / (1024 * 1024):.1f} MB/s"
+    if speed_bps >= 1024:
+        return f"{speed_bps / 1024:.0f} KB/s"
+    if speed_bps > 0:
+        return f"{speed_bps} B/s"
+    return "计算速度中…"
+
+
+def format_download_progress_line(line: str) -> tuple[int | None, str] | None:
+    """Parse a ``[DL] file=... received=... total=... speed_bps=... pct=...`` line."""
+    stripped = str(line or "").strip()
+    if not stripped.startswith("[DL]"):
+        return None
+    body = stripped.removeprefix("[DL]").strip()
+    fields = dict(_DL_KV_RE.findall(body))
+    filename = fields.get("file", "").strip().strip('"').strip("'")
+    if not filename or "received" not in fields:
+        return None
+    try:
+        received = max(0, int(fields["received"]))
+        total = max(0, int(fields.get("total", "0")))
+        speed_bps = max(0, int(fields.get("speed_bps", "0")))
+        pct_raw = fields.get("pct")
+        pct_val = int(pct_raw) if pct_raw is not None else None
+    except ValueError:
+        return None
+
+    received_mb = received / (1024 * 1024)
+    speed_str = _format_speed_bps(speed_bps)
+    if total > 0:
+        total_mb = total / (1024 * 1024)
+        text = f"正在下载 {filename}：{received_mb:.1f} / {total_mb:.1f} MB（{speed_str}）"
+    else:
+        text = f"正在下载 {filename}：{received_mb:.1f} MB（{speed_str}）"
+
+    pct: int | None = None
+    if pct_val is not None and (total > 0 or pct_val > 0):
+        pct = max(0, min(100, pct_val))
+    elif total > 0:
+        pct = max(0, min(100, int(round(received * 100 / total))))
+    return pct, text
+
+
+def friendly_install_stage_text(stage: str) -> str:
+    """Map a raw ``[STAGE]`` line to plain Chinese; CJK lines pass through unchanged.
+
+    Raw English lines (pip/uv/mirror chatter) are bucketed into a friendly label;
+    the original text is still kept in ``install.log`` by the bootstrap script.
+    """
+    text = str(stage or "").strip()
+    if not text or _CJK_RE.search(text):
+        return text
+    low = text.lower()
+    if any(k in low for k in ("fail", "error", "retry", "timeout")):
+        return INSTALL_RETRY_HINT_ZH
+    if any(k in low for k in ("download", "model", "weight", "checkpoint", "mirror", "hf=")):
+        return "正在下载声音模型…"
+    if any(k in low for k in ("verify", "check", "validat", "smoke", "import test")):
+        return "正在检查安装…"
+    return "正在准备环境…"
+
+
+def _windows_job_api() -> Any | None:
+    if os.name != "nt":
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
+    if os.name != "nt":
+        return None
+    raw_handle = getattr(proc, "_handle", None)
+    if not isinstance(raw_handle, int):
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = _windows_job_api()
+        if kernel32 is None:
+            return None
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(raw_handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _terminate_and_close_windows_job(job: int) -> None:
+    with contextlib.suppress(Exception):
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            handle = wintypes.HANDLE(job)
+            kernel32.TerminateJobObject(handle, 1)
+            kernel32.CloseHandle(handle)
+
+
+def _close_windows_job_handle(job: int) -> None:
+    with contextlib.suppress(Exception):
+        from ctypes import wintypes
+
+        kernel32 = _windows_job_api()
+        if kernel32 is not None:
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+
+
+class _ProcessTreeGuard:
+    """Best-effort OS job object (Windows) or process group (POSIX) for killing descendants."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+        self._lock = threading.Lock()
+        self._job: int | None = None
+        self._pgid: int | None = None
+        if os.name == "nt":
+            self._job = _attach_windows_job_object(proc)
+        else:
+            with contextlib.suppress(OSError, AttributeError):
+                self._pgid = os.getpgid(proc.pid)
+
+    @property
+    def active(self) -> bool:
+        return self._job is not None or self._pgid is not None
+
+    def terminate(self) -> bool:
+        with self._lock:
+            job = self._job
+            self._job = None
+            pgid = self._pgid
+        if os.name == "nt":
+            if job is not None:
+                _terminate_and_close_windows_job(job)
+                if self._proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        self._proc.terminate()
+                return True
+            return False
+        if pgid is not None:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+            if self._proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    self._proc.terminate()
+            return True
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            job = self._job
+            self._job = None
+        if os.name == "nt" and job is not None:
+            _close_windows_job_handle(job)
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str] | None) -> None:
+    """Kill an installer subprocess and any descendants even if the parent exited."""
+    if proc is None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    else:
+        with contextlib.suppress(OSError, ProcessLookupError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+
+def build_voice_install_confirm_copy(tier: str, *, reason: str = "") -> tuple[str, str]:
+    """Build user-friendly confirmation dialog title and body for any voice tier."""
+    norm = normalize_tts_tier(tier)
+    label = VOICE_TIER_NAMES_ZH.get(norm, "语音引擎")
+    title = f"安装 / 修复「{label}」"
+    desc = _TIER_DESCRIPTIONS_ZH[norm]
+    clean_reason = str(reason or "").strip()
+    parts: list[str] = []
+    if clean_reason:
+        parts.append(clean_reason)
+    parts.append(desc)
+    parts.append("确定要现在开始安装或修复吗？")
+    return title, "\n\n".join(parts)
+
+
+class VoiceEngineInstallWorker(QThread):
+    """Unified background installer worker for ``low`` / ``medium`` / ``high`` / ``xhigh``."""
+
+    progress = Signal(int, str)
+    completed = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: str,
+        python_exe: str,
+        cancel_event: threading.Event,
+        tier: str | None = None,
+        device_mode: str = "auto",
+        with_cosyvoice: bool = False,
+        qwen_venv_dir: str = "",
+        script_resolver: Callable[[str], Path | None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._runtime_dir = runtime_dir
+        self._python_exe = python_exe
+        self._cancel_event = cancel_event
+        self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
+        self._script_resolver = script_resolver
+
+        if tier is not None:
+            norm_tier = normalize_tts_tier(tier)
+            self._tier = norm_tier
+            if norm_tier == "low":
+                self._device_mode = "cpu"
+                self._with_cosyvoice = False
+            elif norm_tier == "medium":
+                self._device_mode = "gpu"
+                self._with_cosyvoice = False
+            elif norm_tier == "high":
+                self._device_mode = "gpu"
+                self._with_cosyvoice = True
+            else:
+                self._device_mode = "auto"
+                self._with_cosyvoice = False
+        else:
+            self._device_mode = (
+                device_mode
+                if device_mode in ("auto", "cpu", "gpu", "cuda", "rocm")
+                else "auto"
+            )
+            self._with_cosyvoice = bool(with_cosyvoice)
+            if self._with_cosyvoice:
+                self._tier = "high"
+            elif self._device_mode in ("gpu", "cuda", "rocm"):
+                self._tier = "medium"
+            else:
+                self._tier = "low"
+
+        self._proc: subprocess.Popen[str] | None = None
+        self._proc_guard: _ProcessTreeGuard | None = None
+        self._proc_lock = threading.Lock()
+
+    @property
+    def tier(self) -> str:
+        return self._tier
+
+    def _kill_proc(
+        self,
+        proc: subprocess.Popen[str] | None = None,
+        guard: _ProcessTreeGuard | None = None,
+    ) -> None:
+        if proc is None or guard is None:
+            with self._proc_lock:
+                if proc is None:
+                    proc = self._proc
+                if guard is None:
+                    guard = self._proc_guard
+        killed_by_guard = guard.terminate() if guard is not None else False
+        if not killed_by_guard:
+            _terminate_process_tree(proc)
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+        self._kill_proc()
+
+    def _emit_cancelled(self) -> None:
+        self.completed.emit(
+            {
+                "success": False,
+                "cancelled": True,
+                "tier": self._tier,
+                "message_zh": "安装已取消",
+                "status": {},
+            }
+        )
+
+    def _resolve_script(self) -> Path | None:
+        if self._script_resolver is not None:
+            return self._script_resolver(self._tier)
+        if self._tier == "xhigh":
+            return resolve_bootstrap_qwen_tts_script()
+        return resolve_bootstrap_voicelab_script()
+
+    def _check_status(self) -> dict[str, Any]:
+        if self._tier == "xhigh":
+            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+            return qwen_tts_runtime_status(
+                self._runtime_dir,
+                self._qwen_venv_dir or None,
+            )
+        return voicelab_runtime_status(self._runtime_dir)
+
+    def _build_command(self, script: Path, python_exe: str) -> list[str]:
+        shell = "powershell.exe" if os.name == "nt" else "pwsh"
+        cmd = [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-TargetDir",
+            self._runtime_dir,
+            "-PythonExe",
+            python_exe,
+            "-DeviceMode",
+            self._device_mode,
+            "-MirrorMode",
+            "auto",
+        ]
+        if self._tier != "xhigh" and self._with_cosyvoice:
+            cmd.append("-WithCosyVoice")
+        return cmd
+
+    def _evaluate_result(
+        self,
+        *,
+        code: int,
+        status: dict[str, Any],
+        recent_lines: list[str],
+        last_error: str,
+    ) -> tuple[bool, str]:
+        if self._cancel_event.is_set():
+            return False, "已取消安装。"
+        tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
+        if code == 0:
+            if self._tier == "xhigh" and status.get("ready"):
+                return True, f"{tier_label}（Qwen3-TTS 1.7B）已就绪！"
+            if self._tier == "high":
+                if status.get("ready") and status.get("cosyvoice_ready"):
+                    return True, f"{tier_label}（CosyVoice2）已就绪！"
+                if status.get("ready") and not status.get("cosyvoice_ready"):
+                    return (
+                        False,
+                        "高档语音组件（CosyVoice2）尚未完成安装，请检查网络或日志后重试。",
+                    )
+            elif self._tier == "medium" and status.get("ready"):
+                if status.get("gpu_available"):
+                    return True, f"{tier_label}（显卡加速）已就绪！"
+                return True, "基础语音组件已就绪，但未检测到可用的显卡加速环境。"
+            elif status.get("ready"):
+                return True, "内置语音引擎已就绪！"
+        return (
+            False,
+            _format_voicelab_install_error(
+                recent_lines,
+                last_error=last_error,
+                exit_code=code,
+                runtime_dir=self._runtime_dir,
+            ),
+        )
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            self._emit_cancelled()
+            return
+        script = self._resolve_script()
+        if script is None:
+            tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
+            self.completed.emit(
+                {
+                    "success": False,
+                    "cancelled": False,
+                    "tier": self._tier,
+                    "message_zh": f"未找到「{tier_label}」安装组件，请确认软件安装包完整。",
+                    "status": self._check_status(),
+                }
+            )
+            return
+
+        python_exe = resolve_console_python_exe(self._python_exe)
+        cmd = self._build_command(script, python_exe)
+        kwargs: dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            kwargs["start_new_session"] = True
+        if self._cancel_event.is_set():
+            # Cancel arrived while resolving the script/python: never spawn the installer.
+            self._emit_cancelled()
+            return
+        guard: _ProcessTreeGuard | None = None
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+            guard = _ProcessTreeGuard(proc)
+            with self._proc_lock:
+                self._proc = proc
+                self._proc_guard = guard
+            if self._cancel_event.is_set():
+                # request_cancel() may have run before self._proc was assigned.
+                self._kill_proc(proc, guard)
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=5)
+                self._emit_cancelled()
+                return
+            assert proc.stdout is not None
+            last_error = ""
+            recent_lines: list[str] = []
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                recent_lines.append(line)
+                if len(recent_lines) > 120:
+                    recent_lines.pop(0)
+                dl_parsed = format_download_progress_line(line)
+                if dl_parsed is not None:
+                    dl_pct, dl_text = dl_parsed
+                    self.progress.emit(dl_pct if dl_pct is not None else -1, dl_text)
+                    continue
+                match = _PROGRESS_RE.match(line)
+                if match:
+                    self.progress.emit(int(match.group(1)), match.group(2).strip())
+                elif line.startswith("[ERROR]"):
+                    err_text = line.removeprefix("[ERROR]").strip()
+                    if err_text and not _is_voicelab_noise_line(err_text):
+                        last_error = err_text
+                        # Keep the bar where it was: errors are often recoverable retries.
+                        self.progress.emit(-1, INSTALL_RETRY_HINT_ZH)
+                elif line.startswith("[STAGE]"):
+                    stage = friendly_install_stage_text(line.removeprefix("[STAGE]").strip())
+                    if stage:
+                        self.progress.emit(-1, stage)
+            code = proc.wait()
+            status = self._check_status()
+            ok, msg = self._evaluate_result(
+                code=code,
+                status=status,
+                recent_lines=recent_lines,
+                last_error=last_error,
+            )
+            self.completed.emit(
+                {
+                    "success": ok,
+                    "cancelled": self._cancel_event.is_set(),
+                    "tier": self._tier,
+                    "message_zh": msg,
+                    "status": status,
+                }
+            )
+        except Exception as exc:
+            from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
+
+            self.completed.emit(
+                {
+                    "success": False,
+                    "cancelled": self._cancel_event.is_set(),
+                    "tier": self._tier,
+                    "message_zh": f"安装没能开始：{friendly_error_zh(exc)}",
+                    "raw_error": str(exc),
+                    "status": self._check_status(),
+                }
+            )
+        finally:
+            if guard is not None:
+                if self._cancel_event.is_set():
+                    guard.terminate()
+                else:
+                    guard.close()
+            with self._proc_lock:
+                self._proc_guard = None
+                self._proc = None
+
+
+class VoiceInstallProgressDialog(QDialog):
+    """Modal progress dialog displaying live download speed/MB progress and cancel button."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        tier: str,
+        runtime_dir: str,
+        python_exe: str | None = None,
+        qwen_venv_dir: str = "",
+        worker_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        install_global_wheel_guard()
+        self._tier = normalize_tts_tier(tier)
+        raw_rt = str(runtime_dir or "").strip()
+        self._runtime_dir = str(Path(raw_rt).expanduser().resolve()) if raw_rt else ""
+        self._python_exe = resolve_console_python_exe(python_exe or sys.executable)
+        self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
+        self._worker_factory = worker_factory
+        self._cancel_event = threading.Event()
+        self._worker: Any | None = None
+        self._started = False
+        self._finished = False
+        self.install_ok: bool = False
+        self.install_message: str = ""
+
+        tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
+        self.setWindowTitle(f"正在安装 / 修复「{tier_label}」语音组件")
+        self.setModal(True)
+        self.resize(480, 168)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
+
+        self.status_label = QLabel("正在准备安装环境，请稍候…", self)
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        root.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        self.open_log_btn = PushButton("打开日志文件夹", self)
+        self.open_log_btn.setToolTip("打开安装日志所在的文件夹，方便发给开发者排查")
+        self.open_log_btn.clicked.connect(self._on_open_log_clicked)
+        self.open_log_btn.setVisible(False)
+        btn_row.addWidget(self.open_log_btn)
+        btn_row.addStretch(1)
+        self.retry_btn = PushButton("重试", self)
+        self.retry_btn.clicked.connect(self.retry_install)
+        self.retry_btn.setVisible(False)
+        btn_row.addWidget(self.retry_btn)
+        self.cancel_btn = PushButton("取消安装", self)
+        self.cancel_btn.clicked.connect(self._on_action_btn_clicked)
+        btn_row.addWidget(self.cancel_btn)
+        root.addLayout(btn_row)
+
+    def retry_install(self) -> None:
+        """Restart a failed install in place (keeps the dialog and the last progress)."""
+        if not self._finished or self.install_ok:
+            return
+        self._started = False
+        self._finished = False
+        self._cancel_event = threading.Event()
+        self.install_ok = False
+        self.install_message = ""
+        self.retry_btn.setVisible(False)
+        self.open_log_btn.setVisible(False)
+        self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.status_label.setToolTip("")
+        self.status_label.setText("正在重新尝试安装，请稍候…")
+        self.cancel_btn.setText("取消安装")
+        self.cancel_btn.setEnabled(True)
+        self.start_install()
+
+    def _log_dir(self) -> Path | None:
+        rt = str(self._runtime_dir or "").strip()
+        if not rt:
+            return None
+        path = Path(rt)
+        return path if path.is_dir() else None
+
+    def _on_open_log_clicked(self) -> None:
+        log_dir = self._log_dir()
+        if log_dir is None:
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
+
+    def start_install(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        if self._worker_factory is not None:
+            worker = self._worker_factory(
+                runtime_dir=self._runtime_dir,
+                python_exe=self._python_exe,
+                cancel_event=self._cancel_event,
+                tier=self._tier,
+                qwen_venv_dir=self._qwen_venv_dir,
+            )
+        else:
+            worker = VoiceEngineInstallWorker(
+                runtime_dir=self._runtime_dir,
+                python_exe=self._python_exe,
+                cancel_event=self._cancel_event,
+                tier=self._tier,
+                qwen_venv_dir=self._qwen_venv_dir,
+                parent=None,
+            )
+        if isinstance(worker, VoiceEngineInstallWorker):
+            _ACTIVE_VOICE_INSTALL_WORKERS.add(worker)
+            worker.finished.connect(lambda w=worker: _ACTIVE_VOICE_INSTALL_WORKERS.discard(w))
+            worker.finished.connect(worker.deleteLater)
+        worker.progress.connect(self._on_progress)
+        worker.completed.connect(self._on_completed)
+        self._worker = worker
+        worker.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._started:
+            self.start_install()
+
+    def _on_action_btn_clicked(self) -> None:
+        if self._finished:
+            self.reject()
+            return
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("正在取消安装…")
+        if self._worker is not None and hasattr(self._worker, "request_cancel"):
+            self._worker.request_cancel()
+
+    def _on_progress(self, pct: int, message: str) -> None:
+        if pct >= 0:
+            self.progress_bar.setValue(max(0, min(100, int(pct))))
+        if message:
+            self.status_label.setText(message)
+
+    def _on_completed(self, report: object) -> None:
+        data = report if isinstance(report, dict) else {}
+        self._worker = None
+        self._finished = True
+
+        from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
+
+        invalidate_gpu_runtime_cache()
+        ok = bool(data.get("success"))
+        cancelled = bool(data.get("cancelled"))
+        msg = str(data.get("message_zh") or ("安装完成" if ok else "安装失败，请检查网络后重试。"))
+        self.install_ok = ok
+        self.install_message = msg
+
+        if ok:
+            with contextlib.suppress(Exception):
+                from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
+
+                refresh_voicelab_import_paths(self._runtime_dir)
+            self.progress_bar.setValue(100)
+            self.status_label.setText(msg)
+            self.accept()
+            return
+
+        if cancelled:
+            self.reject()
+            return
+
+        # Keep the last reached percentage so the user sees how far it got.
+        self.status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
+        self.status_label.setText(msg)
+        raw_err = str(data.get("raw_error") or "")
+        if raw_err:
+            self.status_label.setToolTip(raw_err)
+        self.retry_btn.setVisible(True)
+        self.open_log_btn.setVisible(self._log_dir() is not None)
+        self.cancel_btn.setText("关闭")
+        self.cancel_btn.setEnabled(True)
+
+    def _stop_worker(self) -> None:
+        worker = self._worker
+        self._worker = None
+        if worker is None:
+            return
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.progress.disconnect(self._on_progress)
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.completed.disconnect(self._on_completed)
+        if hasattr(worker, "request_cancel"):
+            worker.request_cancel()
+        if hasattr(worker, "isRunning") and worker.isRunning():
+            worker.wait(1500)
+            if worker.isRunning() and isinstance(worker, VoiceEngineInstallWorker):
+                worker.setParent(None)
+                _ACTIVE_VOICE_INSTALL_WORKERS.add(worker)
+
+    def reject(self) -> None:
+        self._stop_worker()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_worker()
+        super().closeEvent(event)
+
+    def run_install(self) -> tuple[bool, str]:
+        self.exec()
+        return self.install_ok, self.install_message
+
+
+def prompt_and_install_voice_engine(
+    parent: QWidget | None,
+    *,
+    tier: str,
+    runtime_dir: str,
+    reason: str = "",
+    python_exe: str | None = None,
+    qwen_venv_dir: str = "",
+) -> tuple[bool, str]:
+    """Ask confirmation and run the modal installer with live progress bar."""
+    title, body = build_voice_install_confirm_copy(tier, reason=reason)
+    confirmed = ask_confirm(
+        parent,
+        title,
+        body,
+        confirm_text="立即安装",
+        cancel_text="取消",
+    )
+    if not confirmed:
+        return False, ""
+    dialog = VoiceInstallProgressDialog(
+        parent,
+        tier=tier,
+        runtime_dir=runtime_dir,
+        python_exe=python_exe,
+        qwen_venv_dir=qwen_venv_dir,
+    )
+    try:
+        return dialog.run_install()
+    finally:
+        dialog.deleteLater()
+
+
+__all__ = [
+    "TIER_FRIENDLY_ZH",
+    "VOICE_TIER_NAMES_ZH",
+    "VoiceEngineInstallWorker",
+    "VoiceInstallProgressDialog",
+    "_ACTIVE_VOICE_INSTALL_WORKERS",
+    "_format_voicelab_install_error",
+    "_is_voicelab_noise_line",
+    "build_voice_install_confirm_copy",
+    "format_download_progress_line",
+    "friendly_install_stage_text",
+    "prompt_and_install_voice_engine",
+    "tier_friendly_tooltip",
+]

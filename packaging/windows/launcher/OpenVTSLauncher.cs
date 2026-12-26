@@ -463,6 +463,14 @@ namespace OpenVTS.Launcher
             return "auto";
         }
 
+        public static string NextMirror(string current)
+        {
+            string normalized = NormalizeMirror(current);
+            if (normalized == "auto") return "cn";
+            if (normalized == "cn") return "global";
+            return "auto";
+        }
+
         public static LauncherPrefs Load(string path)
         {
             LauncherPrefs prefs = new LauncherPrefs();
@@ -478,7 +486,7 @@ namespace OpenVTS.Launcher
                         if (rawMode == "cn" || rawMode == "global" || rawMode == "auto")
                         {
                             prefs.MirrorMode = rawMode;
-                            prefs.MirrorModeExplicit = true;
+                            prefs.MirrorModeExplicit = (rawMode == "cn" || rawMode == "global");
                         }
                     }
                     Match skipMatch = Regex.Match(text, "\"skip_model_prompt\"\\s*:\\s*(true|false)");
@@ -571,6 +579,42 @@ namespace OpenVTS.Launcher
         }
     }
 
+    internal static class ErrorFormatter
+    {
+        public static string ToFriendlyChinese(string rawError, string fallback)
+        {
+            if (string.IsNullOrEmpty(rawError)) return fallback;
+            string lower = rawError.ToLowerInvariant();
+            if (lower.IndexOf("timed out", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("timeout", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("connection", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("network", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("name resolution", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("could not resolve", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("ssl", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("http", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("dns", StringComparison.Ordinal) >= 0)
+            {
+                return "网络连接异常，请检查网络或切换下载源后重试。";
+            }
+            if (lower.IndexOf("no space", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("disk full", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("not enough space", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("磁盘空间", StringComparison.Ordinal) >= 0)
+            {
+                return "磁盘空间不足，请清理空间后重试。";
+            }
+            if (lower.IndexOf("access is denied", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("permission", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("unauthorized", StringComparison.Ordinal) >= 0
+                || lower.IndexOf("拒绝访问", StringComparison.Ordinal) >= 0)
+            {
+                return "文件权限不足，请检查杀毒软件拦截或目录写入权限后重试。";
+            }
+            return fallback;
+        }
+    }
+
     internal static class AppVersion
     {
         public static string Text(AppLayout layout)
@@ -596,7 +640,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.6.1";
+            return "0.7.0";
         }
     }
 
@@ -1315,6 +1359,7 @@ namespace OpenVTS.Launcher
         private DateTime launchStartedAt;
         private int state;
         private bool closingByCode;
+        private bool slowLoadHintShown;
 
         public ManagerMode PendingManagerMode = ManagerMode.None;
         public int ExitCode = 0;
@@ -1537,11 +1582,33 @@ namespace OpenVTS.Launcher
                     ExitCode = exitCode;
                     if (!options.HasSmokeExitMs && exitCode != 0)
                     {
-                        MessageBox.Show(
-                            "OpenVTS-Live 未能正常启动。\n请查看日志：data\\logs\\launch.log",
+                        DialogResult choice = MessageBox.Show(
+                            "启动失败了。要自动检查并修复运行环境吗？",
                             "OpenVTS-Live 启动失败",
-                            MessageBoxButtons.OK,
+                            MessageBoxButtons.YesNo,
                             MessageBoxIcon.Error);
+                        if (choice == DialogResult.Yes)
+                        {
+                            TransitionToManager(ManagerMode.AutoRepair);
+                            return;
+                        }
+                        DialogResult openLogs = MessageBox.Show(
+                            "是否打开日志目录查看启动失败详情？\n（位置：data\\logs\\launch.log）",
+                            "查看启动日志",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information);
+                        if (openLogs == DialogResult.Yes)
+                        {
+                            try
+                            {
+                                string logDir = Path.Combine(layout.DataDir, "logs");
+                                if (Directory.Exists(logDir))
+                                {
+                                    Process.Start("explorer.exe", logDir);
+                                }
+                            }
+                            catch { }
+                        }
                     }
                 }
                 closingByCode = true;
@@ -1563,6 +1630,11 @@ namespace OpenVTS.Launcher
                 return;
             }
             double elapsed = (DateTime.UtcNow - launchStartedAt).TotalSeconds;
+            if (elapsed > 25.0 && !slowLoadHintShown && !options.HasSmokeExitMs)
+            {
+                slowLoadHintShown = true;
+                SetStatus("首次加载较慢，请稍候…", "正在初始化界面与组件，请勿关闭窗口", -1);
+            }
             if (elapsed > 90.0 && !options.HasSmokeExitMs)
             {
                 pollTimer.Stop();
@@ -1601,12 +1673,13 @@ namespace OpenVTS.Launcher
         private readonly AppLayout layout;
         private readonly LauncherOptions options;
         private readonly LauncherPrefs prefs;
-        private readonly string mirrorMode;
+        private string mirrorMode;
 
         private readonly Label lblHeadline;
         private readonly Label lblDetail;
         private readonly Label lblFooter;
         private readonly FluentProgressBar progress;
+        private readonly RoundedButton btnCopyError;
         private readonly RoundedButton btnRetry;
         private readonly RoundedButton btnClose;
 
@@ -1616,6 +1689,7 @@ namespace OpenVTS.Launcher
         private bool running;
         private string lastErrorLine = "";
 
+        public ManagerMode PendingManagerMode = ManagerMode.None;
         public int ExitCode = 0;
 
         public FirstRunSetupForm(
@@ -1680,7 +1754,7 @@ namespace OpenVTS.Launcher
             card.Size = new Size(500, 156);
 
             Label intro = MakeLabel(
-                "这是第一次启动，需要联网准备运行环境：\r\n自动从国内镜像下载运行环境（约 100–120 MB），只需一次，之后启动即可秒开。\r\n请保持网络连接，耐心等待几分钟。",
+                "这是第一次启动，需要联网准备运行环境：\r\n自动下载运行环境（约 100–120 MB），完成后将引导语音设置，之后启动即可直接进入。\r\n请保持网络连接，耐心等待几分钟。",
                 9.5f,
                 FontStyle.Regular,
                 Theme.TextPrimary,
@@ -1690,7 +1764,7 @@ namespace OpenVTS.Launcher
             card.Controls.Add(intro);
 
             lblHeadline = MakeLabel(
-                "正在准备运行环境...",
+                "正在准备运行环境…",
                 10.5f,
                 FontStyle.Bold,
                 Theme.TextPrimary,
@@ -1724,8 +1798,17 @@ namespace OpenVTS.Launcher
                 Theme.TextSecondary,
                 Theme.WindowBg);
             lblFooter.Location = new Point(24, 244);
-            lblFooter.Size = new Size(290, 40);
+            lblFooter.Size = new Size(204, 40);
             Controls.Add(lblFooter);
+
+            btnCopyError = new RoundedButton();
+            btnCopyError.Text = "复制错误信息";
+            btnCopyError.Font = Theme.Font(8.5f, FontStyle.Regular);
+            btnCopyError.Size = new Size(98, 34);
+            btnCopyError.Location = new Point(232, 249);
+            btnCopyError.Visible = false;
+            btnCopyError.Click += delegate { CopyErrorToClipboard(); };
+            Controls.Add(btnCopyError);
 
             btnRetry = new RoundedButton();
             btnRetry.Text = "重试";
@@ -1733,7 +1816,7 @@ namespace OpenVTS.Launcher
             btnRetry.Size = new Size(92, 40);
             btnRetry.Location = new Point(336, 246);
             btnRetry.Visible = false;
-            btnRetry.Click += delegate { StartBootstrap(); };
+            btnRetry.Click += delegate { RetryBootstrap(); };
             Controls.Add(btnRetry);
 
             btnClose = new RoundedButton();
@@ -1773,23 +1856,54 @@ namespace OpenVTS.Launcher
             try { if (IsHandleCreated) BeginInvoke(action); } catch { }
         }
 
+        private void CopyErrorToClipboard()
+        {
+            if (string.IsNullOrEmpty(lastErrorLine)) return;
+            try
+            {
+                Clipboard.SetText(lastErrorLine);
+                lblFooter.ForeColor = Theme.TextSecondary;
+                lblFooter.Text = "已复制错误信息到剪贴板。";
+            }
+            catch { }
+        }
+
+        private void RetryBootstrap()
+        {
+            if (!prefs.MirrorModeExplicit)
+            {
+                mirrorMode = LauncherPrefs.NextMirror(mirrorMode);
+            }
+            StartBootstrap();
+        }
+
+        private void TransitionToManager(ManagerMode mode)
+        {
+            if (closingByCode) return;
+            closingByCode = true;
+            PendingManagerMode = mode;
+            ExitCode = 0;
+            Close();
+        }
+
         private void StartBootstrap()
         {
             if (running || closingByCode) return;
             if (!File.Exists(layout.BootstrapPs1Path))
             {
-                ShowFailure("找不到运行环境准备脚本，请重新安装 OpenVTS-Live。");
+                ShowFailure("安装文件不完整，请重新下载安装包。");
                 return;
             }
             running = true;
             lastErrorLine = "";
+            btnCopyError.Visible = false;
             btnRetry.Visible = false;
             btnRetry.Enabled = false;
             btnClose.Text = "取消";
             progress.Indeterminate = true;
             progress.Value = 0;
             lblHeadline.ForeColor = Theme.TextPrimary;
-            lblHeadline.Text = "正在准备运行环境...";
+            lblHeadline.Text = "正在准备运行环境…";
             lblDetail.Text = "即将开始下载，请保持网络连接";
             lblFooter.ForeColor = Theme.TextSecondary;
             lblFooter.Text = "首次准备通常需要几分钟，请勿关闭此窗口。";
@@ -1867,13 +1981,19 @@ namespace OpenVTS.Launcher
                 }
 
                 bool ready = false;
+                ModelStatusResult modelStatus = null;
                 if (exitCode == 0 && File.Exists(layout.PythonConsoleExe))
                 {
                     CheckResult check = ChildCommands.RunCheck(layout, mirrorMode);
                     ready = check != null && check.AllReady;
+                    if (ready && !options.SkipModels && !options.HasSmokeExitMs && !prefs.SkipModelPrompt)
+                    {
+                        modelStatus = ChildCommands.RunModelStatus(layout, mirrorMode);
+                    }
                 }
                 int finalCode = exitCode;
-                InvokeSafe(delegate { FinishBootstrap(finalCode, ready); });
+                ModelStatusResult finalModelStatus = modelStatus;
+                InvokeSafe(delegate { FinishBootstrap(finalCode, ready, finalModelStatus); });
             });
             thread.IsBackground = true;
             thread.Start();
@@ -1927,7 +2047,7 @@ namespace OpenVTS.Launcher
             }
         }
 
-        private void FinishBootstrap(int code, bool ready)
+        private void FinishBootstrap(int code, bool ready, ModelStatusResult modelStatus)
         {
             running = false;
             if (closingByCode) return;
@@ -1935,8 +2055,19 @@ namespace OpenVTS.Launcher
             {
                 progress.Indeterminate = false;
                 progress.Value = 100;
+                if (!options.SkipModels && !options.HasSmokeExitMs && !prefs.SkipModelPrompt
+                    && (modelStatus == null || !modelStatus.Ok || !modelStatus.AllReady))
+                {
+                    lblHeadline.ForeColor = Theme.SuccessColor;
+                    lblHeadline.Text = "运行环境已就绪，正在进入语音设置…";
+                    lblDetail.Text = "检测到说话声音或听音识别尚未就绪，请继续设置";
+                    lblFooter.ForeColor = Theme.SuccessColor;
+                    lblFooter.Text = "环境准备完成，即将打开语音设置。";
+                    TransitionToManager(ManagerMode.MissingModelsPrompt);
+                    return;
+                }
                 lblHeadline.ForeColor = Theme.SuccessColor;
-                lblHeadline.Text = "运行环境已就绪，正在启动 OpenVTS-Live...";
+                lblHeadline.Text = "运行环境已就绪，正在启动 OpenVTS-Live…";
                 lblDetail.Text = "后续启动将直接打开软件";
                 lblFooter.ForeColor = Theme.SuccessColor;
                 lblFooter.Text = "准备完成。";
@@ -1960,14 +2091,11 @@ namespace OpenVTS.Launcher
             progress.Value = 0;
             lblHeadline.ForeColor = Theme.DangerColor;
             lblHeadline.Text = "运行环境准备未完成";
-            lblDetail.Text = Theme.Truncate(message, 56);
+            string friendly = ErrorFormatter.ToFriendlyChinese(lastErrorLine, message);
+            lblDetail.Text = Theme.Truncate(friendly, 56);
             lblFooter.ForeColor = Theme.DangerColor;
-            string footer = message;
-            if (!string.IsNullOrEmpty(lastErrorLine))
-            {
-                footer = message + " " + "详细信息：" + lastErrorLine;
-            }
-            lblFooter.Text = Theme.Truncate(footer, 120);
+            lblFooter.Text = Theme.Truncate(friendly, 90);
+            btnCopyError.Visible = !string.IsNullOrEmpty(lastErrorLine);
             btnRetry.Visible = true;
             btnRetry.Enabled = true;
             btnClose.Text = "退出";
@@ -2032,9 +2160,9 @@ namespace OpenVTS.Launcher
     {
         private static readonly string[] MirrorLabels = new string[]
         {
-            "自动选择最快源 (auto)",
-            "国内镜像优先 (cn)",
-            "官方直连优先 (global)"
+            "自动选择",
+            "国内源",
+            "海外源"
         };
         private static readonly string[] MirrorValues = new string[] { "auto", "cn", "global" };
 
@@ -2051,7 +2179,11 @@ namespace OpenVTS.Launcher
         private CheckBox chkSkipPrompt;
 
         private CardPanel cardMirror;
+        private LinkLabel lnkToggleMirror;
         private ComboBox cmbMirror;
+        private Label lblMirrorHint;
+        private bool mirrorExpanded = false;
+        private bool suppressMirrorChangeEvent = false;
 
         private CardPanel cardUpdate;
         private Label lblUpdateStatus;
@@ -2087,8 +2219,17 @@ namespace OpenVTS.Launcher
         private bool hardwareProbeInFlight;
 
         private Label lblFooterStatus;
+        private RoundedButton btnCopyError;
         private RoundedButton btnStartApp;
         private RoundedButton btnClose;
+
+        private ModelStatusResult lastModelStatus;
+        private string lastRawError = "";
+        private bool autoUpdateCheckTriggered = false;
+        private bool lastMaintenanceFailed = false;
+        private bool lastModelDownloadFailed = false;
+        private bool lastZipVoiceFailed = false;
+        private bool lastUpdateDownloadFailed = false;
 
         private Process taskProcess;
         private Thread taskThread;
@@ -2242,31 +2383,41 @@ namespace OpenVTS.Launcher
         {
             CardPanel card = new CardPanel();
             card.Location = new Point(20, 66);
-            card.Size = new Size(640, 70);
+            card.Size = new Size(640, 36);
 
-            Label title = MakeLabel("下载镜像", 10f, FontStyle.Bold, Theme.TextPrimary, Color.White);
-            title.Location = new Point(20, 8);
-            title.Size = new Size(600, 18);
-            card.Controls.Add(title);
+            lnkToggleMirror = new LinkLabel();
+            lnkToggleMirror.Text = "下载太慢？换个下载源";
+            lnkToggleMirror.Font = Theme.Font(9.2f, FontStyle.Regular);
+            lnkToggleMirror.LinkColor = Theme.Accent;
+            lnkToggleMirror.ActiveLinkColor = Theme.AccentHover;
+            lnkToggleMirror.VisitedLinkColor = Theme.Accent;
+            lnkToggleMirror.LinkBehavior = LinkBehavior.HoverUnderline;
+            lnkToggleMirror.BackColor = Color.White;
+            lnkToggleMirror.AutoSize = true;
+            lnkToggleMirror.Location = new Point(20, 9);
+            lnkToggleMirror.Click += delegate { ToggleMirrorSelector(); };
+            card.Controls.Add(lnkToggleMirror);
 
             cmbMirror = new ComboBox();
             cmbMirror.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbMirror.FlatStyle = FlatStyle.Flat;
             cmbMirror.Font = Theme.Font(9.2f, FontStyle.Regular);
             cmbMirror.BackColor = Color.White;
-            cmbMirror.Location = new Point(20, 32);
+            cmbMirror.Location = new Point(20, 36);
             cmbMirror.Size = new Size(250, 28);
             cmbMirror.Items.AddRange(new object[] { MirrorLabels[0], MirrorLabels[1], MirrorLabels[2] });
             cmbMirror.SelectedIndex = Math.Max(0, Array.IndexOf(MirrorValues, mirrorMode));
             cmbMirror.SelectedIndexChanged += OnMirrorChanged;
+            cmbMirror.Visible = false;
             card.Controls.Add(cmbMirror);
 
-            Label hint = MakeLabel(
-                "自动模式会先检测网络，再优先使用更快的下载源；切换后立即生效。",
+            lblMirrorHint = MakeLabel(
+                "自动选择会优先使用更快的下载源；手动切换后立即生效。",
                 8.5f, FontStyle.Regular, Theme.TextSecondary, Color.White);
-            hint.Location = new Point(284, 30);
-            hint.Size = new Size(336, 32);
-            card.Controls.Add(hint);
+            lblMirrorHint.Location = new Point(284, 34);
+            lblMirrorHint.Size = new Size(336, 32);
+            lblMirrorHint.Visible = false;
+            card.Controls.Add(lblMirrorHint);
 
             Controls.Add(card);
             return card;
@@ -2333,13 +2484,13 @@ namespace OpenVTS.Launcher
             title.Size = new Size(600, 18);
             card.Controls.Add(title);
 
-            lblRuntimeStatus = MakeLabel("正在检测运行环境...", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
+            lblRuntimeStatus = MakeLabel("正在检测运行环境…", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
             lblRuntimeStatus.Location = new Point(20, 30);
             lblRuntimeStatus.Size = new Size(600, 19);
             card.Controls.Add(lblRuntimeStatus);
 
             btnRepair = new RoundedButton();
-            btnRepair.Text = "检查/修复依赖";
+            btnRepair.Text = "一键修复";
             btnRepair.Font = Theme.Font(9f, FontStyle.Regular);
             btnRepair.Location = new Point(20, 54);
             btnRepair.Size = new Size(144, 30);
@@ -2372,12 +2523,12 @@ namespace OpenVTS.Launcher
             title.Size = new Size(600, 18);
             card.Controls.Add(title);
 
-            lblTtsStatus = MakeLabel("语音合成 (OpenVoice V2)：检测中...", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
+            lblTtsStatus = MakeLabel("说话声音：检测中…", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
             lblTtsStatus.Location = new Point(20, 29);
             lblTtsStatus.Size = new Size(600, 19);
             card.Controls.Add(lblTtsStatus);
 
-            lblSttStatus = MakeLabel("听音识别 (SenseVoice + Silero VAD)：检测中...", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
+            lblSttStatus = MakeLabel("听音识别：检测中…", 9.0f, FontStyle.Regular, Theme.TextPrimary, Color.White);
             lblSttStatus.Location = new Point(20, 49);
             lblSttStatus.Size = new Size(600, 19);
             card.Controls.Add(lblSttStatus);
@@ -2427,13 +2578,13 @@ namespace OpenVTS.Launcher
             lblHardwareRec.Size = new Size(600, 30);
             card.Controls.Add(lblHardwareRec);
 
-            lblVoiceTierStatus = MakeLabel("当前档位：低档（OpenVoice V2 + MeloTTS，默认）· 中档 / 高档：未接入", 8.6f, FontStyle.Regular, Theme.TextPrimary, Color.White);
+            lblVoiceTierStatus = MakeLabel("当前说话声音：基础档（默认）· 中档 / 高档：暂未开放", 8.6f, FontStyle.Regular, Theme.TextPrimary, Color.White);
             lblVoiceTierStatus.Location = new Point(20, 80);
             lblVoiceTierStatus.Size = new Size(600, 18);
             card.Controls.Add(lblVoiceTierStatus);
 
             btnDownloadZipVoice = new RoundedButton();
-            btnDownloadZipVoice.Text = "安装 / 检查 OpenVoice V2 + MeloTTS";
+            btnDownloadZipVoice.Text = "安装说话声音";
             btnDownloadZipVoice.Font = Theme.Font(8.5f, FontStyle.Regular);
             btnDownloadZipVoice.Accent = true;
             btnDownloadZipVoice.Location = new Point(20, 102);
@@ -2442,7 +2593,7 @@ namespace OpenVTS.Launcher
             card.Controls.Add(btnDownloadZipVoice);
 
             btnSwitchKokoro = new RoundedButton();
-            btnSwitchKokoro.Text = "使用默认低档";
+            btnSwitchKokoro.Text = "使用默认基础档";
             btnSwitchKokoro.Font = Theme.Font(8.5f, FontStyle.Regular);
             btnSwitchKokoro.Location = new Point(342, 102);
             btnSwitchKokoro.Size = new Size(198, 30);
@@ -2458,7 +2609,7 @@ namespace OpenVTS.Launcher
             card.Controls.Add(btnRefreshHardware);
 
             lblZipVoiceDetail = MakeLabel(
-                "许可提示：OpenVoice V2 预训练权重仅限非商用；统一单 Python 3.11.9 运行。",
+                "使用说明：说话声音模型仅限个人非商业使用。",
                 8.0f, FontStyle.Regular, Theme.WarningColor, Color.White);
             lblZipVoiceDetail.Location = new Point(20, 136);
             lblZipVoiceDetail.Size = new Size(600, 17);
@@ -2480,6 +2631,14 @@ namespace OpenVTS.Launcher
             footer.Location = new Point(24, 0);
             footer.Size = new Size(320, 20);
             Controls.Add(footer);
+
+            btnCopyError = new RoundedButton();
+            btnCopyError.Text = "复制错误信息";
+            btnCopyError.Font = Theme.Font(8.2f, FontStyle.Regular);
+            btnCopyError.Size = new Size(92, 30);
+            btnCopyError.Visible = false;
+            btnCopyError.Click += delegate { CopyErrorToClipboard(); };
+            Controls.Add(btnCopyError);
 
             btnCancelTask = new RoundedButton();
             btnCancelTask.Text = "取消";
@@ -2511,6 +2670,36 @@ namespace OpenVTS.Launcher
             return mode == ManagerMode.AutoRepair || mode == ManagerMode.MissingModelsPrompt;
         }
 
+        private void ToggleMirrorSelector()
+        {
+            mirrorExpanded = !mirrorExpanded;
+            ApplyModeLayout();
+        }
+
+        private void ExpandMirrorSelector()
+        {
+            if (mirrorExpanded) return;
+            mirrorExpanded = true;
+            ApplyModeLayout();
+        }
+
+        private void SyncMirrorComboWithoutEvent()
+        {
+            int idx = Math.Max(0, Array.IndexOf(MirrorValues, LauncherPrefs.NormalizeMirror(mirrorMode)));
+            suppressMirrorChangeEvent = true;
+            try { cmbMirror.SelectedIndex = idx; }
+            finally { suppressMirrorChangeEvent = false; }
+        }
+
+        private void RotateMirrorIfAutoOnRetry(ref bool failedFlag)
+        {
+            if (!failedFlag) return;
+            failedFlag = false;
+            if (prefs.MirrorModeExplicit) return;
+            mirrorMode = LauncherPrefs.NextMirror(mirrorMode);
+            SyncMirrorComboWithoutEvent();
+        }
+
         private void ApplyModeLayout()
         {
             bool showPrompt = mode == ManagerMode.MissingModelsPrompt;
@@ -2522,6 +2711,9 @@ namespace OpenVTS.Launcher
 
             cardPrompt.Visible = showPrompt;
             cardMirror.Visible = showMirror;
+            cardMirror.Size = new Size(640, mirrorExpanded ? 76 : 36);
+            cmbMirror.Visible = mirrorExpanded;
+            lblMirrorHint.Visible = mirrorExpanded;
             cardUpdate.Visible = showUpdate;
             cardRuntime.Visible = showRuntime;
             cardHardware.Visible = showHardware;
@@ -2551,32 +2743,66 @@ namespace OpenVTS.Launcher
             else
             {
                 btnStartApp.Visible = false;
-                btnClose.Text = showPrompt ? "稍后再说" : "关闭";
+                btnClose.Text = showPrompt ? "退出程序" : "关闭";
                 btnClose.Visible = true;
                 btnClose.Location = new Point(576, buttonY);
                 cancelX = 490;
                 statusRight = cancelX - 12;
             }
             btnCancelTask.Location = new Point(cancelX, buttonY + 1);
+            btnCopyError.Location = new Point(Math.Max(24, statusRight - btnCopyError.Width), buttonY + 3);
+            int footerRight = btnCopyError.Visible ? (btnCopyError.Left - 8) : statusRight;
             lblFooterStatus.Location = new Point(24, buttonY + 8);
-            lblFooterStatus.Size = new Size(Math.Max(80, statusRight - 24), 20);
+            lblFooterStatus.Size = new Size(Math.Max(80, footerRight - 24), 20);
             ClientSize = new Size(680, buttonY + 48);
         }
 
         private void OnMirrorChanged(object sender, EventArgs e)
         {
+            if (suppressMirrorChangeEvent) return;
             int index = cmbMirror.SelectedIndex;
             if (index < 0 || index >= MirrorValues.Length) return;
             mirrorMode = MirrorValues[index];
             prefs.MirrorMode = mirrorMode;
-            prefs.MirrorModeExplicit = true;
+            prefs.MirrorModeExplicit = (mirrorMode == "cn" || mirrorMode == "global");
             prefs.Save(layout.PrefsPath);
-            SetFooter("已切换为「" + MirrorLabels[index] + "」，后续下载将使用该镜像源。");
+            SetFooter("已切换为「" + MirrorLabels[index] + "」，后续下载将使用该下载源。");
         }
 
         private void SetFooter(string message)
         {
+            lblFooterStatus.ForeColor = Theme.TextSecondary;
             lblFooterStatus.Text = message ?? "";
+            if (btnCopyError != null && btnCopyError.Visible)
+            {
+                btnCopyError.Visible = false;
+                ApplyModeLayout();
+            }
+        }
+
+        private void SetFooterError(string friendlyFallback, string rawError)
+        {
+            lastRawError = rawError ?? "";
+            lblFooterStatus.ForeColor = Theme.DangerColor;
+            lblFooterStatus.Text = ErrorFormatter.ToFriendlyChinese(lastRawError, friendlyFallback);
+            bool showCopy = !string.IsNullOrEmpty(lastRawError);
+            if (btnCopyError != null && btnCopyError.Visible != showCopy)
+            {
+                btnCopyError.Visible = showCopy;
+                ApplyModeLayout();
+            }
+        }
+
+        private void CopyErrorToClipboard()
+        {
+            if (string.IsNullOrEmpty(lastRawError)) return;
+            try
+            {
+                Clipboard.SetText(lastRawError);
+                lblFooterStatus.ForeColor = Theme.TextSecondary;
+                lblFooterStatus.Text = "已复制错误信息到剪贴板。";
+            }
+            catch { }
         }
 
         private void InvokeSafe(Action action)
@@ -2593,6 +2819,11 @@ namespace OpenVTS.Launcher
             if (mode == ManagerMode.Manage)
             {
                 RefreshHardwareStatus(null);
+                if (!autoUpdateCheckTriggered)
+                {
+                    autoUpdateCheckTriggered = true;
+                    StartUpdateCheck();
+                }
             }
             if (mode == ManagerMode.AutoRepair)
             {
@@ -2645,21 +2876,26 @@ namespace OpenVTS.Launcher
         {
             if (check != null && check.AllReady)
             {
-                string version = string.IsNullOrEmpty(check.PythonVersion) ? "3.11.9" : check.PythonVersion;
-                lblRuntimeStatus.Text = "便携版 Python " + version + " · 运行依赖已就绪";
-                lblRuntimeStatus.ForeColor = Theme.TextPrimary;
+                lblRuntimeStatus.Text = "运行环境：已就绪";
+                lblRuntimeStatus.ForeColor = Theme.SuccessColor;
                 return;
             }
             if (!layout.PythonExists)
             {
-                lblRuntimeStatus.Text = layout.IsPackaged
-                    ? "尚未准备运行环境，点击「检查/修复依赖」自动下载（约 100–120 MB，只需一次）"
-                    : "尚未准备便携版 Python，点击「检查/修复依赖」自动安装";
+                lblRuntimeStatus.Text = "运行环境：未安装";
                 lblRuntimeStatus.ForeColor = Theme.WarningColor;
+                if (string.IsNullOrEmpty(lblRuntimeDetail.Text))
+                {
+                    lblRuntimeDetail.Text = "点击「一键修复」自动准备（约 100–120 MB，只需一次）";
+                }
                 return;
             }
-            lblRuntimeStatus.Text = "运行环境尚未就绪，点击「检查/修复依赖」自动补全";
+            lblRuntimeStatus.Text = "运行环境：未安装";
             lblRuntimeStatus.ForeColor = Theme.WarningColor;
+            if (string.IsNullOrEmpty(lblRuntimeDetail.Text))
+            {
+                lblRuntimeDetail.Text = "点击「一键修复」自动补全运行环境";
+            }
         }
 
         private void RefreshModelStatus(Action<ModelStatusResult> callback)
@@ -2679,14 +2915,15 @@ namespace OpenVTS.Launcher
 
         private void UpdateModelLabels(ModelStatusResult status)
         {
+            lastModelStatus = status;
             if (status == null || !status.Ok)
             {
-                lblTtsStatus.Text = "语音合成 (OpenVoice V2)：检测失败";
-                lblSttStatus.Text = "听音识别 (SenseVoice + Silero VAD)：检测失败";
+                lblTtsStatus.Text = "说话声音：检测失败";
+                lblSttStatus.Text = "听音识别：检测失败";
                 return;
             }
-            lblTtsStatus.Text = "语音合成 (OpenVoice V2)：" + (status.TtsReady ? "已就绪" : "尚未安装");
-            lblSttStatus.Text = "听音识别 (SenseVoice + Silero VAD)：" + ((status.SttReady && status.VadReady) ? "已就绪" : "未下载");
+            lblTtsStatus.Text = "说话声音：" + (status.TtsReady ? "已就绪" : "尚未安装");
+            lblSttStatus.Text = "听音识别：" + ((status.SttReady && status.VadReady) ? "已就绪" : "未下载");
             lblTtsStatus.ForeColor = status.TtsReady ? Theme.SuccessColor : Theme.TextPrimary;
             lblSttStatus.ForeColor = (status.SttReady && status.VadReady) ? Theme.SuccessColor : Theme.TextPrimary;
             if (status.AllReady)
@@ -2695,7 +2932,7 @@ namespace OpenVTS.Launcher
             }
             else if (status.SttReady && status.VadReady && !status.TtsReady)
             {
-                lblTaskDetail.Text = "听音识别已就绪；低档语音引擎尚未安装";
+                lblTaskDetail.Text = "听音识别已就绪；说话声音尚未安装";
             }
             else
             {
@@ -2735,9 +2972,9 @@ namespace OpenVTS.Launcher
         private static string TtsEngineLabel(string engine)
         {
             string normalized = (engine ?? "low").Trim().ToLowerInvariant();
-            if (normalized == "high") return "高档（全功能，未接入）";
-            if (normalized == "medium") return "中档（未接入）";
-            return "低档（OpenVoice V2 + MeloTTS，默认）";
+            if (normalized == "high") return "高档（暂未开放）";
+            if (normalized == "medium") return "中档（暂未开放）";
+            return "基础档（默认）";
         }
 
         private void RefreshHardwareStatus(Action<HardwareProbeResult> callback)
@@ -2745,7 +2982,7 @@ namespace OpenVTS.Launcher
             if (hardwareProbeInFlight || formClosing) return;
             hardwareProbeInFlight = true;
             if (btnRefreshHardware != null) btnRefreshHardware.Enabled = false;
-            lblHardwareSummary.Text = "正在检测显卡、CPU 与内存...";
+            lblHardwareSummary.Text = "正在检测显卡、CPU 与内存…";
             Thread thread = new Thread(delegate()
             {
                 HardwareProbeResult probe = ChildCommands.RunHardwareProbe(layout, mirrorMode);
@@ -2768,11 +3005,11 @@ namespace OpenVTS.Launcher
             {
                 lblHardwareSummary.Text = "硬件信息暂未获取到（不影响正常启动软件）";
                 lblHardwareSummary.ForeColor = Theme.TextSecondary;
-                lblHardwareRec.Text = "点击「重测」可再次检测；低档 OpenVoice V2 + MeloTTS 运行于统一 Python 3.11.9。";
-                lblVoiceTierStatus.Text = "当前档位：低档（OpenVoice V2 + MeloTTS，默认）· 中档 / 高档：未接入";
+                lblHardwareRec.Text = "点击「重测」可再次检测，不影响正常启动软件。";
+                lblVoiceTierStatus.Text = "当前说话声音：基础档（默认）· 中档 / 高档：暂未开放";
                 if (btnDownloadZipVoice != null)
                 {
-                    btnDownloadZipVoice.Text = "安装 / 检查 OpenVoice V2 + MeloTTS";
+                    btnDownloadZipVoice.Text = "安装说话声音";
                     btnDownloadZipVoice.Enabled = !busy && layout.PythonExists;
                 }
                 if (btnSwitchKokoro != null) btnSwitchKokoro.Enabled = !busy && layout.PythonExists;
@@ -2804,28 +3041,28 @@ namespace OpenVTS.Launcher
                 Math.Max(1, probe.CpuCores),
                 ramGb);
             lblHardwareRec.Text = string.IsNullOrEmpty(probe.RecommendationText)
-                ? "当前使用默认低档（OpenVoice V2 + MeloTTS）；中档 / 高档未接入。"
+                ? "当前使用默认基础档说话声音；中档 / 高档暂未开放。"
                 : probe.RecommendationText;
 
             string engineLabel = TtsEngineLabel(probe.TtsEngine);
             string zvState = probe.ZipVoiceReady ? "已就绪" : "尚未安装";
-            lblVoiceTierStatus.Text = "当前档位：" + engineLabel + " · 运行时：" + zvState + " · 中/高档：未接入";
+            lblVoiceTierStatus.Text = "当前说话声音：" + engineLabel + " · 状态：" + zvState;
             lblVoiceTierStatus.ForeColor = probe.ZipVoiceReady ? Theme.SuccessColor : Theme.TextPrimary;
 
             if (probe.ZipVoiceReady)
             {
-                btnDownloadZipVoice.Text = "重新检查 OpenVoice V2 运行时";
+                btnDownloadZipVoice.Text = "重新检查说话声音";
                 btnDownloadZipVoice.Enabled = !busy;
             }
             else
             {
-                btnDownloadZipVoice.Text = "安装 / 检查 OpenVoice V2 + MeloTTS";
+                btnDownloadZipVoice.Text = "安装说话声音";
                 btnDownloadZipVoice.Enabled = !busy;
             }
             string curTier = (probe.TtsEngine ?? "low").Trim().ToLowerInvariant();
             btnSwitchKokoro.Enabled = !busy && curTier != "low";
             lblZipVoiceDetail.ForeColor = Theme.WarningColor;
-            lblZipVoiceDetail.Text = "许可提示：OpenVoice V2 预训练权重仅限非商用；中档 / 高档将在后续版本接入。";
+            lblZipVoiceDetail.Text = "使用说明：说话声音模型仅限个人非商业使用。";
         }
 
         private void OnDownloadOrEnableZipVoice()
@@ -2835,7 +3072,7 @@ namespace OpenVTS.Launcher
             string scriptPath = Path.Combine(appDir, "bootstrap_voicelab.ps1");
             if (!File.Exists(scriptPath))
             {
-                MessageBox.Show(this, "未找到安装脚本 bootstrap_voicelab.ps1。", "OpenVTS-Live", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "安装文件不完整，请重新下载安装包。", "OpenVTS-Live", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             string targetDir = Path.Combine(layout.DataDir, "tts_runtime");
@@ -2846,8 +3083,8 @@ namespace OpenVTS.Launcher
                 progressZipVoice.Visible = true;
                 progressZipVoice.Value = 50;
                 lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
-                lblZipVoiceDetail.Text = "正在重新检查 OpenVoice V2 + MeloTTS 运行时...";
-                SetFooter("正在检查 OpenVoice V2 + MeloTTS 运行时...");
+                lblZipVoiceDetail.Text = "正在重新检查说话声音组件…";
+                SetFooter("正在检查说话声音组件…");
                 ProcessStartInfo checkPsi = new ProcessStartInfo();
                 checkPsi.FileName = "powershell.exe";
                 checkPsi.Arguments = string.Format(
@@ -2868,30 +3105,43 @@ namespace OpenVTS.Launcher
                     null);
                 return;
             }
+            RotateMirrorIfAutoOnRetry(ref lastZipVoiceFailed);
+            int estMb = (lastHardwareProbe != null && lastHardwareProbe.ZipVoiceDownloadMb > 0)
+                ? lastHardwareProbe.ZipVoiceDownloadMb
+                : 162;
             string msg = string.Format(
                 CultureInfo.InvariantCulture,
-                "即将在统一 Python 3.11.9 环境中安装 / 检查低档语音引擎（OpenVoice V2 + MeloTTS，含 UniDic 与中/英/日权重，镜像：{0}）。\n\n" +
-                "重要许可声明（请确认后继续）：\n" +
-                "• OpenVoice V2 预训练权重（myshell-ai/OpenVoiceV2）仅限非商用\n" +
-                "• OpenVoice / MeloTTS 源码为 MIT 许可\n\n" +
-                "是否确认开始安装或检查？",
-                MirrorLabel(mirrorMode));
+                "即将下载并安装说话声音组件（当前下载源：{0}）。\n\n" +
+                "• 预计下载大小：约 {1} MB\n" +
+                "• 预计耗时：约 2–5 分钟（视网速而定）\n" +
+                "• 使用说明：说话声音模型仅限个人非商业使用\n\n" +
+                "是否现在开始安装？",
+                MirrorLabel(mirrorMode),
+                estMb);
             DialogResult answer = MessageBox.Show(
                 this,
                 msg,
-                "确认安装 OpenVoice V2 + MeloTTS（仅限非商用）",
+                "确认安装说话声音",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Information,
                 MessageBoxDefaultButton.Button2);
-            if (answer != DialogResult.Yes) return;
+            if (answer != DialogResult.Yes)
+            {
+                if (IsAutoLaunchMode())
+                {
+                    SetFooter("已取消安装说话声音，可点击「暂不下载，直接进入」跳过。");
+                }
+                return;
+            }
 
             lastTaskWasCheckOnly = false;
             zipVoiceLastCheckReady = false;
+            lastRawError = "";
             progressZipVoice.Visible = true;
             progressZipVoice.Value = 0;
             lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
-            lblZipVoiceDetail.Text = "正在启动 OpenVoice V2 + MeloTTS 安装脚本...";
-            SetFooter("正在安装 OpenVoice V2 + MeloTTS（" + MirrorLabel(mirrorMode) + "）...");
+            lblZipVoiceDetail.Text = "正在启动说话声音安装…";
+            SetFooter("正在安装说话声音（" + MirrorLabel(mirrorMode) + "）…");
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = "powershell.exe";
             psi.Arguments = string.Format(
@@ -2936,17 +3186,19 @@ namespace OpenVTS.Launcher
             if (line != null && line.StartsWith("[ERROR]", StringComparison.Ordinal))
             {
                 string err = line.Substring(7).Trim();
+                lastRawError = err;
+                string friendly = ErrorFormatter.ToFriendlyChinese(err, "说话声音安装出错，请重试。");
                 lblZipVoiceDetail.ForeColor = Theme.DangerColor;
-                lblZipVoiceDetail.Text = Theme.Truncate(err, 76);
-                SetFooter(err);
+                lblZipVoiceDetail.Text = Theme.Truncate(friendly, 76);
+                SetFooterError("说话声音安装出错，请检查网络或切换下载源后重试。", err);
                 return;
             }
             if (line != null && line.StartsWith("[READY]", StringComparison.Ordinal))
             {
                 progressZipVoice.Value = 100;
                 lblZipVoiceDetail.ForeColor = Theme.SuccessColor;
-                lblZipVoiceDetail.Text = "OpenVoice V2 + MeloTTS 已就绪";
-                SetFooter("OpenVoice V2 + MeloTTS 已就绪。");
+                lblZipVoiceDetail.Text = "说话声音已就绪";
+                SetFooter("说话声音已就绪。");
                 return;
             }
             if (line != null && line.TrimStart().StartsWith("{", StringComparison.Ordinal) && line.Contains("\"checkpoints_ready\""))
@@ -2956,8 +3208,8 @@ namespace OpenVTS.Launcher
                 progressZipVoice.Value = checkReady ? 100 : 0;
                 lblZipVoiceDetail.ForeColor = checkReady ? Theme.SuccessColor : Theme.WarningColor;
                 lblZipVoiceDetail.Text = checkReady
-                    ? "OpenVoice V2 + MeloTTS 运行时检查通过（已就绪）"
-                    : "OpenVoice V2 + MeloTTS 运行时未完全就绪";
+                    ? "说话声音检查通过（已就绪）"
+                    : "说话声音尚未完全就绪";
                 SetFooter(lblZipVoiceDetail.Text);
                 return;
             }
@@ -2969,7 +3221,7 @@ namespace OpenVTS.Launcher
                 double total = JsonLite.GetNumber(line, "total", 0);
                 string label = JsonLite.GetString(line, "label");
                 string stage = JsonLite.GetString(line, "stage");
-                if (label == null) label = "OpenVoice V2";
+                if (label == null) label = "说话声音";
                 if (stage == "downloading")
                 {
                     progressZipVoice.Value = percent;
@@ -2983,9 +3235,9 @@ namespace OpenVTS.Launcher
                     lblZipVoiceDetail.Text = text;
                     SetFooter(text);
                 }
-                else if (stage == "extracting") { lblZipVoiceDetail.Text = label + "：正在解压..."; }
-                else if (stage == "verifying") { lblZipVoiceDetail.Text = label + "：正在校验 SHA-256 完整性..."; }
-                else if (stage == "installing") { lblZipVoiceDetail.Text = label + "：正在安装..."; }
+                else if (stage == "extracting") { lblZipVoiceDetail.Text = label + "：正在解压…"; }
+                else if (stage == "verifying") { lblZipVoiceDetail.Text = label + "：正在校验完整性…"; }
+                else if (stage == "installing") { lblZipVoiceDetail.Text = label + "：正在安装…"; }
                 else if (stage == "done") { lblZipVoiceDetail.Text = label + "：已就绪"; progressZipVoice.Value = 100; }
             }
             else if (type == "status" || type == "error" || type == "done")
@@ -2993,9 +3245,20 @@ namespace OpenVTS.Launcher
                 string message = JsonLite.GetString(line, "message");
                 if (!string.IsNullOrEmpty(message))
                 {
-                    lblZipVoiceDetail.ForeColor = type == "error" ? Theme.DangerColor : Theme.TextSecondary;
-                    lblZipVoiceDetail.Text = Theme.Truncate(message, 76);
-                    SetFooter(message);
+                    if (type == "error")
+                    {
+                        lastRawError = message;
+                        string friendly = ErrorFormatter.ToFriendlyChinese(message, "说话声音安装失败，请重试。");
+                        lblZipVoiceDetail.ForeColor = Theme.DangerColor;
+                        lblZipVoiceDetail.Text = Theme.Truncate(friendly, 76);
+                        SetFooterError("说话声音安装失败，请检查网络或切换下载源后重试。", message);
+                    }
+                    else
+                    {
+                        lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
+                        lblZipVoiceDetail.Text = Theme.Truncate(message, 76);
+                        SetFooter(message);
+                    }
                 }
             }
         }
@@ -3009,24 +3272,34 @@ namespace OpenVTS.Launcher
             bool success = code == 0 && !taskWasCancelled && (!wasCheckOnly || checkReady);
             if (success)
             {
+                lastZipVoiceFailed = false;
                 progressZipVoice.Value = 100;
-                SetFooter("OpenVoice V2 + MeloTTS 运行时已就绪。");
+                SetFooter("说话声音已就绪。");
             }
             else if (taskWasCancelled)
             {
                 progressZipVoice.Visible = false;
-                SetFooter("已取消 OpenVoice V2 + MeloTTS 安装或检查。");
+                SetFooter("已取消说话声音安装或检查。");
             }
             else if (wasCheckOnly)
             {
                 progressZipVoice.Value = 0;
-                SetFooter("OpenVoice V2 + MeloTTS 运行时检查未通过，请重新安装。");
+                SetFooter("说话声音检查未通过，请重新安装。");
             }
             else
             {
-                SetFooter("OpenVoice V2 + MeloTTS 安装或检查未完成，请检查网络后重试。");
+                lastZipVoiceFailed = true;
+                ExpandMirrorSelector();
+                SetFooterError("说话声音安装未完成，请检查网络或切换下载源后重试。", lastRawError);
             }
             RefreshHardwareStatus(null);
+            RefreshModelStatus(delegate(ModelStatusResult status)
+            {
+                if (success && IsAutoLaunchMode() && (status == null || !status.Ok || status.AllReady))
+                {
+                    LaunchAppAndClose();
+                }
+            });
         }
 
         private void SwitchTtsEngine(string engine)
@@ -3111,6 +3384,11 @@ namespace OpenVTS.Launcher
                                 while ((errLine = proc.StandardError.ReadLine()) != null)
                                 {
                                     string captured = errLine;
+                                    string trimmedErr = captured.Trim();
+                                    if (trimmedErr.Length > 0 && !trimmedErr.StartsWith("#< CLIXML", StringComparison.Ordinal))
+                                    {
+                                        InvokeSafe(delegate { lastRawError = trimmedErr; });
+                                    }
                                     if (onStderrLine != null) InvokeSafe(delegate { onStderrLine(captured); });
                                 }
                             }
@@ -3138,7 +3416,7 @@ namespace OpenVTS.Launcher
                     if (!formClosing)
                     {
                         string message = ex.Message;
-                        InvokeSafe(delegate { SetFooter("任务执行失败：" + message); });
+                        InvokeSafe(delegate { SetFooterError("任务执行失败，请重试。", message); });
                     }
                 }
                 finally
@@ -3165,13 +3443,16 @@ namespace OpenVTS.Launcher
         private void StartMaintenance(bool runAutoLaunch)
         {
             if (currentTaskKind != null) return;
+            RotateMirrorIfAutoOnRetry(ref lastMaintenanceFailed);
+            pipDownloadCount = 0;
+            pipTotalCount = 15;
+            maintenanceStage = 0;
+            lastRawError = "";
             progressRuntime.Visible = true;
             progressRuntime.Indeterminate = true;
             progressRuntime.Value = 0;
-            lblRuntimeDetail.Text = layout.PythonExists
-                ? "正在检查并修复运行依赖..."
-                : "正在下载并准备运行环境（约 100–120 MB，只需一次）...";
-            SetFooter("正在准备运行环境（" + MirrorLabel(mirrorMode) + "）...");
+            lblRuntimeDetail.Text = "正在准备运行环境…";
+            SetFooter("正在准备运行环境…（" + MirrorLabel(mirrorMode) + "）");
             ProcessStartInfo psi = null;
             if (layout.PythonExists && File.Exists(layout.LaunchAppPath))
             {
@@ -3201,8 +3482,8 @@ namespace OpenVTS.Launcher
             if (psi == null)
             {
                 progressRuntime.Indeterminate = false;
-                lblRuntimeDetail.Text = "缺少运行环境修复脚本，请重新安装 OpenVTS-Live。";
-                SetFooter("无法继续修复运行环境。");
+                lblRuntimeDetail.Text = "安装文件不完整，请重新下载安装包。";
+                SetFooter("安装文件不完整，请重新下载安装包。");
                 return;
             }
             StartStreamTask("maintenance", psi, true,
@@ -3211,35 +3492,212 @@ namespace OpenVTS.Launcher
                 delegate(string line) { HandleMaintenanceLine(line); });
         }
 
+        private int pipDownloadCount = 0;
+        private int pipTotalCount = 15;
+        private int maintenanceStage = 0;
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes < 0) bytes = 0;
+            if (bytes >= 1048576L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB", bytes / 1048576.0);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} KB", bytes / 1024.0);
+        }
+
+        private static string FormatSpeed(long bytesPerSec)
+        {
+            if (bytesPerSec < 0) bytesPerSec = 0;
+            if (bytesPerSec >= 1048576L)
+            {
+                return string.Format(CultureInfo.InvariantCulture, "{0:0.0} MB/s", bytesPerSec / 1048576.0);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:0} KB/s", bytesPerSec / 1024.0);
+        }
+
+        private static bool TryParseKvLine(string line, string prefix, out Dictionary<string, string> kv)
+        {
+            kv = null;
+            if (string.IsNullOrEmpty(line) || !line.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            string rest = line.Substring(prefix.Length).Trim();
+            kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in Regex.Matches(rest, @"([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)"))
+            {
+                kv[m.Groups[1].Value] = m.Groups[2].Value.Trim();
+            }
+            return kv.Count > 0;
+        }
+
+        private double MapMaintenanceDownloadProgress(string file, int rawPct)
+        {
+            int clamped = Math.Max(0, Math.Min(100, rawPct));
+            if (maintenanceStage == 2 || (file != null && file.IndexOf("python-", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return 20.0 + (clamped * 35.0 / 100.0);
+            }
+            if (maintenanceStage == 3 || (file != null && file.IndexOf("get-pip", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return 60.0 + (clamped * 18.0 / 100.0);
+            }
+            if (maintenanceStage >= 4)
+            {
+                return 82.0 + (clamped * 14.0 / 100.0);
+            }
+            return Math.Max(1.0, Math.Min(99.0, clamped));
+        }
+
         private void HandleMaintenanceLine(string line)
         {
             if (string.IsNullOrEmpty(line)) return;
             string trimmed = line.Trim();
+
+            Dictionary<string, string> stageKv;
+            if (TryParseKvLine(trimmed, "[STAGE] ", out stageKv))
+            {
+                int step = 0;
+                int totalSteps = 0;
+                if (stageKv.ContainsKey("step")) int.TryParse(stageKv["step"], NumberStyles.Integer, CultureInfo.InvariantCulture, out step);
+                if (stageKv.ContainsKey("total")) int.TryParse(stageKv["total"], NumberStyles.Integer, CultureInfo.InvariantCulture, out totalSteps);
+                if (step > 0 && totalSteps > 0)
+                {
+                    maintenanceStage = step;
+                    double pct = Math.Min(95.0, (step * 100.0) / totalSteps);
+                    progressRuntime.Indeterminate = false;
+                    if (pct > progressRuntime.Value) progressRuntime.Value = pct;
+                    lblRuntimeDetail.Text = string.Format(CultureInfo.InvariantCulture, "正在准备运行环境…（{0}/{1}）", step, totalSteps);
+                }
+                return;
+            }
+
+            Dictionary<string, string> dlKv;
+            if (TryParseKvLine(trimmed, "[DL] ", out dlKv))
+            {
+                string file = dlKv.ContainsKey("file") ? dlKv["file"] : "运行组件";
+                long received = 0;
+                long total = 0;
+                long speedBps = 0;
+                int pct = 0;
+                if (dlKv.ContainsKey("received")) long.TryParse(dlKv["received"], NumberStyles.Integer, CultureInfo.InvariantCulture, out received);
+                if (dlKv.ContainsKey("total")) long.TryParse(dlKv["total"], NumberStyles.Integer, CultureInfo.InvariantCulture, out total);
+                if (dlKv.ContainsKey("speed_bps")) long.TryParse(dlKv["speed_bps"], NumberStyles.Integer, CultureInfo.InvariantCulture, out speedBps);
+                if (dlKv.ContainsKey("pct")) int.TryParse(dlKv["pct"], NumberStyles.Integer, CultureInfo.InvariantCulture, out pct);
+
+                progressRuntime.Indeterminate = false;
+                double mappedPct = MapMaintenanceDownloadProgress(file, pct);
+                if (mappedPct > progressRuntime.Value)
+                {
+                    progressRuntime.Value = mappedPct;
+                }
+                if (total > 0)
+                {
+                    lblRuntimeDetail.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "正在下载运行组件：{0} / {1}（{2}）",
+                        FormatBytes(received), FormatBytes(total), FormatSpeed(speedBps));
+                }
+                else
+                {
+                    lblRuntimeDetail.Text = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "正在下载运行组件：{0}（{1}）",
+                        FormatBytes(received), FormatSpeed(speedBps));
+                }
+                return;
+            }
+
+            Dictionary<string, string> pipKv;
+            if (TryParseKvLine(trimmed, "[PIP_DL] ", out pipKv))
+            {
+                pipDownloadCount++;
+                if (pipDownloadCount > pipTotalCount) pipTotalCount = pipDownloadCount;
+                progressRuntime.Indeterminate = false;
+                double nextVal = Math.Min(96, 82 + Math.Min(14, pipDownloadCount));
+                if (nextVal > progressRuntime.Value) progressRuntime.Value = nextVal;
+                lblRuntimeDetail.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "正在安装组件（{0}/{1}）",
+                    pipDownloadCount,
+                    pipTotalCount);
+                return;
+            }
+
+            Match rawPipDl = Regex.Match(trimmed, @"^Downloading\s+(\S+)(?:\s+\(([^)]+)\))?", RegexOptions.IgnoreCase);
+            if (rawPipDl.Success)
+            {
+                pipDownloadCount++;
+                if (pipDownloadCount > pipTotalCount) pipTotalCount = pipDownloadCount;
+                progressRuntime.Indeterminate = false;
+                double nextVal = Math.Min(96, 82 + Math.Min(14, pipDownloadCount));
+                if (nextVal > progressRuntime.Value) progressRuntime.Value = nextVal;
+                lblRuntimeDetail.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "正在安装组件（{0}/{1}）",
+                    pipDownloadCount,
+                    pipTotalCount);
+                return;
+            }
+
             if (trimmed.IndexOf("[1/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 1;
+                pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 15;
-                lblRuntimeDetail.Text = "正在检查便携版 Python...";
+                if (progressRuntime.Value < 15) progressRuntime.Value = 15;
+                lblRuntimeDetail.Text = "正在检查运行环境…";
             }
             else if (trimmed.IndexOf("[2/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 2;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 35;
-                lblRuntimeDetail.Text = "正在下载便携版 Python（自动镜像）...";
+                if (progressRuntime.Value < 20) progressRuntime.Value = 20;
+                lblRuntimeDetail.Text = "正在下载运行环境…";
             }
             else if (trimmed.IndexOf("[3/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 3;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 60;
-                lblRuntimeDetail.Text = "正在配置 Python 与 pip...";
+                if (progressRuntime.Value < 60) progressRuntime.Value = 60;
+                lblRuntimeDetail.Text = "正在准备运行环境…";
             }
             else if (trimmed.IndexOf("[4/4]", StringComparison.Ordinal) >= 0)
             {
+                maintenanceStage = 4;
+                pipDownloadCount = 0;
                 progressRuntime.Indeterminate = false;
-                progressRuntime.Value = 82;
-                lblRuntimeDetail.Text = "正在安装运行依赖...";
+                if (progressRuntime.Value < 82) progressRuntime.Value = 82;
+                lblRuntimeDetail.Text = "正在安装组件…";
             }
-            else if (trimmed.IndexOf("下载源", StringComparison.Ordinal) >= 0 || trimmed.IndexOf("pip", StringComparison.OrdinalIgnoreCase) >= 0)
+            else if (trimmed.StartsWith("Installing collected packages:", StringComparison.OrdinalIgnoreCase))
+            {
+                string pkgList = trimmed.Substring("Installing collected packages:".Length).Trim();
+                int pkgCount = string.IsNullOrEmpty(pkgList) ? Math.Max(1, pipDownloadCount) : pkgList.Split(',').Length;
+                if (pkgCount > pipTotalCount) pipTotalCount = pkgCount;
+                progressRuntime.Indeterminate = false;
+                if (progressRuntime.Value < 96) progressRuntime.Value = 96;
+                lblRuntimeDetail.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "正在安装组件（{0}/{1}）",
+                    pkgCount,
+                    Math.Max(pkgCount, pipTotalCount));
+            }
+            else if (trimmed.StartsWith("Collecting ", StringComparison.OrdinalIgnoreCase))
+            {
+                pipDownloadCount++;
+                if (pipDownloadCount > pipTotalCount) pipTotalCount = pipDownloadCount;
+                progressRuntime.Indeterminate = false;
+                double nextVal = Math.Min(94, 82 + Math.Min(12, pipDownloadCount));
+                if (nextVal > progressRuntime.Value) progressRuntime.Value = nextVal;
+                lblRuntimeDetail.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "正在安装组件（{0}/{1}）",
+                    pipDownloadCount,
+                    pipTotalCount);
+            }
+            else if (trimmed.IndexOf("下载源", StringComparison.Ordinal) >= 0)
             {
                 lblRuntimeDetail.Text = Theme.Truncate(trimmed, 64);
             }
@@ -3254,16 +3712,25 @@ namespace OpenVTS.Launcher
                 bool ok = check != null && check.AllReady;
                 if (ok)
                 {
+                    lastMaintenanceFailed = false;
                     progressRuntime.Value = 100;
                     SetFooter("运行环境已就绪。");
                     RefreshModelStatus(null);
                     if (runAutoLaunch) LaunchAppAndClose();
                 }
-                else
+                else if (taskWasCancelled)
                 {
                     progressRuntime.Value = 0;
-                    lblRuntimeDetail.Text = "自动修复未完成，请检查网络连接后重试。";
-                    SetFooter("运行环境修复未完成。");
+                    lblRuntimeDetail.Text = "已取消运行环境修复。";
+                    SetFooter("已取消运行环境修复。");
+                }
+                else
+                {
+                    lastMaintenanceFailed = true;
+                    ExpandMirrorSelector();
+                    progressRuntime.Value = 0;
+                    lblRuntimeDetail.Text = ErrorFormatter.ToFriendlyChinese(lastRawError, "自动修复未完成，请检查网络连接后重试。");
+                    SetFooterError("运行环境修复未完成，请检查网络或切换下载源后重试。", lastRawError);
                 }
             });
         }
@@ -3275,10 +3742,18 @@ namespace OpenVTS.Launcher
         private void StartModelDownload()
         {
             if (currentTaskKind != null) return;
+            if (lastModelStatus != null && lastModelStatus.Ok
+                && lastModelStatus.SttReady && lastModelStatus.VadReady && !lastModelStatus.TtsReady)
+            {
+                OnDownloadOrEnableZipVoice();
+                return;
+            }
+            RotateMirrorIfAutoOnRetry(ref lastModelDownloadFailed);
+            lastRawError = "";
             progressModels.Visible = true;
             progressModels.Value = 0;
-            lblTaskDetail.Text = "正在准备下载语音模型...";
-            SetFooter("正在下载语音模型（" + MirrorLabel(mirrorMode) + "）...");
+            lblTaskDetail.Text = "正在准备下载语音模型…";
+            SetFooter("正在下载语音模型（" + MirrorLabel(mirrorMode) + "）…");
             List<string> args = new List<string>
             {
                 layout.LaunchAppPath, "--download-models", "--json-progress",
@@ -3320,9 +3795,9 @@ namespace OpenVTS.Launcher
                     lblTaskDetail.Text = text;
                     SetFooter("正在下载语音模型：" + text);
                 }
-                else if (stage == "extracting") { lblTaskDetail.Text = label + "：正在解压..."; }
-                else if (stage == "verifying") { lblTaskDetail.Text = label + "：正在校验完整性..."; }
-                else if (stage == "installing") { lblTaskDetail.Text = label + "：正在安装..."; }
+                else if (stage == "extracting") { lblTaskDetail.Text = label + "：正在解压…"; }
+                else if (stage == "verifying") { lblTaskDetail.Text = label + "：正在校验完整性…"; }
+                else if (stage == "installing") { lblTaskDetail.Text = label + "：正在安装…"; }
                 else if (stage == "done") { lblTaskDetail.Text = label + "：已就绪"; progressModels.Value = 100; }
             }
             else if (type == "status")
@@ -3339,8 +3814,10 @@ namespace OpenVTS.Launcher
                 string message = JsonLite.GetString(line, "message");
                 if (!string.IsNullOrEmpty(message))
                 {
-                    lblTaskDetail.Text = Theme.Truncate(message, 60);
-                    SetFooter("下载失败：" + message);
+                    lastRawError = message;
+                    string friendly = ErrorFormatter.ToFriendlyChinese(message, "下载失败，请检查网络或切换下载源后重试。");
+                    lblTaskDetail.Text = Theme.Truncate(friendly, 60);
+                    SetFooterError("下载失败，请检查网络或切换下载源后重试。", message);
                 }
             }
             else if (type == "done")
@@ -3361,13 +3838,20 @@ namespace OpenVTS.Launcher
             if (success) progressModels.Value = 100;
             RefreshModelStatus(delegate(ModelStatusResult status)
             {
-                if (success && IsAutoLaunchMode())
-                {
-                    LaunchAppAndClose();
-                    return;
-                }
                 if (success)
                 {
+                    lastModelDownloadFailed = false;
+                    if (status != null && status.Ok && !status.TtsReady)
+                    {
+                        SetFooter("听音识别已就绪，正在继续安装说话声音…");
+                        OnDownloadOrEnableZipVoice();
+                        return;
+                    }
+                    if (IsAutoLaunchMode())
+                    {
+                        LaunchAppAndClose();
+                        return;
+                    }
                     SetFooter("语音模型已就绪。");
                 }
                 else if (taskWasCancelled)
@@ -3376,7 +3860,9 @@ namespace OpenVTS.Launcher
                 }
                 else
                 {
-                    SetFooter("语音模型下载未完成，请检查网络后重试。");
+                    lastModelDownloadFailed = true;
+                    ExpandMirrorSelector();
+                    SetFooterError("语音模型下载未完成，请检查网络或切换下载源后重试。", lastRawError);
                 }
             });
         }
@@ -3431,7 +3917,7 @@ namespace OpenVTS.Launcher
                 lblUpdateStatus.Text = "发现新版本 " + latest + "（当前 " + current + "）";
                 lblUpdateStatus.ForeColor = Theme.TextPrimary;
                 string firstLine = notes.Replace("\r", "").Split('\n')[0];
-                lblUpdateNotes.Text = string.IsNullOrEmpty(firstLine) ? "点击右侧按钮下载并安装更新（自动保留个人数据）。" : Theme.Truncate(firstLine, 90);
+                lblUpdateNotes.Text = string.IsNullOrEmpty(firstLine) ? "点击下方「下载并安装更新」（会自动保留个人数据）" : Theme.Truncate(firstLine, 90);
                 lblUpdateNotes.Visible = true;
                 btnInstallUpdate.Enabled = currentTaskKind == null;
                 SetFooter("发现新版本 " + latest + "。");
@@ -3459,13 +3945,15 @@ namespace OpenVTS.Launcher
         private void StartUpdateDownload()
         {
             if (currentTaskKind != null) return;
+            RotateMirrorIfAutoOnRetry(ref lastUpdateDownloadFailed);
+            lastRawError = "";
             downloadedUpdatePath = "";
             downloadedUpdateVerifiedSha = false;
             progressUpdate.Visible = true;
             progressUpdate.Value = 0;
-            lblUpdateStatus.Text = "正在下载更新包...";
+            lblUpdateStatus.Text = "正在下载更新包…";
             lblUpdateNotes.Visible = false;
-            SetFooter("正在下载更新包（" + MirrorLabel(mirrorMode) + "）...");
+            SetFooter("正在下载更新包（" + MirrorLabel(mirrorMode) + "）…");
             List<string> args = new List<string>
             {
                 layout.LaunchAppPath, "--download-update", "--json-progress",
@@ -3506,8 +3994,9 @@ namespace OpenVTS.Launcher
                 string message = JsonLite.GetString(line, "message");
                 if (!string.IsNullOrEmpty(message))
                 {
-                    lblUpdateStatus.Text = "更新下载失败：" + message;
-                    SetFooter("更新下载失败。");
+                    lastRawError = message;
+                    lblUpdateStatus.Text = ErrorFormatter.ToFriendlyChinese(message, "更新下载失败，请检查网络后重试。");
+                    SetFooterError("更新下载失败，请检查网络或切换下载源后重试。", message);
                 }
             }
             else if (type == "done")
@@ -3537,6 +4026,7 @@ namespace OpenVTS.Launcher
             downloadedUpdateVerifiedSha = false;
             if (code == 0 && !taskWasCancelled && !string.IsNullOrEmpty(path))
             {
+                lastUpdateDownloadFailed = false;
                 StartInstaller(path, verified);
                 return;
             }
@@ -3546,11 +4036,13 @@ namespace OpenVTS.Launcher
                 SetFooter("已取消下载更新。");
                 return;
             }
+            lastUpdateDownloadFailed = true;
+            ExpandMirrorSelector();
             if (string.IsNullOrEmpty(lblUpdateStatus.Text) || !lblUpdateStatus.Text.StartsWith("更新", StringComparison.Ordinal))
             {
-                lblUpdateStatus.Text = "更新下载未完成，请稍后重试。";
+                lblUpdateStatus.Text = ErrorFormatter.ToFriendlyChinese(lastRawError, "更新下载未完成，请稍后重试。");
             }
-            SetFooter("更新下载未完成。");
+            SetFooterError("更新下载未完成，请检查网络或切换下载源后重试。", lastRawError);
         }
 
         private bool IsInsideUpdatesDirectory(string fullPath)
@@ -3590,20 +4082,13 @@ namespace OpenVTS.Launcher
             {
                 try
                 {
-                    ProcessStartInfo explorer = new ProcessStartInfo();
-                    explorer.FileName = "explorer.exe";
-                    explorer.Arguments = "/select," + ProcessUtil.QuoteArg(fullPath);
-                    explorer.UseShellExecute = true;
-                    Process.Start(explorer);
-                    MessageBox.Show(this,
-                        "更新包已下载到：\n" + fullPath + "\n\n请解压后覆盖到新的目录使用。",
-                        "OpenVTS-Live 更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    ShowZipUpdateDialog(fullPath);
                     SetFooter("更新包已下载：" + Path.GetFileName(fullPath));
                 }
                 catch (Exception ex)
                 {
-                    lblUpdateStatus.Text = "打开更新包失败：" + ex.Message;
-                    SetFooter("打开更新包失败。");
+                    lblUpdateStatus.Text = "打开更新包失败。";
+                    SetFooterError("打开更新包失败，请手动前往更新目录查看。", ex.Message);
                 }
                 return;
             }
@@ -3616,7 +4101,7 @@ namespace OpenVTS.Launcher
             if (!verifiedSha256)
             {
                 DialogResult answer = MessageBox.Show(this,
-                    "该更新安装包没有经过 SHA-256 完整性校验。\n\n是否仍要继续运行它？",
+                    "无法确认这个更新包是否完整、安全。建议点「否」，稍后重新检查更新。\n\n是否仍要继续运行它？",
                     "OpenVTS-Live 更新安全提示",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning,
@@ -3644,6 +4129,61 @@ namespace OpenVTS.Launcher
             {
                 lblUpdateStatus.Text = "启动安装程序失败：" + ex.Message;
                 SetFooter("启动安装程序失败。");
+            }
+        }
+
+        private void ShowZipUpdateDialog(string fullPath)
+        {
+            using (Form dialog = new Form())
+            {
+                dialog.Text = "OpenVTS-Live 更新";
+                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.MaximizeBox = false;
+                dialog.MinimizeBox = false;
+                dialog.BackColor = Color.White;
+                dialog.Font = Theme.Font(9.5f, FontStyle.Regular);
+                dialog.ClientSize = new Size(460, 210);
+
+                Label lbl = new Label();
+                lbl.Text = "更新压缩包已下载完成：\n" + fullPath +
+                    "\n\n请按以下步骤完成更新：\n" +
+                    "1. 点击下方「打开所在文件夹」找到下载的压缩包。\n" +
+                    "2. 将压缩包解压到一个新的空文件夹（请勿直接覆盖当前目录）。\n" +
+                    "3. 关闭当前程序，从解压后的新文件夹启动 OpenVTS-Live。";
+                lbl.Location = new Point(20, 16);
+                lbl.Size = new Size(420, 134);
+                lbl.ForeColor = Theme.TextPrimary;
+                lbl.BackColor = Color.White;
+                dialog.Controls.Add(lbl);
+
+                RoundedButton btnOpenDir = new RoundedButton();
+                btnOpenDir.Text = "打开所在文件夹";
+                btnOpenDir.Accent = true;
+                btnOpenDir.Size = new Size(140, 34);
+                btnOpenDir.Location = new Point(214, 160);
+                btnOpenDir.Click += delegate
+                {
+                    try
+                    {
+                        ProcessStartInfo explorer = new ProcessStartInfo();
+                        explorer.FileName = "explorer.exe";
+                        explorer.Arguments = "/select," + ProcessUtil.QuoteArg(fullPath);
+                        explorer.UseShellExecute = true;
+                        Process.Start(explorer);
+                    }
+                    catch { }
+                };
+                dialog.Controls.Add(btnOpenDir);
+
+                RoundedButton btnOk = new RoundedButton();
+                btnOk.Text = "关闭";
+                btnOk.Size = new Size(80, 34);
+                btnOk.Location = new Point(360, 160);
+                btnOk.Click += delegate { dialog.Close(); };
+                dialog.Controls.Add(btnOk);
+
+                dialog.ShowDialog(this);
             }
         }
 
@@ -3869,7 +4409,7 @@ namespace OpenVTS.Launcher
             if (!string.IsNullOrEmpty(options.MirrorMode))
             {
                 prefs.MirrorMode = LauncherPrefs.NormalizeMirror(options.MirrorMode);
-                prefs.MirrorModeExplicit = true;
+                prefs.MirrorModeExplicit = (prefs.MirrorMode == "cn" || prefs.MirrorMode == "global");
                 prefs.Save(layout.PrefsPath);
                 return prefs.MirrorMode;
             }
@@ -3901,6 +4441,12 @@ namespace OpenVTS.Launcher
                 if (options.HasSmokeExitMs) return 0;
                 FirstRunSetupForm setup = new FirstRunSetupForm(layout, options, prefs, mirrorMode);
                 Application.Run(setup);
+                if (setup.PendingManagerMode != ManagerMode.None)
+                {
+                    ManagerForm manager = new ManagerForm(layout, options, prefs, mirrorMode, setup.PendingManagerMode);
+                    Application.Run(manager);
+                    return manager.ExitCode;
+                }
                 return setup.ExitCode;
             }
             SplashForm splash = new SplashForm(layout, options, prefs, mirrorMode);
