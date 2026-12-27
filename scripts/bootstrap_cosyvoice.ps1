@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   Install optional high-tier CosyVoice2-0.5B runtime dependencies, pinned sources,
@@ -14,6 +14,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$PythonExe = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$DataRoot = '',
 
     [Parameter(Mandatory = $false)]
     [ValidateSet('auto', 'cn', 'global')]
@@ -32,6 +35,12 @@ try {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$StorageCommon = Join-Path $PSScriptRoot 'storage_common.ps1'
+if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
+    throw ("缺少存储公共模块：{0}" -f $StorageCommon)
+}
+. $StorageCommon
+
 $CosyVoiceCommit = '06becc8476ae40d1cb9afe8143e7311e650a301c'
 $MatchaTTSCommit = 'dd9105b34bf2be2230f4aa1e4769fb586a3c824e'
 
@@ -44,6 +53,16 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = Join-Path $RepoOrAppRoot 'data\tts_runtime'
 }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+$IsPackagedLayout = ((Split-Path -Leaf $PSScriptRoot) -eq 'app' -and (Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)) -eq 'runtime')
+if ($IsPackagedLayout) {
+    $FallbackDataRoot = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'data'
+} else {
+    $FallbackDataRoot = Join-Path $RepoOrAppRoot 'data'
+}
+if ([string]::IsNullOrWhiteSpace($DataRoot)) {
+    $DataRoot = $FallbackDataRoot
+}
+$DataRoot = [System.IO.Path]::GetFullPath($DataRoot)
 
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
     $venvPy = Join-Path $RepoOrAppRoot '.venv\Scripts\python.exe'
@@ -84,6 +103,15 @@ if ($LASTEXITCODE -ne 0 -or ($pyVerOut -notmatch '^3\.11\.')) {
     throw "CosyVoice2 bootstrap requires Python 3.11.x (detected: '$pyVerOut'). Pass -PythonExe pointing to Python 3.11."
 }
 Write-Host "[STAGE] Using Python $pyVerOut ($PythonExe)"
+
+$requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
+    [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
+} else {
+    [int64](4GB)
+}
+$StoragePaths = Initialize-OpenVtsStorage -DataRoot $DataRoot -RequiredBytes $requiredBytes -Purpose '安装高档语音运行时与模型'
+$OpLock = Enter-OpenVtsStorageOperation -DataRoot $DataRoot -Kind 'voice_install' -Info 'cosyvoice'
+try {
 
 function Invoke-PipWithFallback {
     param(
@@ -350,4 +378,16 @@ for rel in files:
 }
 
 Write-Host '[PROGRESS] 100% CosyVoice2-0.5B bootstrap complete.'
+try {
+    $launcherCleanup = Join-Path $PSScriptRoot 'launch_app.py'
+    if (Test-Path -LiteralPath $launcherCleanup -PathType Leaf) {
+        & $PythonExe $launcherCleanup --cleanup-install-caches --data-dir $DataRoot *> $null
+    }
+} catch { }
+$null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 exit 0
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
+        Exit-OpenVtsStorageOperation -LockPath $OpLock
+    }
+}

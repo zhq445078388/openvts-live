@@ -26,6 +26,9 @@ param(
     [string]$PythonExe = '',
 
     [Parameter(Mandatory = $false)]
+    [string]$DataRoot = '',
+
+    [Parameter(Mandatory = $false)]
     [ValidateSet('auto', 'cpu', 'gpu', 'cuda', 'rocm')]
     [string]$DeviceMode = 'auto',
 
@@ -47,6 +50,12 @@ try {
 } catch { }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$StorageCommon = Join-Path $PSScriptRoot 'storage_common.ps1'
+if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
+    throw ("缺少存储公共模块：{0}" -f $StorageCommon)
+}
+. $StorageCommon
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
@@ -201,6 +210,21 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     }
 }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+$FallbackDataRoot = ''
+if ($IsPackagedLayout) {
+    $FallbackDataRoot = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'data'
+} else {
+    $WorkspaceParentForData = Split-Path -Parent $RepoOrAppRoot
+    if ((Test-Path -LiteralPath (Join-Path $WorkspaceParentForData 'workspace') -PathType Container) -and (Test-Path -LiteralPath (Join-Path $WorkspaceParentForData 'AGENTS.md') -PathType Leaf)) {
+        $FallbackDataRoot = Join-Path $WorkspaceParentForData 'workspace\data'
+    } else {
+        $FallbackDataRoot = Join-Path $RepoOrAppRoot 'data'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($DataRoot)) {
+    $DataRoot = $FallbackDataRoot
+}
+$DataRoot = [System.IO.Path]::GetFullPath($DataRoot)
 
 function ConvertTo-ConsolePythonPath {
     param([string]$Path)
@@ -698,9 +722,20 @@ if ($CheckOnly) {
     exit 0
 }
 
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-voicelab-' + [Guid]::NewGuid().ToString('N'))
+$TempDir = ''
+$OpLock = ''
 
 try {
+    $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
+        [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
+    } elseif ($WithCosyVoice) {
+        [int64](8GB)
+    } else {
+        [int64](5GB)
+    }
+    $StoragePaths = Initialize-OpenVtsStorage -DataRoot $DataRoot -RequiredBytes $requiredBytes -Purpose '安装语音运行时与模型'
+    $OpLock = Enter-OpenVtsStorageOperation -DataRoot $DataRoot -Kind 'voice_install' -Info 'voicelab'
+    $TempDir = Join-Path $StoragePaths.TempDir ('ovts-voicelab-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $TargetDir, $CkptDir, $HfCacheDir, $NltkDataDir, $SrcCacheDir, $TempDir | Out-Null
     $InstallLogPath = Join-Path $TargetDir 'install.log'
     $logHeader = "=== OpenVTS-Live VoiceLab install started $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) | DeviceMode=$DeviceMode | MirrorMode=$MirrorMode | PythonExe=$PythonExe ==="
@@ -710,6 +745,9 @@ try {
     $ResolvedPy = Resolve-TargetPython -Explicit $PythonExe
 
     $env:HF_HOME = $HfCacheDir
+    $env:HF_HUB_CACHE = Join-Path $HfCacheDir 'hub'
+    $env:HUGGINGFACE_HUB_CACHE = Join-Path $HfCacheDir 'hub'
+    $env:TRANSFORMERS_CACHE = Join-Path $HfCacheDir 'hub'
     $env:NLTK_DATA = $NltkDataDir
     $env:HF_HUB_DISABLE_XET = '1'
     $env:NLTK_ALLOW_PROXIED_URLOPEN = '1'
@@ -1262,7 +1300,7 @@ print("PREWARM_OK", flush=True)
             throw "CosyVoice bootstrap script not found: $cosyScript"
         }
         Write-Step '[PROGRESS] 98% Installing optional high-tier CosyVoice2-0.5B runtime...'
-        $cosyArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cosyScript, '-TargetDir', $TargetDir, '-PythonExe', $ResolvedPy, '-MirrorMode', $MirrorMode)
+        $cosyArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cosyScript, '-TargetDir', $TargetDir, '-PythonExe', $ResolvedPy, '-DataRoot', $DataRoot, '-MirrorMode', $MirrorMode)
         $cosyRes = Invoke-NativeCommand -FilePath 'powershell.exe' -Arguments $cosyArgs
         if ($cosyRes.ExitCode -ne 0) {
             $detail = if (-not [string]::IsNullOrWhiteSpace($cosyRes.RootError)) { ": $($cosyRes.RootError)" } else { '' }
@@ -1272,6 +1310,13 @@ print("PREWARM_OK", flush=True)
 
     Write-Step '[PROGRESS] 100% Ready.'
     Write-Step "[READY] OpenVoice V2 + MeloTTS installed into unified Python $pyVer ($TargetDir)"
+    try {
+        $launcherCleanup = Join-Path $PSScriptRoot 'launch_app.py'
+        if (Test-Path -LiteralPath $launcherCleanup -PathType Leaf) {
+            & $ResolvedPy $launcherCleanup --cleanup-install-caches --data-dir $DataRoot *> $null
+        }
+    } catch { }
+    $null = Clear-OpenVtsAppCache -DataRoot $DataRoot
     exit 0
 } catch {
     $msg = $_.Exception.Message
@@ -1287,7 +1332,10 @@ print("PREWARM_OK", flush=True)
     Write-Host "[ERROR] $msg"
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $TempDir) {
+    if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
+        Exit-OpenVtsStorageOperation -LockPath $OpLock
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TempDir) -and (Test-Path -LiteralPath $TempDir)) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

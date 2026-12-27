@@ -893,8 +893,22 @@ def test_launcher_packaged_normal_launch_restores_upgraded_wheel_before_gui(
     )
 
     installed_wheels: list[str] = []
+    widget_lock_seen: list[bool] = []
+    widget_cleanup_blocked: list[bool] = []
 
     def fake_pip_run(command: list[str], **_kwargs: Any) -> SimpleNamespace:
+        from openvts_live.storage.storage_policy import (
+            StorageBusyError,
+            acquire_operation_lock,
+            operation_lock_path,
+        )
+
+        widget_lock_seen.append(operation_lock_path(data_dir).is_file())
+        try:
+            acquire_operation_lock(data_dir, "cleanup")
+            widget_cleanup_blocked.append(False)
+        except StorageBusyError:
+            widget_cleanup_blocked.append(True)
         order.append("restore_wheel")
         installed_wheels.append(command[-1])
         state["version"] = "0.2.0"
@@ -907,6 +921,11 @@ def test_launcher_packaged_normal_launch_restores_upgraded_wheel_before_gui(
     assert order == ["restore_wheel", "check_env", "launch_gui"]
     assert installed_wheels == [str(wheel)]
     assert len(purge_calls) == 1
+    assert widget_lock_seen == [True]
+    assert widget_cleanup_blocked == [True]
+    from openvts_live.storage.storage_policy import operation_lock_path
+
+    assert not operation_lock_path(data_dir).exists()
 
     stamp_path = packaged_root / "runtime" / "python" / ".openvts_wheel_sha256"
     assert stamp_path.is_file()
@@ -948,6 +967,7 @@ def test_launcher_packaged_normal_launch_restores_upgraded_wheel_before_gui(
     rc_fail = packaged.main(["--data-dir", str(data_dir), "--no-vts"])
     assert rc_fail != 0
     assert "launch_gui" not in order
+    assert not operation_lock_path(data_dir).exists()
 
     # P2-5: pip exit 0 that still reports wrong version fails closed without launching GUI or stamp.
     order.clear()
@@ -1586,7 +1606,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.2"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.3"
 
 
 def test_build_release_find_tools(
@@ -1858,9 +1878,19 @@ def test_nsis_installer_script_contract() -> None:
     assert 'CreateShortCut "$DESKTOP\\OpenVTS-Live.lnk"' in text
     assert 'WriteUninstaller "$INSTDIR\\uninst.exe"' in text
 
-    # Upgrade safety: refresh runtime/skills, never delete data during install.
-    assert 'RMDir /r "$INSTDIR\\runtime"' in text
-    assert 'RMDir /r "$INSTDIR\\skills"' in text
+    # Upgrade safety: never recursively clear runtime/skills or data; stage new payload,
+    # let the manifest-aware helper merge/backup conflicts, then clean stale official files.
+    assert 'RMDir /r "$INSTDIR\\runtime"' not in text
+    assert 'RMDir /r "$INSTDIR\\skills"' not in text
+    assert "!macro OpenVtsUpgradePayload" in text
+    assert "Function CheckInstallPathNoReparse" in text
+    assert "Call CheckInstallPathNoReparse" in text
+    assert "!insertmacro OpenVtsUpgradePayload" in text
+    assert "-UpgradeMergeInstallRoot" in text
+    assert "-UpgradeMergeSourceRoot" in text
+    assert "-UpgradeMergeFlagFile" in text
+    assert "-UninstallRemoveProgramRoot" in text
+    assert "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.UnConfirmPageLeave" in text
 
     # Uninstall data handling: exact /DELETEUSERDATA token, default keep (DEFBUTTON2 / IDNO).
     assert "/DELETEUSERDATA" in text
@@ -1917,10 +1947,12 @@ def test_nsis_installer_script_contract() -> None:
     assert "Function .onVerifyInstDir" in text
     assert "un_inst_sanity_ok" in text
     assert "un_inst_abort" in text
+    assert 'RMDir /r "$INSTDIR\\runtime"' not in text
+    assert 'RMDir /r "$INSTDIR\\skills"' not in text
     assert "StrLen $0 $INSTDIR" in text
     assert "${If} $0 <= 3" in text
 
-    # v0.1.2: upgrade detection, locked install path, 升级(&U) button & Changelog page.
+    # Upgrade detection allows choosing a new install directory and writes a safe migration handoff.
     assert "Function .onInit" in text
     assert "!macro CheckExistingInstallCandidate suffix" in text
     assert "!insertmacro CheckExistingInstallCandidate ovts_cand_uninst" in text
@@ -1940,17 +1972,22 @@ def test_nsis_installer_script_contract() -> None:
     assert "MultiByteToWideChar(i 65001" in text
     assert "SendMessage $ChangelogEdit ${EM_SETLIMITTEXT} 262144 0" in text
     assert "Function DirectoryPageShow" in text
-    assert "EnableWindow $mui.DirectoryPage.Directory 0" in text
-    assert "EnableWindow $mui.DirectoryPage.BrowseButton 0" in text
+    assert "EnableWindow $mui.DirectoryPage.Directory 0" not in text
+    assert "EnableWindow $mui.DirectoryPage.BrowseButton 0" not in text
+    assert "新的安装目录" in text
     assert 'SendMessage $0 ${WM_SETTEXT} 0 "STR:升级(&U)"' in text
     assert "Function DirectoryPageLeave" in text
-    assert "StrCpy $INSTDIR \"$ExistingInstDir\"" in text
+    assert 'StrCpy $INSTDIR "$ExistingInstDir"' not in text
+    assert "installer_handoff.ini" in text
+    assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
+    assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.2"' in text
-    assert '!define VERSION_4 "0.7.2.0"' in text
+    assert '!define VERSION "0.7.3"' in text
+    assert '!define VERSION_4 "0.7.3.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
+    assert "v0.7.3" in changelog_text
     assert "v0.7.2" in changelog_text
     assert "v0.7.1" in changelog_text
     assert "v0.7.0" in changelog_text
@@ -2162,4 +2199,110 @@ def test_generate_icon_valid_multi_size_ico(icon_module: ModuleType) -> None:
     assert frame[3] == 0  # rounded corner pixel is transparent
     opaque = sum(1 for index in range(3, len(frame), 4) if frame[index] == 255)
     assert opaque > 100
+
+
+def test_launcher_startup_lock_loads_storage_policy_from_bundled_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    packaged_root = tmp_path / "wheel_policy"
+    packaged_file = _copy_launcher_to_packaged_root(packaged_root)
+    wheel = packaged_root / "runtime" / "app" / "openvts_live-0.2.0-py3-none-any.whl"
+    policy_source = (ROOT / "src" / "openvts_live" / "storage" / "storage_policy.py").read_text(
+        encoding="utf-8"
+    )
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("openvts_live/storage/storage_policy.py", policy_source)
+    monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
+    packaged = _load_module("openvts_launch_wheel_policy_lock", packaged_file)
+    policy = packaged._load_storage_policy_for_startup_lock()
+    assert str(wheel) in str(policy.__file__)
+    data_dir = tmp_path / "data"
+    token = policy.acquire_operation_lock(data_dir, "dependency_maintain", info="test")
+    try:
+        assert policy.operation_lock_path(data_dir).is_file()
+    finally:
+        policy.release_operation_lock(data_dir, token)
+    assert not policy.operation_lock_path(data_dir).exists()
+
+
+def test_release_file_manifest_build_and_reclaim_reader_integration(
+    tmp_path: Path, builder: ModuleType
+) -> None:
+    from openvts_live.storage import storage_migration
+
+    release = tmp_path / "OpenVTS-Live"
+    (release / "runtime" / "app").mkdir(parents=True)
+    (release / "runtime" / "python" / "__pycache__").mkdir(parents=True)
+    (release / "skills" / "openvts-live").mkdir(parents=True)
+    (release / "data").mkdir()
+    (release / "OpenVTS-Live.exe").write_bytes(b"MZ" + b"\0" * 64)
+    (release / "runtime" / "app" / "launch_app.py").write_text(
+        "print('app')\n", encoding="utf-8"
+    )
+    (release / "runtime" / "app" / "release_manifest.json").write_text(
+        json.dumps({"name": "OpenVTS-Live", "version": "0.8.0", "layout": "packaged"}),
+        encoding="utf-8",
+    )
+    (release / "runtime" / "app" / "release_files.json").write_text(
+        "stale-manifest", encoding="utf-8"
+    )
+    (release / "runtime" / "python" / "python.exe").write_bytes(b"python-exe")
+    (release / "runtime" / "python" / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+    (release / "runtime" / "app" / "debug.log").write_text("temp log", encoding="utf-8")
+    (release / "runtime" / "app" / "scratch.tmp").write_bytes(b"temp")
+    (release / "skills" / "openvts-live" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+    (release / "data" / "user-voice.wav").write_bytes(b"user-data")
+
+    info = builder.write_release_file_manifest(release, version="0.8.0")
+    manifest_path = release / "runtime" / "app" / "release_files.json"
+    assert Path(info["path"]) == manifest_path
+    parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = parsed["files"]
+    assert set(files) == {
+        "OpenVTS-Live.exe",
+        "runtime/app/launch_app.py",
+        "runtime/app/release_manifest.json",
+        "runtime/python/python.exe",
+        "skills/openvts-live/SKILL.md",
+    }
+    assert not any(rel.startswith("data/") for rel in files)
+    assert "runtime/app/release_files.json" not in files
+    assert "runtime/app/debug.log" not in files
+    assert "runtime/app/scratch.tmp" not in files
+    assert "runtime/python/__pycache__/x.pyc" not in files
+    for rel, meta in files.items():
+        target = release / rel
+        assert meta["size"] == target.stat().st_size
+        assert meta["sha256"] == builder.sha256_file(target)
+    assert builder.verify_release_file_manifest(release) == []
+
+    loaded = storage_migration._load_program_file_manifest(release)
+    assert loaded is not None
+    assert set(loaded) == set(files)
+
+    old_root = tmp_path / "old" / "OpenVTS-Live"
+    new_root = tmp_path / "new" / "OpenVTS-Live"
+    shutil.copytree(release, old_root)
+    shutil.copytree(release, new_root)
+    (old_root / "OpenVTS-Live.exe").write_bytes(b"MZ-old")
+    (new_root / "OpenVTS-Live.exe").write_bytes(b"MZ-new")
+    unknown_skill = old_root / "skills" / "custom-user-skill.md"
+    unknown_skill.write_text("keep custom", encoding="utf-8")
+    modified_launcher = old_root / "runtime" / "app" / "launch_app.py"
+    modified_launcher.write_text("print('user modified')\n", encoding="utf-8")
+    outcome = storage_migration._reclaim_old_program_files(old_root, new_root)
+    assert outcome["failed"] == []
+    assert not (old_root / "OpenVTS-Live.exe").exists()
+    assert not (old_root / "runtime" / "python" / "python.exe").exists()
+    assert not (old_root / "runtime" / "app" / "release_manifest.json").exists()
+    assert not (old_root / "skills" / "openvts-live" / "SKILL.md").exists()
+    assert unknown_skill.read_text(encoding="utf-8") == "keep custom"
+    assert modified_launcher.read_text(encoding="utf-8") == "print('user modified')\n"
+    assert manifest_path and (old_root / "runtime" / "app" / "release_files.json").is_file()
+
+    (new_root / "runtime" / "python" / "python.exe").write_bytes(b"tampered")
+    tamper_problems = builder.verify_release_file_manifest(new_root)
+    assert any("mismatch" in item for item in tamper_problems)
 

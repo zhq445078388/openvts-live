@@ -139,6 +139,7 @@ _POSTPROCESS_LABELS: tuple[tuple[str, str, str], ...] = (
 TAB_LLM = "llm"
 TAB_VTS = "vts"
 TAB_VOICE = "voice"
+TAB_STORAGE = "storage"
 _TAB_NAME_TO_INDEX: dict[str, int] = {
     TAB_LLM: 0,
     "大模型": 0,
@@ -152,12 +153,17 @@ _TAB_NAME_TO_INDEX: dict[str, int] = {
     "声音与弹幕": 2,
     "声音": 2,
     "弹幕": 2,
+    TAB_STORAGE: 3,
+    "存储管理": 3,
+    "存储": 3,
+    "storage": 3,
 }
 
 # Retain unparented QThread workers until finished to avoid Qt abort on early close.
 _ACTIVE_PING_WORKERS: set[_PingWorker] = set()
 _ACTIVE_VOICELAB_WORKERS: set[VoiceEngineInstallWorker] = _ACTIVE_VOICE_INSTALL_WORKERS
 _ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
+_ACTIVE_STORAGE_WORKERS: set[Any] = set()
 
 
 def _resolve_bootstrap_voicelab_script() -> Path | None:
@@ -186,6 +192,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
         with_cosyvoice: bool = False,
         qwen_venv_dir: str = "",
         qwen_repos: tuple[str, ...] | None = None,
+        data_root: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -197,6 +204,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
             with_cosyvoice=with_cosyvoice,
             qwen_venv_dir=qwen_venv_dir,
             qwen_repos=qwen_repos or configured_repos(),
+            data_root=data_root,
             script_resolver=lambda t: (
                 _resolve_bootstrap_qwen_tts_script()
                 if t == "xhigh"
@@ -275,13 +283,37 @@ class _AudioDevicesWorker(QThread):
         self.completed.emit(outputs, inputs)
 
 
+class _StorageWorker(QThread):
+    """Run storage overview/migration/cleanup work without blocking the UI thread."""
+
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, task: Callable[[], Any], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._task = task
+
+    def run(self) -> None:
+        try:
+            result = self._task()
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
 def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
     """Cooperatively cancel and wait for in-flight SettingsDialog QThread workers."""
     import time as _time
 
     from PySide6.QtWidgets import QApplication
 
-    pools = (_ACTIVE_PING_WORKERS, _ACTIVE_VOICELAB_WORKERS, _ACTIVE_AUDIO_WORKERS)
+    pools = (
+        _ACTIVE_PING_WORKERS,
+        _ACTIVE_VOICELAB_WORKERS,
+        _ACTIVE_AUDIO_WORKERS,
+        _ACTIVE_STORAGE_WORKERS,
+    )
     workers: list[QThread] = []
     for pool in pools:
         for w in list(pool):
@@ -325,6 +357,7 @@ class SettingsDialog(QDialog):
     test_vts_connection_requested = Signal(str, int)
     voice_pack_changed = Signal(bool)
     llm_probe_changed = Signal(bool, str, str)
+    storage_migrated = Signal(object)
 
     def __init__(
         self,
@@ -356,6 +389,12 @@ class SettingsDialog(QDialog):
         self._voicelab_worker: _VoiceLabInstallWorker | None = None
         self._install_interrupt_confirmed = False
         self._audio_worker: _AudioDevicesWorker | None = None
+        self._storage_worker: _StorageWorker | None = None
+        self._storage_task_queue: list[tuple[Callable[[], Any], Callable[[Any], None]]] = []
+        self._storage_overview: dict[str, Any] | None = None
+        self._storage_last_result: dict[str, Any] | None = None
+        self._storage_status_note = ""
+        self._storage_detail_label: QLabel | None = None
         self._output_devices: list[Any] | None = None
         self._input_devices: list[Any] | None = None
         self._postprocess_checks: dict[str, QCheckBox] = {}
@@ -470,6 +509,8 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_llm_tab(), "大模型")
         self.tabs.addTab(self._build_vts_mcp_tab(), "VTube Studio")
         self.tabs.addTab(self._build_danmaku_voice_tab(), "声音与弹幕")
+        self.tabs.addTab(self._build_storage_tab(), "存储管理")
+        self.tabs.currentChanged.connect(self._on_settings_tab_changed)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -485,6 +526,458 @@ class SettingsDialog(QDialog):
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(self.save_btn)
         root.addLayout(footer)
+
+    # ------------------------------------------------------------------
+    # Storage management tab
+    # ------------------------------------------------------------------
+
+    def _build_storage_tab(self) -> QWidget:
+        scroll = QScrollArea(self.tabs)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.storage_scroll = scroll
+
+        page = QWidget(scroll)
+        layout = QVBoxLayout(page)
+        layout.setSpacing(12)
+
+        location_card, location_layout = make_card(page)
+        self.storage_location_card = location_card
+        location_title = QLabel("安装与数据位置", location_card)
+        location_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        location_layout.addWidget(location_title)
+        self.storage_root_label = QLabel("正在读取存储位置…", location_card)
+        self.storage_root_label.setWordWrap(True)
+        self.storage_root_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.storage_data_label = QLabel("", location_card)
+        self.storage_data_label.setWordWrap(True)
+        self.storage_data_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.storage_space_label = QLabel("", location_card)
+        self.storage_space_label.setWordWrap(True)
+        location_layout.addWidget(self.storage_root_label)
+        location_layout.addWidget(self.storage_data_label)
+        location_layout.addWidget(self.storage_space_label)
+        layout.addWidget(location_card)
+
+        usage_card, usage_layout = make_card(page)
+        self.storage_usage_card = usage_card
+        usage_title = QLabel("各项占用", usage_card)
+        usage_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        usage_layout.addWidget(usage_title)
+        self.storage_items_container = QWidget(usage_card)
+        self.storage_items_layout = QVBoxLayout(self.storage_items_container)
+        self.storage_items_layout.setContentsMargins(0, 0, 0, 0)
+        self.storage_items_layout.setSpacing(4)
+        usage_layout.addWidget(self.storage_items_container)
+        layout.addWidget(usage_card)
+
+        migrate_card, migrate_layout = make_card(page)
+        self.storage_migrate_card = migrate_card
+        migrate_title = QLabel("旧版资源迁移", migrate_card)
+        migrate_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        migrate_layout.addWidget(migrate_title)
+        migrate_hint = QLabel(
+            "旧版本可能把模型、缓存或语音环境留在了原来的安装位置。迁移会先复制并逐个校验，"
+            "确认无误后才切换配置。只有具备可信换盘交接、目标完整校验通过、无活动引用且"
+            "确认独占时，才会按清单逐文件回收旧程序、模型、虚拟环境和应用缓存；"
+            "用户录音、人设、记忆、共享 pip/uv/HF 缓存、自定义来源及链接目录都会保留。",
+            migrate_card,
+        )
+        migrate_hint.setWordWrap(True)
+        migrate_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        migrate_layout.addWidget(migrate_hint)
+        self.storage_migration_label = QLabel("尚未检查旧版资源。", migrate_card)
+        self.storage_migration_label.setWordWrap(True)
+        self.storage_migration_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        migrate_layout.addWidget(self.storage_migration_label)
+        migrate_buttons = QHBoxLayout()
+        migrate_buttons.setSpacing(8)
+        self.storage_migrate_btn = PushButton("检查并迁移旧版资源", migrate_card)
+        self.storage_migrate_btn.clicked.connect(self._on_migrate_storage)
+        self.storage_refresh_btn = PushButton("刷新占用", migrate_card)
+        self.storage_refresh_btn.clicked.connect(self._on_refresh_storage)
+        migrate_buttons.addWidget(self.storage_migrate_btn)
+        migrate_buttons.addWidget(self.storage_refresh_btn)
+        migrate_buttons.addStretch(1)
+        migrate_layout.addLayout(migrate_buttons)
+        layout.addWidget(migrate_card)
+
+        cleanup_card, cleanup_layout = make_card(page)
+        self.storage_cleanup_card = cleanup_card
+        cleanup_title = QLabel("安全清理", cleanup_card)
+        cleanup_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        cleanup_layout.addWidget(cleanup_title)
+        cleanup_hint = QLabel(
+            "只清理本程序安装目录内的临时文件、pip/uv 等下载缓存和已下载的更新安装包。"
+            "人设、声线、试听录音、记忆库、模型权重及外部共享缓存都会保留。",
+            cleanup_card,
+        )
+        cleanup_hint.setWordWrap(True)
+        cleanup_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        cleanup_layout.addWidget(cleanup_hint)
+        self.storage_cleanup_label = QLabel("尚未执行清理。", cleanup_card)
+        self.storage_cleanup_label.setWordWrap(True)
+        cleanup_layout.addWidget(self.storage_cleanup_label)
+        cleanup_buttons = QHBoxLayout()
+        cleanup_buttons.setSpacing(8)
+        self.storage_cleanup_btn = PushButton("安全清理临时与缓存", cleanup_card)
+        self.storage_cleanup_btn.clicked.connect(self._on_cleanup_storage)
+        cleanup_buttons.addWidget(self.storage_cleanup_btn)
+        cleanup_buttons.addStretch(1)
+        cleanup_layout.addLayout(cleanup_buttons)
+        layout.addWidget(cleanup_card)
+
+        shared_card, shared_layout = make_card(page)
+        self.storage_shared_card = shared_card
+        shared_title = QLabel("共享缓存位置（只读展示，不会自动删除）", shared_card)
+        shared_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #111827;")
+        shared_layout.addWidget(shared_title)
+        shared_hint = QLabel(
+            "旧版本或系统工具可能在用户目录留下共享 pip、uv、HuggingFace 缓存。"
+            "这里只展示路径与占用并可打开目录，不会自动删除，也不提供无差别清空按钮；"
+            "如需释放空间请先在系统中确认内容后手动处理。",
+            shared_card,
+        )
+        shared_hint.setWordWrap(True)
+        shared_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        shared_layout.addWidget(shared_hint)
+        self.storage_shared_container = QWidget(shared_card)
+        self.storage_shared_layout = QVBoxLayout(self.storage_shared_container)
+        self.storage_shared_layout.setContentsMargins(0, 0, 0, 0)
+        self.storage_shared_layout.setSpacing(4)
+        shared_layout.addWidget(self.storage_shared_container)
+        layout.addWidget(shared_card)
+        layout.addStretch(1)
+
+        scroll.setWidget(page)
+        return scroll
+
+    def _on_settings_tab_changed(self, index: int) -> None:
+        if index == 3 and not self._storage_loaded:
+            self._start_storage_task(self._build_storage_overview, self._apply_storage_overview)
+
+    @property
+    def _storage_loaded(self) -> bool:
+        return self._storage_overview is not None
+
+    def _build_storage_overview(self) -> dict[str, Any]:
+        from openvts_live.storage.storage_policy import storage_overview
+
+        return storage_overview(self.repo.base_dir)
+
+    def _start_storage_task(
+        self,
+        task: Callable[[], Any],
+        on_success: Callable[[Any], None],
+    ) -> None:
+        self._storage_task_queue.append((task, on_success))
+        self._set_storage_busy(True)
+        self._pump_storage_queue()
+
+    def _pump_storage_queue(self) -> None:
+        if self._storage_worker is not None or not self._storage_task_queue:
+            self._update_storage_busy()
+            return
+        task, on_success = self._storage_task_queue.pop(0)
+        worker = _StorageWorker(task, self)
+        self._storage_worker = worker
+        _ACTIVE_STORAGE_WORKERS.add(worker)
+        state: dict[str, Any] = {"handled": False}
+
+        def _succeeded(result: Any) -> None:
+            if state["handled"]:
+                return
+            state["handled"] = True
+            try:
+                on_success(result)
+            except Exception as exc:
+                self._on_storage_task_failed(str(exc))
+
+        def _failed(message: str) -> None:
+            if state["handled"]:
+                return
+            state["handled"] = True
+            self._on_storage_task_failed(message)
+
+        def _finished() -> None:
+            if not state["handled"]:
+                self._on_storage_task_failed("存储任务未返回结果")
+            _ACTIVE_STORAGE_WORKERS.discard(worker)
+            with contextlib.suppress(RuntimeError):
+                worker.deleteLater()
+            if self._storage_worker is worker:
+                self._storage_worker = None
+            self._pump_storage_queue()
+
+        worker.succeeded.connect(_succeeded)
+        worker.failed.connect(_failed)
+        worker.finished.connect(_finished)
+        worker.start()
+
+    def _on_storage_task_failed(self, message: str) -> None:
+        if hasattr(self, "storage_migration_label"):
+            self.storage_migration_label.setText(f"存储操作失败：{message}")
+        if hasattr(self, "storage_cleanup_label"):
+            self.storage_cleanup_label.setText(f"存储操作失败：{message}")
+
+    def _set_storage_busy(self, busy: bool) -> None:
+        for name in ("storage_migrate_btn", "storage_refresh_btn", "storage_cleanup_btn"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.setEnabled(not busy)
+
+    def _update_storage_busy(self) -> None:
+        busy = self._storage_worker is not None or bool(self._storage_task_queue)
+        self._set_storage_busy(busy)
+
+    def _apply_storage_overview(self, overview: dict[str, Any]) -> None:
+        self._storage_overview = dict(overview)
+        self.storage_root_label.setText(f"安装目录：{overview.get('install_root', '')}")
+        self.storage_data_label.setText(f"数据目录：{overview.get('data_dir', '')}")
+        writable = "可写" if overview.get("writable") else "当前不可写"
+        self.storage_space_label.setText(
+            f"所在磁盘可用空间：{overview.get('available_text', '0 B')}（{writable}）"
+        )
+        while self.storage_items_layout.count():
+            item = self.storage_items_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        for entry in overview.get("items", []):
+            row = QWidget(self.storage_items_container)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            label = QLabel(str(entry.get("label_zh", "")), row)
+            label.setToolTip(str(entry.get("path", "")))
+            size_label = QLabel(str(entry.get("size_text", "0 B")), row)
+            note = QLabel("", row)
+            note.setStyleSheet(MUTED_TEXT_STYLE)
+            if entry.get("outside_data_dir"):
+                note.setText("外部自定义路径（保留，不自动删除）")
+            elif not entry.get("exists"):
+                note.setText("未创建")
+            row_layout.addWidget(label)
+            row_layout.addStretch(1)
+            row_layout.addWidget(note)
+            row_layout.addWidget(size_label)
+            self.storage_items_layout.addWidget(row)
+
+        while self.storage_shared_layout.count():
+            item = self.storage_shared_layout.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
+        for entry in overview.get("shared_items", []):
+            row = QWidget(self.storage_shared_container)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            path_text = str(entry.get("path", ""))
+            label = QLabel(
+                f"{entry.get('label_zh', '共享缓存')}：{path_text}",
+                row,
+            )
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            note = QLabel(
+                "共享缓存，不会自动删除" + ("" if entry.get("exists") else "（未创建）"),
+                row,
+            )
+            note.setStyleSheet(MUTED_TEXT_STYLE)
+            size_label = QLabel(str(entry.get("size_text", "0 B")), row)
+            open_btn = PushButton("打开目录", row)
+            open_btn.setEnabled(bool(entry.get("exists")))
+            open_btn.clicked.connect(
+                lambda _checked=False, target=path_text: self._open_storage_directory(target)
+            )
+            row_layout.addWidget(label, 1)
+            row_layout.addWidget(note)
+            row_layout.addWidget(size_label)
+            row_layout.addWidget(open_btn)
+            self.storage_shared_layout.addWidget(row)
+
+        migration = overview.get("migration") or {}
+        if migration:
+            summary = migration.get("summary") or {}
+            finished = migration.get("finished_at") or migration.get("started_at") or "未知时间"
+            lines = [
+                f"上次迁移（{finished}）："
+                f"{migration.get('message_zh') or migration.get('status') or '已完成'}",
+                "结果：迁移 {migrated} 项，释放旧文件 {freed}，保留自定义/外部 {kept} 项，"
+                "冲突 {conflicts} 项，失败 {errors} 项。".format(
+                    migrated=summary.get("migrated", 0),
+                    freed=self._format_storage_size(summary.get("freed_bytes", 0)),
+                    kept=summary.get("kept_custom", 0),
+                    conflicts=summary.get("conflicts", 0),
+                    errors=summary.get("errors", 0),
+                ),
+            ]
+            detail_items = []
+            for item in migration.get("items", [])[:6]:
+                status = item.get("status", "")
+                kind = item.get("kind", item.get("key", ""))
+                reason = item.get("reason", "")
+                detail_items.append(f"• {kind}: {status}" + (f"（{reason}）" if reason else ""))
+            if detail_items:
+                lines.append("\n".join(detail_items))
+            reclaim = migration.get("reclaim") or {}
+            if reclaim.get("freed_bytes"):
+                lines.append(
+                    "实际回收旧副本："
+                    f"{self._format_storage_size(reclaim.get('freed_bytes', 0))}"
+                    f"（{reclaim.get('removed_files', 0)} 个文件）"
+                )
+            reclaim_failed = reclaim.get("failed") or []
+            if reclaim_failed:
+                lines.append(
+                    f"旧文件回收部分失败：{len(reclaim_failed)} 项未完全删除，旧副本已保留。"
+                )
+            kept_reasons: list[str] = []
+            for keep in reclaim.get("kept", []):
+                reason = str(keep.get("reason", "")).strip()
+                if reason and reason not in kept_reasons:
+                    kept_reasons.append(reason)
+            if kept_reasons:
+                lines.append("保留说明：" + "；".join(kept_reasons[:3]))
+            if self._storage_status_note:
+                lines.append(self._storage_status_note)
+            self.storage_migration_label.setText("\n".join(lines))
+        elif self._storage_last_result:
+            last_message = str(self._storage_last_result.get("message_zh", ""))
+            self.storage_migration_label.setText(last_message)
+        else:
+            self.storage_migration_label.setText("尚未发现需要迁移的旧版资源。")
+
+        cleanup = overview.get("last_cleanup") or {}
+        if cleanup:
+            self.storage_cleanup_label.setText(
+                f"上次清理：{cleanup.get('finished_at', '')}，释放 "
+                f"{self._format_storage_size(cleanup.get('freed_bytes', 0))}"
+            )
+
+    def _format_storage_size(self, value: Any) -> str:
+        from openvts_live.storage.storage_policy import format_bytes
+
+        try:
+            return format_bytes(int(value or 0))
+        except (TypeError, ValueError):
+            return "0 B"
+
+    def _open_storage_directory(self, path: str) -> None:
+        target = Path(path)
+        if not target.exists():
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def _on_refresh_storage(self) -> None:
+        self._set_storage_busy(True)
+        self._start_storage_task(self._build_storage_overview, self._finish_storage_refresh)
+
+    def _finish_storage_refresh(self, overview: dict[str, Any]) -> None:
+        self._apply_storage_overview(overview)
+
+    def _on_migrate_storage(self) -> None:
+        self._storage_status_note = ""
+        self._set_storage_busy(True)
+        self.storage_migration_label.setText("正在检查并迁移旧版资源，请稍候…")
+
+        def _task() -> dict[str, Any]:
+            from openvts_live.storage.storage_migration import migrate_storage
+
+            return migrate_storage(self.repo.base_dir)
+
+        self._start_storage_task(_task, self._finish_storage_migration)
+
+    def _finish_storage_migration(self, report: dict[str, Any]) -> None:
+        self._storage_last_result = dict(report)
+        config_changed = False
+        for entry in report.get("items", []):
+            key = str(entry.get("key", ""))
+            key_changed = key in {
+                "tts_runtime_dir",
+                "stt_models_dir",
+                "tts_qwen_venv_dir",
+                "data_dir",
+                "token_path",
+                "legacy_config",
+            } or key.endswith("#qwen_tts_venv")
+            if entry.get("status") in {"migrated", "repointed"} and key_changed:
+                config_changed = True
+                break
+        if config_changed:
+            with contextlib.suppress(Exception):
+                fresh = self.repo.load_config()
+                for attr_name in ("tts_runtime_dir", "stt_models_dir", "tts_qwen_venv_dir"):
+                    if hasattr(fresh.audio, attr_name):
+                        setattr(
+                            self._config.audio,
+                            attr_name,
+                            getattr(fresh.audio, attr_name),
+                        )
+                if hasattr(fresh, "vts") and hasattr(self._config, "vts"):
+                    self._config.vts.token_path = fresh.vts.token_path
+                self._config.data_dir = fresh.data_dir
+        if report.get("blocker_message"):
+            self._storage_status_note = str(report["blocker_message"])
+            self.storage_migration_label.setText(self._storage_status_note)
+        elif config_changed:
+            self._storage_status_note = (
+                "语音引擎已按新位置刷新，正在使用的语音模型会重新加载；"
+                "若当前有排队中的合成任务，建议重启应用。"
+            )
+            self.storage_migration_label.setText(self._storage_status_note)
+            self.storage_migrated.emit(report)
+        self._start_storage_task(
+            self._build_storage_overview,
+            self._finish_storage_action_refresh,
+        )
+
+    def _on_cleanup_storage(self) -> None:
+        if self._voicelab_worker is not None and self._voicelab_worker.isRunning():
+            self.storage_cleanup_label.setText("语音组件正在安装，请等待完成后再清理。")
+            return
+        self.storage_cleanup_label.setText("正在安全清理临时文件与下载缓存…")
+
+        def _task() -> dict[str, Any]:
+            from openvts_live.storage.storage_policy import cleanup_storage
+
+            return cleanup_storage(self.repo.base_dir)
+
+        self._start_storage_task(_task, self._finish_storage_cleanup)
+
+    def _finish_storage_cleanup(self, report: dict[str, Any]) -> None:
+        from openvts_live.storage.storage_policy import format_bytes
+
+        self._storage_last_result = dict(report)
+        if report.get("status") == "busy" or report.get("busy"):
+            self.storage_cleanup_label.setText(
+                str(report.get("message_zh") or "当前有安装或下载任务正在进行，请稍后再清理。")
+            )
+        else:
+            self.storage_cleanup_label.setText(
+                f"安全清理完成：释放 {format_bytes(report.get('freed_bytes', 0))}，"
+                f"删除 {report.get('removed_files', 0)} 个文件。"
+            )
+        self._start_storage_task(
+            self._build_storage_overview,
+            self._finish_storage_action_refresh,
+        )
+
+    def _finish_storage_action_refresh(self, overview: dict[str, Any]) -> None:
+        self._apply_storage_overview(overview)
+
+    def _on_storage_task_finished(self) -> None:
+        self._update_storage_busy()
+
+    def _refresh_storage_sync(self) -> dict[str, Any]:
+        """Synchronous helper for headless tests and deterministic UI updates."""
+        overview = self._build_storage_overview()
+        self._apply_storage_overview(overview)
+        return overview
 
     def _build_llm_tab(self) -> QWidget:
         page = QWidget(self.tabs)
@@ -1858,6 +2351,14 @@ class SettingsDialog(QDialog):
 
     def _start_voicelab_install(self, *, tier: str | None = None) -> None:
         self._stop_voicelab_worker()
+        with contextlib.suppress(Exception):
+            from openvts_live.storage.storage_migration import migration_block_message
+
+            block_message = migration_block_message(self.repo.base_dir)
+            if block_message:
+                self.voicelab_progress_label.setText(block_message)
+                self.voicelab_install_btn.setEnabled(True)
+                return
         cancel_event = threading.Event()
         self.voicelab_install_btn.setEnabled(False)
         self.voicelab_cancel_btn.setVisible(True)
@@ -1887,6 +2388,7 @@ class SettingsDialog(QDialog):
             tier=selected_tier,
             qwen_venv_dir=qwen_venv_dir,
             qwen_repos=configured_repos(self._config.audio),
+            data_root=str(self.repo.base_dir),
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)

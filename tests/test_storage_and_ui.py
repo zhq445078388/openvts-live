@@ -418,6 +418,7 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
         "大模型",
         "VTube Studio",
         "声音与弹幕",
+        "存储管理",
     ]
     assert settings.provider_combo.count() == len(LATEST_2026_PROVIDER_PRESETS)
     assert settings.chat_effort_combo.currentData() == ThinkingEffort.LOW.value

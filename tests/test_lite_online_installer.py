@@ -122,6 +122,7 @@ def test_lite_stage_excludes_runtime_python_and_bundles_wheel(
         "bootstrap_portable.ps1",
         "pyproject.toml",
         "release_manifest.json",
+        "release_files.json",
     ):
         assert (lite_dir / "runtime" / "app" / name).is_file(), name
     assert (lite_dir / "runtime" / "assets" / "openvts-live.ico").is_file()
@@ -308,10 +309,13 @@ def test_nsis_script_lite_branch_and_safety_guards() -> None:
     assert '!insertmacro MUI_LANGUAGE "SimpChinese"' in text
     assert text.count('RMDir /r "$INSTDIR\\data"') == 2
     assert "/DELETEUSERDATA" in text
-    assert 'RMDir /r "$INSTDIR\\runtime"' in text
-    assert 'RMDir /r "$INSTDIR\\runtime\\app"' in text
-    assert 'RMDir /r "$INSTDIR\\runtime\\assets"' in text
-    assert 'RMDir /r "$INSTDIR\\skills"' in text
+    assert 'RMDir /r "$INSTDIR\\runtime"' not in text
+    assert 'RMDir /r "$INSTDIR\\runtime\\app"' not in text
+    assert 'RMDir /r "$INSTDIR\\runtime\\assets"' not in text
+    assert 'RMDir /r "$INSTDIR\\skills"' not in text
+    assert "!insertmacro OpenVtsUpgradePayload" in text
+    assert "Function CheckInstallPathNoReparse" in text
+    assert "-UninstallRemoveProgramRoot" in text
     assert 'File /r "${SOURCE_DIR}\\runtime\\*"' in text
     assert 'IfFileExists "$INSTDIR\\runtime\\python\\python.exe" ovts_est_size_done 0' in text
     assert "ovts_est_size_done:" in text

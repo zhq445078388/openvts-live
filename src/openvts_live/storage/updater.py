@@ -974,9 +974,78 @@ def download_update(
     urlopen_fn: Callable[[str, float], Any] | None = None,
     max_bytes: int = MAX_UPDATE_BYTES,
 ) -> dict[str, Any]:
+    """Download an update package under the shared storage operation lock."""
+    from openvts_live.storage.storage_policy import (
+        StorageError,
+        acquire_operation_lock,
+        release_operation_lock,
+    )
+
+    dest_path = Path(destination_dir)
+    lock_root = dest_path
+    if dest_path.name.lower() == "updates" and dest_path.parent.name.lower() == "runtime":
+        lock_root = dest_path.parent.parent
+    elif dest_path.parent != dest_path:
+        env_root = os.environ.get("OPENVTS_APP_ROOT", "").strip()
+        lock_root = Path(env_root) / "data" if env_root else dest_path.parent
+    token: str | None = None
+    try:
+        token = acquire_operation_lock(lock_root, "update_download")
+    except StorageError as exc:
+        raise UpdateError(str(exc)) from exc
+    try:
+        return _download_update_impl(
+            asset,
+            destination_dir,
+            filename=filename,
+            expected_sha256=expected_sha256,
+            mode=mode,
+            explicit_mirror=explicit_mirror,
+            probe_fn=probe_fn,
+            progress_callback=progress_callback,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            resolver=resolver,
+            opener=opener,
+            urlopen_fn=urlopen_fn,
+            max_bytes=max_bytes,
+        )
+    finally:
+        if token is not None:
+            release_operation_lock(lock_root, token)
+
+
+def _download_update_impl(
+    asset: ReleaseAsset | dict[str, Any] | str,
+    destination_dir: str | Path,
+    *,
+    filename: str | None = None,
+    expected_sha256: str | None = None,
+    mode: str | None = None,
+    explicit_mirror: str | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
+    timeout: float = 60.0,
+    cancel_event: threading.Event | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
+    opener: urllib.request.OpenerDirector | None = None,
+    urlopen_fn: Callable[[str, float], Any] | None = None,
+    max_bytes: int = MAX_UPDATE_BYTES,
+) -> dict[str, Any]:
     """Download an update package through the mirror chain with optional SHA-256 checks."""
     resolved_asset = _coerce_asset(asset)
     dest_dir = Path(destination_dir)
+    from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
+
+    try:
+        ensure_storage_ready(
+            dest_dir,
+            int(resolved_asset.size or 0),
+            purpose="下载更新包",
+            reserve_bytes=16 * 1024 * 1024,
+        )
+    except StorageError as exc:
+        raise UpdateError(str(exc)) from exc
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_name = _safe_filename(filename or resolved_asset.name)
     expected = normalize_sha256(expected_sha256 or resolved_asset.sha256)

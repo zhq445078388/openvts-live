@@ -442,6 +442,7 @@ class VoiceEngineInstallWorker(QThread):
         with_cosyvoice: bool = False,
         qwen_venv_dir: str = "",
         qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
+        data_root: str = "",
         script_resolver: Callable[[str], Path | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -450,6 +451,7 @@ class VoiceEngineInstallWorker(QThread):
         self._python_exe = python_exe
         self._cancel_event = cancel_event
         self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
+        self._data_root = str(data_root or "").strip()
         self._script_resolver = script_resolver
         self._qwen_repos = qwen_repos
 
@@ -558,7 +560,21 @@ class VoiceEngineInstallWorker(QThread):
         ]
         if self._tier != "xhigh" and self._with_cosyvoice:
             cmd.append("-WithCosyVoice")
+        data_root_arg = self._lock_data_root()
+        if data_root_arg:
+            cmd.extend(["-DataRoot", data_root_arg])
         return cmd
+
+    def _lock_data_root(self) -> str:
+        if self._data_root:
+            return self._data_root
+        runtime_path = Path(self._runtime_dir).expanduser()
+        if runtime_path.name.lower() == "tts_runtime":
+            return str(runtime_path.parent)
+        env_root = os.environ.get("OPENVTS_APP_ROOT", "").strip()
+        if env_root:
+            return str(Path(env_root) / "data")
+        return str(runtime_path.parent if runtime_path.parent != runtime_path else runtime_path)
 
     def _evaluate_result(
         self,
@@ -615,10 +631,19 @@ class VoiceEngineInstallWorker(QThread):
             if self._cancel_event.is_set():
                 self._emit_cancelled()
                 return
+            detail = str(exc)
+            if (
+                "磁盘空间不足" in detail
+                or "目标位置不可写" in detail
+                or "正在进行" in detail
+            ):
+                friendly_message = detail
+            else:
+                friendly_message = "模型下载失败，请检查网络和磁盘剩余空间后重试。"
             self.completed.emit({
                 "success": False, "cancelled": False, "tier": self._tier,
-                "message_zh": "模型下载失败，请检查网络和磁盘剩余空间后重试。",
-                "raw_error": str(exc), "status": status,
+                "message_zh": friendly_message,
+                "raw_error": detail, "status": status,
             })
             return
         self.completed.emit({
@@ -629,6 +654,24 @@ class VoiceEngineInstallWorker(QThread):
     def run(self) -> None:
         if self._cancel_event.is_set():
             self._emit_cancelled()
+            return
+        try:
+            from openvts_live.storage.storage_migration import migration_block_message
+
+            migration_message = migration_block_message(Path(self._lock_data_root()))
+        except Exception:
+            migration_message = ""
+        if migration_message:
+            self.completed.emit(
+                {
+                    "success": False,
+                    "cancelled": False,
+                    "tier": self._tier,
+                    "message_zh": migration_message,
+                    "raw_error": migration_message,
+                    "status": self._check_status(),
+                }
+            )
             return
         if self._tier == "xhigh":
             status = self._check_status()
@@ -672,7 +715,22 @@ class VoiceEngineInstallWorker(QThread):
             self._emit_cancelled()
             return
         guard: _ProcessTreeGuard | None = None
+        lock_token: str | None = None
         try:
+            from openvts_live.storage.storage_policy import (
+                acquire_operation_lock,
+                release_operation_lock,
+            )
+
+            lock_data_root = self._lock_data_root()
+            lock_token = acquire_operation_lock(
+                lock_data_root,
+                "voice_install",
+                info=f"tier={self._tier}",
+            )
+            child_env = os.environ.copy()
+            child_env["OPENVTS_OPERATION_LOCK_TOKEN"] = lock_token
+            kwargs["env"] = child_env
             proc = subprocess.Popen(cmd, **kwargs)
             guard = _ProcessTreeGuard(proc)
             with self._proc_lock:
@@ -714,6 +772,8 @@ class VoiceEngineInstallWorker(QThread):
                     if stage:
                         self.progress.emit(-1, stage)
             code = proc.wait()
+            release_operation_lock(lock_data_root, lock_token)
+            lock_token = None
             status = self._check_status()
             if code == 0 and self._tier == "xhigh" and status.get("engine_ready"):
                 self._download_qwen_models(status, repair=not status.get("missing_models"))
@@ -736,17 +796,30 @@ class VoiceEngineInstallWorker(QThread):
         except Exception as exc:
             from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
 
+            detail = str(exc)
+            is_storage_error = (
+                "磁盘空间不足" in detail
+                or "目标位置不可写" in detail
+                or "请等待完成后再操作" in detail
+            )
             self.completed.emit(
                 {
                     "success": False,
                     "cancelled": self._cancel_event.is_set(),
                     "tier": self._tier,
-                    "message_zh": f"安装没能开始：{friendly_error_zh(exc)}",
-                    "raw_error": str(exc),
+                    "message_zh": (
+                        detail if is_storage_error else f"安装没能开始：{friendly_error_zh(exc)}"
+                    ),
+                    "raw_error": detail,
                     "status": self._check_status(),
                 }
             )
         finally:
+            if lock_token is not None:
+                with contextlib.suppress(Exception):
+                    from openvts_live.storage.storage_policy import release_operation_lock
+
+                    release_operation_lock(self._lock_data_root(), lock_token)
             if guard is not None:
                 if self._cancel_event.is_set():
                     guard.terminate()

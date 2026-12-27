@@ -3278,6 +3278,7 @@ class OpenVTSMainWindow(FluentWindow):
         dialog.test_vts_connection_requested.connect(self._on_test_vts_connection_requested)
         dialog.voice_pack_changed.connect(self._on_settings_voice_pack_changed)
         dialog.llm_probe_changed.connect(self._on_settings_llm_probe_changed)
+        dialog.storage_migrated.connect(self._on_storage_migrated)
         if exec_dialog:
             try:
                 dialog.exec()
@@ -3673,6 +3674,20 @@ class OpenVTSMainWindow(FluentWindow):
                 pool.add(t)
                 t.start()
 
+    def _on_storage_migrated(self, report: object) -> None:
+        """Rebuild the active TTS engine after settings-page storage migration."""
+        del report
+        try:
+            cfg = self.repo.load_config()
+        except Exception:
+            return
+        invalidate_cached_preview_engine()
+        self._on_settings_saved(cfg)
+        refresh_voice = getattr(self, "_refresh_voice_readiness_ui", None)
+        if callable(refresh_voice):
+            with contextlib.suppress(Exception):
+                refresh_voice()
+
     def _on_settings_saved(self, cfg: object) -> None:
         vts_cfg = getattr(cfg, "vts", None)
         profile = getattr(vts_cfg, "tracking_profile", None)
@@ -3825,7 +3840,101 @@ class OpenVTSMainWindow(FluentWindow):
         super().closeEvent(event)
 
 
-def launch_desktop_app(
+def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
+    """Run legacy storage migration off the UI paint path with a responsive progress dialog."""
+    try:
+        from openvts_live.storage.storage_migration import (
+            migrate_storage,
+            needs_migration,
+            plan_storage_migration,
+        )
+
+        legacy_temp = os.environ.get("OPENVTS_INHERITED_SYSTEM_TEMP") or None
+        plan = plan_storage_migration(
+            resolved_dir,
+            legacy_system_temp=legacy_temp,
+        )
+        if not needs_migration(plan):
+            # Still perform lightweight stale app-temp/staging cleanup on startup.
+            return migrate_storage(resolved_dir, progress=None, legacy_system_temp=legacy_temp)
+        headless = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        if headless:
+            return migrate_storage(
+                resolved_dir,
+                progress=None,
+                legacy_system_temp=legacy_temp,
+            )
+
+        import queue as _queue
+
+        dialog = QDialog()
+        dialog.setWindowTitle("正在整理旧版资源")
+        dialog.setModal(False)
+        dialog.resize(460, 150)
+        layout = QVBoxLayout(dialog)
+        heading = QLabel("正在把旧版模型和缓存安全迁移到当前安装目录…", dialog)
+        heading.setWordWrap(True)
+        detail = QLabel("迁移前会校验文件，完成前不会删除旧文件。", dialog)
+        detail.setWordWrap(True)
+        bar = QProgressBar(dialog)
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        layout.addWidget(heading)
+        layout.addWidget(detail)
+        layout.addWidget(bar)
+        dialog.show()
+        app = QApplication.instance()
+
+        progress_queue: _queue.Queue[tuple[int, str]] = _queue.Queue()
+        result_box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                result_box["report"] = migrate_storage(
+                    resolved_dir,
+                    progress=lambda pct, msg: progress_queue.put((pct, msg)),
+                    legacy_system_temp=legacy_temp,
+                )
+            except Exception as exc:  # pragma: no cover - defensive UI guard
+                result_box["error"] = str(exc)
+
+        worker = threading.Thread(target=_worker, name="openvts-storage-migration", daemon=True)
+        worker.start()
+        last_pct = 0
+        while worker.is_alive():
+            if app is not None:
+                app.processEvents()
+            while True:
+                try:
+                    pct, msg = progress_queue.get_nowait()
+                except _queue.Empty:
+                    break
+                last_pct = max(last_pct, min(100, int(pct)))
+                bar.setValue(last_pct)
+                detail.setText(msg)
+            time.sleep(0.02)
+        worker.join(timeout=1.0)
+        while True:
+            try:
+                pct, msg = progress_queue.get_nowait()
+            except _queue.Empty:
+                break
+            bar.setValue(max(bar.value(), min(100, int(pct))))
+            detail.setText(msg)
+        dialog.close()
+        dialog.deleteLater()
+        if app is not None:
+            app.processEvents()
+        if "error" in result_box:
+            logger.warning("Startup storage migration failed: %s", result_box["error"])
+            return None
+        return result_box.get("report")
+    except Exception as exc:
+        logger.warning("Startup storage migration skipped: %s", exc)
+        return None
+
+
+def _launch_desktop_app_impl(
     base_dir: str | Path = "data",
     *,
     data_dir: str | Path | None = None,
@@ -3864,6 +3973,22 @@ def launch_desktop_app(
     setThemeColor("#0067c0")
 
     from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+
+    migration_report = _run_startup_storage_migration(Path(resolved_dir))
+    blocker_message = ""
+    if migration_report and migration_report.get("blocked"):
+        blocker_message = str(migration_report.get("blocker_message") or "")
+    if not blocker_message:
+        with contextlib.suppress(Exception):
+            from openvts_live.storage.storage_migration import migration_block_message
+
+            blocker_message = migration_block_message(Path(resolved_dir))
+    if blocker_message:
+        from openvts_live.storage.storage_migration import StorageMigrationIncomplete
+
+        raise StorageMigrationIncomplete(blocker_message)
+    if migration_report and migration_report.get("status") not in {None, "noop", "busy"}:
+        logger.info("Storage migration: %s", migration_report.get("message_zh", ""))
 
     repo = AssetRepository(base_dir=resolved_dir)
     ensure_builtin_assets(repo)
@@ -4022,6 +4147,31 @@ def launch_desktop_app(
                     loop.run_until_complete(bootstrap_task)
             loop.run_until_complete(_shutdown_vts())
     return 0
+
+
+def launch_desktop_app(
+    base_dir: str | Path = "data",
+    *,
+    data_dir: str | Path | None = None,
+    connect_vts: bool = True,
+    vts_profile: str | None = None,
+) -> int:
+    """Apply install-root environment confinement around the desktop application."""
+    from openvts_live.storage.storage_policy import (
+        apply_storage_environment,
+        restore_environment,
+    )
+
+    resolved_dir = data_dir if data_dir is not None else base_dir
+    _paths, undo = apply_storage_environment(resolved_dir, purpose="启动桌面应用")
+    try:
+        return _launch_desktop_app_impl(
+            resolved_dir,
+            connect_vts=connect_vts,
+            vts_profile=vts_profile,
+        )
+    finally:
+        restore_environment(undo)
 
 
 __all__ = [

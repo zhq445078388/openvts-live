@@ -25,7 +25,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.2.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.3.exe` 或轻量在线安装版 `OpenVTS-Live-Lite-Setup-0.7.3.exe`（安装向导），或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 **创建声音**里的「试听档位」只影响本窗口，换档时保留素材和比例。超高档开播检查会核对内置声音和声音克隆两套模型，合计约 9.07 GB。试听时只需下载所选声音需要的模型。旧版如无法读取 M4A，请在语音设置中点击「重新检查 / 修复」来更新独立环境中的 PyAV。自定义模型请使用完整的本地目录或已缓存的模型。
 
@@ -39,7 +39,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 > **关于 Python 版本**：当前便携包使用 **Python 3.11.9**。`mcp 2.4.0`、`numpy 2.4.6`、`websockets 17.4` 均要求 Python >= 3.11，且项目代码使用了 `enum.StrEnum`（Python 3.11+），因此不能直接降级到 Python 3.10；如需 3.10 支持，需要单独评估回移方案。
 >
-> **升级与卸载**：重复运行 NSIS 安装包会刷新 `OpenVTS-Live.exe`、`skills\` 与 `runtime\`，并完整保留个人 `data\` 数据。卸载时默认保留 `data\`；如需静默卸载并同时删除个人数据，可执行 `uninst.exe /S /DELETEUSERDATA`。
+> **升级与卸载**：重复运行 NSIS 安装包会按逐文件清单合并更新 `OpenVTS-Live.exe`、`runtime\` 与 `skills\`。官方程序文件先暂存校验 SHA-256 再原子替换，临时回滚副本成功后即清理，正常多次升级不会积累旧版副本（旧包无清单但能确认的旧安装标准入口也按正常升级处理）。只有具备可靠证据的用户修改/自定义文件以及无关目录/文件同名冲突才会持久备份到 `data\runtime\upgrade-backups\` 并通过 `RESTORE.txt` 明示恢复位置；未知文件保留原位，个人 `data\` 完整保留，旧程序目录不会被递归清空。卸载时默认保留 `data\`，按清单仅移除未修改的官方程序文件；如需静默卸载并同时删除个人数据，可执行 `uninst.exe /S /DELETEUSERDATA`。
 
 ### 发布文件夹里都是什么？
 
@@ -57,6 +57,10 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 ## 配置与隐私
 
 所有运行配置、API Key、VTS 认证令牌、SQLite 记忆库与本地模型均保存在 `data/` 目录下（已在 [.gitignore](.gitignore) 中默认忽略，不会提交到 Git）。所有本地服务默认仅绑定 `127.0.0.1`。启动异常与自动维护结果会写入 `data\logs\launch.log`（敏感信息自动脱敏）。使用前请阅读 [SECURITY.md](SECURITY.md)。
+
+安装到其他磁盘时，临时文件、pip/uv 下载缓存、托管 Python、Torch/HuggingFace/ModelScope 缓存、四档语音模型与识别模型也会统一放在当前安装目录的 `data/` 下，不会修改系统环境变量或把下载写回系统盘。启动时会安全迁移可识别的旧版模型与缓存，并在确认旧副本已验证冗余且本程序独占后按清单回收；设置 → 存储管理会展示各项占用、实际释放字节、保留原因和安全清理，并单独展示共享 pip/uv/HuggingFace 缓存位置与占用（只读展示，可打开目录，不自动删除或无差别清空）。共享缓存、外部自定义路径、试听录音与未知文件不会被整删。详见 [docs/storage-management.md](docs/storage-management.md)。
+
+Windows 卸载确认界面另提供默认不勾选的“同时删除已下载的模型和缓存”选项（勾选后重装需重新下载，且与删除全部个人数据选项独立）；勾选时只逐文件清理本安装可识别的已下载模型与应用缓存，保留用户录音、人设、配置、自建文件、外部/共享缓存和链接。同目录升级或换盘目标已有内容时，安装器按新构建逐文件清单合并，官方文件（含根入口 exe）暂存校验后原地替换并清理临时回滚副本，仅对可证明的用户修改/自定义冲突及目录/文件同名冲突持久备份（恢复位置会明示），不再递归清空 `skills` 或 `runtime`；卸载也只按清单删除未修改的官方程序文件，保留用户新增/修改文件。
 
 ## 开发者与命令行进阶
 
@@ -249,8 +253,9 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.7.2-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.2.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、升级自动锁定原目录并保留 `data/`、卸载默认保留 `data/` 并支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-0.7.3-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.3.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、运行数据与缓存统一放入所选安装目录、升级支持原地或换盘并按逐文件清单校验合并（仅对可靠用户修改/自定义冲突与目录/文件同名冲突备份，保留 `data/` 与用户新增/修改文件）、卸载可选清理已下载模型和缓存并只按清单删除未修改官方程序文件，默认保留 `data/`，支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-Lite-Setup-0.7.3.exe` — 轻量在线安装版（安装包约 1 MB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。

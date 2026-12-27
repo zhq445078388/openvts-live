@@ -22,6 +22,9 @@ param(
     [string]$PythonExe = '',
 
     [Parameter(Mandatory = $false)]
+    [string]$DataRoot = '',
+
+    [Parameter(Mandatory = $false)]
     [ValidateSet('auto', 'cpu', 'gpu', 'cuda', 'rocm')]
     [string]$DeviceMode = 'auto',
 
@@ -40,6 +43,12 @@ try {
 } catch { }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$StorageCommon = Join-Path $PSScriptRoot 'storage_common.ps1'
+if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
+    throw ("缺少存储公共模块：{0}" -f $StorageCommon)
+}
+. $StorageCommon
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
@@ -558,6 +567,22 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = Join-Path (Get-Location).Path 'data\tts_runtime'
 }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+$IsPackagedLayout = ((Split-Path -Leaf $PSScriptRoot) -eq 'app' -and (Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)) -eq 'runtime')
+if ($IsPackagedLayout) {
+    $FallbackDataRoot = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'data'
+} else {
+    $RepoRootForData = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $WorkspaceParentForData = Split-Path -Parent $RepoRootForData
+    if ((Test-Path -LiteralPath (Join-Path $WorkspaceParentForData 'workspace') -PathType Container) -and (Test-Path -LiteralPath (Join-Path $WorkspaceParentForData 'AGENTS.md') -PathType Leaf)) {
+        $FallbackDataRoot = Join-Path $WorkspaceParentForData 'workspace\data'
+    } else {
+        $FallbackDataRoot = Join-Path $RepoRootForData 'data'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($DataRoot)) {
+    $DataRoot = $FallbackDataRoot
+}
+$DataRoot = [System.IO.Path]::GetFullPath($DataRoot)
 $VenvDir = Join-Path $TargetDir 'qwen_tts_venv'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
 $StampPath = Join-Path $VenvDir '.qwen_tts_ready.json'
@@ -646,6 +671,10 @@ if ([string]::IsNullOrWhiteSpace($BasePython) -or -not (Test-Path -LiteralPath $
     throw "Base Python executable does not exist: $BasePython"
 }
 
+$StoragePaths = Initialize-OpenVtsStorage -DataRoot $DataRoot -Purpose '安装超高档语音环境' -SkipSpaceCheck
+$OpLock = Enter-OpenVtsStorageOperation -DataRoot $DataRoot -Kind 'voice_install' -Info 'qwen_tts'
+try {
+
 $baseInfo = Probe-BasePython -PyExe $BasePython
 $pyVersion = [string]$baseInfo.python_version
 if ([string]::IsNullOrWhiteSpace($pyVersion) -or [int]$baseInfo.major -lt 3 -or ([int]$baseInfo.major -eq 3 -and [int]$baseInfo.minor -lt 11)) {
@@ -667,6 +696,15 @@ if (-not $useSystemSite -and $DeviceMode -in @('rocm', 'cuda', 'gpu') -and $base
         throw "Requested -DeviceMode '$DeviceMode' does not match base Python GPU backend '$($baseInfo.backend)' ($($baseInfo.torch_version)). Pass matching Python or -DeviceMode auto."
     }
 }
+
+$requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
+    [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
+} elseif ($useSystemSite) {
+    [int64](2GB)
+} else {
+    [int64](6GB)
+}
+Assert-OpenVtsStorageSpace -TargetDir $StoragePaths.DataRoot -RequiredBytes $requiredBytes -Purpose '安装超高档语音环境'
 
 Write-Host '[PROGRESS] 5% 正在探测基础 Python 环境与镜像源...'
 $mirror = Resolve-MirrorSettings -Mode $MirrorMode
@@ -976,4 +1014,16 @@ $tmpStamp = "$StampPath.tmp.$PID"
 Move-Item -LiteralPath $tmpStamp -Destination $StampPath -Force
 Write-Host '[PROGRESS] 100% Qwen3-TTS 隔离环境已就绪。'
 Write-Host "[qwen-tts] Ready stamp written to $StampPath"
+try {
+    $launcherCleanup = Join-Path $PSScriptRoot 'launch_app.py'
+    if (Test-Path -LiteralPath $launcherCleanup -PathType Leaf) {
+        & $BasePython $launcherCleanup --cleanup-install-caches --data-dir $DataRoot *> $null
+    }
+} catch { }
+$null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 Write-Output ($stamp | ConvertTo-Json -Compress)
+} finally {
+    if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
+        Exit-OpenVtsStorageOperation -LockPath $OpLock
+    }
+}

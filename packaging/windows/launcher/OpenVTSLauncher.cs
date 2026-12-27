@@ -355,6 +355,264 @@ namespace OpenVTS.Launcher
         }
     }
 
+    internal static class StoragePolicy
+    {
+        public const long MinRuntimeFreeBytes = 512L * 1024 * 1024;
+
+        public static string FormatBytes(long bytes)
+        {
+            double value = Math.Max(0.0, (double)bytes);
+            if (value >= 1073741824.0) return (value / 1073741824.0).ToString("0.00", CultureInfo.InvariantCulture) + " GB";
+            if (value >= 1048576.0) return (value / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
+            if (value >= 1024.0) return (value / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " KB";
+            return ((long)value).ToString(CultureInfo.InvariantCulture) + " B";
+        }
+
+        public static Dictionary<string, string> BuildPaths(string dataDir)
+        {
+            string data = Path.GetFullPath(dataDir);
+            string cache = Path.Combine(data, "cache");
+            string runtime = Path.Combine(data, "runtime");
+            string tts = Path.Combine(data, "tts_runtime");
+            string hf = Path.Combine(tts, "hf_cache");
+            string hfHub = Path.Combine(hf, "hub");
+            Dictionary<string, string> paths = new Dictionary<string, string>();
+            paths["DataDir"] = data;
+            paths["TempDir"] = Path.Combine(data, "temp");
+            paths["CacheDir"] = cache;
+            paths["PipCacheDir"] = Path.Combine(cache, "pip");
+            paths["PipConfigFile"] = Path.Combine(cache, "pip", "pip.ini");
+            paths["UvCacheDir"] = Path.Combine(cache, "uv");
+            paths["UvPythonDir"] = Path.Combine(runtime, "python");
+            paths["UvToolDir"] = Path.Combine(cache, "uv-tools");
+            paths["UvToolBinDir"] = Path.Combine(runtime, "uv-tools-bin");
+            paths["TorchCacheDir"] = Path.Combine(cache, "torch");
+            paths["XdgCacheDir"] = Path.Combine(cache, "xdg");
+            paths["ModelScopeCacheDir"] = Path.Combine(cache, "modelscope");
+            paths["MatplotlibCacheDir"] = Path.Combine(cache, "matplotlib");
+            paths["NumbaCacheDir"] = Path.Combine(cache, "numba");
+            paths["TritonCacheDir"] = Path.Combine(cache, "triton");
+            paths["TorchInductorCacheDir"] = Path.Combine(cache, "torchinductor");
+            paths["PythonUserBase"] = Path.Combine(runtime, "python-user");
+            paths["TtsRuntimeDir"] = tts;
+            paths["HfHome"] = hf;
+            paths["HfHubCache"] = hfHub;
+            paths["NltkDataDir"] = Path.Combine(tts, "nltk_data");
+            paths["SttModelsDir"] = Path.Combine(data, "models", "stt");
+            return paths;
+        }
+
+        public static long GetAvailableBytes(string path)
+        {
+            try
+            {
+                string probe = Path.GetFullPath(path);
+                while (!Directory.Exists(probe) && !File.Exists(probe))
+                {
+                    string parent = Path.GetDirectoryName(probe);
+                    if (string.IsNullOrEmpty(parent) || parent == probe) break;
+                    probe = parent;
+                }
+                string root = Path.GetPathRoot(probe);
+                if (string.IsNullOrEmpty(root)) return 0;
+                DriveInfo drive = new DriveInfo(root);
+                return Math.Max(0, drive.AvailableFreeSpace);
+            }
+            catch { return 0; }
+        }
+
+        public static bool EnsureWritable(string target, string purpose, out string error)
+        {
+            error = "";
+            string full = Path.GetFullPath(target);
+            if (!CheckReparseAncestors(full, purpose, out error)) return false;
+            string probe = Path.Combine(full, ".openvts-write-probe-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(full);
+                FileAttributes attrs = File.GetAttributes(full);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("目标目录是链接或联接点");
+                }
+                File.WriteAllText(probe, "ok", new UTF8Encoding(false));
+                File.Delete(probe);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(probe)) File.Delete(probe); } catch { }
+                error = "目标位置不可写，无法" + purpose + "。目标位置：" + full + "（" + ex.Message + "）。可用：" + FormatBytes(GetAvailableBytes(full)) + "。请检查磁盘是否只读或目录权限后重试。";
+                return false;
+            }
+        }
+
+        public static bool CheckReparseAncestors(string fullPath, string purpose, out string error)
+        {
+            error = "";
+            try
+            {
+                string full = Path.GetFullPath(fullPath);
+                string root = Path.GetPathRoot(full) ?? "";
+                if (root.Length == 0) return true;
+                string remainder = full.Substring(root.Length);
+                string current = root;
+                foreach (string segment in remainder.Split(new char[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    current = Path.Combine(current, segment);
+                    if (!Directory.Exists(current) && !File.Exists(current)) continue;
+                    FileAttributes attrs = File.GetAttributes(current);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        error = "目标位置不可写，无法" + purpose + "。目标路径包含符号链接或目录联接点：" + current + "（目标：" + full + "）；可用：" + FormatBytes(GetAvailableBytes(full)) + "。为防止写入其他磁盘已停止。";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "目标路径校验失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool CheckMigrationAllowed(AppLayout layout, string mirrorMode, out string error)
+        {
+            error = "";
+            if (layout == null || !File.Exists(layout.PythonConsoleExe) || !File.Exists(layout.LaunchAppPath)) return true;
+            try
+            {
+                List<string> args = new List<string> { layout.LaunchAppPath, "--migration-blocker", "--data-dir", layout.DataDir };
+                ProcessStartInfo psi = ChildCommands.CreateConsolePsi(layout, args, mirrorMode);
+                ChildResult res = ChildCommands.RunCapture(psi, 60000);
+                if (res.ExitCode == 0) return true;
+                string json = JsonLite.FindJsonLine(res.StdOut);
+                string message = json != null ? JsonLite.GetString(json, "message") : "";
+                if (string.IsNullOrEmpty(message))
+                    message = "旧版资源迁移未完成，请先启动主程序处理迁移提示后再安装语音组件。";
+                error = message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = "无法检查旧版资源迁移状态：" + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool EnsureReady(string target, long requiredBytes, string purpose, out string error)
+        {
+            if (!EnsureWritable(target, purpose, out error)) return false;
+            long needed = Math.Max(0, requiredBytes);
+            long available = GetAvailableBytes(target);
+            if (available < needed)
+            {
+                error = "磁盘空间不足，无法" + purpose + "。目标位置：" + Path.GetFullPath(target) + "；需要：" + FormatBytes(needed) + "；可用：" + FormatBytes(available) + "。请清理空间或更换安装位置后重试。";
+                return false;
+            }
+            return true;
+        }
+
+        public static void ApplyEnvironment(ProcessStartInfo psi, AppLayout layout)
+        {
+            if (psi == null || layout == null || string.IsNullOrEmpty(layout.DataDir)) return;
+            Dictionary<string, string> p = BuildPaths(layout.DataDir);
+            List<string> inheritedHf = new List<string>();
+            HashSet<string> seenHf = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addRoot = delegate(string raw)
+            {
+                if (string.IsNullOrEmpty(raw)) return;
+                string expanded = raw.Trim();
+                if (expanded.Length == 0) return;
+                try { expanded = Path.GetFullPath(expanded); } catch { }
+                if (seenHf.Add(expanded)) inheritedHf.Add(expanded);
+            };
+            Func<string, string> readEnv = delegate(string key)
+            {
+                try
+                {
+                    string value = psi.EnvironmentVariables[key];
+                    if (!string.IsNullOrEmpty(value)) return value;
+                }
+                catch { }
+                try { return Environment.GetEnvironmentVariable(key) ?? ""; } catch { return ""; }
+            };
+            string existingRoots = readEnv("OPENVTS_INHERITED_HF_ROOTS");
+            if (!string.IsNullOrEmpty(existingRoots))
+            {
+                foreach (string item in existingRoots.Split(Path.PathSeparator)) addRoot(item);
+            }
+            foreach (string key in new string[] { "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "PYTORCH_TRANSFORMERS_CACHE", "PYTORCH_PRETRAINED_BERT_CACHE" })
+            {
+                string raw = readEnv(key);
+                if (string.IsNullOrEmpty(raw)) continue;
+                addRoot(raw);
+                try { if (!string.Equals(Path.GetFileName(raw.TrimEnd('\\', '/')), "hub", StringComparison.OrdinalIgnoreCase)) addRoot(Path.Combine(raw, "hub")); } catch { }
+            }
+            string hfHome = readEnv("HF_HOME");
+            if (!string.IsNullOrEmpty(hfHome)) { addRoot(hfHome); addRoot(Path.Combine(hfHome, "hub")); }
+            string xdg = readEnv("XDG_CACHE_HOME");
+            if (!string.IsNullOrEmpty(xdg))
+            {
+                addRoot(Path.Combine(xdg, "huggingface"));
+                addRoot(Path.Combine(xdg, "huggingface", "hub"));
+            }
+            string userProfile = readEnv("USERPROFILE");
+            if (string.IsNullOrEmpty(userProfile)) { try { userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } catch { } }
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                addRoot(Path.Combine(userProfile, ".cache", "huggingface", "hub"));
+                addRoot(Path.Combine(userProfile, ".cache", "huggingface"));
+            }
+            if (inheritedHf.Count > 0)
+                psi.EnvironmentVariables["OPENVTS_INHERITED_HF_ROOTS"] = string.Join(Path.PathSeparator.ToString(), inheritedHf.ToArray());
+            try
+            {
+                foreach (string key in new string[] { "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_BUILD_TRACKER", "PYTHONHOME" })
+                {
+                    psi.EnvironmentVariables.Remove(key);
+                }
+            }
+            catch { }
+            psi.EnvironmentVariables["TEMP"] = p["TempDir"];
+            psi.EnvironmentVariables["TMP"] = p["TempDir"];
+            psi.EnvironmentVariables["TMPDIR"] = p["TempDir"];
+            psi.EnvironmentVariables["PIP_CACHE_DIR"] = p["PipCacheDir"];
+            psi.EnvironmentVariables["PIP_CONFIG_FILE"] = p["PipConfigFile"];
+            psi.EnvironmentVariables["UV_CACHE_DIR"] = p["UvCacheDir"];
+            psi.EnvironmentVariables["UV_PYTHON_INSTALL_DIR"] = p["UvPythonDir"];
+            psi.EnvironmentVariables["UV_TOOL_DIR"] = p["UvToolDir"];
+            psi.EnvironmentVariables["UV_TOOL_BIN_DIR"] = p["UvToolBinDir"];
+            psi.EnvironmentVariables["HF_HOME"] = p["HfHome"];
+            psi.EnvironmentVariables["HF_HUB_CACHE"] = p["HfHubCache"];
+            psi.EnvironmentVariables["HUGGINGFACE_HUB_CACHE"] = p["HfHubCache"];
+            psi.EnvironmentVariables["TRANSFORMERS_CACHE"] = p["HfHubCache"];
+            psi.EnvironmentVariables["PYTORCH_TRANSFORMERS_CACHE"] = p["HfHubCache"];
+            psi.EnvironmentVariables["PYTORCH_PRETRAINED_BERT_CACHE"] = p["HfHubCache"];
+            psi.EnvironmentVariables["HF_DATASETS_CACHE"] = Path.Combine(p["HfHome"], "datasets");
+            psi.EnvironmentVariables["HF_MODULES_CACHE"] = Path.Combine(p["HfHome"], "modules");
+            psi.EnvironmentVariables["HF_ASSETS_CACHE"] = Path.Combine(p["HfHome"], "assets");
+            psi.EnvironmentVariables["MODELSCOPE_CACHE"] = p["ModelScopeCacheDir"];
+            psi.EnvironmentVariables["MODELSCOPE_CACHE_DIR"] = p["ModelScopeCacheDir"];
+            psi.EnvironmentVariables["TORCH_HOME"] = p["TorchCacheDir"];
+            psi.EnvironmentVariables["TORCH_HUB_DIR"] = Path.Combine(p["TorchCacheDir"], "hub");
+            psi.EnvironmentVariables["XDG_CACHE_HOME"] = Path.Combine(p["XdgCacheDir"], "cache");
+            psi.EnvironmentVariables["XDG_DATA_HOME"] = Path.Combine(p["XdgCacheDir"], "data");
+            psi.EnvironmentVariables["MPLCONFIGDIR"] = p["MatplotlibCacheDir"];
+            psi.EnvironmentVariables["NUMBA_CACHE_DIR"] = p["NumbaCacheDir"];
+            psi.EnvironmentVariables["TRITON_CACHE_DIR"] = p["TritonCacheDir"];
+            psi.EnvironmentVariables["TORCHINDUCTOR_CACHE_DIR"] = p["TorchInductorCacheDir"];
+            psi.EnvironmentVariables["PYTHONUSERBASE"] = p["PythonUserBase"];
+            psi.EnvironmentVariables["NLTK_DATA"] = p["NltkDataDir"];
+            psi.EnvironmentVariables["VOICELAB_CACHE_DIR"] = Path.Combine(p["TtsRuntimeDir"], ".cache");
+            if (psi.EnvironmentVariables["OPENVTS_INHERITED_SYSTEM_TEMP"] == null || psi.EnvironmentVariables["OPENVTS_INHERITED_SYSTEM_TEMP"].Length == 0)
+            {
+                try { psi.EnvironmentVariables["OPENVTS_INHERITED_SYSTEM_TEMP"] = Path.GetTempPath(); } catch { }
+            }
+        }
+    }
+
     internal sealed class AppLayout
     {
         public string RootDir = "";
@@ -640,7 +898,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.7.2";
+            return "0.7.3";
         }
     }
 
@@ -712,7 +970,9 @@ namespace OpenVTS.Launcher
         {
             "--check", "--probe-ready", "--maintain", "--download-models",
             "--check-update", "--download-update", "--model-status", "--set-prefs",
-            "--hardware-probe", "--zipvoice-status", "--set-tts-engine"
+            "--hardware-probe", "--zipvoice-status", "--set-tts-engine",
+            "--migrate-storage", "--storage-report", "--cleanup-storage",
+            "--cleanup-install-caches"
         };
 
         public static LauncherOptions Parse(string[] args)
@@ -864,6 +1124,7 @@ namespace OpenVTS.Launcher
             else psi.EnvironmentVariables.Remove("OPENVTS_READY_EVENT");
             if (!string.IsNullOrEmpty(hideEventName)) psi.EnvironmentVariables["OPENVTS_HIDE_SPLASH_EVENT"] = hideEventName;
             else psi.EnvironmentVariables.Remove("OPENVTS_HIDE_SPLASH_EVENT");
+            StoragePolicy.ApplyEnvironment(psi, layout);
             return psi;
         }
 
@@ -1894,6 +2155,12 @@ namespace OpenVTS.Launcher
                 ShowFailure("安装文件不完整，请重新下载安装包。");
                 return;
             }
+            string storageError;
+            if (!StoragePolicy.EnsureReady(layout.DataDir, StoragePolicy.MinRuntimeFreeBytes, "准备运行环境", out storageError))
+            {
+                ShowFailure(storageError);
+                return;
+            }
             running = true;
             lastErrorLine = "";
             btnCopyError.Visible = false;
@@ -1911,7 +2178,8 @@ namespace OpenVTS.Launcher
             ProcessStartInfo psi = new ProcessStartInfo();
             psi.FileName = "powershell.exe";
             psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "
-                + ProcessUtil.QuoteArg(layout.BootstrapPs1Path);
+                + ProcessUtil.QuoteArg(layout.BootstrapPs1Path)
+                + " -DataDir " + ProcessUtil.QuoteArg(layout.DataDir);
             psi.WorkingDirectory = layout.RootDir;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
@@ -1922,6 +2190,7 @@ namespace OpenVTS.Launcher
             psi.EnvironmentVariables["OPENVTS_APP_ROOT"] = layout.RootDir;
             psi.EnvironmentVariables["OPENVTS_MIRROR_MODE"] = mirrorMode;
             if (layout.IsPackaged) psi.EnvironmentVariables["OPENVTS_PACKAGED"] = "1";
+            StoragePolicy.ApplyEnvironment(psi, layout);
 
             Thread thread = new Thread(delegate()
             {
@@ -3089,16 +3358,18 @@ namespace OpenVTS.Launcher
                 checkPsi.FileName = "powershell.exe";
                 checkPsi.Arguments = string.Format(
                     CultureInfo.InvariantCulture,
-                    "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -CheckOnly -TargetDir \"{1}\" -PythonExe \"{2}\"",
+                    "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -CheckOnly -TargetDir \"{1}\" -PythonExe \"{2}\" -DataRoot \"{3}\"",
                     scriptPath,
                     targetDir,
-                    layout.PythonConsoleExe);
+                    layout.PythonConsoleExe,
+                    layout.DataDir);
                 checkPsi.UseShellExecute = false;
                 checkPsi.CreateNoWindow = true;
                 checkPsi.RedirectStandardOutput = true;
                 checkPsi.RedirectStandardError = true;
                 checkPsi.StandardOutputEncoding = Encoding.UTF8;
                 checkPsi.StandardErrorEncoding = Encoding.UTF8;
+                StoragePolicy.ApplyEnvironment(checkPsi, layout);
                 StartStreamTask("zipvoice", checkPsi, false,
                     delegate(string line) { HandleZipVoiceLine(line); },
                     delegate(int code) { FinishZipVoiceDownload(code); },
@@ -3106,6 +3377,19 @@ namespace OpenVTS.Launcher
                 return;
             }
             RotateMirrorIfAutoOnRetry(ref lastZipVoiceFailed);
+            string storageError;
+            if (!StoragePolicy.EnsureReady(targetDir, StoragePolicy.MinRuntimeFreeBytes, "安装说话声音", out storageError))
+            {
+                MessageBox.Show(this, storageError, "OpenVTS-Live", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetFooter("磁盘空间不足或目录不可写，已停止安装。");
+                return;
+            }
+            if (!StoragePolicy.CheckMigrationAllowed(layout, mirrorMode, out storageError))
+            {
+                MessageBox.Show(this, storageError, "OpenVTS-Live", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetFooter("旧版资源迁移未完成，已停止安装。");
+                return;
+            }
             int estMb = (lastHardwareProbe != null && lastHardwareProbe.ZipVoiceDownloadMb > 0)
                 ? lastHardwareProbe.ZipVoiceDownloadMb
                 : 162;
@@ -3146,17 +3430,19 @@ namespace OpenVTS.Launcher
             psi.FileName = "powershell.exe";
             psi.Arguments = string.Format(
                 CultureInfo.InvariantCulture,
-                "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -TargetDir \"{1}\" -PythonExe \"{2}\" -MirrorMode {3}",
+                "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -TargetDir \"{1}\" -PythonExe \"{2}\" -DataRoot \"{4}\" -MirrorMode {3}",
                 scriptPath,
                 targetDir,
                 layout.PythonConsoleExe,
-                mirrorMode);
+                mirrorMode,
+                layout.DataDir);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             psi.StandardOutputEncoding = Encoding.UTF8;
             psi.StandardErrorEncoding = Encoding.UTF8;
+            StoragePolicy.ApplyEnvironment(psi, layout);
             StartStreamTask("zipvoice", psi, true,
                 delegate(string line) { HandleZipVoiceLine(line); },
                 delegate(int code) { FinishZipVoiceDownload(code); },
@@ -3444,6 +3730,13 @@ namespace OpenVTS.Launcher
         {
             if (currentTaskKind != null) return;
             RotateMirrorIfAutoOnRetry(ref lastMaintenanceFailed);
+            string storageError;
+            if (!StoragePolicy.EnsureReady(layout.DataDir, StoragePolicy.MinRuntimeFreeBytes, "维护运行环境", out storageError))
+            {
+                lblRuntimeDetail.Text = storageError;
+                SetFooter("磁盘空间不足或目录不可写，已停止维护。");
+                return;
+            }
             pipDownloadCount = 0;
             pipTotalCount = 15;
             maintenanceStage = 0;
@@ -3467,7 +3760,8 @@ namespace OpenVTS.Launcher
                 psi = new ProcessStartInfo();
                 psi.FileName = "powershell.exe";
                 psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " +
-                    ProcessUtil.QuoteArg(layout.BootstrapPs1Path);
+                    ProcessUtil.QuoteArg(layout.BootstrapPs1Path)
+                    + " -DataDir " + ProcessUtil.QuoteArg(layout.DataDir);
                 psi.WorkingDirectory = layout.RootDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -3478,6 +3772,7 @@ namespace OpenVTS.Launcher
                 psi.EnvironmentVariables["OPENVTS_APP_ROOT"] = layout.RootDir;
                 psi.EnvironmentVariables["OPENVTS_MIRROR_MODE"] = mirrorMode;
                 if (layout.IsPackaged) psi.EnvironmentVariables["OPENVTS_PACKAGED"] = "1";
+                StoragePolicy.ApplyEnvironment(psi, layout);
             }
             if (psi == null)
             {

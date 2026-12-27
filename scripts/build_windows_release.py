@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -501,6 +502,180 @@ def generate_release_manifest(
     return manifest
 
 
+RELEASE_FILE_MANIFEST_REL = Path("runtime") / "app" / "release_files.json"
+_RELEASE_MANIFEST_EXCLUDED_DIRS = {
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    "temp",
+    "tempdir",
+    ".downloads",
+    ".tmp",
+}
+_RELEASE_MANIFEST_EXCLUDED_SUFFIXES = (
+    ".pyc",
+    ".pyo",
+    ".tmp",
+    ".part",
+    ".bak",
+    ".log",
+    ".swp",
+    ".swo",
+    ".state.json",
+    ".lock",
+)
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _release_manifest_path_excluded(rel: Path) -> bool:
+    posix = rel.as_posix().replace("\\", "/").lower()
+    if posix == "openvts-live.exe":
+        return False
+    parts = [part.lower() for part in Path(posix).parts]
+    if not parts or parts[0] not in {"runtime", "skills"}:
+        return True
+    if posix == RELEASE_FILE_MANIFEST_REL.as_posix().lower():
+        return True
+    if any(part in _RELEASE_MANIFEST_EXCLUDED_DIRS for part in parts):
+        return True
+    name = parts[-1]
+    if name in {".ds_store", "thumbs.db", "desktop.ini"}:
+        return True
+    if name.startswith(("~", ".openvts-")):
+        return True
+    return name.endswith(_RELEASE_MANIFEST_EXCLUDED_SUFFIXES)
+
+
+def generate_release_file_manifest(release_dir: str | Path) -> dict[str, dict[str, Any]]:
+    """Build a relative-path -> size/sha256 manifest of the entry exe, runtime/ and skills/."""
+    target = Path(release_dir)
+    files: dict[str, dict[str, Any]] = {}
+    entry_exe = target / "OpenVTS-Live.exe"
+    if entry_exe.is_file() and not _is_reparse_point(entry_exe):
+        files["OpenVTS-Live.exe"] = {
+            "size": int(entry_exe.stat().st_size),
+            "sha256": sha256_file(entry_exe),
+        }
+    for top in ("runtime", "skills"):
+        base = target / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name.lower() not in _RELEASE_MANIFEST_EXCLUDED_DIRS
+                and not _is_reparse_point(current / name)
+            )
+            for filename in sorted(filenames):
+                file_path = current / filename
+                rel = file_path.relative_to(target)
+                if _release_manifest_path_excluded(rel):
+                    continue
+                if _is_reparse_point(file_path) or not file_path.is_file():
+                    continue
+                files[rel.as_posix()] = {
+                    "size": int(file_path.stat().st_size),
+                    "sha256": sha256_file(file_path),
+                }
+    return dict(sorted(files.items()))
+
+
+def verify_release_file_manifest(release_dir: str | Path) -> list[str]:
+    target = Path(release_dir)
+    manifest_path = target / RELEASE_FILE_MANIFEST_REL
+    if not manifest_path.is_file() or _is_reparse_point(manifest_path):
+        return [f"missing or invalid release file manifest: {RELEASE_FILE_MANIFEST_REL.as_posix()}"]
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"unable to read release file manifest: {exc}"]
+    raw_files = parsed.get("files") if isinstance(parsed, dict) else None
+    if not isinstance(raw_files, dict) or not raw_files:
+        return ["release file manifest has no files mapping"]
+    problems: list[str] = []
+    for raw_rel, meta in raw_files.items():
+        rel = str(raw_rel or "").replace("\\", "/").strip("/")
+        parts = rel.split("/")
+        rel_path = Path(*parts) if rel else Path("")
+        if (
+            not rel
+            or rel.startswith("/")
+            or ":" in rel
+            or any(part in {"", ".", ".."} for part in parts)
+            or _release_manifest_path_excluded(rel_path)
+        ):
+            problems.append(f"unsafe or excluded manifest path: {rel}")
+            continue
+        if not isinstance(meta, dict):
+            problems.append(f"invalid manifest metadata: {rel}")
+            continue
+        file_path = target / rel_path
+        if not file_path.is_file() or _is_reparse_point(file_path):
+            problems.append(f"manifest file missing or link: {rel}")
+            continue
+        try:
+            if int(file_path.stat().st_size) != int(meta.get("size", -1)):
+                problems.append(f"manifest size mismatch: {rel}")
+                continue
+            if sha256_file(file_path) != str(meta.get("sha256", "")).lower():
+                problems.append(f"manifest sha256 mismatch: {rel}")
+        except (OSError, TypeError, ValueError) as exc:
+            problems.append(f"manifest verify error: {rel} ({exc})")
+    return problems
+
+
+def write_release_file_manifest(
+    release_dir: str | Path, *, version: str | None = None
+) -> dict[str, Any]:
+    """Write and verify the per-file build manifest used for safe old-program reclaim."""
+    target = Path(release_dir)
+    if version is None:
+        with contextlib.suppress(OSError, ValueError):
+            release_meta = json.loads(
+                (target / "runtime" / "app" / "release_manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            if isinstance(release_meta, dict):
+                version = str(release_meta.get("version", "") or "")
+    files = generate_release_file_manifest(target)
+    manifest = {
+        "schema": 1,
+        "name": "OpenVTS-Live",
+        "version": str(version or ""),
+        "files": files,
+    }
+    manifest_path = target / RELEASE_FILE_MANIFEST_REL
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = manifest_path.with_name(manifest_path.name + ".tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, manifest_path)
+    problems = verify_release_file_manifest(target)
+    if problems:
+        raise RuntimeError(f"release file manifest verification failed: {problems[:3]}")
+    return {
+        "path": str(manifest_path),
+        "files": len(files),
+        "bytes": sum(int(meta["size"]) for meta in files.values()),
+        "manifest": manifest,
+    }
+
+
 def build_asset_entry(
     path: str | Path,
     *,
@@ -594,6 +769,9 @@ def verify_release_root(
         qwen_bootstrap = target / "runtime" / "app" / "bootstrap_qwen_tts.ps1"
         if not qwen_bootstrap.is_file():
             problems.append("missing runtime script: runtime/app/bootstrap_qwen_tts.ps1")
+    manifest_path = target / RELEASE_FILE_MANIFEST_REL
+    if manifest_path.exists():
+        problems.extend(verify_release_file_manifest(target))
     return problems
 
 
@@ -907,6 +1085,7 @@ def stage_release(
     )
 
     shutil.copy2(ROOT / "scripts" / "launch_app.py", staged_app / "launch_app.py")
+    shutil.copy2(ROOT / "scripts" / "storage_common.ps1", staged_app / "storage_common.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_portable.ps1", staged_app / "bootstrap_portable.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_voicelab.ps1", staged_app / "bootstrap_voicelab.ps1")
     shutil.copy2(
@@ -978,8 +1157,11 @@ def stage_release(
 
     shutil.copy2(launcher_exe, release_dir / "OpenVTS-Live.exe")
 
+    file_manifest_info = write_release_file_manifest(release_dir, version=version)
+
     problems = verify_release_root(release_dir)
     for required in (
+        Path("runtime") / "app" / "storage_common.ps1",
         Path("runtime") / "app" / "bootstrap_voicelab.ps1",
         Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
         Path("runtime") / "app" / "bootstrap_qwen_tts.ps1",
@@ -998,6 +1180,7 @@ def stage_release(
         "trim": trim_stats,
         "wheel": wheel_name,
         "manifest": manifest,
+        "file_manifest": file_manifest_info,
         "release_bytes": directory_size_bytes(release_dir),
     }
 
@@ -1012,6 +1195,7 @@ def verify_lite_release(release_dir: str | Path) -> list[str]:
         problems.append("lite release must not contain runtime/python")
     for required in (
         Path("runtime") / "app" / "launch_app.py",
+        Path("runtime") / "app" / "storage_common.ps1",
         Path("runtime") / "app" / "bootstrap_portable.ps1",
         Path("runtime") / "app" / "bootstrap_voicelab.ps1",
         Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
@@ -1063,6 +1247,7 @@ def stage_lite_release(
     )
 
     shutil.copy2(ROOT / "scripts" / "launch_app.py", staged_app / "launch_app.py")
+    shutil.copy2(ROOT / "scripts" / "storage_common.ps1", staged_app / "storage_common.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_portable.ps1", staged_app / "bootstrap_portable.ps1")
     shutil.copy2(ROOT / "scripts" / "bootstrap_voicelab.ps1", staged_app / "bootstrap_voicelab.ps1")
     shutil.copy2(
@@ -1108,6 +1293,8 @@ def stage_lite_release(
 
     shutil.copy2(launcher_exe, release_dir / "OpenVTS-Live.exe")
 
+    file_manifest_info = write_release_file_manifest(release_dir, version=version)
+
     problems = verify_lite_release(release_dir)
     if problems:
         raise RuntimeError(f"Lite release verification failed: {problems}")
@@ -1119,6 +1306,7 @@ def stage_lite_release(
         "wheel": wheel_path.name,
         "includes_runtime_python": False,
         "manifest": manifest,
+        "file_manifest": file_manifest_info,
         "release_bytes": directory_size_bytes(release_dir),
     }
 

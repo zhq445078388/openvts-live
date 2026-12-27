@@ -47,6 +47,7 @@ DOWNLOAD_DIR_NAME = ".downloads"
 CHUNK_SIZE_BYTES = 4 * 1024 * 1024
 MIN_PARALLEL_BYTES = 2 * 1024 * 1024
 MAX_DOWNLOAD_WORKERS = 4
+ARCHIVE_EXTRACT_SPACE_FACTOR = 3
 _CHUNK_RETRY_ATTEMPTS = 3
 MAX_HF_FILES = 1000
 MAX_BUNDLE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -1406,6 +1407,27 @@ def _install_from_archive(
     )
     progress.emit(STAGE_EXTRACTING, force=True)
     _verify_file_sha256(archive_path, bundle.sha256)
+    try:
+        with tarfile.open(archive_path, "r:*") as archive:
+            extracted_total = sum(
+                max(0, int(member.size)) for member in archive if member.isfile()
+            )
+    except (OSError, tarfile.TarError) as exc:
+        raise ModelDownloadError(f"无法读取归档目录以核对解压空间：{exc}") from exc
+    if extracted_total > 0:
+        from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
+
+        try:
+            ensure_storage_ready(
+                target_dir,
+                extracted_total,
+                purpose=f"解压语音模型（{bundle.label_zh}）",
+                reserve_bytes=16 * 1024 * 1024,
+            )
+        except StorageError as exc:
+            with contextlib.suppress(OSError):
+                archive_path.unlink(missing_ok=True)
+            raise ModelDownloadError(str(exc)) from exc
     staging_dir = downloads_dir / f"staging-{bundle.bundle_id}-{uuid.uuid4().hex[:8]}"
     staging_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -1576,6 +1598,18 @@ def _install_from_hf(
     pinned_sha256 = {path: digest for path, digest in bundle.hf_pinned_sha256}
     files = _list_hf_files(client, bundle, repo)
     total_bytes = sum(hf_file.size or 0 for hf_file in files)
+    if total_bytes > 0:
+        from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
+
+        try:
+            ensure_storage_ready(
+                target_dir,
+                total_bytes,
+                purpose=f"下载语音模型（{bundle.label_zh}）",
+                reserve_bytes=32 * 1024 * 1024,
+            )
+        except StorageError as exc:
+            raise ModelDownloadError(str(exc)) from exc
     progress = _BundleProgress(bundle, total_bytes or None, progress_callback, cancel_event)
     staging_dir = downloads_dir / f"staging-{bundle.bundle_id}-{uuid.uuid4().hex[:8]}"
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1647,6 +1681,23 @@ def _install_bundle(
     probe_fn: Callable[[str], float | None] | None,
     max_workers: int,
 ) -> None:
+    from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
+
+    try:
+        archive_bytes = int(bundle.archive_size or 0)
+        required_bytes = (
+            archive_bytes * ARCHIVE_EXTRACT_SPACE_FACTOR if bundle.archive else archive_bytes
+        )
+        if bundle.archive and required_bytes <= 0:
+            required_bytes = 1024 * 1024 * 1024
+        ensure_storage_ready(
+            target_dir,
+            required_bytes,
+            purpose=f"下载语音模型（{bundle.label_zh}）",
+            reserve_bytes=32 * 1024 * 1024,
+        )
+    except StorageError as exc:
+        raise ModelDownloadError(str(exc)) from exc
     target_dir.mkdir(parents=True, exist_ok=True)
     downloads_dir = target_dir / DOWNLOAD_DIR_NAME
     downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -1780,6 +1831,11 @@ def download_missing_voice_models(
 
     owns_client = client is None
     http_client = client
+    lock_root = stt_path.parent
+    if stt_path.name.lower() == "stt" and stt_path.parent.name.lower() == "models":
+        lock_root = stt_path.parent.parent
+    elif stt_path.name.lower() == "data":
+        lock_root = stt_path
     if http_client is None:
         http_client = httpx.Client(
             follow_redirects=True,
@@ -1787,6 +1843,21 @@ def download_missing_voice_models(
             transport=transport,
             event_hooks={"response": [_validate_response_redirect]},
         )
+    op_token: str | None = None
+    try:
+        from openvts_live.storage.storage_policy import StorageError, acquire_operation_lock
+
+        try:
+            op_token = acquire_operation_lock(lock_root, "model_download")
+        except StorageError as exc:
+            if owns_client:
+                http_client.close()
+            report["failed"].append("_operation_lock")
+            report["errors"]["_operation_lock"] = str(exc)
+            report["message_zh"] = str(exc)
+            return report
+    except Exception:
+        op_token = None
     try:
         for bundle in to_download:
             if cancel_event is not None and cancel_event.is_set():
@@ -1819,6 +1890,10 @@ def download_missing_voice_models(
     finally:
         if owns_client:
             http_client.close()
+        if op_token is not None:
+            from openvts_live.storage.storage_policy import release_operation_lock
+
+            release_operation_lock(lock_root, op_token)
 
     final_readiness = get_voice_model_readiness(tts_path, stt_path)
     report["readiness"] = final_readiness

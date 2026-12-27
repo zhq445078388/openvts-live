@@ -160,6 +160,12 @@ def find_model(runtime: Path, repo: str, hf_home: Path | None = None) -> Path | 
         if os.getenv(key)
     ]
     hubs += [home / "hub", runtime / "hf_cache" / "hub", cache / "huggingface" / "hub"]
+    try:
+        from openvts_live.storage.storage_policy import inherited_hf_roots
+
+        hubs.extend(inherited_hf_roots())
+    except Exception:
+        pass
     roots = [h / ("models--" + repo.replace("/", "--")) for h in dict.fromkeys(hubs)]
     if repo in FILES:
         for folder in [_target(runtime, repo), *(h / "snapshots" / REVISIONS[repo] for h in roots)]:
@@ -203,6 +209,95 @@ def missing_description(runtime: Path, repos: tuple[str, ...]) -> str:
 _install_lock = threading.Lock()
 
 
+def _import_shared_snapshot(
+    runtime: Path,
+    repos: tuple[str, ...],
+    cancel: threading.Event,
+    progress: Callable[[int, str], None],
+) -> list[str]:
+    """Copy verified shared-cache snapshots into managed storage without touching the originals."""
+    from openvts_live.storage.storage_policy import (
+        StorageError,
+        assert_no_reparse_ancestors,
+        ensure_storage_ready,
+        is_within,
+    )
+
+    imported: list[str] = []
+    for repo in repos:
+        if repo not in FILES:
+            continue
+        target = _target(runtime, repo)
+        missing = [
+            name
+            for name, (size, sha) in FILES[repo].items()
+            if not _valid(target / name, size, sha)
+        ]
+        if not missing:
+            continue
+        folder = find_model(runtime, repo)
+        if folder is None or is_within(folder, runtime):
+            continue
+        required = sum(FILES[repo][name][0] for name in missing)
+        try:
+            ensure_storage_ready(
+                runtime,
+                required,
+                purpose=f"导入共享缓存中的{LABELS[repo]}模型",
+                reserve_bytes=16 * 1024 * 1024,
+            )
+            assert_no_reparse_ancestors(target, purpose="导入共享缓存模型")
+        except StorageError as exc:
+            raise dl.ModelDownloadError(str(exc)) from exc
+        progress(-1, f"正在从共享缓存导入 · {LABELS[repo]}")
+        target.mkdir(parents=True, exist_ok=True)
+        pending: list[Path] = []
+        try:
+            for name in missing:
+                if cancel.is_set():
+                    raise dl.ModelDownloadCancelled("已取消导入")
+                size, expected_sha = FILES[repo][name]
+                source = folder / name
+                dest = target / name
+                if _valid(dest, size, expected_sha):
+                    continue
+                if not source.is_file() or source.stat().st_size != size:
+                    raise dl.ModelDownloadError(f"共享缓存中的模型文件不完整：{name}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = dest.with_name(dest.name + ".openvts-import")
+                pending.append(temp_path)
+                digest = hashlib.sha256()
+                written = 0
+                with source.open("rb") as reader, temp_path.open("wb") as writer:
+                    while True:
+                        if cancel.is_set():
+                            raise dl.ModelDownloadCancelled("已取消导入")
+                        chunk = reader.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        writer.write(chunk)
+                        digest.update(chunk)
+                        written += len(chunk)
+                if written != size or digest.hexdigest() != expected_sha:
+                    raise dl.ModelDownloadError(f"共享缓存中的模型校验失败：{name}")
+                os.replace(temp_path, dest)
+                pending.remove(temp_path)
+            imported.append(repo)
+        except dl.ModelDownloadCancelled:
+            for path in pending:
+                path.unlink(missing_ok=True)
+            raise
+        except dl.ModelDownloadError:
+            for path in pending:
+                path.unlink(missing_ok=True)
+            # Keep any files already verified in the managed target; the next run resumes.
+            continue
+        finally:
+            for path in pending:
+                path.unlink(missing_ok=True)
+    return imported
+
+
 def download_models(
     runtime: Path,
     repos: tuple[str, ...],
@@ -214,8 +309,35 @@ def download_models(
 ) -> None:
     if not _install_lock.acquire(blocking=False):
         raise dl.ModelDownloadError("另一处正在下载超高档模型，请稍后重试。")
+    from openvts_live.storage.storage_policy import (
+        StorageError,
+        acquire_operation_lock,
+        release_operation_lock,
+    )
+
+    lock_root = runtime.parent if runtime.name.lower() == "tts_runtime" else runtime
+    op_token: str | None = None
     try:
+        try:
+            op_token = acquire_operation_lock(lock_root, "qwen_models")
+        except StorageError as exc:
+            raise dl.ModelDownloadError(str(exc)) from exc
         files = missing_files(runtime, repos)
+        local_missing_repos = tuple(
+            repo
+            for repo in repos
+            if repo in FILES
+            and any(
+                not _valid(_target(runtime, repo) / name, size, sha)
+                for name, (size, sha) in FILES[repo].items()
+            )
+        )
+        if (
+            local_missing_repos
+            and not repair
+            and _import_shared_snapshot(runtime, local_missing_repos, cancel, progress)
+        ):
+            files = missing_files(runtime, repos)
         if repair:
             # Never edit an external HF cache. Replace bad weights in the managed copy.
             for repo in repos:
@@ -243,6 +365,21 @@ def download_models(
                             break
                         files.append((repo, name, size, sha))
         total = sum(item[2] for item in files)
+        if total > 0:
+            try:
+                from openvts_live.storage.storage_policy import (
+                    StorageError,
+                    ensure_storage_ready,
+                )
+
+                ensure_storage_ready(
+                    runtime,
+                    total,
+                    purpose="下载超高档语音模型",
+                    reserve_bytes=64 * 1024 * 1024,
+                )
+            except StorageError as exc:
+                raise dl.ModelDownloadError(str(exc)) from exc
         done = 0
         official = "https://huggingface.co"
         sources = [official, dl.HF_MIRROR_BASE]
@@ -287,6 +424,8 @@ def download_models(
                             raise
                         progress(-1, "下载遇到问题，正在切换下载源…")
     finally:
+        if op_token is not None:
+            release_operation_lock(lock_root, op_token)
         _install_lock.release()
 
 
