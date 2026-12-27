@@ -23,6 +23,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition, PrimaryPushButton, PushButt
 
 from openvts_live.models.assets import CharacterPreset
 from openvts_live.storage.model_downloader import get_voice_model_readiness
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.capabilities import get_tts_capabilities
 from openvts_live.tts.speech_style import SPEECH_STYLES, SpeechStyle, normalize_speech_style
@@ -945,7 +946,9 @@ class RunningViewWidget(QWidget):
             from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
             qwen_venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip() or None
-            qwen_status = qwen_tts_runtime_status(cfg.audio.tts_runtime_dir, qwen_venv)
+            qwen_status = qwen_tts_runtime_status(
+                cfg.audio.tts_runtime_dir, qwen_venv, repos=configured_repos(cfg.audio)
+            )
             self._tts_ready = bool(qwen_status.get("ready"))
         else:
             readiness = get_voice_model_readiness(

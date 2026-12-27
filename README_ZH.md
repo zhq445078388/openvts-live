@@ -27,6 +27,8 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 > **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.2.exe` 安装向导，或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
+**创建声音**里的「试听档位」只影响本窗口，换档时保留素材和比例。超高档开播检查会核对内置声音和声音克隆两套模型，合计约 9.07 GB。试听时只需下载所选声音需要的模型。旧版如无法读取 M4A，请在语音设置中点击「重新检查 / 修复」来更新独立环境中的 PyAV。自定义模型请使用完整的本地目录或已缓存的模型。
+
 1. **安装或解压**：运行 `OpenVTS-Live-Setup-<version>.exe`（按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`，无需管理员权限），或解压 `OpenVTS-Live-<version>-win64-portable.zip`。发布目录严格只包含 4 个根项目：`OpenVTS-Live.exe`、`data\`、`skills\`、`runtime\`。
 2. **启动软件**：双击 `OpenVTS-Live.exe`。发布包自带完整的便携版 Python 3.11.9 运行环境（位于 `runtime\python\`），不依赖系统 Python、不需要 `venv`，也无需手动准备依赖或模型；如果官方下载源较慢或无法访问（下载模型/检查更新时），会自动探测并切换到国内镜像（可用环境变量 `OPENVTS_MIRROR_MODE=cn|auto|global` 控制，默认 `auto`）。
 3. **重复双击启动**：如果 OpenVTS-Live 已经在运行，会先弹窗确认是否关闭旧程序并重新启动（默认按钮为「否」），避免误关正在直播的实例；选择「否」会保留旧实例并退出。

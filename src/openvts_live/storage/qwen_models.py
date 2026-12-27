@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -71,29 +76,108 @@ FILES = {
 }
 
 
-def _valid(path: Path, size: int) -> bool:
+@lru_cache(maxsize=256)
+def _small_digest(path: Path, mtime: int, size: int) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _valid(path: Path, size: int, sha: str) -> bool:
     try:
-        return path.is_file() and path.stat().st_size == size
+        stat = path.stat()
+        if stat.st_size != size or not path.is_file():
+            return False
+        # Keep multi-GB reads off the UI thread. Full checks run on download/repair.
+        return size > 8_000_000 or _small_digest(path, stat.st_mtime_ns, size) == sha
     except OSError:
         return False
+
+
+def configured_repos(audio: Any = None) -> tuple[str, ...]:
+    base = str(getattr(audio, "tts_qwen_base_model_id", "") or "").strip()
+    custom = str(getattr(audio, "tts_qwen_model_id", "") or "").strip()
+    return (
+        base or os.getenv("OPENVTS_QWEN_BASE_MODEL_ID", "").strip() or BASE,
+        custom or os.getenv("OPENVTS_QWEN_CUSTOM_MODEL_ID", "").strip() or CUSTOM,
+    )
 
 
 def _target(runtime: Path, repo: str) -> Path:
     return runtime / "models" / repo.split("/")[-1]
 
 
+def _compatible_snapshot(folder: Path, repo: str) -> bool:
+    # Earlier HF revisions can have different metadata. Only accept complete local
+    # Qwen3-TTS snapshots with the correct role and intact safetensors payloads.
+    try:
+        if not all(
+            (folder / name).is_file() and (folder / name).stat().st_size
+            for name in FILES[BASE]
+            if name != "speech_tokenizer/configuration.json"
+        ):
+            return False
+        cfg = json.loads((folder / "config.json").read_text(encoding="utf8"))
+        if cfg.get("model_type") != "qwen3_tts":
+            return False
+        role = cfg.get("tts_model_type")
+        if role not in ("base", "custom_voice") or (
+            repo in FILES and role != ("base" if repo == BASE else "custom_voice")
+        ):
+            return False
+        for name in ("model.safetensors", "speech_tokenizer/model.safetensors"):
+            weight = folder / name
+            with weight.open("rb") as stream:
+                length = int.from_bytes(stream.read(8), "little")
+                if not 0 < length <= 16_000_000:
+                    return False
+                header = json.loads(stream.read(length))
+            end = max(t["data_offsets"][1] for k, t in header.items() if k != "__metadata__")
+            if end + length + 8 != weight.stat().st_size:
+                return False
+        return True
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, IndexError):
+        return False
+
+
 def find_model(runtime: Path, repo: str, hf_home: Path | None = None) -> Path | None:
-    """Use complete snapshots only. Never contact the Hub during readiness checks."""
+    """Resolve the pinned install or a compatible local Hub snapshot, without network."""
     if repo not in FILES:
-        return None
+        local = Path(repo).expanduser()
+        if local.is_dir():
+            return local.absolute() if _compatible_snapshot(local, repo) else None
+        if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", repo):
+            return None
     cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
     home = hf_home or Path(os.getenv("HF_HOME") or cache / "huggingface")
-    hub = os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE")
-    hubs = [Path(hub)] if hub else [home / "hub"]
-    hubs += [runtime / "hf_cache" / "hub", cache / "huggingface" / "hub"]
-    snapshot = Path("models--" + repo.replace("/", "--")) / "snapshots" / REVISIONS[repo]
-    for folder in [_target(runtime, repo), *(h / snapshot for h in dict.fromkeys(hubs))]:
-        if all(_valid(folder / name, size) for name, (size, _) in FILES[repo].items()):
+    hubs = [
+        Path(os.environ[key]).expanduser()
+        for key in (
+            "TRANSFORMERS_CACHE",
+            "PYTORCH_TRANSFORMERS_CACHE",
+            "PYTORCH_PRETRAINED_BERT_CACHE",
+            "HF_HUB_CACHE",
+            "HUGGINGFACE_HUB_CACHE",
+        )
+        if os.getenv(key)
+    ]
+    hubs += [home / "hub", runtime / "hf_cache" / "hub", cache / "huggingface" / "hub"]
+    roots = [h / ("models--" + repo.replace("/", "--")) for h in dict.fromkeys(hubs)]
+    if repo in FILES:
+        for folder in [_target(runtime, repo), *(h / "snapshots" / REVISIONS[repo] for h in roots)]:
+            if all(_valid(folder / name, size, sha) for name, (size, sha) in FILES[repo].items()):
+                return folder.absolute()
+    for root in roots:
+        try:
+            revision = (root / "refs/main").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not re.fullmatch("[0-9a-f]{40}", revision) or revision == REVISIONS.get(repo):
+            continue
+        folder = root / "snapshots" / revision
+        if repo in FILES and all(
+            _valid(folder / name, size, sha) for name, (size, sha) in FILES[repo].items()
+        ):
+            return folder.absolute()
+        if _compatible_snapshot(folder, repo):
             return folder.absolute()
     return None
 
@@ -104,7 +188,7 @@ def missing_files(runtime: Path, repos: tuple[str, ...]) -> list[tuple[str, str,
         for repo in repos
         if repo in FILES and find_model(runtime, repo) is None
         for name, (size, sha) in FILES[repo].items()
-        if not _valid(_target(runtime, repo) / name, size)
+        if not _valid(_target(runtime, repo) / name, size, sha)
     ]
 
 
@@ -125,11 +209,39 @@ def download_models(
     endpoint: str,
     cancel: threading.Event,
     progress: Callable[[int, str], None],
+    *,
+    repair: bool = False,
 ) -> None:
     if not _install_lock.acquire(blocking=False):
         raise dl.ModelDownloadError("另一处正在下载超高档模型，请稍后重试。")
     try:
         files = missing_files(runtime, repos)
+        if repair:
+            # Never edit an external HF cache. Replace bad weights in the managed copy.
+            for repo in repos:
+                if repo not in FILES:
+                    continue
+                folder = find_model(runtime, repo)
+                if folder is None or folder.name not in (
+                    REVISIONS[repo],
+                    _target(runtime, repo).name,
+                ):
+                    continue
+                for name, (size, sha) in FILES[repo].items():
+                    if size <= 8_000_000:
+                        continue
+                    progress(-1, f"正在校验 · {LABELS[repo]} · {name}")
+                    try:
+                        dl._verify_file_sha256(folder / name, sha, cancel_event=cancel)
+                    except dl.ModelDownloadCancelled:
+                        raise
+                    except dl.ModelDownloadError:
+                        if folder != _target(runtime, repo).absolute():
+                            files.extend(
+                                (repo, n, sz, digest) for n, (sz, digest) in FILES[repo].items()
+                            )
+                            break
+                        files.append((repo, name, size, sha))
         total = sum(item[2] for item in files)
         done = 0
         official = "https://huggingface.co"
@@ -159,7 +271,7 @@ def download_models(
                             on_progress=_file_progress(progress, label, done, total, size),
                         )
                         progress(min(99, int(100 * (done + size) / total)), f"正在校验 · {label}")
-                        dl._verify_file_sha256(pending, sha)
+                        dl._verify_file_sha256(pending, sha, cancel_event=cancel)
                         if cancel.is_set():
                             raise dl.ModelDownloadCancelled("已取消下载")
                         os.replace(pending, path)
@@ -167,6 +279,7 @@ def download_models(
                         done += size
                         break
                     except dl.ModelDownloadCancelled:
+                        pending.unlink(missing_ok=True)
                         raise
                     except (httpx.HTTPError, dl.ModelDownloadError):
                         pending.unlink(missing_ok=True)

@@ -39,6 +39,7 @@ from openvts_live.llm.sniffer import (
 from openvts_live.logging_setup import get_logger
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig, LLMProtocol
 from openvts_live.storage.model_downloader import get_voice_model_readiness
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.playback import list_output_devices
@@ -323,7 +324,9 @@ def tts_tier_runtime_ready(tier: str, audio_cfg: Any) -> tuple[bool, str]:
         from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
         venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
-        qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+        qst = qwen_tts_runtime_status(
+            runtime_dir, venv_dir or None, repos=configured_repos(audio_cfg)
+        )
         if qst.get("ready"):
             return True, ""
         return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"

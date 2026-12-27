@@ -410,6 +410,8 @@ def build_voice_install_confirm_copy(
     if norm == "xhigh" and qwen_status and qwen_status.get("model_hint"):
         hint = qwen_status["model_hint"]
         extra = "" if qwen_status.get("engine_ready") else "还会安装超高档语音组件。"
+        if qwen_status.get("decoder_upgrade"):
+            extra = "同时更新 M4A 解码组件。"
         return "超高档语音缺少模型", f"{hint}。{extra}\n\n现在下载吗？可随时取消。"
     label = VOICE_TIER_NAMES_ZH.get(norm, "语音引擎")
     title = f"安装 / 修复「{label}」"
@@ -596,13 +598,17 @@ class VoiceEngineInstallWorker(QThread):
             ),
         )
 
-    def _download_qwen_models(self, status: dict[str, Any]) -> None:
+    def _download_qwen_models(self, status: dict[str, Any], *, repair: bool = False) -> None:
         try:
             qwen_models.download_models(
                 Path(self._runtime_dir).expanduser(), self._qwen_repos,
                 status.get("hf_endpoint", ""), self._cancel_event, self.progress.emit,
+                repair=repair,
             )
             status = self._check_status()
+            if self._cancel_event.is_set():
+                self._emit_cancelled()
+                return
             if not status.get("ready"):
                 raise RuntimeError("下载完成后仍缺少模型文件")
         except Exception as exc:
@@ -626,7 +632,12 @@ class VoiceEngineInstallWorker(QThread):
             return
         if self._tier == "xhigh":
             status = self._check_status()
-            if status.get("engine_ready") and status.get("missing_models"):
+            if status.get("external_missing"):
+                self.completed.emit({"success": False, "cancelled": False, "tier": self._tier,
+                                     "message_zh": status["model_hint"], "status": status})
+                return
+            if (status.get("engine_ready") and status.get("missing_models")
+                    and not status.get("decoder_upgrade")):
                 self._download_qwen_models(status)
                 return
         script = self._resolve_script()
@@ -705,7 +716,7 @@ class VoiceEngineInstallWorker(QThread):
             code = proc.wait()
             status = self._check_status()
             if code == 0 and self._tier == "xhigh" and status.get("engine_ready"):
-                self._download_qwen_models(status)
+                self._download_qwen_models(status, repair=not status.get("missing_models"))
                 return
             ok, msg = self._evaluate_result(
                 code=code,
@@ -907,8 +918,8 @@ class VoiceInstallProgressDialog(QDialog):
         from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
 
         invalidate_gpu_runtime_cache()
-        ok = bool(data.get("success"))
-        cancelled = bool(data.get("cancelled"))
+        cancelled = self._cancel_event.is_set() or bool(data.get("cancelled"))
+        ok = bool(data.get("success")) and not cancelled
         msg = str(data.get("message_zh") or ("安装完成" if ok else "安装失败，请检查网络后重试。"))
         self.install_ok = ok
         self.install_message = msg

@@ -683,15 +683,19 @@ class _RatioBarWidget(QWidget):
             cursor += seg_w
 
 
-def _ensure_preview_model(parent: QDialog, audio: Any, pack: VoicePack, label: QLabel) -> bool:
+def _ensure_preview_model(parent: QWidget, audio: Any, pack: VoicePack, label: QLabel) -> bool:
     """Confirm only the model this preview routes to, before starting the worker."""
-    if getattr(audio, "tts_tier", "") != "xhigh" or parent._is_headless_mode():
+    headless = getattr(parent, "_is_headless_mode", lambda: False)
+    if getattr(audio, "tts_tier", "") != "xhigh" or headless():
         return True
     from openvts_live.tts.qwen_tts_engine import QwenTTSEngine, qwen_tts_runtime_status
 
     venv = str(getattr(audio, "tts_qwen_venv_dir", "") or "").strip()
     repo = QwenTTSEngine.preview_model_id(audio, pack)
     status = qwen_tts_runtime_status(audio.tts_runtime_dir, venv or None, repos=(repo,))
+    if status.get("external_missing"):
+        label.setText(status["model_hint"])
+        return False
     if status.get("ready"):
         return True
     ok, msg = prompt_and_install_voice_engine(
@@ -1703,7 +1707,7 @@ class VoiceMixerDialog(QDialog):
 
         pack = self._build_pack_from_state(voice_id="preview_voice", name="试听声音")
         if pack is None:
-            return (qwen_models.BASE, qwen_models.CUSTOM)
+            return qwen_models.configured_repos(audio)
         return (QwenTTSEngine.preview_model_id(audio, pack),)
 
     def _engine_runtime_ready(self) -> bool:

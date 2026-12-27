@@ -605,7 +605,7 @@ def qwen_tts_runtime_status(
     runtime_dir: str | Path = "./data/tts_runtime",
     venv_dir: str | Path | None = None,
     *,
-    repos: tuple[str, ...] = (models.BASE, models.CUSTOM),
+    repos: tuple[str, ...] | None = None,
     hf_home: Path | None = None,
 ) -> dict[str, Any]:
     """Return read-only readiness status for the isolated Qwen3-TTS 1.7B venv."""
@@ -626,15 +626,23 @@ def qwen_tts_runtime_status(
             )
     ready = bool(stamp and stamp.get("ready") and stamp_py_matches and expected_py.is_file())
     runtime = Path(runtime_dir).expanduser()
-    missing = tuple(
-        repo for repo in repos
-        if repo in models.FILES and models.find_model(runtime, repo, hf_home) is None
+    if repos is None:
+        repos = models.configured_repos()
+    missing = tuple(repo for repo in repos if models.find_model(runtime, repo, hf_home) is None)
+    external = any(repo not in models.FILES for repo in missing)
+    hint = "自定义语音模型不完整，请检查本地目录或缓存。" if external else (
+        models.missing_description(runtime, missing)
     )
     return {
         "ready": ready and not missing,
         "engine_ready": ready,
         "missing_models": missing,
-        "model_hint": models.missing_description(runtime, missing),
+        "model_hint": hint,
+        "external_missing": external,
+        "decoder_upgrade": bool(
+            stamp and stamp.get("qwen_tts_version") and not stamp.get("pyav")
+            and not (resolved_venv / "Lib/site-packages/av/__init__.py").is_file()
+        ),
         "venv_dir": str(resolved_venv),
         "python_exe": str(expected_py if stamp_py_matches else py_exe),
         "qwen_tts_version": str(stamp.get("qwen_tts_version") or "") if stamp else "",
@@ -1284,7 +1292,7 @@ class QwenTTSEngine:
                     "output_path": str(tmp_wav),
                 }
 
-                if self._injected_client is None and req["model_id"] in models.FILES:
+                if self._injected_client is None:
                     folder = models.find_model(self.runtime_dir, req["model_id"], self.hf_cache_dir)
                     if folder is None:
                         return self._fallback_result(text, resolved_voice_id, "请先下载超高档模型")
@@ -1502,7 +1510,10 @@ class QwenTTSEngine:
         return self.device_info()
 
     def device_info(self) -> dict[str, Any]:
-        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)
+        status = qwen_tts_runtime_status(
+            self.runtime_dir, self.venv_dir, repos=(self.base_model_id, self.custom_model_id),
+            hf_home=self.hf_cache_dir,
+        )
         return {
             "engine": ENGINE_NAME_QWEN3_TTS,
             "requested_device": self._requested_device,

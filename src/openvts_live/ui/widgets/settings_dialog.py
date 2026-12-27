@@ -50,6 +50,7 @@ from openvts_live.models.config import (
     ThinkingEffort,
 )
 from openvts_live.storage.model_downloader import voicelab_runtime_status
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
@@ -184,6 +185,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
         device_mode: str = "auto",
         with_cosyvoice: bool = False,
         qwen_venv_dir: str = "",
+        qwen_repos: tuple[str, ...] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -194,6 +196,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
             device_mode=device_mode,
             with_cosyvoice=with_cosyvoice,
             qwen_venv_dir=qwen_venv_dir,
+            qwen_repos=qwen_repos or configured_repos(),
             script_resolver=lambda t: (
                 _resolve_bootstrap_qwen_tts_script()
                 if t == "xhigh"
@@ -1463,7 +1466,9 @@ class SettingsDialog(QDialog):
             from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
             venv_dir = str(getattr(self._config.audio, "tts_qwen_venv_dir", "") or "").strip()
-            qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+            qst = qwen_tts_runtime_status(
+                runtime_dir, venv_dir or None, repos=configured_repos(self._config.audio)
+            )
             if qst.get("ready"):
                 return True, ""
             return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"
@@ -1530,6 +1535,7 @@ class SettingsDialog(QDialog):
                 runtime_dir=self._config.audio.tts_runtime_dir,
                 reason=reason,
                 qwen_venv_dir=qwen_venv_dir,
+                qwen_repos=configured_repos(self._config.audio),
             )
             if ok:
                 from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
@@ -1560,6 +1566,7 @@ class SettingsDialog(QDialog):
             qwen_status = qwen_tts_runtime_status(
                 self._config.audio.tts_runtime_dir,
                 qwen_venv_dir or None,
+                repos=configured_repos(self._config.audio),
             )
             if not qwen_status.get("ready"):
                 _set_hint(
@@ -1754,7 +1761,9 @@ class SettingsDialog(QDialog):
                 qwen_venv_dir = str(
                     getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
                 ).strip()
-                qwen_status = qwen_tts_runtime_status(target, qwen_venv_dir or None)
+                qwen_status = qwen_tts_runtime_status(
+                    target, qwen_venv_dir or None, repos=configured_repos(self._config.audio)
+                )
             except Exception:
                 qwen_status = {"ready": False}
             if qwen_status.get("ready"):
@@ -1877,6 +1886,7 @@ class SettingsDialog(QDialog):
             cancel_event=cancel_event,
             tier=selected_tier,
             qwen_venv_dir=qwen_venv_dir,
+            qwen_repos=configured_repos(self._config.audio),
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)

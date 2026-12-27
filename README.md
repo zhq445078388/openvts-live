@@ -27,6 +27,8 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 > **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.2.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
 
+**Create Voice** lets you switch the preview tier without changing live settings, recordings or blend weights. Ultra preflight checks both built-in and cloning models (about 9.07 GB total). Preview only asks for the model it needs. If an older installation cannot decode M4A, run Repair in voice settings to update PyAV in the isolated environment. For custom models, use a complete local directory or an already cached snapshot.
+
 1. **Install or unzip**: Run `OpenVTS-Live-Setup-<version>.exe` (per-user install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, no administrator prompt) or extract `OpenVTS-Live-<version>-win64-portable.zip`. The release folder contains strictly 4 root items: `OpenVTS-Live.exe`, `data\`, `skills\`, `runtime\`.
 2. **Launch**: Double-click `OpenVTS-Live.exe`. The release ships a self-contained portable Python 3.11.9 runtime under `runtime\python\` — no system Python, no `venv`, and no manual model or dependency setup are required. When official download endpoints are slow or blocked (for models/updates), the launcher automatically probes and falls back to mainland China mirrors (control with `OPENVTS_MIRROR_MODE=cn|auto|global`, default `auto`).
 3. **Opening it again while already running**: A confirmation dialog warns that continuing will close the old instance and restart (default button is **No**), so an active livestream is never closed by accident. Choosing No keeps the existing instance and exits.

@@ -56,6 +56,7 @@ from openvts_live.models.assets import (
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import (
     AssetRepository,
     BuiltinAssetError,
@@ -2951,6 +2952,7 @@ class OpenVTSMainWindow(FluentWindow):
         ok, _msg = prompt_and_install_voice_engine(
             parent if parent is not None else self,
             tier=eff_tier,
+            qwen_repos=configured_repos(cfg.audio),
             runtime_dir=cfg.audio.tts_runtime_dir,
             reason=reason or "说话声音还没安装好，现在安装吗？",
             qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
@@ -3224,6 +3226,7 @@ class OpenVTSMainWindow(FluentWindow):
                     ok, _msg = prompt_and_install_voice_engine(
                         self,
                         tier=eff_tier,
+                        qwen_repos=configured_repos(cfg.audio),
                         runtime_dir=cfg.audio.tts_runtime_dir,
                         reason=reason,
                         qwen_venv_dir=str(

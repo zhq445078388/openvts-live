@@ -952,6 +952,7 @@ if (-not (Test-BackendMatchesDeviceMode -RequestedMode $DeviceMode -ActualBacken
 }
 
 $stamp = [ordered]@{
+    pyav                  = $true
     ready                 = $true
     requested_device_mode = $DeviceMode
     python_exe            = $VenvPython

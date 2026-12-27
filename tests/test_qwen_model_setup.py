@@ -147,3 +147,48 @@ def test_preview_tier_change_and_cancel_preserve_draft(runtime, monkeypatch):
     assert before == dlg._draft_snapshot()
     dlg.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.parametrize("key", ["HF_HUB_CACHE", "TRANSFORMERS_CACHE"])
+def test_upgrade_uses_old_main_offline(runtime, monkeypatch, key):
+    cache = runtime / "legacy"
+    monkeypatch.setenv(key, str(cache))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    for repo in (models.BASE, models.CUSTOM):
+        root = cache / ("models--" + repo.replace("/", "--"))
+        (root / "refs").mkdir(parents=True)
+        revision = "d" * 40
+        (root / "refs/main").write_text(revision, encoding="ascii")
+        snapshot = root / "snapshots" / revision
+        for name in models.FILES[repo]:
+            path = snapshot / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"model")
+        assert models.find_model(runtime, repo) == snapshot
+    assert qwen_tts_runtime_status(runtime)["ready"]
+    assert not models.missing_files(runtime, (models.BASE, models.CUSTOM))
+    path.write_bytes(b"wrong")
+    assert not qwen_tts_runtime_status(runtime)["ready"]
+
+
+def test_custom_model_must_be_available_offline(runtime):
+    status = qwen_tts_runtime_status(runtime, repos=("example/not-cached",))
+    assert not status["ready"] and status["external_missing"]
+
+
+def test_cancelling_during_verification_removes_pending(runtime, monkeypatch):
+    def download(client, url, dest, **kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"model")
+
+    monkeypatch.setattr(models.dl, "_download_with_retry", download)
+    cancel = threading.Event()
+
+    def progress(percent, msg):
+        if "正在校验" in msg:
+            cancel.set()
+
+    with pytest.raises(models.dl.ModelDownloadCancelled):
+        models.download_models(runtime, (models.BASE,), "", cancel, progress)
+    assert not list(runtime.rglob("*.download"))
+    assert not models.find_model(runtime, models.BASE)

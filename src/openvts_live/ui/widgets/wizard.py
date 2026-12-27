@@ -67,6 +67,7 @@ from openvts_live.ui.widgets.voice_picker import (
     _ACTIVE_PREVIEW_WORKERS,
     STAGED_VOICE_ID,
     VoicePickerWidget,
+    _ensure_preview_model,
     _VoicePreviewWorker,
 )
 
@@ -700,6 +701,10 @@ class PresetWizardWidget(QWidget):
             return
         cfg = self.repo.load_config()
         headless = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        if not headless and not _ensure_preview_model(
+            self, cfg.audio, pack, self.preview_status_label
+        ):
+            return
         self.preview_voice_btn.setText("停止试听")
         self.preview_status_label.setText("正在生成并试听…")
         worker = _VoicePreviewWorker(
@@ -707,6 +712,7 @@ class PresetWizardWidget(QWidget):
             models_dir=cfg.audio.tts_runtime_dir,
             output_device=cfg.audio.output_device or None,
             headless=headless,
+            audio_config=cfg.audio,
             pitch_shift=self._pitch_shift,
             speed=self._imported_speed,
             preview_text="你好，这是当前声线和音调的试听效果。",
