@@ -1036,6 +1036,115 @@ def _venv_base_python() -> Path:
     return Path(sys.executable)
 
 
+_POSIX_VENV_PYTHON_LINK_RE = re.compile(r"^bin/python(?:\d+(?:\.\d+)?)?$")
+
+
+def _allowed_posix_venv_symlink(
+    root: Path,
+    link_path: Path,
+    rel_posix: str,
+    base_python: Path | None,
+) -> str | None:
+    """Return the raw target for a safe standard POSIX venv symlink."""
+    if os.name == "nt":
+        return None
+    try:
+        raw_target = os.readlink(link_path)
+        resolved = Path(os.path.realpath(link_path))
+    except OSError:
+        return None
+    if rel_posix == "lib64":
+        lib_dir = root / "lib"
+        try:
+            if (
+                raw_target in {"lib", os.path.join(".", "lib")}
+                and lib_dir.is_dir()
+                and not is_reparse_or_symlink(lib_dir)
+                and resolved == Path(os.path.realpath(lib_dir))
+            ):
+                return raw_target
+        except OSError:
+            return None
+        return None
+    if not _POSIX_VENV_PYTHON_LINK_RE.fullmatch(rel_posix):
+        return None
+    if base_python is None:
+        return None
+    try:
+        if not base_python.is_file():
+            return None
+        base_resolved = Path(os.path.realpath(base_python))
+        if resolved != base_resolved or not resolved.is_file():
+            return None
+    except OSError:
+        return None
+    return raw_target
+
+
+def _collect_venv_entries(source: Path, base_python: Path | None) -> dict[str, Any]:
+    """Enumerate a venv without following links, allowing only standard POSIX links."""
+    if os.name == "nt":
+        listing = _collect_files(source)
+        return {**listing, "symlinks": []}
+    files: list[dict[str, Any]] = []
+    symlinks: list[dict[str, Any]] = []
+    dirs: list[str] = []
+    links: list[str] = []
+    if is_reparse_or_symlink(source):
+        return {
+            "files": [],
+            "symlinks": [],
+            "dirs": [],
+            "links": [str(source)],
+            "unsafe_root": True,
+        }
+    stack: list[tuple[Path, str]] = [(source, "")]
+    while stack:
+        current, rel_prefix = stack.pop()
+        try:
+            entries = sorted(os.scandir(current), key=lambda item: item.name.lower())
+        except OSError as exc:
+            raise _MigrationAbort("error", f"读取目录失败：{current}（{exc}）") from exc
+        for entry in entries:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            rel_posix = rel.replace("\\", "/")
+            entry_path = Path(entry.path)
+            try:
+                if entry.is_symlink() or is_reparse_or_symlink(entry_path):
+                    raw_target = _allowed_posix_venv_symlink(
+                        source, entry_path, rel_posix, base_python
+                    )
+                    if raw_target is None:
+                        links.append(rel_posix)
+                    else:
+                        symlinks.append({"rel": rel_posix, "target": raw_target})
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    dirs.append(rel_posix)
+                    stack.append((entry_path, rel_posix))
+                elif entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    files.append(
+                        {
+                            "rel": rel_posix,
+                            "path": entry_path,
+                            "size": int(st.st_size),
+                            "mtime_ns": int(st.st_mtime_ns),
+                        }
+                    )
+            except OSError as exc:
+                raise _MigrationAbort("error", f"读取文件信息失败：{entry_path}（{exc}）") from exc
+    files.sort(key=lambda item: item["rel"])
+    symlinks.sort(key=lambda item: item["rel"])
+    return {
+        "files": files,
+        "symlinks": symlinks,
+        "dirs": sorted(dirs),
+        "links": links,
+        "unsafe_root": False,
+    }
+
+
 def _default_validate_venv(venv_dir: Path, base_python: Path) -> tuple[bool, str]:
     """Validate a relocated venv without executing any code from the migrated source."""
     if is_reparse_or_symlink(venv_dir):
@@ -1044,12 +1153,20 @@ def _default_validate_venv(venv_dir: Path, base_python: Path) -> tuple[bool, str
     if not cfg.is_file():
         return False, "虚拟环境缺少 pyvenv.cfg"
     python = venv_dir / "Scripts" / "python.exe"
-    if not python.is_file():
+    if not python.exists():
         python = venv_dir / "bin" / "python"
-    if not python.is_file():
+    if not python.exists() or not python.is_file():
         return False, "虚拟环境缺少 Python 可执行文件"
     if is_reparse_or_symlink(python):
-        return False, "虚拟环境 Python 可执行文件是链接或联接点"
+        if os.name == "nt":
+            return False, "虚拟环境 Python 可执行文件是链接或联接点"
+        if not base_python.is_file():
+            return False, f"当前受信任的 Python 不存在：{base_python}"
+        try:
+            if not os.path.samefile(python, base_python):
+                return False, "虚拟环境 Python 链接未指向当前受信任的 Python 运行时"
+        except OSError as exc:
+            return False, f"虚拟环境 Python 链接校验失败：{exc}"
     try:
         cfg_text = cfg.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -1069,7 +1186,7 @@ def _default_validate_venv(venv_dir: Path, base_python: Path) -> tuple[bool, str
         base_python.parent / "Lib" / "venv" / "scripts" / "nt" / "python.exe",
         base_python.parent / "Lib" / "venv" / "scripts" / "posix" / "python",
     ):
-        if candidate.is_file() and not is_reparse_or_symlink(candidate):
+        if candidate.is_file():
             with contextlib.suppress(OSError):
                 trusted_hashes.add(_sha256_file(candidate))
     try:
@@ -1079,9 +1196,23 @@ def _default_validate_venv(venv_dir: Path, base_python: Path) -> tuple[bool, str
         return False, f"虚拟环境可执行文件校验失败：{exc}"
     # Ensure the staged configuration resolves to this new directory and no copied
     # python launcher entry point is required by the engine path.
+    hook_folders = [venv_dir / "Lib" / "site-packages", venv_dir / "Lib"]
+    posix_lib = venv_dir / "lib"
+    if posix_lib.is_dir() and not is_reparse_or_symlink(posix_lib):
+        try:
+            for child in sorted(posix_lib.iterdir()):
+                if (
+                    child.is_dir()
+                    and not is_reparse_or_symlink(child)
+                    and child.name.lower().startswith("python")
+                ):
+                    hook_folders.append(child / "site-packages")
+        except OSError:
+            pass
     for name in ("sitecustomize.py", "usercustomize.py"):
-        for folder in (venv_dir / "Lib" / "site-packages", venv_dir / "Lib"):
-            if (folder / name).exists():
+        for folder in hook_folders:
+            hook = folder / name
+            if hook.exists() or hook.is_symlink():
                 return False, f"虚拟环境包含启动钩子文件 {name}，已拒绝自动迁移"
     try:
         if not _same_path(venv_dir.resolve(), venv_dir.absolute()):
@@ -1104,7 +1235,9 @@ def _relocate_venv(
     _assert_managed_destination(dest, paths)
     if dest.exists() or is_reparse_or_symlink(dest):
         raise _MigrationAbort("conflict", f"目标虚拟环境已存在，已保留原环境：{dest}")
-    listing = _collect_files(source)
+    base_exe = base_python or _venv_base_python()
+    base_dir = base_exe.parent
+    listing = _collect_venv_entries(source, base_exe)
     if listing["unsafe_root"] or not (source / "pyvenv.cfg").is_file():
         raise _MigrationAbort("kept_incompatible", f"虚拟环境结构不完整或为链接：{source}")
     links = listing["links"]
@@ -1113,17 +1246,18 @@ def _relocate_venv(
             "kept_incompatible", f"虚拟环境包含链接或联接点，不能安全迁移：{links[0]}"
         )
     files = listing["files"]
+    symlinks = listing.get("symlinks", [])
     total_bytes = sum(item["size"] for item in files)
     try:
         ensure_storage_ready(dest.parent, total_bytes, purpose=f"迁移虚拟环境到 {dest}")
     except StorageError as exc:
         raise _MigrationAbort(getattr(exc, "code", "storage_error"), str(exc)) from exc
 
-    base_exe = base_python or _venv_base_python()
-    base_dir = base_exe.parent
     staging = dest.parent / f".openvts-staging-venv-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
         staging.mkdir(parents=True, exist_ok=False)
+        for rel_dir in listing.get("dirs", []):
+            (staging / Path(*rel_dir.split("/"))).mkdir(parents=True, exist_ok=True)
         source_manifest: dict[str, dict[str, Any]] = {}
         for item in files:
             rel = item["rel"]
@@ -1133,6 +1267,18 @@ def _relocate_venv(
                 "size": item["size"],
                 "mtime_ns": item["mtime_ns"],
                 "sha256": digest,
+            }
+        for item in symlinks:
+            rel = item["rel"]
+            staged = staging / Path(*rel.split("/"))
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            if staged.exists() or staged.is_symlink():
+                raise _MigrationAbort("verification_failed", f"虚拟环境暂存链接冲突：{rel}")
+            os.symlink(item["target"], staged)
+            source_manifest[rel] = {
+                "type": "symlink",
+                "target": item["target"],
+                "size": 0,
             }
         # Rewrite only small text metadata; never touch binaries or unknown absolute paths.
         old_prefix = os.path.abspath(str(source))
@@ -1168,7 +1314,23 @@ def _relocate_venv(
                     updated = raw.replace(old_prefix, new_prefix)
                     cfg_path.write_text(updated, encoding="utf-8")
         target_manifest: dict[str, dict[str, Any]] = {}
-        for rel in source_manifest:
+        for rel, meta in source_manifest.items():
+            if meta.get("type") == "symlink":
+                link_path = staging / Path(*rel.split("/"))
+                try:
+                    staged_target = os.readlink(link_path)
+                except OSError as exc:
+                    raise _MigrationAbort(
+                        "verification_failed", f"虚拟环境链接校验失败：{rel}（{exc}）"
+                    ) from exc
+                if not link_path.is_symlink() or staged_target != meta["target"]:
+                    raise _MigrationAbort("verification_failed", f"虚拟环境链接校验失败：{rel}")
+                target_manifest[rel] = {
+                    "type": "symlink",
+                    "target": staged_target,
+                    "size": 0,
+                }
+                continue
             target_path = staging / Path(*rel.split("/"))
             st = target_path.stat()
             target_manifest[rel] = {
@@ -1186,7 +1348,7 @@ def _relocate_venv(
         return {
             "status": "migrated",
             "bytes": total_bytes,
-            "files": len(files),
+            "files": len(files) + len(symlinks),
             "verified": True,
             "manifest": source_manifest,
             "target_manifest": target_manifest,
@@ -2519,6 +2681,8 @@ _VENV_FILE_SUFFIXES = (
     ".bat",
     ".cmd",
     ".sh",
+    ".csh",
+    ".fish",
     ".cfg",
     ".json",
     ".txt",
@@ -2571,7 +2735,7 @@ def _is_reclaimable_app_file(kind: str, rel: str) -> bool:
             "cmvn.txt",
         }
     if kind == "qwen_venv":
-        if normalized == "pyvenv.cfg":
+        if normalized in {"pyvenv.cfg", "lib64"}:
             return True
         if _looks_like_user_document(normalized):
             return False
@@ -2586,6 +2750,8 @@ def _is_reclaimable_app_file(kind: str, rel: str) -> bool:
             return False
         name = parts[-1]
         if name in _VENV_EXTENSIONLESS_NAMES:
+            return True
+        if parts[0] in {"bin", "scripts"} and re.fullmatch(r"python\d+(?:\.\d+)*", name):
             return True
         return name.endswith(_VENV_FILE_SUFFIXES)
     if kind == "tts_runtime":
@@ -2707,6 +2873,15 @@ def _target_venv_verified(dest_dir: Path, entry: dict[str, Any]) -> tuple[bool, 
         return False, "缺少虚拟环境目标校验清单，保留原件"
     for rel, meta in manifest.items():
         target = dest_dir / Path(*rel.split("/"))
+        if meta.get("type") == "symlink":
+            if find_reparse_ancestor(target.parent) is not None or not target.is_symlink():
+                return False, f"目标虚拟环境链接缺失或异常：{rel}"
+            try:
+                if os.readlink(target) != str(meta.get("target", "")):
+                    return False, f"目标虚拟环境链接目标不符：{rel}"
+            except OSError as exc:
+                return False, f"目标虚拟环境链接校验失败：{rel}（{exc}）"
+            continue
         if (
             find_reparse_ancestor(target) is not None
             or is_reparse_or_symlink(target)
@@ -2729,22 +2904,37 @@ def _source_manifest_unchanged(
     *,
     exclude_rel: set[str] | None = None,
     allow_hf_links: bool = False,
+    base_python: Path | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     try:
-        listing = _collect_files(
-            source_dir,
-            exclude_rel=exclude_rel,
-            allow_hf_links=allow_hf_links,
-        )
+        if base_python is not None:
+            listing = _collect_venv_entries(source_dir, base_python)
+        else:
+            listing = _collect_files(
+                source_dir,
+                exclude_rel=exclude_rel,
+                allow_hf_links=allow_hf_links,
+            )
     except _MigrationAbort as exc:
         return False, [], exc.reason
     if listing["unsafe_root"] or listing["links"]:
         return False, [], "来源含链接或联接点，保留原件"
     files = list(listing["files"])
-    if {item["rel"] for item in files} != set(manifest.keys()):
+    file_map = {item["rel"]: item for item in files}
+    symlink_map = {item["rel"]: item for item in listing.get("symlinks", [])}
+    if set(file_map) | set(symlink_map) != set(manifest.keys()):
         return False, [], "来源文件集合已变化，保留原件"
-    for item in files:
-        meta = manifest[item["rel"]]
+    for rel, meta in manifest.items():
+        if meta.get("type") == "symlink":
+            link_item = symlink_map.get(rel)
+            if link_item is None or str(link_item.get("target", "")) != str(
+                meta.get("target", "")
+            ):
+                return False, [], f"来源链接已变化，保留原件：{rel}"
+            continue
+        item = file_map.get(rel)
+        if item is None:
+            return False, [], f"来源文件集合已变化，保留原件：{rel}"
         if int(item["size"]) != int(meta.get("size", -1)) or int(item["mtime_ns"]) != int(
             meta.get("mtime_ns", -1)
         ):
@@ -2770,7 +2960,7 @@ def _delete_manifest_files(
     for rel in manifest:
         meta = manifest[rel]
         path = source_dir / Path(*rel.split("/"))
-        if not is_within(path, allowed_root) or is_reparse_or_symlink(path):
+        if not is_within(path, allowed_root):
             failed.append(rel)
             continue
         current = path.parent
@@ -2783,7 +2973,20 @@ def _delete_manifest_files(
             if parent == current:
                 break
             current = parent
-        if bad_ancestor or not path.is_file():
+        if bad_ancestor:
+            failed.append(rel)
+            continue
+        if meta.get("type") == "symlink":
+            try:
+                if not path.is_symlink() or os.readlink(path) != str(meta.get("target", "")):
+                    failed.append(rel)
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError:
+                failed.append(rel)
+            continue
+        if is_reparse_or_symlink(path) or not path.is_file():
             failed.append(rel)
             continue
         try:
@@ -3373,7 +3576,11 @@ def _reclaim_trusted_legacy_after_migration(
                 _keep("item", str(source), "缺少来源清单，保留原件")
                 block_root_reclaim = True
                 continue
+            base_python_path: Path | None = None
             if kind == "qwen_venv":
+                base_python_text = str(entry.get("base_python", "") or "")
+                if base_python_text:
+                    base_python_path = Path(base_python_text)
                 target_ok, target_reason = _target_venv_verified(dest, entry)
             else:
                 target_ok, target_reason = _target_manifest_verified(dest, manifest)
@@ -3387,6 +3594,7 @@ def _reclaim_trusted_legacy_after_migration(
                 manifest,
                 exclude_rel=exclude_rel,
                 allow_hf_links=kind == "tts_runtime",
+                base_python=base_python_path,
             )
             if not unchanged:
                 _keep("item", str(source), source_reason)

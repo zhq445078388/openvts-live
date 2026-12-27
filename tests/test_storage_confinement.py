@@ -15,6 +15,7 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -47,6 +48,81 @@ def _load_module(name: str, path: Path) -> ModuleType:
     sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _venv_python(venv: Path) -> Path:
+    if os.name == "nt":
+        return venv / "Scripts" / "python.exe"
+    return venv / "bin" / "python"
+
+
+def _venv_site_packages(venv: Path) -> Path:
+    if os.name == "nt":
+        return venv / "Lib" / "site-packages"
+    lib_dir = venv / "lib"
+    if lib_dir.is_dir():
+        candidates = sorted(
+            path for path in lib_dir.glob("python*/site-packages") if path.is_dir()
+        )
+        if candidates:
+            return candidates[0]
+    return lib_dir / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+
+
+@contextlib.contextmanager
+def _block_path_write(path: Path) -> Iterator[None]:
+    """Make replacing/deleting path fail (readonly file on Windows, parent dir on POSIX)."""
+    if os.name == "nt":
+        os.chmod(path, stat.S_IREAD)
+        try:
+            yield
+        finally:
+            if path.exists():
+                os.chmod(path, stat.S_IWRITE)
+    else:
+        parent = path.parent
+        mode = stat.S_IMODE(parent.stat().st_mode)
+        os.chmod(parent, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        try:
+            yield
+        finally:
+            os.chmod(parent, mode)
+
+
+@contextlib.contextmanager
+def _block_path_rename(path: Path) -> Iterator[None]:
+    """Make moving/renaming path fail without blocking reads."""
+    if os.name == "nt":
+        with open(path, "rb"):
+            yield
+    else:
+        parent = path.parent
+        mode = stat.S_IMODE(parent.stat().st_mode)
+        os.chmod(parent, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        try:
+            yield
+        finally:
+            os.chmod(parent, mode)
+
+
+def _stage_new_program_files(source_root: Path, target_root: Path) -> None:
+    """Pre-stage new release program files (not the manifest) for delete-failure tests."""
+    for top in ("runtime", "skills"):
+        base = source_root / top
+        if not base.is_dir():
+            continue
+        for src in sorted(base.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(source_root)
+            if rel.as_posix() == "runtime/app/release_files.json":
+                continue
+            dst = target_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    source_exe = source_root / "OpenVTS-Live.exe"
+    if source_exe.is_file():
+        shutil.copy2(source_exe, target_root / "OpenVTS-Live.exe")
 
 
 @pytest.fixture(scope="module")
@@ -712,10 +788,10 @@ def test_real_venv_relocates_with_pyvenv_rewrite_and_validation(tmp_path: Path) 
     )
     assert report["status"] == "ok", report
     new_venv = data_d / "tts_runtime" / "qwen_tts_venv"
-    assert (new_venv / "Scripts" / "python.exe").is_file()
+    assert _venv_python(new_venv).is_file()
     cfg = (new_venv / "pyvenv.cfg").read_text(encoding="utf-8")
     assert "OldPython311" not in cfg
-    py = new_venv / "Scripts" / "python.exe"
+    py = _venv_python(new_venv)
     probe = subprocess.run(
         [str(py), "-c", "import sys; print(sys.prefix)"],
         capture_output=True,
@@ -724,7 +800,7 @@ def test_real_venv_relocates_with_pyvenv_rewrite_and_validation(tmp_path: Path) 
     )
     assert probe.returncode == 0, probe.stderr
     assert Path(probe.stdout.strip().splitlines()[-1]) == new_venv
-    assert old_venv.joinpath("Scripts", "python.exe").is_file()
+    assert _venv_python(old_venv).is_file()
     assert yaml.safe_load(config.read_text(encoding="utf-8"))["audio"]["tts_runtime_dir"] == str(
         data_d / "tts_runtime"
     )
@@ -1051,6 +1127,7 @@ def test_bootstrap_scripts_use_confined_storage_and_cleanup() -> None:
     assert common.count(b"\n") == common.count(b"\r\n")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows .NET Framework csc.exe only")
 def test_csharp_launcher_storage_contract_compiles(tmp_path: Path) -> None:
     text = LCS_PATH.read_text(encoding="utf-8")
     for token in (
@@ -1449,7 +1526,8 @@ def test_venv_migration_never_executes_copied_python_or_sitecustomize(tmp_path: 
     if created.returncode != 0:
         pytest.skip(f"cannot create test venv: {created.stderr}")
     marker = tmp_path / "sitecustomize_executed.txt"
-    hook = old_venv / "Lib" / "site-packages" / "sitecustomize.py"
+    hook = _venv_site_packages(old_venv) / "sitecustomize.py"
+    hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(
         "from pathlib import Path\n"
         f"Path({str(marker)!r}).write_text('executed', encoding='utf-8')\n",
@@ -1470,7 +1548,7 @@ def test_venv_migration_never_executes_copied_python_or_sitecustomize(tmp_path: 
     assert not marker.exists(), "migration executed copied Python/sitecustomize code"
     nested = next(i for i in report["items"] if i.get("kind") == "qwen_venv")
     assert nested["status"] == "kept_incompatible"
-    assert old_venv.joinpath("Scripts", "python.exe").is_file()
+    assert _venv_python(old_venv).is_file()
     loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
     assert Path(loaded["audio"]["tts_qwen_venv_dir"]) == old_venv
 
@@ -2156,7 +2234,7 @@ def test_reclaim_nested_qwen_venv_after_full_target_manifest_verification(
         timeout=120,
     )
     assert created.returncode == 0, created.stdout + created.stderr
-    package_file = old_venv / "Lib" / "site-packages" / "openvts_probe.py"
+    package_file = _venv_site_packages(old_venv) / "openvts_probe.py"
     package_file.parent.mkdir(parents=True, exist_ok=True)
     package_file.write_text("VALUE = 1\n", encoding="utf-8")
     old_root_note = legacy["tts"] / "user-notes.txt"
@@ -2187,14 +2265,14 @@ def test_reclaim_nested_qwen_venv_after_full_target_manifest_verification(
     assert nested["target_manifest"]
     assert report["reclaim"]["freed_bytes"] > 0
     assert not (legacy["tts"] / "checkpoints" / "converter" / "checkpoint.pth").exists()
-    assert not (old_venv / "Scripts" / "python.exe").exists()
+    assert not _venv_python(old_venv).exists()
+    assert not _venv_python(old_venv).is_symlink()
     assert old_root_note.read_text(encoding="utf-8") == "keep-old-model-note"
     assert old_venv_note.read_text(encoding="utf-8") == "keep-old-venv-note"
     new_venv = data_d / "tts_runtime" / "qwen_tts_venv"
-    assert not (new_venv / "Lib" / "site-packages" / "openvts_probe.py").is_symlink()
-    assert (new_venv / "Lib" / "site-packages" / "openvts_probe.py").read_text(
-        encoding="utf-8"
-    ) == "VALUE = 1\n"
+    new_probe = _venv_site_packages(new_venv) / "openvts_probe.py"
+    assert not new_probe.is_symlink()
+    assert new_probe.read_text(encoding="utf-8") == "VALUE = 1\n"
     assert (new_venv / "user-notes.txt").read_text(encoding="utf-8") == "keep-old-venv-note"
     loaded = yaml.safe_load((data_d / "config.yaml").read_text(encoding="utf-8"))
     assert Path(loaded["audio"]["tts_qwen_venv_dir"]) == new_venv
@@ -3119,8 +3197,7 @@ def test_partial_reclaim_failure_is_reported_consumed_and_retry_never_expands(
     _make_program_install(install_d, version="0.8.0")
     _write_handoff(data_d, install_dir=legacy["root"], legacy_data=legacy["data"])
     checkpoint = legacy["tts"] / "checkpoints" / "converter" / "checkpoint.pth"
-    os.chmod(checkpoint, stat.S_IREAD)
-    try:
+    with _block_path_write(checkpoint):
         report = storage_migration.migrate_storage(
             data_d, app_root=install_d, cleanup_stale_temp=False
         )
@@ -3147,9 +3224,6 @@ def test_partial_reclaim_failure_is_reported_consumed_and_retry_never_expands(
         assert added_later.read_text(encoding="utf-8") == "new user content"
         assert (legacy["root"] / "OpenVTS-Live.exe").is_file()
         assert cache_file.is_file()
-    finally:
-        if checkpoint.exists():
-            os.chmod(checkpoint, stat.S_IWRITE)
 
 
 def test_program_without_file_manifest_preserves_runtime_skills_and_custom_files(
@@ -3353,9 +3427,14 @@ def test_storage_management_shows_shared_caches_read_only_with_open_directory(
 
     app = QApplication.instance() or QApplication([])
     home = Path(os.environ["USERPROFILE"])
-    local = Path(os.environ["LOCALAPPDATA"])
-    shared_pip = local / "pip"
-    shared_uv = local / "uv"
+    if os.name == "nt":
+        local = Path(os.environ["LOCALAPPDATA"])
+        shared_pip = local / "pip"
+        shared_uv = local / "uv"
+    else:
+        xdg_root = Path(os.environ.get("XDG_CACHE_HOME") or (home / ".cache"))
+        shared_pip = xdg_root / "pip"
+        shared_uv = xdg_root / "uv"
     shared_hf = home / ".cache" / "huggingface"
     (shared_pip).mkdir(parents=True)
     (shared_pip / "old.whl").write_bytes(b"pip-bytes")
@@ -4457,8 +4536,7 @@ def test_powershell_upgrade_merge_failure_preserves_original_and_retries(
         "0.9.0",
         include_runtime_python=True,
     )
-    os.chmod(modified_launcher, stat.S_IREAD)
-    try:
+    with _block_path_write(modified_launcher):
         failed = _run_storage_common_ps(
             tmp_path,
             [
@@ -4479,8 +4557,6 @@ def test_powershell_upgrade_merge_failure_preserves_original_and_retries(
         error_log = old_root / "data" / "runtime" / "upgrade-backups" / "upgrade-error.log"
         assert error_log.is_file()
         assert error_log.read_text(encoding="utf-8").strip()
-    finally:
-        os.chmod(modified_launcher, stat.S_IWRITE)
 
     retried = _run_storage_common_ps(
         tmp_path,
@@ -4520,13 +4596,22 @@ def test_powershell_upgrade_merge_stale_delete_failure_recovers_on_retry(
         "-UpgradeMergeSourceRoot",
         str(new_src),
     ]
-    # Keep stale_old.py open without delete sharing so the final stale-file
-    # delete step fails after new files and the executable were already replaced.
-    with open(stale, "rb"):
+    def _run_blocked() -> None:
         failed = _run_storage_common_ps(tmp_path, args)
         assert failed.returncode == 1, failed.stdout + failed.stderr
         assert manifest_path.read_bytes() == old_manifest
         assert stale.is_file()
+
+    # Make the final stale-file delete step fail after new files and the executable
+    # are already in place. Windows blocks deletion via an open no-delete-share handle;
+    # POSIX uses a read-only parent directory after pre-staging new program files.
+    if os.name == "nt":
+        with open(stale, "rb"):
+            _run_blocked()
+    else:
+        _stage_new_program_files(new_src, old_root)
+        with _block_path_write(stale):
+            _run_blocked()
     retried = _run_storage_common_ps(tmp_path, args)
     assert retried.returncode == 0, retried.stdout + retried.stderr
     assert not stale.exists()
@@ -4740,8 +4825,7 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         "-UpgradeMergeSourceRoot",
         str(new_src),
     ]
-    os.chmod(old_exe, stat.S_IREAD)
-    try:
+    with _block_path_write(old_exe):
         failed = _run_storage_common_ps(tmp_path, args)
         assert failed.returncode == 1, failed.stdout + failed.stderr
         assert old_exe.read_bytes() == b"MZ-custom-exe-before-failure"
@@ -4750,8 +4834,6 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         assert saved_exe.read_bytes() == b"MZ-custom-exe-before-failure"
         assert (backup / "RESTORE.txt").is_file()
         assert not list(old_root.rglob(".openvts-upgrade-*"))
-    finally:
-        os.chmod(old_exe, stat.S_IWRITE)
     retried = _run_storage_common_ps(tmp_path, args)
     assert retried.returncode == 0, retried.stdout + retried.stderr
     assert old_exe.read_bytes() == b"MZ-0.9.0"
@@ -4776,8 +4858,7 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         "-UpgradeMergeSourceRoot",
         str(official_src),
     ]
-    os.chmod(official_exe, stat.S_IREAD)
-    try:
+    with _block_path_write(official_exe):
         official_failed = _run_storage_common_ps(tmp_path, official_args)
         assert official_failed.returncode == 1, (
             official_failed.stdout + official_failed.stderr
@@ -4787,8 +4868,6 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         assert not [path for path in official_backups.glob("upgrade-*") if path.is_dir()]
         assert (official_backups / "upgrade-error.log").is_file()
         assert not list(official_root.rglob(".openvts-upgrade-*"))
-    finally:
-        os.chmod(official_exe, stat.S_IWRITE)
     official_retried = _run_storage_common_ps(tmp_path, official_args)
     assert official_retried.returncode == 0, (
         official_retried.stdout + official_retried.stderr
@@ -4919,7 +4998,7 @@ def test_powershell_upgrade_merge_backup_failure_before_modification_reports_pat
         "-UpgradeMergeSourceRoot",
         str(new_src),
     ]
-    with open(locked_slot, "rb"):
+    with _block_path_rename(locked_slot):
         failed = _run_storage_common_ps(tmp_path, args)
         assert failed.returncode == 1, failed.stdout + failed.stderr
         assert modified_launcher.read_text(

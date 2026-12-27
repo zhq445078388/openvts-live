@@ -267,6 +267,35 @@ function Test-OpenVtsProcessAncestor {
     if ($OwnerPid -le 0) { return $false }
     if ($OwnerPid -eq $PID) { return $true }
     $current = $PID
+    if ([System.IO.Path]::DirectorySeparatorChar -ne '\') {
+        for ($i = 0; $i -lt 64; $i++) {
+            $parentPid = -1
+            $statPath = "/proc/$current/stat"
+            if ([System.IO.File]::Exists($statPath)) {
+                try {
+                    $raw = [System.IO.File]::ReadAllText($statPath)
+                    $close = $raw.LastIndexOf(')')
+                    if ($close -lt 0) { return $false }
+                    $rest = $raw.Substring($close + 1).Trim()
+                    $fields = @($rest -split '\s+')
+                    if ($fields.Count -lt 2) { return $false }
+                    $parentPid = [int]$fields[1]
+                } catch { return $false }
+            } else {
+                try {
+                    $out = & ps -o ppid= -p $current 2>$null
+                    if ($null -eq $out) { return $false }
+                    $line = ([string]($out | Select-Object -First 1)).Trim()
+                    if ([string]::IsNullOrWhiteSpace($line)) { return $false }
+                    $parentPid = [int]$line
+                } catch { return $false }
+            }
+            if ($parentPid -le 0 -or $parentPid -eq $current) { return $false }
+            if ($parentPid -eq $OwnerPid) { return $true }
+            $current = $parentPid
+        }
+        return $false
+    }
     for ($i = 0; $i -lt 64; $i++) {
         try {
             $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$current" -ErrorAction Stop
