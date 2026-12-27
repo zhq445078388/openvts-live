@@ -23,12 +23,13 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from openvts_live.storage import qwen_models as models
 from openvts_live.tts.engine import (
     ENGINE_NAME_FALLBACK,
     SynthesizedAudio,
@@ -54,8 +55,8 @@ logger = logging.getLogger(__name__)
 
 ENGINE_NAME_QWEN3_TTS = "qwen3-tts-1.7b"
 QWEN_READY_STAMP_FILENAME = ".qwen_tts_ready.json"
-DEFAULT_QWEN_CUSTOM_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
-DEFAULT_QWEN_BASE_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+DEFAULT_QWEN_CUSTOM_MODEL_ID = models.CUSTOM
+DEFAULT_QWEN_BASE_MODEL_ID = models.BASE
 NOT_READY_MESSAGE = "超高档语音引擎（Qwen3-TTS 1.7B）尚未安装"
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("ZH", "EN", "JP")
 VALID_MODEL_MODES: tuple[str, ...] = ("auto", "custom_voice", "base")
@@ -603,6 +604,9 @@ def _read_ready_stamp(venv_dir: Path) -> dict[str, Any] | None:
 def qwen_tts_runtime_status(
     runtime_dir: str | Path = "./data/tts_runtime",
     venv_dir: str | Path | None = None,
+    *,
+    repos: tuple[str, ...] | None = None,
+    hf_home: Path | None = None,
 ) -> dict[str, Any]:
     """Return read-only readiness status for the isolated Qwen3-TTS 1.7B venv."""
     resolved_venv = (
@@ -621,8 +625,24 @@ def qwen_tts_runtime_status(
                 os.path.normcase(os.path.abspath(str(expected_py)))
             )
     ready = bool(stamp and stamp.get("ready") and stamp_py_matches and expected_py.is_file())
+    runtime = Path(runtime_dir).expanduser()
+    if repos is None:
+        repos = models.configured_repos()
+    missing = tuple(repo for repo in repos if models.find_model(runtime, repo, hf_home) is None)
+    external = any(repo not in models.FILES for repo in missing)
+    hint = "自定义语音模型不完整，请检查本地目录或缓存。" if external else (
+        models.missing_description(runtime, missing)
+    )
     return {
-        "ready": ready,
+        "ready": ready and not missing,
+        "engine_ready": ready,
+        "missing_models": missing,
+        "model_hint": hint,
+        "external_missing": external,
+        "decoder_upgrade": bool(
+            stamp and stamp.get("qwen_tts_version") and not stamp.get("pyav")
+            and not (resolved_venv / "Lib/site-packages/av/__init__.py").is_file()
+        ),
         "venv_dir": str(resolved_venv),
         "python_exe": str(expected_py if stamp_py_matches else py_exe),
         "qwen_tts_version": str(stamp.get("qwen_tts_version") or "") if stamp else "",
@@ -785,7 +805,8 @@ class SubprocessQwenWorkerClient:
         return self._request_timeout_sec
 
     def request(
-        self, payload: dict[str, Any], *, timeout_sec: float | None = None
+        self, payload: dict[str, Any], *, timeout_sec: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         req_id = str(payload.get("id") or uuid.uuid4().hex)
         msg = dict(payload)
@@ -825,7 +846,7 @@ class SubprocessQwenWorkerClient:
                 reader.start()
                 deadline = time.monotonic() + timeout
                 while reader.is_alive():
-                    if self._cancelled_event.is_set():
+                    if self._cancelled_event.is_set() or (cancel_check and cancel_check()):
                         self._kill_locked()
                         raise _WorkerCancelledError("Qwen3-TTS request cancelled")
                     remaining = deadline - time.monotonic()
@@ -837,7 +858,7 @@ class SubprocessQwenWorkerClient:
                     raise _WorkerCancelledError("Qwen3-TTS request cancelled")
                 if reader.is_alive():
                     self._kill_locked()
-                    raise TimeoutError(f"Qwen3-TTS worker timed out after {timeout:.1f}s")
+                    raise TimeoutError(f"超高档加载或合成超时（{timeout:g} 秒），请换档重试。")
                 if error_holder:
                     self._kill_locked()
                     raise RuntimeError(f"Qwen3-TTS worker read error: {error_holder[0]}")
@@ -1028,10 +1049,16 @@ class QwenTTSEngine:
             return rt.device
         return "cpu" if self.fallback_to_cpu else self._requested_device
 
-    def is_real_model_ready(self) -> bool:
+    def is_real_model_ready(self, *, voice_profile: Any | None = None) -> bool:
         if self._injected_client is not None:
             return True
-        return bool(qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)["ready"])
+        repos: tuple[str, ...] = (self.base_model_id, self.custom_model_id)
+        if voice_profile is not None:
+            mode = self._route_request(voice_profile, None)[0]
+            repos = (self.base_model_id if mode == "voice_clone" else self.custom_model_id,)
+        return bool(qwen_tts_runtime_status(
+            self.runtime_dir, self.venv_dir, repos=repos, hf_home=self.hf_cache_dir
+        )["ready"])
 
     def _ensure_client_locked(self) -> Any:
         with self._state_lock:
@@ -1040,7 +1067,7 @@ class QwenTTSEngine:
             if self._worker_client is not None:
                 return self._worker_client
 
-        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)
+        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir, repos=())
         if not status["ready"]:
             raise RuntimeError(NOT_READY_MESSAGE)
         client = SubprocessQwenWorkerClient(
@@ -1064,7 +1091,18 @@ class QwenTTSEngine:
             raise RuntimeError("Qwen3-TTS engine is closed")
         return client
 
-    def _extract_file_tracks(self, voice_profile: Any | None) -> list[dict[str, Any]]:
+    @staticmethod
+    def preview_model_id(audio: Any, profile: Any) -> str:
+        if getattr(audio, "tts_qwen_model_mode", "auto") != "custom_voice" and (
+            QwenTTSEngine._extract_file_tracks(profile)
+        ):
+            return (getattr(audio, "tts_qwen_base_model_id", "")
+                    or os.getenv("OPENVTS_QWEN_BASE_MODEL_ID") or models.BASE)
+        return (getattr(audio, "tts_qwen_model_id", "")
+                or os.getenv("OPENVTS_QWEN_CUSTOM_MODEL_ID") or models.CUSTOM)
+
+    @staticmethod
+    def _extract_file_tracks(voice_profile: Any | None) -> list[dict[str, Any]]:
         if voice_profile is None:
             return []
         raw_tracks = list(getattr(voice_profile, "tracks", None) or ())
@@ -1185,6 +1223,8 @@ class QwenTTSEngine:
         emotion: str | None = None,
         emotion_intensity: float | None = None,
         speaking_style: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> SynthesizedAudio:
         cleaned = (text or "").strip()
         resolved_voice_id = (
@@ -1205,8 +1245,10 @@ class QwenTTSEngine:
                 engine_name=engine_name,
             )
 
-        if not self.is_real_model_ready():
-            return self._fallback_result(text, resolved_voice_id, NOT_READY_MESSAGE)
+        if self._injected_client is None:
+            runtime = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir, repos=())
+            if not runtime["ready"]:
+                return self._fallback_result(text, resolved_voice_id, NOT_READY_MESSAGE)
 
         effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
         mode, speaker, tracks, base_fallback = self._route_request(voice_profile, voice_id)
@@ -1250,6 +1292,13 @@ class QwenTTSEngine:
                     "output_path": str(tmp_wav),
                 }
 
+                if self._injected_client is None:
+                    folder = models.find_model(self.runtime_dir, req["model_id"], self.hf_cache_dir)
+                    if folder is None:
+                        return self._fallback_result(text, resolved_voice_id, "请先下载超高档模型")
+                    req["model_id"] = str(folder)
+                if progress_callback:
+                    progress_callback("正在加载本地超高档模型并合成声音…")
                 resp: dict[str, Any] | None = None
                 last_exc: Exception | None = None
                 for attempt in range(2):
@@ -1259,7 +1308,10 @@ class QwenTTSEngine:
                             cancelled_now = self._cancel_requested or self._closed
                         if cancelled_now:
                             raise _WorkerCancelledError("Qwen3-TTS request cancelled")
-                        resp = client.request(req)
+                        if cancel_check and isinstance(client, SubprocessQwenWorkerClient):
+                            resp = client.request(req, cancel_check=cancel_check)
+                        else:
+                            resp = client.request(req)
                         if not resp.get("ok"):
                             raise _WorkerStructuredError(
                                 str(resp.get("error") or "Worker synthesis failed")
@@ -1458,7 +1510,10 @@ class QwenTTSEngine:
         return self.device_info()
 
     def device_info(self) -> dict[str, Any]:
-        status = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir)
+        status = qwen_tts_runtime_status(
+            self.runtime_dir, self.venv_dir, repos=(self.base_model_id, self.custom_model_id),
+            hf_home=self.hf_cache_dir,
+        )
         return {
             "engine": ENGINE_NAME_QWEN3_TTS,
             "requested_device": self._requested_device,

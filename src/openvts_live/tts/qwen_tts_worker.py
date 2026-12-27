@@ -236,6 +236,30 @@ def _extract_first_audio(result: Any) -> tuple[Any, int]:
     return arr, sr_int
 
 
+def _reference_audio(path: Path) -> str | tuple[Any, int]:
+    """Decode AAC in-process even when Windows has no ffmpeg executable."""
+    if path.suffix.lower() not in (".m4a", ".aac", ".mp4"):
+        return str(path)
+    try:
+        import av
+    except ImportError:
+        # Older installations can still use librosa's system ffmpeg backend.
+        return str(path)
+    import numpy as np
+
+    with av.open(str(path)) as container:
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=24000)
+        chunks = [
+            part.to_ndarray().reshape(-1)
+            for frame in container.decode(audio=0)
+            for part in resampler.resample(frame)
+        ]
+        chunks.extend(part.to_ndarray().reshape(-1) for part in resampler.resample(None))
+    if not chunks:
+        raise ValueError("录音中没有可用的音频，请更换素材。")
+    return np.concatenate(chunks), 24000
+
+
 def _extract_prompt_item(raw_prompt: Any) -> Any:
     if isinstance(raw_prompt, (list, tuple)):
         if not raw_prompt:
@@ -488,13 +512,18 @@ class QwenWorkerState:
             return cached, True
 
         kwargs: dict[str, Any] = {
-            "ref_audio": str(audio_path),
+            "ref_audio": _reference_audio(audio_path),
             "x_vector_only_mode": bool(x_vector_only),
         }
         if not x_vector_only and ref_text:
             kwargs["ref_text"] = ref_text
 
-        raw_prompt = model.create_voice_clone_prompt(**kwargs)
+        try:
+            raw_prompt = model.create_voice_clone_prompt(**kwargs)
+        except Exception as exc:
+            if type(exc).__name__ == "NoBackendError":
+                raise ValueError("缺少录音解码组件，请修复超高档语音或换用 WAV 文件。") from exc
+            raise
         item = _extract_prompt_item(raw_prompt)
         self._prompt_cache[key] = item
         self._prompt_cache.move_to_end(key)

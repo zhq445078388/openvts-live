@@ -39,6 +39,7 @@ from openvts_live.llm.sniffer import (
 from openvts_live.logging_setup import get_logger
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig, LLMProtocol
 from openvts_live.storage.model_downloader import get_voice_model_readiness
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.playback import list_output_devices
@@ -323,10 +324,12 @@ def tts_tier_runtime_ready(tier: str, audio_cfg: Any) -> tuple[bool, str]:
         from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
         venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
-        qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+        qst = qwen_tts_runtime_status(
+            runtime_dir, venv_dir or None, repos=configured_repos(audio_cfg)
+        )
         if qst.get("ready"):
             return True, ""
-        return False, "超高档声音还没安装好，现在安装吗？"
+        return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"
     from openvts_live.storage.model_downloader import voicelab_runtime_status
 
     st = voicelab_runtime_status(runtime_dir)
@@ -745,7 +748,7 @@ def collect_preflight_snapshot(
         else ""
     )
     gpu_vram_gb = _resolve_gpu_vram_gb(hw_report)
-    tts_tier_ready, _tts_tier_reason = tts_tier_runtime_ready(effective_tier, cfg.audio)
+    tts_tier_ready, tts_tier_reason = tts_tier_runtime_ready(effective_tier, cfg.audio)
     try:
         in_devices = list_input_devices()
     except Exception:
@@ -758,6 +761,7 @@ def collect_preflight_snapshot(
         "llm_provider_id": str(cfg.llm.provider_id or "").strip().lower(),
         "tts_ready": bool(tts_tier_ready),
         "tts_tier_ready": bool(tts_tier_ready),
+        "tts_tier_reason": tts_tier_reason,
         "tts_tier_raw": raw_tier,
         "tts_tier_effective": effective_tier,
         "tts_recommended_tier": recommended_tier,
@@ -1626,6 +1630,11 @@ class PreflightCheckPanel(QWidget):
             gpu_name=gpu_name,
             gpu_vram_gb=gpu_vram_gb,
         )
+        missing_models = str(snapshot.get("tts_tier_reason") or "")
+        if effective_tier == "xhigh" and not tts_ready and missing_models.startswith("缺少"):
+            tts_detail = tts_detail.rsplit("·", 1)[0] + "· " + missing_models
+        else:
+            missing_models = ""
         tts_tip = format_tts_tier_preflight_tooltip(
             tier=effective_tier,
             recommended_tier=recommended_tier,
@@ -1655,7 +1664,7 @@ class PreflightCheckPanel(QWidget):
             self._rows["tts"].set_result(
                 "error",
                 tts_detail,
-                action_text="安装说话声音",
+                action_text="下载语音模型" if missing_models else "安装说话声音",
             )
             results["tts"] = "error"
 

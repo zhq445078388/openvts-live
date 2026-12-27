@@ -50,6 +50,7 @@ from openvts_live.models.config import (
     ThinkingEffort,
 )
 from openvts_live.storage.model_downloader import voicelab_runtime_status
+from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.capabilities import TTS_CAPABILITIES, TTS_TIER_ORDER
@@ -184,6 +185,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
         device_mode: str = "auto",
         with_cosyvoice: bool = False,
         qwen_venv_dir: str = "",
+        qwen_repos: tuple[str, ...] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -194,6 +196,7 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
             device_mode=device_mode,
             with_cosyvoice=with_cosyvoice,
             qwen_venv_dir=qwen_venv_dir,
+            qwen_repos=qwen_repos or configured_repos(),
             script_resolver=lambda t: (
                 _resolve_bootstrap_qwen_tts_script()
                 if t == "xhigh"
@@ -1463,10 +1466,12 @@ class SettingsDialog(QDialog):
             from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
             venv_dir = str(getattr(self._config.audio, "tts_qwen_venv_dir", "") or "").strip()
-            qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
+            qst = qwen_tts_runtime_status(
+                runtime_dir, venv_dir or None, repos=configured_repos(self._config.audio)
+            )
             if qst.get("ready"):
                 return True, ""
-            return False, "超高档声音还没安装好，现在安装吗？"
+            return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"
         st = voicelab_runtime_status(runtime_dir)
         vl_ready = bool(st.get("ready"))
         gpu_ready = bool(st.get("gpu_available"))
@@ -1530,6 +1535,7 @@ class SettingsDialog(QDialog):
                 runtime_dir=self._config.audio.tts_runtime_dir,
                 reason=reason,
                 qwen_venv_dir=qwen_venv_dir,
+                qwen_repos=configured_repos(self._config.audio),
             )
             if ok:
                 from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
@@ -1560,10 +1566,12 @@ class SettingsDialog(QDialog):
             qwen_status = qwen_tts_runtime_status(
                 self._config.audio.tts_runtime_dir,
                 qwen_venv_dir or None,
+                repos=configured_repos(self._config.audio),
             )
             if not qwen_status.get("ready"):
                 _set_hint(
                     self.tts_device_status_label,
+                    qwen_status.get("model_hint") or
                     "超高档声音还没安装；点下方「一键安装超高档语音」即可自动下载并配置。",
                     "超高档引擎：Qwen3-TTS 1.7B（独立运行环境）",
                 )
@@ -1753,7 +1761,9 @@ class SettingsDialog(QDialog):
                 qwen_venv_dir = str(
                     getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
                 ).strip()
-                qwen_status = qwen_tts_runtime_status(target, qwen_venv_dir or None)
+                qwen_status = qwen_tts_runtime_status(
+                    target, qwen_venv_dir or None, repos=configured_repos(self._config.audio)
+                )
             except Exception:
                 qwen_status = {"ready": False}
             if qwen_status.get("ready"):
@@ -1761,9 +1771,12 @@ class SettingsDialog(QDialog):
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
-                self.voicelab_status_badge.setText("说话声音 · 超高档语音：尚未安装")
+                hint = qwen_status.get("model_hint") or "尚未安装"
+                self.voicelab_status_badge.setText(f"说话声音 · 超高档语音：{hint}")
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-                self.voicelab_install_btn.setText("一键安装超高档语音")
+                self.voicelab_install_btn.setText(
+                    "下载语音模型" if qwen_status.get("engine_ready") else "一键安装超高档语音"
+                )
             return qwen_status
 
         try:
@@ -1830,7 +1843,8 @@ class SettingsDialog(QDialog):
 
     def _on_voicelab_install_clicked(self) -> None:
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        title, body = build_voice_install_confirm_copy(selected_tier)
+        status = self._refresh_voicelab_status() if selected_tier == "xhigh" else None
+        title, body = build_voice_install_confirm_copy(selected_tier, qwen_status=status)
         confirmed = ask_confirm(
             self,
             title,
@@ -1872,6 +1886,7 @@ class SettingsDialog(QDialog):
             cancel_event=cancel_event,
             tier=selected_tier,
             qwen_venv_dir=qwen_venv_dir,
+            qwen_repos=configured_repos(self._config.audio),
             parent=None,
         )
         _ACTIVE_VOICELAB_WORKERS.add(worker)

@@ -379,6 +379,7 @@ import accelerate
 import qwen_tts
 import numpy
 import librosa
+import av
 import soundfile
 import einops
 import onnxruntime
@@ -757,6 +758,7 @@ $packages = @(
     $PinnedTransformers,
     $PinnedAccelerate,
     'librosa',
+    'av>=12.0.0',
     'soundfile',
     'sox',
     'einops',
@@ -950,6 +952,7 @@ if (-not (Test-BackendMatchesDeviceMode -RequestedMode $DeviceMode -ActualBacken
 }
 
 $stamp = [ordered]@{
+    pyav                  = $true
     ready                 = $true
     requested_device_mode = $DeviceMode
     python_exe            = $VenvPython

@@ -676,7 +676,9 @@ def _probe_download_speed(
     return received / elapsed if received > 0 else None
 
 
-def _verify_file_sha256(path: Path, expected_sha256: str | None) -> None:
+def _verify_file_sha256(
+    path: Path, expected_sha256: str | None, *, cancel_event: threading.Event | None = None
+) -> None:
     if not expected_sha256:
         return
     expected = str(expected_sha256).strip().lower()
@@ -685,6 +687,8 @@ def _verify_file_sha256(path: Path, expected_sha256: str | None) -> None:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ModelDownloadCancelled("已取消校验")
             digest.update(chunk)
     actual = digest.hexdigest()
     if actual != expected:
