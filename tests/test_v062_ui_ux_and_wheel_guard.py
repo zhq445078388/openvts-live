@@ -805,7 +805,8 @@ def test_resolve_initial_desktop_config_upgrades_fresh_install_before_engine_bui
     assert cfg2.audio.tts_tier == "xhigh"
 
     # launch_desktop_app must resolve the tier BEFORE building the TTS engine/service.
-    src = inspect.getsource(win_mod.launch_desktop_app)
+    launch_target = getattr(win_mod, "_launch_desktop_app_impl", win_mod.launch_desktop_app)
+    src = inspect.getsource(launch_target)
     resolve_at = src.index("resolve_initial_desktop_config(")
     assert resolve_at < src.index("create_tts_engine(cfg.audio")
     assert resolve_at < src.index("TTSService(")

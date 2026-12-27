@@ -9,7 +9,10 @@
   installation to scripts\launch_app.py --maintain.
 #>
 [CmdletBinding()]
-param()
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$DataDir = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -19,6 +22,12 @@ try {
 } catch { }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$StorageCommon = Join-Path $PSScriptRoot 'storage_common.ps1'
+if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
+    throw ("缺少存储公共模块：{0}" -f $StorageCommon)
+}
+. $StorageCommon
 
 $ParentName = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
 $IsPackagedLayout = ((Split-Path -Leaf $PSScriptRoot) -eq 'app' -and $ParentName -eq 'runtime')
@@ -48,6 +57,9 @@ if ($IsPackagedLayout) {
     }
     $LaunchApp = Join-Path $Root 'scripts\launch_app.py'
 }
+if (-not [string]::IsNullOrWhiteSpace($DataDir)) {
+    $DataRoot = [System.IO.Path]::GetFullPath($DataDir)
+}
 $PortableParent = Split-Path -Parent $PortableDir
 $PythonExe = Join-Path $PortableDir 'python.exe'
 $PythonwExe = Join-Path $PortableDir 'pythonw.exe'
@@ -55,7 +67,8 @@ $PthFile = Join-Path $PortableDir 'python311._pth'
 $SitePackages = Join-Path $PortableDir 'Lib\site-packages'
 $LogDir = Join-Path $DataRoot 'logs'
 $LogFile = Join-Path $LogDir 'launch.log'
-$TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('openvts-bootstrap-' + [Guid]::NewGuid().ToString('N'))
+$TempDir = ''
+$OpLock = ''
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
@@ -499,6 +512,17 @@ function Ensure-Pip {
 }
 
 try {
+    $needsPython = -not (Test-PortablePython)
+    $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
+        [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
+    } elseif ($needsPython) {
+        [int64](700MB)
+    } else {
+        [int64](256MB)
+    }
+    $StoragePaths = Initialize-OpenVtsStorage -DataRoot $DataRoot -RequiredBytes $requiredBytes -Purpose '准备便携版运行环境'
+    $OpLock = Enter-OpenVtsStorageOperation -DataRoot $DataRoot -Kind 'voice_install' -Info 'portable'
+    $TempDir = Join-Path $StoragePaths.TempDir ('openvts-bootstrap-' + [Guid]::NewGuid().ToString('N'))
     if (-not (Test-Path -LiteralPath $TempDir)) {
         New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
     }
@@ -506,11 +530,11 @@ try {
     if (-not (Test-Path -LiteralPath $PortableDir) -and (Test-Path -LiteralPath $BackupDir)) {
         Move-Item -LiteralPath $BackupDir -Destination $PortableDir
         Write-BootstrapLog 'Restored python_embeded from .bak after interrupted swap.'
+        $needsPython = -not (Test-PortablePython)
     }
 
     Write-Host '[1/4] 正在检查便携版 Python 运行环境...'
     Write-BootstrapLog 'Step 1/4: checking portable Python runtime'
-    $needsPython = -not (Test-PortablePython)
 
     Write-Host '[2/4] 正在下载/解压 Python 3.11.9 便携包（自动检测并切换大陆镜像）...'
     if ($needsPython) {
@@ -550,7 +574,7 @@ try {
         throw '缺少 scripts\launch_app.py，无法继续安装运行依赖。'
     }
     $env:PYTHONUNBUFFERED = '1'
-    & $PythonExe $LaunchApp --maintain
+    & $PythonExe $LaunchApp --maintain --data-dir $DataRoot
     if ($LASTEXITCODE -ne 0) {
         throw ('运行依赖安装/维护失败（退出码 {0}）。请查看日志：data\logs\launch.log' -f $LASTEXITCODE)
     }
@@ -560,6 +584,10 @@ try {
     }
     Write-Host '便携版运行环境已就绪。'
     Write-BootstrapLog 'Portable runtime ready.'
+    try {
+        & $PythonExe $LaunchApp --cleanup-install-caches --data-dir $DataRoot *> $null
+    } catch { }
+    $null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 } catch {
     $message = $_.Exception.Message
     Write-BootstrapLog ("Bootstrap failed: {0}" -f $message)
@@ -568,7 +596,10 @@ try {
     Write-Host '请查看日志：data\logs\launch.log'
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $TempDir) {
+    if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
+        Exit-OpenVtsStorageOperation -LockPath $OpLock
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TempDir) -and (Test-Path -LiteralPath $TempDir)) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

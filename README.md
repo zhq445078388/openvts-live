@@ -25,7 +25,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 ## Quick Start for Users (Windows)
 
-> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.2.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
+> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.3.exe` or the lightweight `OpenVTS-Live-Lite-Setup-0.7.3.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
 
 **Create Voice** lets you switch the preview tier without changing live settings, recordings or blend weights. Ultra preflight checks both built-in and cloning models (about 9.07 GB total). Preview only asks for the model it needs. If an older installation cannot decode M4A, run Repair in voice settings to update PyAV in the isolated environment. For custom models, use a complete local directory or an already cached snapshot.
 
@@ -39,7 +39,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 > **Python version note**: The portable package uses **Python 3.11.9**. Verified installed metadata shows `mcp 2.4.0`, `numpy 2.4.6`, and `websockets 17.4` all require Python >= 3.11, and the codebase uses `enum.StrEnum` (Python 3.11+), so Python 3.10 is not supported without a separate backport.
 >
-> **Upgrades & uninstall**: Re-running the NSIS installer refreshes `OpenVTS-Live.exe`, `skills\` and `runtime\` while keeping your personal `data\` intact. Uninstalling keeps `data\` by default; pass `/S /DELETEUSERDATA` for a silent uninstall that also removes personal data.
+> **Upgrades & uninstall**: Re-running the NSIS installer merges `OpenVTS-Live.exe`, `runtime\` and `skills\` against the per-file build manifest. Official program files are staged, SHA-256 verified and atomically replaced with a temporary rollback copy that is removed on success, so normal upgrades never accumulate old-version copies (legacy manifest-less standard installs upgrade normally too). Only files with reliable user-modified/custom conflict evidence, plus unrelated directory/file path conflicts, are persistently backed up to `data\runtime\upgrade-backups\` with a `RESTORE.txt` notice; unknown files stay in place, personal `data\` stays intact, and old program folders are never recursively cleared. Uninstalling keeps `data\` by default and removes only unmodified manifest-verified program files; pass `/S /DELETEUSERDATA` for a silent uninstall that also removes personal data.
 
 ### What's in the release folder?
 
@@ -57,6 +57,10 @@ For the open-source source repository itself, `src/`, `tests/`, `scripts/`, `pac
 ## Configuration & Privacy
 
 All runtime configuration, API keys, VTS auth tokens, SQLite vaults, and downloaded models live locally under `data/` (excluded from Git via [.gitignore](.gitignore)). Network services bind to `127.0.0.1` by default. Startup errors and maintenance results are written to `data\logs\launch.log` with sensitive values redacted. Review [SECURITY.md](SECURITY.md) before connecting external APIs or exposing any local port.
+
+When installed on another drive, temporary files, pip/uv download caches, managed Python, Torch/HuggingFace/ModelScope caches, voice models and STT models stay under the selected installation's `data/` directory. No system environment variables are modified and downloads never fall back to the system drive. On startup, recognisable legacy models and caches are migrated safely; redundant verified copies are reclaimed file by file only when the handoff is trusted and this app exclusively owns them. **Settings → Storage** shows usage, actual bytes freed, retained reasons, safe cleanup, and read-only locations/usage of shared pip/uv/HuggingFace caches with an open-folder entry (they are never auto-deleted or bulk-cleared). Shared caches, external custom paths, audition recordings and unknown files are never bulk-deleted. See [docs/storage-management.md](docs/storage-management.md).
+
+The Windows uninstaller confirmation page adds an unchecked-by-default option to delete downloaded models and caches (reinstallation will require downloading them again; separate from the existing personal-data deletion prompt). When selected it removes only recognised app-downloaded TTS/STT model files and app caches file by file, preserving user recordings, personas, config, custom files, external/shared caches and links. Same-directory or cross-drive upgrades merge the new per-file build manifest instead of recursively clearing `skills`/`runtime`; official files including the root entry exe are staged, verified and atomically replaced with temporary rollback cleanup, while reliable user-modified/custom conflicts (including unrelated directory/file path conflicts) are safely backed up with a clearly reported restore location, and unloading removes only manifest-verified official program files while preserving user additions and links.
 
 ## Developer / CLI Usage
 
@@ -250,8 +254,9 @@ python scripts\build_windows_release.py
 The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). It produces:
 
 - `OpenVTS-Live/` — strictly 4 root items: `OpenVTS-Live.exe`, empty `data/`, `skills/`, `runtime/`
-- `OpenVTS-Live-0.7.2-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.2.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, upgrade locks existing install dir and keeps `data/`, uninstall keeps `data/` by default and supports `/S` + `/DELETEUSERDATA`)
+- `OpenVTS-Live-0.7.3-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.3.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, runtime data and caches under the selected install folder, in-place or cross-drive upgrades merge the per-file build manifest with conflict-only backups and preserve `data/` plus user additions/modifications, optional uninstall cleanup of downloaded models/caches, and manifest-verified official program removal keeping `data/` by default, supporting `/S` + `/DELETEUSERDATA`)
+- `OpenVTS-Live-Lite-Setup-0.7.3.exe` — lightweight online installer (~1 MB; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
 - `release_manifest.json` and `SHA256SUMS.txt`
 
 Useful flags: `--output-dir`, `--build-dir`, `--python-source`, `--makensis <path>`, `--skip-installer`, `--skip-zip`, `--skip-smoke`, `--skip-gui-smoke`, `--no-trim`. The build finishes with eight smoke checks: `root_4_items`, `probe_ready`, `check`, `model_status`, `gui_smoke`, `layout_manage`, `layout_prompt`, `data_clean`.

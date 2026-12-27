@@ -20,9 +20,12 @@ import os
 import platform
 import queue
 import re
+import shutil
 import signal
+import stat as stat_module
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -221,6 +224,336 @@ def _subprocess_extra_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     return {}
+
+
+# ---------------------------------------------------------------------------
+# Install-root storage confinement (stdlib-only; mirrors storage_policy.py)
+# ---------------------------------------------------------------------------
+
+_STORAGE_CACHE_SUBDIRS: tuple[str, ...] = (
+    "pip",
+    "uv",
+    "torch",
+    "xdg",
+    "modelscope",
+    "matplotlib",
+    "numba",
+    "triton",
+    "torchinductor",
+)
+_STORAGE_REDIRECT_KEYS: tuple[str, ...] = (
+    "PIP_TARGET",
+    "PIP_PREFIX",
+    "PIP_ROOT",
+    "PIP_BUILD_TRACKER",
+    "PYTHONHOME",
+)
+_ACTIVE_STORAGE_DATA_DIR: Path | None = None
+
+
+def _active_storage_data_dir() -> Path:
+    return _ACTIVE_STORAGE_DATA_DIR if _ACTIVE_STORAGE_DATA_DIR is not None else DEFAULT_DATA_DIR
+
+
+def _format_storage_bytes(value: int | float) -> str:
+    amount = max(0.0, float(value))
+    if amount >= 1024**3:
+        return f"{amount / 1024**3:.2f} GB"
+    if amount >= 1024**2:
+        return f"{amount / 1024**2:.1f} MB"
+    if amount >= 1024:
+        return f"{amount / 1024:.1f} KB"
+    return f"{int(amount)} B"
+
+
+def _storage_paths_for_data_dir(data_dir: str | Path) -> dict[str, Path]:
+    data = Path(data_dir).expanduser().absolute()
+    cache = data / "cache"
+    runtime = data / "runtime"
+    tts_runtime = data / "tts_runtime"
+    hf_home = tts_runtime / "hf_cache"
+    return {
+        "install_root": ROOT,
+        "data_dir": data,
+        "temp_dir": data / "temp",
+        "cache_dir": cache,
+        "pip_cache_dir": cache / "pip",
+        "uv_cache_dir": cache / "uv",
+        "uv_python_dir": runtime / "python",
+        "uv_tool_dir": cache / "uv-tools",
+        "uv_tool_bin_dir": runtime / "uv-tools-bin",
+        "torch_cache_dir": cache / "torch",
+        "xdg_cache_dir": cache / "xdg",
+        "modelscope_cache_dir": cache / "modelscope",
+        "matplotlib_cache_dir": cache / "matplotlib",
+        "numba_cache_dir": cache / "numba",
+        "triton_cache_dir": cache / "triton",
+        "torchinductor_cache_dir": cache / "torchinductor",
+        "python_user_base": runtime / "python-user",
+        "pip_config_file": cache / "pip" / "pip.ini",
+        "tts_runtime_dir": tts_runtime,
+        "hf_home": hf_home,
+        "hf_hub_cache": hf_home / "hub",
+        "nltk_data_dir": tts_runtime / "nltk_data",
+        "stt_models_dir": data / "models" / "stt",
+        "updates_dir": runtime / "updates",
+        "logs_dir": data / "logs",
+        "runtime_dir": runtime,
+        "state_path": runtime / "storage_migration.json",
+        "lock_path": runtime / "storage_migration.lock",
+    }
+
+
+def _storage_env_overrides(data_dir: str | Path) -> dict[str, str]:
+    """Return process-local env overrides; must match storage_policy.py exactly."""
+    paths = _storage_paths_for_data_dir(data_dir)
+    hf_hub = str(paths["hf_hub_cache"])
+    return {
+        "TEMP": str(paths["temp_dir"]),
+        "TMP": str(paths["temp_dir"]),
+        "TMPDIR": str(paths["temp_dir"]),
+        "PIP_CACHE_DIR": str(paths["pip_cache_dir"]),
+        "PIP_CONFIG_FILE": str(paths["pip_config_file"]),
+        "UV_CACHE_DIR": str(paths["uv_cache_dir"]),
+        "UV_PYTHON_INSTALL_DIR": str(paths["uv_python_dir"]),
+        "UV_TOOL_DIR": str(paths["uv_tool_dir"]),
+        "UV_TOOL_BIN_DIR": str(paths["uv_tool_bin_dir"]),
+        "HF_HOME": str(paths["hf_home"]),
+        "HF_HUB_CACHE": hf_hub,
+        "HUGGINGFACE_HUB_CACHE": hf_hub,
+        "TRANSFORMERS_CACHE": hf_hub,
+        "PYTORCH_TRANSFORMERS_CACHE": hf_hub,
+        "PYTORCH_PRETRAINED_BERT_CACHE": hf_hub,
+        "HF_DATASETS_CACHE": str(paths["hf_home"] / "datasets"),
+        "HF_MODULES_CACHE": str(paths["hf_home"] / "modules"),
+        "HF_ASSETS_CACHE": str(paths["hf_home"] / "assets"),
+        "MODELSCOPE_CACHE": str(paths["modelscope_cache_dir"]),
+        "MODELSCOPE_CACHE_DIR": str(paths["modelscope_cache_dir"]),
+        "TORCH_HOME": str(paths["torch_cache_dir"]),
+        "TORCH_HUB_DIR": str(paths["torch_cache_dir"] / "hub"),
+        "XDG_CACHE_HOME": str(paths["xdg_cache_dir"] / "cache"),
+        "XDG_DATA_HOME": str(paths["xdg_cache_dir"] / "data"),
+        "MPLCONFIGDIR": str(paths["matplotlib_cache_dir"]),
+        "NUMBA_CACHE_DIR": str(paths["numba_cache_dir"]),
+        "TRITON_CACHE_DIR": str(paths["triton_cache_dir"]),
+        "TORCHINDUCTOR_CACHE_DIR": str(paths["torchinductor_cache_dir"]),
+        "PYTHONUSERBASE": str(paths["python_user_base"]),
+        "NLTK_DATA": str(paths["nltk_data_dir"]),
+        "VOICELAB_CACHE_DIR": str(paths["tts_runtime_dir"] / ".cache"),
+    }
+
+
+def prepare_storage_layout(
+    data_dir: str | Path, *, purpose: str = "准备存储目录"
+) -> dict[str, Path]:
+    """Create managed directories inside the install data root, never falling back."""
+    paths = _storage_paths_for_data_dir(data_dir)
+    _assert_no_reparse_ancestors(paths["data_dir"], purpose=purpose)
+    dirs: list[Path] = [
+        paths["data_dir"],
+        paths["runtime_dir"],
+        paths["logs_dir"],
+        paths["temp_dir"],
+        paths["cache_dir"],
+        paths["uv_python_dir"],
+        paths["uv_tool_dir"],
+        paths["uv_tool_bin_dir"],
+        paths["python_user_base"],
+        paths["tts_runtime_dir"],
+        paths["hf_home"],
+        paths["hf_hub_cache"],
+        paths["nltk_data_dir"],
+        paths["stt_models_dir"],
+        paths["updates_dir"],
+    ]
+    dirs.extend(paths["cache_dir"] / sub for sub in _STORAGE_CACHE_SUBDIRS)
+    try:
+        for directory in dirs:
+            _assert_no_reparse_ancestors(directory, purpose=purpose)
+            directory.mkdir(parents=True, exist_ok=True)
+        pip_cfg = paths["pip_config_file"]
+        pip_cfg.parent.mkdir(parents=True, exist_ok=True)
+        if not pip_cfg.exists():
+            pip_cfg.write_text("[global]\n", encoding="utf-8")
+    except OSError as exc:
+        failed = getattr(exc, "filename", None) or str(paths["data_dir"])
+        free_text = _format_storage_bytes(_available_storage_bytes(paths["data_dir"]))
+        raise LaunchError(
+            f"无法{purpose}，目标位置不可写：{failed}（{exc.strerror or exc}）。"
+            f"可用：{free_text}。请检查磁盘是否只读或目录权限后重试。"
+        ) from exc
+    assert_storage_writable(paths["data_dir"], purpose=purpose)
+    assert_storage_writable(paths["temp_dir"], purpose=purpose)
+    return paths
+
+
+def assert_storage_writable(target: str | Path, *, purpose: str = "写入") -> None:
+    path = Path(target)
+    _assert_no_reparse_ancestors(path, purpose=purpose)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        free_text = _format_storage_bytes(_available_storage_bytes(path))
+        raise LaunchError(
+            f"目标位置不可写，无法{purpose}。目标位置：{path}（{exc.strerror or exc}）。"
+            f"可用：{free_text}。请检查磁盘是否只读或目录权限后重试。"
+        ) from exc
+    probe = path / f".openvts-write-probe-{os.getpid()}-{int(time.time() * 1000)}"
+    try:
+        with probe.open("wb") as handle:
+            handle.write(b"ok")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            probe.unlink(missing_ok=True)
+        free_text = _format_storage_bytes(_available_storage_bytes(path))
+        raise LaunchError(
+            f"目标位置不可写，无法{purpose}。目标位置：{path}（{exc.strerror or exc}）。"
+            f"可用：{free_text}。请检查磁盘是否只读或目录权限后重试。"
+        ) from exc
+
+
+def _available_storage_bytes(target: str | Path) -> int:
+    candidate = Path(target)
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            return 0
+        candidate = parent
+    try:
+        return int(shutil.disk_usage(str(candidate)).free)
+    except OSError:
+        return 0
+
+
+def _is_reparse_or_symlink(path: str | Path) -> bool:
+    candidate = Path(path)
+    try:
+        if candidate.is_symlink():
+            return True
+        st = os.lstat(candidate)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _find_reparse_ancestor(path: str | Path) -> Path | None:
+    candidate = Path(os.path.abspath(str(path)))
+    for node in reversed([candidate, *candidate.parents]):
+        if _is_reparse_or_symlink(node):
+            return node
+    return None
+
+
+def _assert_no_reparse_ancestors(path: str | Path, *, purpose: str = "写入") -> None:
+    bad = _find_reparse_ancestor(path)
+    if bad is not None:
+        free_text = _format_storage_bytes(_available_storage_bytes(path))
+        raise LaunchError(
+            f"目标位置不可写，无法{purpose}。目标路径包含符号链接或目录联接点：{bad}"
+            f"（目标：{Path(path)}）；可用：{free_text}。为防止写入其他磁盘已停止。"
+        )
+
+
+def _collect_inherited_hf_roots() -> list[str]:
+    candidates: list[Path] = []
+    existing = os.environ.get("OPENVTS_INHERITED_HF_ROOTS", "") or ""
+    for item in existing.split(os.pathsep):
+        if item.strip():
+            candidates.append(Path(item.strip()).expanduser())
+    for key in (
+        "HF_HUB_CACHE",
+        "HUGGINGFACE_HUB_CACHE",
+        "TRANSFORMERS_CACHE",
+        "PYTORCH_TRANSFORMERS_CACHE",
+        "PYTORCH_PRETRAINED_BERT_CACHE",
+    ):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            path = Path(raw).expanduser()
+            candidates.append(path)
+            if path.name.lower() != "hub":
+                candidates.append(path / "hub")
+    for key, suffixes in (
+        ("HF_HOME", ("", "hub")),
+        ("XDG_CACHE_HOME", ("huggingface", "huggingface/hub")),
+    ):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            base = Path(raw).expanduser()
+            for suffix in suffixes:
+                candidates.append(base / suffix if suffix else base)
+    home_raw = os.environ.get("USERPROFILE", "").strip() or os.environ.get("HOME", "").strip()
+    home = Path(home_raw).expanduser() if home_raw else Path.home()
+    candidates.extend(
+        [home / ".cache" / "huggingface" / "hub", home / ".cache" / "huggingface"]
+    )
+    results: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = os.path.normcase(os.path.abspath(str(candidate)))
+        if key not in seen:
+            seen.add(key)
+            results.append(os.path.abspath(str(candidate)))
+    return results
+
+
+def assert_storage_space(
+    target: str | Path,
+    required_bytes: int,
+    *,
+    purpose: str = "写入",
+    reserve_bytes: int = 0,
+) -> None:
+    needed = max(0, int(required_bytes)) + max(0, int(reserve_bytes))
+    free = _available_storage_bytes(target)
+    if free < needed:
+        raise LaunchError(
+            f"磁盘空间不足，无法{purpose}。目标位置：{Path(target)}；"
+            f"需要：{_format_storage_bytes(needed)}；可用：{_format_storage_bytes(free)}。"
+            "请清理空间或更换安装位置后重试。"
+        )
+
+
+def _min_storage_free_bytes(default_bytes: int = 512 * 1024 * 1024) -> int:
+    raw = os.environ.get("OPENVTS_STORAGE_REQUIRED_BYTES", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            return max(0, int(raw))
+    return default_bytes
+
+
+def apply_storage_environment(
+    data_dir: str | Path,
+    *,
+    create: bool = True,
+    purpose: str = "启动应用",
+) -> dict[str, str | None]:
+    """Confine this process and all children to install-root temp/cache directories."""
+    if create:
+        prepare_storage_layout(data_dir, purpose=purpose)
+    overrides = _storage_env_overrides(data_dir)
+    overrides["OPENVTS_INHERITED_HF_ROOTS"] = os.pathsep.join(_collect_inherited_hf_roots())
+    undo: dict[str, str | None] = {}
+    for key in (*overrides, *_STORAGE_REDIRECT_KEYS):
+        undo[key] = os.environ.get(key)
+    for key in _STORAGE_REDIRECT_KEYS:
+        os.environ.pop(key, None)
+    os.environ.update(overrides)
+    with contextlib.suppress(Exception):
+        tempfile.tempdir = None
+    return undo
+
+
+def restore_storage_environment(undo: dict[str, str | None]) -> None:
+    for key, previous in undo.items():
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+    with contextlib.suppress(Exception):
+        tempfile.tempdir = None
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1242,6 +1575,7 @@ def build_pip_install_command(
     if "dev" in extras_list:
         raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
     python = str(python_executable or sys.executable)
+    pip_cache_dir = str(_storage_paths_for_data_dir(_active_storage_data_dir())["pip_cache_dir"])
     if IS_PACKAGED:
         requirements = load_dependency_specs(pyproject_path or PYPROJECT_PATH, extras_list)
         if not requirements:
@@ -1257,6 +1591,8 @@ def build_pip_install_command(
             "off",
             "--index-url",
             str(index_url),
+            "--cache-dir",
+            pip_cache_dir,
             *requirements,
         ]
     spec = ".[" + ",".join(extras_list) + "]"
@@ -1271,6 +1607,8 @@ def build_pip_install_command(
         "off",
         "--index-url",
         str(index_url),
+        "--cache-dir",
+        pip_cache_dir,
         "-e",
         spec,
     ]
@@ -1628,6 +1966,19 @@ def run_pip_install_with_fallback(
     if "dev" in extras_list:
         raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
     say = emit or (lambda message: safe_print(message))
+    space_target = PORTABLE_DIR if PORTABLE_DIR.exists() else ROOT
+    if python_executable:
+        exe_parent = Path(str(python_executable)).expanduser().parent
+        if exe_parent.exists():
+            space_target = exe_parent
+    try:
+        assert_storage_space(
+            space_target,
+            _min_storage_free_bytes(),
+            purpose="安装运行依赖",
+        )
+    except LaunchError as exc:
+        return False, str(exc)
     effective_mode = _normalize_mirror_mode(mirror_mode)
     effective_override = (
         explicit_index if explicit_index is not None else os.environ.get("OPENVTS_PIP_INDEX")
@@ -1826,6 +2177,17 @@ def ensure_packaged_openvts_package(
     if version_ok and sha_ok and _openvts_importable():
         return True
     say(f"正在恢复应用组件（{wheel.name}）...")
+    try:
+        assert_storage_writable(PORTABLE_DIR, purpose="恢复应用组件")
+        assert_storage_space(
+            PORTABLE_DIR,
+            _min_storage_free_bytes(256 * 1024 * 1024),
+            purpose="恢复应用组件",
+        )
+    except LaunchError as exc:
+        say(str(exc))
+        return False
+    pip_cache_dir = str(_storage_paths_for_data_dir(_active_storage_data_dir())["pip_cache_dir"])
     command = [
         sys.executable,
         "-m",
@@ -1836,6 +2198,8 @@ def ensure_packaged_openvts_package(
         "--no-index",
         "--no-deps",
         "--force-reinstall",
+        "--cache-dir",
+        pip_cache_dir,
         str(wheel),
     ]
     try:
@@ -1872,23 +2236,67 @@ def ensure_packaged_openvts_package(
     return True
 
 
-def maintain_runtime(*, emit: Callable[[str], None] | None = None) -> int:
+def maintain_runtime(
+    *,
+    emit: Callable[[str], None] | None = None,
+    data_dir: str | Path | None = None,
+) -> int:
     say = emit or (lambda message: safe_print(message))
-    pth_path = PORTABLE_DIR / PTH_FILENAME
-    if pth_path.exists():
-        with contextlib.suppress(OSError):
-            ensure_embed_pth(pth_path, DEFAULT_SRC_REL)
-    if IS_PACKAGED and not ensure_packaged_openvts_package(emit=say):
+    target_data_dir = Path(data_dir) if data_dir is not None else DEFAULT_DATA_DIR
+    policy: Any | None = None
+    lock_token: str | None = None
+    try:
+        policy = _load_storage_module("storage_policy")
+        try:
+            lock_token = policy.acquire_operation_lock(
+                target_data_dir, "dependency_maintain", info="maintain"
+            )
+        except Exception as exc:
+            raise LaunchError(str(exc)) from exc
+        prepare_storage_layout(target_data_dir, purpose="准备运行环境")
+        space_target = PORTABLE_DIR if PORTABLE_DIR.exists() else ROOT
+        assert_storage_space(
+            space_target,
+            _min_storage_free_bytes(),
+            purpose="安装运行依赖",
+        )
+        if target_data_dir.resolve() != space_target.resolve():
+            assert_storage_space(
+                target_data_dir,
+                _min_storage_free_bytes(),
+                purpose="准备运行依赖缓存",
+            )
+    except LaunchError as exc:
+        if policy is not None and lock_token is not None:
+            with contextlib.suppress(Exception):
+                policy.release_operation_lock(target_data_dir, lock_token)
+        message = redact_sensitive_text(str(exc), data_dir=target_data_dir)
+        with contextlib.suppress(Exception):
+            log_launch_failure(message, data_dir=target_data_dir, context="maintain")
+        say(message)
         return 1
-    say("正在检查并自动维护运行依赖（首次准备可能需要几分钟，请保持联网）...")
-    ok, detail = run_pip_install_with_fallback(emit=say)
-    if ok:
-        say(detail)
-        return 0
-    with contextlib.suppress(Exception):
-        log_launch_failure(detail, data_dir=DEFAULT_DATA_DIR, context="maintain")
-    say(f"运行依赖准备失败：{detail}")
-    return 1
+    try:
+        pth_path = PORTABLE_DIR / PTH_FILENAME
+        if pth_path.exists():
+            with contextlib.suppress(OSError):
+                ensure_embed_pth(pth_path, DEFAULT_SRC_REL)
+        if IS_PACKAGED and not ensure_packaged_openvts_package(emit=say):
+            return 1
+        say("正在检查并自动维护运行依赖（首次准备可能需要几分钟，请保持联网）...")
+        ok, detail = run_pip_install_with_fallback(emit=say)
+        if ok:
+            say(detail)
+            with contextlib.suppress(Exception):
+                policy.cleanup_install_artifacts(target_data_dir, respect_lock=False)
+            return 0
+        with contextlib.suppress(Exception):
+            log_launch_failure(detail, data_dir=target_data_dir, context="maintain")
+        say(f"运行依赖准备失败：{detail}")
+        return 1
+    finally:
+        if policy is not None and lock_token is not None:
+            with contextlib.suppress(Exception):
+                policy.release_operation_lock(target_data_dir, lock_token)
 
 
 # ---------------------------------------------------------------------------
@@ -2067,6 +2475,66 @@ def load_dependency_specs(
         for extra in extras_list:
             specs.extend(str(item) for item in optional.get(extra, []) or [])
     return _dedupe(specs)
+
+
+def _load_storage_policy_for_startup_lock() -> Any:
+    """Load stdlib-only storage_policy before wheel restore without purging app modules."""
+    if IS_PACKAGED:
+        wheel = find_bundled_openvts_wheel()
+        if wheel is not None and wheel.is_file():
+            try:
+                import types
+                import zipfile
+
+                with zipfile.ZipFile(wheel) as archive:
+                    source = archive.read(
+                        "openvts_live/storage/storage_policy.py"
+                    ).decode("utf-8")
+                module_name = "_openvts_storage_policy_startup_lock"
+                module = types.ModuleType(module_name)
+                module.__file__ = f"{wheel}!/openvts_live/storage/storage_policy.py"
+                sys.modules[module_name] = module
+                try:
+                    exec(compile(source, module.__file__, "exec"), module.__dict__)
+                except Exception:
+                    sys.modules.pop(module_name, None)
+                    raise
+                return module
+            except Exception:
+                pass
+    try:
+        return importlib.import_module("openvts_live.storage.storage_policy")
+    except Exception:
+        pass
+    import types
+
+    candidates = [
+        SRC_DIR / "openvts_live" / "storage" / "storage_policy.py",
+        PORTABLE_DIR
+        / "Lib"
+        / "site-packages"
+        / "openvts_live"
+        / "storage"
+        / "storage_policy.py",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            module_name = "_openvts_storage_policy_startup_lock"
+            module = types.ModuleType(module_name)
+            module.__file__ = str(path)
+            source = path.read_text(encoding="utf-8")
+            sys.modules[module_name] = module
+            try:
+                exec(compile(source, str(path), "exec"), module.__dict__)
+            except Exception:
+                sys.modules.pop(module_name, None)
+                raise
+            return module
+        except Exception:
+            continue
+    raise RuntimeError("找不到 storage_policy，无法获取启动维护锁")
 
 
 def _load_storage_module(module_name: str) -> Any:
@@ -2789,8 +3257,16 @@ def ensure_data_layout(
     """Ensure data subdirectories and a default config.yaml without overwriting existing ones."""
     data_path = Path(data_dir)
     cfg_path = data_path / "config.yaml"
+    if not cfg_path.exists():
+        with contextlib.suppress(Exception):
+            migration_module = _load_storage_module("storage_migration")
+            migration_module.adopt_legacy_config_if_fresh(data_path, app_root=ROOT)
     for rel in DATA_SUBDIRS:
         (data_path / rel).mkdir(parents=True, exist_ok=True)
+    try:
+        prepare_storage_layout(data_path, purpose="准备数据目录")
+    except LaunchError:
+        raise
     created_config = False
     if not cfg_path.exists():
         ensure_src_on_path()
@@ -2880,6 +3356,9 @@ def _run_check_mode(data_dir: Path) -> int:
         "app_root": str(ROOT),
         "layout": "packaged" if IS_PACKAGED else "source",
         "app_version": current_app_version(),
+        "storage_root": str(data_dir),
+        "storage_temp": str(_storage_paths_for_data_dir(data_dir)["temp_dir"]),
+        "storage_cache": str(_storage_paths_for_data_dir(data_dir)["cache_dir"]),
     }
     _print_json_line(payload)
     return 0 if ready else 1
@@ -3073,6 +3552,36 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Terminate the verified OpenVTS-Live instance recorded in data/runtime/instance.json",
     )
+    parser.add_argument(
+        "--migrate-storage",
+        action="store_true",
+        help="Safely migrate recognised legacy models/caches into the install data directory",
+    )
+    parser.add_argument(
+        "--storage-report",
+        action="store_true",
+        help="Print a read-only JSON report of managed storage locations and usage",
+    )
+    parser.add_argument(
+        "--cleanup-storage",
+        action="store_true",
+        help="Safely clean app-owned temp/cache/update leftovers without touching user data",
+    )
+    parser.add_argument(
+        "--cleanup-install-caches",
+        action="store_true",
+        help="Clean app-owned temp and package caches after a successful installation",
+    )
+    parser.add_argument(
+        "--uninstall-clean-downloads",
+        action="store_true",
+        help="Uninstaller-only cleanup of app-downloaded models and caches",
+    )
+    parser.add_argument(
+        "--migration-blocker",
+        action="store_true",
+        help="Read-only JSON check for unresolved external legacy config paths",
+    )
     parser.add_argument("--data-dir", default=None, help="Local data directory (default: ./data)")
     parser.add_argument(
         "--vts-profile",
@@ -3095,13 +3604,152 @@ def _maintain_hint_command() -> str:
     return r"python_embeded\python.exe scripts\launch_app.py --maintain"
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(list(argv) if argv is not None else None)
-    ensure_src_on_path()
-    os.chdir(ROOT)
-    data_dir = resolve_data_dir(args.data_dir)
-    windowless = is_windowless()
+_INHERITED_SYSTEM_TEMP: str | None = None
+
+
+def _run_storage_migration(
+    data_dir: str | Path,
+    *,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    module = _load_storage_module("storage_migration")
+    return dict(
+        module.migrate_storage(
+            data_dir,
+            app_root=ROOT,
+            progress=progress,
+            legacy_system_temp=_INHERITED_SYSTEM_TEMP,
+        )
+    )
+
+
+def _run_uninstall_clean_downloads(data_dir: str | Path) -> int:
+    """Uninstaller entry point: clean app-downloaded models/caches only."""
+    try:
+        module = _load_storage_module("storage_migration")
+        report = module.cleanup_uninstall_downloads(data_dir, app_root=ROOT)
+    except Exception as exc:
+        safe_print(redact_sensitive_text(f"清理已下载模型和缓存失败：{exc}", data_dir=data_dir))
+        return 1
+    message = str(report.get("message_zh") or "").strip()
+    if message:
+        safe_print(message)
+    status = str(report.get("status", ""))
+    if status == "partial" or report.get("errors"):
+        return 1
+    if status == "skipped":
+        return 2
+    if int(report.get("removed_files", 0)) == 0:
+        return 3
+    return 0
+
+
+def _sync_storage_migration(
+    data_dir: str | Path,
+    *,
+    emit: Callable[[str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Run legacy migration in CLI-console paths; never abort on non-fatal skips."""
+    try:
+        report = _run_storage_migration(data_dir)
+    except Exception as exc:
+        if emit is not None:
+            detail = redact_sensitive_text(str(exc), data_dir=data_dir)
+            emit(f"检查旧版存储资源失败（已跳过）：{detail}")
+        return None
+    message = str(report.get("message_zh") or "").strip()
+    if emit is not None and message and report.get("status") not in {"noop", "busy"}:
+        emit(message)
+    return report
+
+
+def _migration_blocker_info(data_dir: str | Path) -> tuple[bool, str, list[dict[str, Any]]]:
+    try:
+        module = _load_storage_module("storage_migration")
+        blockers = list(module.migration_blockers(data_dir, app_root=ROOT) or [])
+        message = str(module.migration_block_message(data_dir, app_root=ROOT) or "")
+    except Exception:
+        return False, "", []
+    return bool(blockers), message, blockers
+
+
+def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -> int:
     mirror_mode = resolve_effective_mirror_mode(args.mirror_mode, data_dir)
+
+    if args.migrate_storage:
+        try:
+            report = _run_storage_migration(data_dir, progress=None)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return (
+            0
+            if report.get("status") in {"ok", "noop"} and not report.get("blockers")
+            else 1
+        )
+
+    if args.migration_blocker:
+        blocked, message, blockers = _migration_blocker_info(data_dir)
+        _print_json_line(
+            {
+                "status": "blocked" if blocked else "ok",
+                "blocked": blocked,
+                "message": message,
+                "blockers": blockers,
+            }
+        )
+        return 1 if blocked else 0
+
+    if args.storage_report:
+        try:
+            policy = _load_storage_module("storage_policy")
+            report = policy.storage_overview(data_dir, app_root=ROOT)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.cleanup_install_caches:
+        try:
+            policy = _load_storage_module("storage_policy")
+            report = policy.cleanup_install_artifacts(data_dir, app_root=ROOT)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0
+
+    if args.cleanup_storage:
+        try:
+            policy = _load_storage_module("storage_policy")
+            report = policy.cleanup_storage(data_dir, app_root=ROOT)
+        except Exception as exc:
+            _print_json_line(
+                {
+                    "status": "error",
+                    "message": redact_sensitive_text(str(exc), data_dir=data_dir),
+                }
+            )
+            return 1
+        _print_json_line(report)
+        return 0 if not report.get("errors") else 1
 
     if args.set_prefs:
         try:
@@ -3188,6 +3836,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_check_update(data_dir, update_url=args.update_url)
 
     if args.download_update:
+        _sync_storage_migration(
+            data_dir,
+            emit=None if args.json_progress else (lambda m: safe_print(m)),
+        )
+        blocked, block_message, _blockers = _migration_blocker_info(data_dir)
+        if blocked:
+            if args.json_progress:
+                _print_json_line({"type": "error", "message": block_message})
+            else:
+                safe_print(block_message, stream="stderr")
+            return 1
         return _run_download_update(
             data_dir,
             update_url=args.update_url,
@@ -3196,6 +3855,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     if args.download_models:
+        _sync_storage_migration(
+            data_dir,
+            emit=None if args.json_progress else (lambda m: safe_print(m)),
+        )
+        blocked, block_message, _blockers = _migration_blocker_info(data_dir)
+        if blocked:
+            if args.json_progress:
+                _print_json_line({"type": "error", "message": block_message})
+            else:
+                safe_print(block_message, stream="stderr")
+            return 1
         return _run_download_models(
             data_dir,
             bundles_raw=args.bundles,
@@ -3210,8 +3880,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not _is_portable_interpreter():
             safe_print(f"请使用便携版 Python 运行维护：{_maintain_hint_command()}", stream="stderr")
             return 2
+        _sync_storage_migration(data_dir, emit=lambda m: safe_print(m))
+        blocked, block_message, _blockers = _migration_blocker_info(data_dir)
+        if blocked:
+            safe_print(block_message, stream="stderr")
+            return 1
         try:
-            return maintain_runtime()
+            return maintain_runtime(data_dir=data_dir)
         except Exception as exc:
             return _handle_failure(
                 exc,
@@ -3237,38 +3912,65 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         atexit.register(cleanup_instance_lock, lock_path)
         try:
-            if (
-                IS_PACKAGED
-                and _is_portable_interpreter()
-                and not ensure_packaged_openvts_package(
-                    emit=lambda message: safe_print(message),
+            need_restore = IS_PACKAGED and _is_portable_interpreter()
+            maintenance_policy: Any | None = None
+            maintenance_token: str | None = None
+
+            def _ensure_startup_maintenance_lock(info: str) -> None:
+                nonlocal maintenance_policy, maintenance_token
+                if maintenance_token is not None:
+                    return
+                try:
+                    maintenance_policy = _load_storage_policy_for_startup_lock()
+                    maintenance_token = maintenance_policy.acquire_operation_lock(
+                        data_dir, "dependency_maintain", info=info
+                    )
+                except Exception as exc:
+                    raise LaunchError(f"无法启动运行环境维护：{exc}") from exc
+
+            try:
+                if need_restore:
+                    _ensure_startup_maintenance_lock("gui_restore")
+                    if not ensure_packaged_openvts_package(
+                        emit=lambda message: safe_print(message),
+                    ):
+                        raise LaunchError(
+                            "应用组件更新或恢复失败，请尝试运行「修复运行环境」或重新安装。"
+                        )
+                need_maint = is_env_maintenance_needed(
+                    ENV_STAMP_PATH,
+                    PYPROJECT_PATH,
+                    REQUIRED_RUNTIME_MODULES,
+                    RUNTIME_EXTRAS,
                 )
-            ):
-                raise LaunchError(
-                    "应用组件更新或恢复失败，请尝试运行「修复运行环境」或重新安装。"
-                )
-            if is_env_maintenance_needed(
-                ENV_STAMP_PATH,
-                PYPROJECT_PATH,
-                REQUIRED_RUNTIME_MODULES,
-                RUNTIME_EXTRAS,
-            ):
-                if args.no_install:
-                    raise LaunchError("运行环境尚未就绪，且已指定 --no-install（已跳过自动维护）。")
-                if not _is_portable_interpreter():
+                if need_maint and args.no_install:
+                    raise LaunchError(
+                        "运行环境尚未就绪，且已指定 --no-install（已跳过自动维护）。"
+                    )
+                if need_maint and not _is_portable_interpreter():
                     raise LaunchError(
                         "自动维护仅允许在便携版 Python 中运行。请使用："
                         f"{_maintain_hint_command()}"
                     )
-                safe_print(
-                    "检测到运行环境尚未就绪，正在自动维护（首次准备可能需要几分钟，请保持联网）..."
-                )
-                ok, detail = run_pip_install_with_fallback(
-                    emit=lambda message: safe_print(message),
-                )
-                if not ok:
-                    raise LaunchError(detail)
-                safe_print("运行环境已就绪。")
+                if need_maint:
+                    _ensure_startup_maintenance_lock("gui_startup")
+                    safe_print(
+                        "检测到运行环境尚未就绪，正在自动维护（首次准备可能需要几分钟，请保持联网）..."
+                    )
+                    ok, detail = run_pip_install_with_fallback(
+                        emit=lambda message: safe_print(message),
+                    )
+                    if not ok:
+                        raise LaunchError(detail)
+                    with contextlib.suppress(Exception):
+                        maintenance_policy.cleanup_install_artifacts(
+                            data_dir, respect_lock=False
+                        )
+                    safe_print("运行环境已就绪。")
+            finally:
+                if maintenance_policy is not None and maintenance_token is not None:
+                    with contextlib.suppress(Exception):
+                        maintenance_policy.release_operation_lock(data_dir, maintenance_token)
             ensure_data_layout(data_dir)
             return launch_gui(
                 data_dir,
@@ -3286,6 +3988,73 @@ def main(argv: Sequence[str] | None = None) -> int:
             windowless=windowless,
             show_popup=True,
         )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    global _INHERITED_SYSTEM_TEMP, _ACTIVE_STORAGE_DATA_DIR
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
+    ensure_src_on_path()
+    os.chdir(ROOT)
+    data_dir = resolve_data_dir(args.data_dir)
+    windowless = is_windowless()
+
+    if args.uninstall_clean_downloads:
+        return _run_uninstall_clean_downloads(data_dir)
+
+    if args.maintain and not _is_portable_interpreter():
+        safe_print(f"请使用便携版 Python 运行维护：{_maintain_hint_command()}", stream="stderr")
+        return 2
+
+    read_only = bool(
+        args.check
+        or args.probe_ready
+        or args.model_status
+        or args.hardware_probe
+        or args.zipvoice_status
+        or args.check_update
+        or args.storage_report
+        or args.shutdown_instance
+        or args.migration_blocker
+    )
+    with contextlib.suppress(Exception):
+        _INHERITED_SYSTEM_TEMP = tempfile.gettempdir()
+    undo: dict[str, str | None] = {}
+    previous_active_data_dir = _ACTIVE_STORAGE_DATA_DIR
+    try:
+        undo = apply_storage_environment(
+            data_dir,
+            create=not read_only,
+            purpose="准备安装目录内的存储空间",
+        )
+        _ACTIVE_STORAGE_DATA_DIR = data_dir
+        if _INHERITED_SYSTEM_TEMP:
+            undo.setdefault(
+                "OPENVTS_INHERITED_SYSTEM_TEMP",
+                os.environ.get("OPENVTS_INHERITED_SYSTEM_TEMP"),
+            )
+            os.environ["OPENVTS_INHERITED_SYSTEM_TEMP"] = _INHERITED_SYSTEM_TEMP
+    except LaunchError as exc:
+        cli_storage_command = (
+            args.maintain
+            or args.migrate_storage
+            or args.cleanup_storage
+            or args.cleanup_install_caches
+        )
+        if cli_storage_command:
+            safe_print(str(exc), stream="stderr")
+            return 1
+        if args.storage_report:
+            _print_json_line(
+                {"status": "error", "message": redact_sensitive_text(str(exc), data_dir=data_dir)}
+            )
+            return 1
+        return _handle_failure(exc, data_dir=data_dir, windowless=windowless, show_popup=True)
+    try:
+        return _dispatch_main(args, data_dir, windowless)
+    finally:
+        _ACTIVE_STORAGE_DATA_DIR = previous_active_data_dir
+        if undo:
+            restore_storage_environment(undo)
 
 
 if __name__ == "__main__":
