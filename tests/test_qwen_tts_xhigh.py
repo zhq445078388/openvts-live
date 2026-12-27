@@ -486,7 +486,7 @@ def test_runtime_status_and_ui_badge(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     status = qwen_tts_runtime_status(rt)
-    assert status["ready"] is True
+    assert status["engine_ready"] is True
     assert status["gpu_backend"] == "rocm"
 
     lbl_gpu, tip_gpu = format_tts_tier_badge("xhigh", "ZH", active_device="cuda:0")
@@ -866,7 +866,10 @@ def test_p1_6_resolver_and_p1_8_running_view_and_p2_8_signature(
     sig2 = OpenVTSMainWindow._build_tts_engine_signature(cfg.audio)
     assert sig1 != sig2
 
-    # P1-8: RunningView readiness checks Qwen ready stamp when tier == xhigh
+    from openvts_live.storage import qwen_models
+
+    monkeypatch.setattr(qwen_models, "find_model", lambda *_args: None)
+    # An engine stamp alone no longer qualifies as a complete xhigh installation.
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
 
@@ -891,7 +894,7 @@ def test_p1_6_resolver_and_p1_8_running_view_and_p2_8_signature(
     repo.save_config(ui_cfg)
     rv = RunningViewWidget(repo)
     rv._refresh_llm_and_voice_chips(ui_cfg)
-    assert rv._tts_ready is True
+    assert rv._tts_ready is False
     rv.close()
 
 
@@ -1217,6 +1220,7 @@ def test_real_subprocess_structured_error_no_restart_and_loaded_tracking(
         "qwen_tts_runtime_status",
         lambda *_a, **_kw: {"ready": True, "python_exe": sys.executable, "hf_endpoint": ""},
     )
+    monkeypatch.setattr(qe_mod.models, "find_model", lambda *_args: tmp_path)
     monkeypatch.setattr(qe_mod, "SubprocessQwenWorkerClient", _patched_client)
 
     eng = QwenTTSEngine(runtime_dir=tmp_path / "rt", language="ZH")
@@ -1610,6 +1614,7 @@ def test_round5_p2_1_cancel_during_delayed_client_construction(
         "qwen_tts_runtime_status",
         lambda *_a, **_kw: {"ready": True, "python_exe": sys.executable, "hf_endpoint": ""},
     )
+    monkeypatch.setattr(qe_mod.models, "find_model", lambda *_args: tmp_path)
     monkeypatch.setattr(qe_mod, "SubprocessQwenWorkerClient", _SlowCtorClient)
 
     eng = QwenTTSEngine(runtime_dir=tmp_path / "rt")
@@ -1675,4 +1680,4 @@ def test_qwen_runtime_status_rejects_mismatched_stamp_python_exe(tmp_path: Path)
         ),
         encoding="utf-8",
     )
-    assert qwen_tts_runtime_status(rt)["ready"] is True
+    assert qwen_tts_runtime_status(rt)["engine_ready"] is True

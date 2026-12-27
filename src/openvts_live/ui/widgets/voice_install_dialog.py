@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import PushButton
 
+from openvts_live.storage import qwen_models
 from openvts_live.storage.model_downloader import voicelab_runtime_status
 from openvts_live.storage.runtime_paths import (
     resolve_bootstrap_qwen_tts_script,
@@ -84,7 +85,7 @@ _TIER_DESCRIPTIONS_ZH: dict[str, str] = {
     ),
     "xhigh": (
         "即将下载并安装超高档语音引擎（Qwen3-TTS 1.7B，支持中/英/日三语细腻情感演绎"
-        "与参考音色克隆，首次需联网下载约 7–10 GB，可能需要数分钟，请保持联网）。"
+        "与参考音色克隆）。两套模型合计约 9.07 GB，另需安装运行组件。已就绪的模型会复用。"
     ),
 }
 
@@ -401,9 +402,15 @@ def _terminate_process_tree(proc: subprocess.Popen[str] | None) -> None:
             proc.terminate()
 
 
-def build_voice_install_confirm_copy(tier: str, *, reason: str = "") -> tuple[str, str]:
+def build_voice_install_confirm_copy(
+    tier: str, *, reason: str = "", qwen_status: dict[str, Any] | None = None
+) -> tuple[str, str]:
     """Build user-friendly confirmation dialog title and body for any voice tier."""
     norm = normalize_tts_tier(tier)
+    if norm == "xhigh" and qwen_status and qwen_status.get("model_hint"):
+        hint = qwen_status["model_hint"]
+        extra = "" if qwen_status.get("engine_ready") else "还会安装超高档语音组件。"
+        return "超高档语音缺少模型", f"{hint}。{extra}\n\n现在下载吗？可随时取消。"
     label = VOICE_TIER_NAMES_ZH.get(norm, "语音引擎")
     title = f"安装 / 修复「{label}」"
     desc = _TIER_DESCRIPTIONS_ZH[norm]
@@ -432,6 +439,7 @@ class VoiceEngineInstallWorker(QThread):
         device_mode: str = "auto",
         with_cosyvoice: bool = False,
         qwen_venv_dir: str = "",
+        qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
         script_resolver: Callable[[str], Path | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -441,6 +449,7 @@ class VoiceEngineInstallWorker(QThread):
         self._cancel_event = cancel_event
         self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
         self._script_resolver = script_resolver
+        self._qwen_repos = qwen_repos
 
         if tier is not None:
             norm_tier = normalize_tts_tier(tier)
@@ -523,6 +532,7 @@ class VoiceEngineInstallWorker(QThread):
             return qwen_tts_runtime_status(
                 self._runtime_dir,
                 self._qwen_venv_dir or None,
+                repos=self._qwen_repos,
             )
         return voicelab_runtime_status(self._runtime_dir)
 
@@ -586,10 +596,39 @@ class VoiceEngineInstallWorker(QThread):
             ),
         )
 
+    def _download_qwen_models(self, status: dict[str, Any]) -> None:
+        try:
+            qwen_models.download_models(
+                Path(self._runtime_dir).expanduser(), self._qwen_repos,
+                status.get("hf_endpoint", ""), self._cancel_event, self.progress.emit,
+            )
+            status = self._check_status()
+            if not status.get("ready"):
+                raise RuntimeError("下载完成后仍缺少模型文件")
+        except Exception as exc:
+            if self._cancel_event.is_set():
+                self._emit_cancelled()
+                return
+            self.completed.emit({
+                "success": False, "cancelled": False, "tier": self._tier,
+                "message_zh": "模型下载失败，请检查网络和磁盘剩余空间后重试。",
+                "raw_error": str(exc), "status": status,
+            })
+            return
+        self.completed.emit({
+            "success": True, "cancelled": False, "tier": self._tier,
+            "message_zh": "所需的超高档语音模型已就绪", "status": status,
+        })
+
     def run(self) -> None:
         if self._cancel_event.is_set():
             self._emit_cancelled()
             return
+        if self._tier == "xhigh":
+            status = self._check_status()
+            if status.get("engine_ready") and status.get("missing_models"):
+                self._download_qwen_models(status)
+                return
         script = self._resolve_script()
         if script is None:
             tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
@@ -665,6 +704,9 @@ class VoiceEngineInstallWorker(QThread):
                         self.progress.emit(-1, stage)
             code = proc.wait()
             status = self._check_status()
+            if code == 0 and self._tier == "xhigh" and status.get("engine_ready"):
+                self._download_qwen_models(status)
+                return
             ok, msg = self._evaluate_result(
                 code=code,
                 status=status,
@@ -715,6 +757,7 @@ class VoiceInstallProgressDialog(QDialog):
         runtime_dir: str,
         python_exe: str | None = None,
         qwen_venv_dir: str = "",
+        qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
         worker_factory: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__(parent)
@@ -725,6 +768,7 @@ class VoiceInstallProgressDialog(QDialog):
         self._python_exe = resolve_console_python_exe(python_exe or sys.executable)
         self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
         self._worker_factory = worker_factory
+        self._qwen_repos = qwen_repos
         self._cancel_event = threading.Event()
         self._worker: Any | None = None
         self._started = False
@@ -823,6 +867,7 @@ class VoiceInstallProgressDialog(QDialog):
                 cancel_event=self._cancel_event,
                 tier=self._tier,
                 qwen_venv_dir=self._qwen_venv_dir,
+                qwen_repos=self._qwen_repos,
                 parent=None,
             )
         if isinstance(worker, VoiceEngineInstallWorker):
@@ -931,14 +976,20 @@ def prompt_and_install_voice_engine(
     reason: str = "",
     python_exe: str | None = None,
     qwen_venv_dir: str = "",
+    qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
 ) -> tuple[bool, str]:
     """Ask confirmation and run the modal installer with live progress bar."""
-    title, body = build_voice_install_confirm_copy(tier, reason=reason)
+    status = None
+    if tier == "xhigh":
+        from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+
+        status = qwen_tts_runtime_status(runtime_dir, qwen_venv_dir or None, repos=qwen_repos)
+    title, body = build_voice_install_confirm_copy(tier, reason=reason, qwen_status=status)
     confirmed = ask_confirm(
         parent,
         title,
         body,
-        confirm_text="立即安装",
+        confirm_text="立即下载" if status and status.get("model_hint") else "立即安装",
         cancel_text="取消",
     )
     if not confirmed:
@@ -949,6 +1000,7 @@ def prompt_and_install_voice_engine(
         runtime_dir=runtime_dir,
         python_exe=python_exe,
         qwen_venv_dir=qwen_venv_dir,
+        qwen_repos=qwen_repos,
     )
     try:
         return dialog.run_install()

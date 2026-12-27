@@ -1466,7 +1466,7 @@ class SettingsDialog(QDialog):
             qst = qwen_tts_runtime_status(runtime_dir, venv_dir or None)
             if qst.get("ready"):
                 return True, ""
-            return False, "超高档声音还没安装好，现在安装吗？"
+            return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"
         st = voicelab_runtime_status(runtime_dir)
         vl_ready = bool(st.get("ready"))
         gpu_ready = bool(st.get("gpu_available"))
@@ -1564,6 +1564,7 @@ class SettingsDialog(QDialog):
             if not qwen_status.get("ready"):
                 _set_hint(
                     self.tts_device_status_label,
+                    qwen_status.get("model_hint") or
                     "超高档声音还没安装；点下方「一键安装超高档语音」即可自动下载并配置。",
                     "超高档引擎：Qwen3-TTS 1.7B（独立运行环境）",
                 )
@@ -1761,9 +1762,12 @@ class SettingsDialog(QDialog):
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
-                self.voicelab_status_badge.setText("说话声音 · 超高档语音：尚未安装")
+                hint = qwen_status.get("model_hint") or "尚未安装"
+                self.voicelab_status_badge.setText(f"说话声音 · 超高档语音：{hint}")
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
-                self.voicelab_install_btn.setText("一键安装超高档语音")
+                self.voicelab_install_btn.setText(
+                    "下载语音模型" if qwen_status.get("engine_ready") else "一键安装超高档语音"
+                )
             return qwen_status
 
         try:
@@ -1830,7 +1834,8 @@ class SettingsDialog(QDialog):
 
     def _on_voicelab_install_clicked(self) -> None:
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        title, body = build_voice_install_confirm_copy(selected_tier)
+        status = self._refresh_voicelab_status() if selected_tier == "xhigh" else None
+        title, body = build_voice_install_confirm_copy(selected_tier, qwen_status=status)
         confirmed = ask_confirm(
             self,
             title,

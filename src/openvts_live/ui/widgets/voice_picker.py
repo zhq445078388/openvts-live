@@ -16,6 +16,7 @@ from typing import Any
 from PySide6.QtCore import QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -507,7 +508,11 @@ class _VoicePreviewWorker(QObject):
             if self._stop_requested.is_set():
                 self.finished_preview.emit(False, "试听已取消")
                 return
-            if not self._headless and not engine.is_real_model_ready():
+            from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+
+            is_qwen = isinstance(engine, QwenTTSEngine)
+            ready_kwargs = {"voice_profile": self._pack} if is_qwen else {}
+            if not self._headless and not engine.is_real_model_ready(**ready_kwargs):
                 invalidate_cache_on_exit = True
                 tier_label = VOICE_TIER_NAMES_ZH.get(active_tier, "说话声音")
                 reason = f"「{tier_label}」组件尚未安装或未就绪。"
@@ -676,6 +681,28 @@ class _RatioBarWidget(QWidget):
             painter.setBrush(QColor(color_hex))
             painter.drawRoundedRect(QRectF(cursor, 0, max(2.0, seg_w), h), 4, 4)
             cursor += seg_w
+
+
+def _ensure_preview_model(parent: QDialog, audio: Any, pack: VoicePack, label: QLabel) -> bool:
+    """Confirm only the model this preview routes to, before starting the worker."""
+    if getattr(audio, "tts_tier", "") != "xhigh" or parent._is_headless_mode():
+        return True
+    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine, qwen_tts_runtime_status
+
+    venv = str(getattr(audio, "tts_qwen_venv_dir", "") or "").strip()
+    repo = QwenTTSEngine.preview_model_id(audio, pack)
+    status = qwen_tts_runtime_status(audio.tts_runtime_dir, venv or None, repos=(repo,))
+    if status.get("ready"):
+        return True
+    ok, msg = prompt_and_install_voice_engine(
+        parent, tier="xhigh", runtime_dir=audio.tts_runtime_dir,
+        qwen_venv_dir=venv, qwen_repos=(repo,),
+    )
+    if ok:
+        invalidate_cached_preview_engine()
+    else:
+        label.setText(msg or "已取消下载，素材和配比已保留。")
+    return ok
 
 
 class TrackVoicePickerDialog(QDialog):
@@ -885,6 +912,8 @@ class TrackVoicePickerDialog(QDialog):
             output_device = getattr(audio_config, "output_device", None) or None
             speed_multiplier = float(getattr(audio_config, "tts_speed_multiplier", 1.0))
 
+        if not _ensure_preview_model(self, audio_config, pack, self.preview_status_label):
+            return
         shared_engine = (
             self._synthesizer_provider()
             if callable(self._synthesizer_provider)
@@ -1137,7 +1166,7 @@ class VoiceMixerDialog(QDialog):
         )
         self._existing_builtin: bool = bool(initial_pack and initial_pack.is_builtin)
         self.setWindowTitle("创建声音")
-        self.resize(620, 480)
+        self.resize(620, 540)
 
         self._tracks: list[_MixerTrackState] = []
         self._track_widgets: list[tuple[QFrame, QLabel, QSlider, PushButton]] = []
@@ -1318,13 +1347,31 @@ class VoiceMixerDialog(QDialog):
 
         self.preview_status_label = QLabel("", self)
         self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
-        add_row.addWidget(self.preview_status_label)
+        self.preview_status_label.setWordWrap(True)
         self.install_engine_btn = PushButton("安装 / 修复语音组件", self)
         self.install_engine_btn.setToolTip("说话声音组件还没装好，点这里直接安装（不用打开设置）")
         self.install_engine_btn.clicked.connect(self._on_inline_install_clicked)
         add_row.addWidget(self.install_engine_btn)
+        from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
+        from openvts_live.ui.widgets.preflight_panel import populate_tts_tier_combo
+
+        if self._hardware_report is None:
+            self._hardware_report = probe_hardware()
+        tier, _, _ = resolve_allowed_tts_tier(
+            self.repo.load_config().audio.tts_tier, hardware_report=self._hardware_report
+        )
+        self.preview_tier_combo = QComboBox(self)
+        populate_tts_tier_combo(
+            self.preview_tier_combo, current_tier=tier,
+            allowed_tiers=self._hardware_report.get("allowed_tiers"),
+            tier_restrictions=self._hardware_report.get("tier_restrictions"),
+        )
+        self.preview_tier_combo.setToolTip("仅影响本窗口的试听，不改变直播档位")
+        self.preview_tier_combo.currentIndexChanged.connect(self._on_preview_tier_changed)
+        add_row.addWidget(QLabel("试听档位", self))
+        add_row.addWidget(self.preview_tier_combo)
         root.addLayout(add_row)
-        self._refresh_install_engine_btn()
+        root.addWidget(self.preview_status_label)
 
         preview_row = QHBoxLayout()
         preview_row.setSpacing(8)
@@ -1414,6 +1461,7 @@ class VoiceMixerDialog(QDialog):
             self._track_widgets.append((row_card, pct_label, slider, pick_btn))
 
         self._update_ratios()
+        self._refresh_install_engine_btn()
 
     def _update_ratios(self) -> None:
         total = sum(t.weight for t in self._tracks)
@@ -1448,14 +1496,29 @@ class VoiceMixerDialog(QDialog):
         self._rebuild_track_rows()
         self._refresh_auto_voice_name()
 
+    def _on_preview_tier_changed(self, _index: int) -> None:
+        self._stop_preview_worker()
+        self._last_install_needed = None
+        self._install_retry_attempted = False
+        self._refresh_install_engine_btn()
+        self.preview_status_label.setText("仅切换试听档位，直播设置保持不变。")
+        self.preview_status_label.setToolTip("")
+
+    def _preview_audio(self) -> tuple[Any, Callable[[], Any] | None]:
+        audio = self.repo.load_config().audio
+        tier = self.preview_tier_combo.currentData()
+        if tier == audio.tts_tier:
+            return audio, self._synthesizer_provider
+        return audio.model_copy(update={"tts_tier": tier}), None
+
     def _on_pick_track_voice(self, index: int) -> None:
-        cfg = self.repo.load_config()
+        audio, provider = self._preview_audio()
         dialog = TrackVoicePickerDialog(
             self,
             repo=self.repo,
-            audio_config=cfg.audio,
-            models_dir=cfg.audio.tts_runtime_dir,
-            synthesizer_provider=self._synthesizer_provider,
+            audio_config=audio,
+            models_dir=audio.tts_runtime_dir,
+            synthesizer_provider=provider,
             hardware_report=self._hardware_report,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1552,7 +1615,10 @@ class VoiceMixerDialog(QDialog):
             self.preview_status_label.setToolTip("")
             return
 
-        cfg = self.repo.load_config()
+        audio, provider = self._preview_audio()
+        if not _ensure_preview_model(self, audio, pack, self.preview_status_label):
+            return
+        self._refresh_install_engine_btn()
         headless = self._is_headless_mode()
         self._speech_style = target_style
         self._reset_preview_buttons()
@@ -1564,18 +1630,18 @@ class VoiceMixerDialog(QDialog):
         self._preview_generation += 1
         generation = self._preview_generation
         shared_engine = (
-            self._synthesizer_provider()
-            if callable(self._synthesizer_provider)
+            provider()
+            if callable(provider)
             else None
         )
         worker = _VoicePreviewWorker(
             pack,
-            models_dir=cfg.audio.tts_runtime_dir,
-            output_device=cfg.audio.output_device or None,
+            models_dir=audio.tts_runtime_dir,
+            output_device=audio.output_device or None,
             headless=headless,
             speech_style=target_style,
-            speed_multiplier=float(getattr(cfg.audio, "tts_speed_multiplier", 1.0)),
-            audio_config=cfg.audio,
+            speed_multiplier=float(getattr(audio, "tts_speed_multiplier", 1.0)),
+            audio_config=audio,
             shared_engine=shared_engine,
             hardware_report=self._hardware_report,
             parent=None,
@@ -1631,17 +1697,29 @@ class VoiceMixerDialog(QDialog):
         self._last_install_needed = self._pending_install_needed
         self.install_engine_btn.setVisible(True)
 
+    def _preview_repos(self, audio: Any) -> tuple[str, ...]:
+        from openvts_live.storage import qwen_models
+        from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+
+        pack = self._build_pack_from_state(voice_id="preview_voice", name="试听声音")
+        if pack is None:
+            return (qwen_models.BASE, qwen_models.CUSTOM)
+        return (QwenTTSEngine.preview_model_id(audio, pack),)
+
     def _engine_runtime_ready(self) -> bool:
         """Best-effort readiness of the configured tier's voice runtime (no model load)."""
         try:
             cfg = self.repo.load_config()
-            tier = normalize_tts_tier(getattr(cfg.audio, "tts_tier", "low"))
+            tier = self.preview_tier_combo.currentData()
             runtime_dir = str(getattr(cfg.audio, "tts_runtime_dir", "") or "")
             if tier == "xhigh":
                 from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
                 venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip()
-                return bool(qwen_tts_runtime_status(runtime_dir, venv or None).get("ready"))
+                status = qwen_tts_runtime_status(
+                    runtime_dir, venv or None, repos=self._preview_repos(cfg.audio)
+                )
+                return bool(status.get("ready"))
             from openvts_live.storage.model_downloader import voicelab_runtime_status
 
             st = voicelab_runtime_status(runtime_dir)
@@ -1661,14 +1739,16 @@ class VoiceMixerDialog(QDialog):
         if self._last_install_needed is not None:
             tier, reason = self._last_install_needed
         else:
-            tier = normalize_tts_tier(getattr(cfg.audio, "tts_tier", "low"))
+            tier = self.preview_tier_combo.currentData()
             reason = ""
+        kwargs = {"qwen_repos": self._preview_repos(cfg.audio)} if tier == "xhigh" else {}
         install_ok, install_msg = prompt_and_install_voice_engine(
             self,
             tier=tier,
             runtime_dir=cfg.audio.tts_runtime_dir,
             reason=reason,
             qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
+            **kwargs,
         )
         self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         if install_ok:
@@ -1981,6 +2061,8 @@ class VoicePickerWidget(QWidget):
             self.preview_status_label.setToolTip("")
             return
         cfg = self.repo.load_config()
+        if not _ensure_preview_model(self, cfg.audio, pack, self.preview_status_label):
+            return
         shared_engine = (
             self._synthesizer_provider()
             if callable(self._synthesizer_provider)
