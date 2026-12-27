@@ -5011,8 +5011,17 @@ def test_powershell_upgrade_merge_backup_failure_before_modification_reports_pat
         backup = _latest_upgrade_backup(old_root)
         saved_launcher = backup / "files" / "runtime" / "app" / "launch_app.py"
         assert saved_launcher.read_text(encoding="utf-8") == "print('user launch before failure')\n"
-        assert not (backup / "files" / "runtime" / "app" / "locked-slot").exists()
         assert not (backup / "files" / "OpenVTS-Live.exe").exists()
+        failed_backup_slot = backup / "files" / "runtime" / "app" / "locked-slot"
+        if failed_backup_slot.exists():
+            # POSIX PowerShell may leave a copy behind after a failed move; the
+            # original must still be intact and any partial copy must match exactly.
+            assert failed_backup_slot.is_file()
+            assert failed_backup_slot.read_bytes() == locked_slot.read_bytes()
+        # Failure happened before the copy phase: no new official files were applied.
+        assert (old_root / "runtime/app/openvts_live-0.8.0-py3-none-any.whl").is_file()
+        assert not (old_root / "runtime/app/openvts_live-0.9.0-py3-none-any.whl").exists()
+        assert (old_root / "runtime/python/python.exe").read_bytes() == b"python-0.8.0"
         restore = (backup / "RESTORE.txt").read_text(encoding="utf-8")
         assert "runtime/app/launch_app.py" in restore
         error_text = (
