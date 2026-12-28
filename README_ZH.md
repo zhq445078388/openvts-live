@@ -25,7 +25,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.3.exe` 或轻量在线安装版 `OpenVTS-Live-Lite-Setup-0.7.3.exe`（安装向导），或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.4.exe` 或轻量在线安装版 `OpenVTS-Live-Lite-Setup-0.7.4.exe`（安装向导），或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 **创建声音**里的「试听档位」只影响本窗口，换档时保留素材和比例。超高档开播检查会核对内置声音和声音克隆两套模型，合计约 9.07 GB。试听时只需下载所选声音需要的模型。旧版如无法读取 M4A，请在语音设置中点击「重新检查 / 修复」来更新独立环境中的 PyAV。自定义模型请使用完整的本地目录或已缓存的模型。
 
@@ -33,7 +33,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 2. **启动软件**：双击 `OpenVTS-Live.exe`。发布包自带完整的便携版 Python 3.11.9 运行环境（位于 `runtime\python\`），不依赖系统 Python、不需要 `venv`，也无需手动准备依赖或模型；如果官方下载源较慢或无法访问（下载模型/检查更新时），会自动探测并切换到国内镜像（可用环境变量 `OPENVTS_MIRROR_MODE=cn|auto|global` 控制，默认 `auto`）。
 3. **重复双击启动**：如果 OpenVTS-Live 已经在运行，会先弹窗确认是否关闭旧程序并重新启动（默认按钮为「否」），避免误关正在直播的实例；选择「否」会保留旧实例并退出。
 4. **后续每次双击**：不会弹出黑色命令行窗口，直接打开桌面界面。
-5. **启动失败时**：请查看 `data\logs\launch.log`（日志已自动隐藏 API Key / Token 等敏感信息）。
+5. **启动或维护失败时**：程序会先把本次失败阶段、镜像选择/实际下载源、退出码以及关键 stdout/stderr 写入安装目录 `data\logs`（自动隐藏 API Key、Token、代理凭据和 URL 查询串，并按大小限量轮转），再弹出一次中文确认框并显示本次日志的完整路径。只有点击「确定」才会用系统记事本打开本次日志；点击「取消」或关闭窗口不会打开。静默、命令行和无界面模式不弹框；日志不可写或记事本无法启动时，提示会给出实际路径与手动打开方法。
 6. 软件打开后，先在左侧/向导里填写你的大模型 API Key，就可以开始创建虚拟主播预设；人设编辑默认手动填写，右侧卡片可把说明交给常用 AI 助手代办；如果还没开 VTube Studio，也可以先体验本地界面预览。
 7. **说话声音与听音识别（语音包）**：听音识别（`SenseVoice` + `Silero VAD`）可通过界面「一键下载语音包」或 `openvts-live download-models` 自动下载并启用；低档语音引擎（`OpenVoice V2 + MeloTTS`，统一 Python 3.11.9）可在「设置 → 声音」或启动器中按需安装（首次会提示 OpenVoice V2 预训练权重非商用许可确认）。
 
@@ -56,7 +56,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 配置与隐私
 
-所有运行配置、API Key、VTS 认证令牌、SQLite 记忆库与本地模型均保存在 `data/` 目录下（已在 [.gitignore](.gitignore) 中默认忽略，不会提交到 Git）。所有本地服务默认仅绑定 `127.0.0.1`。启动异常与自动维护结果会写入 `data\logs\launch.log`（敏感信息自动脱敏）。使用前请阅读 [SECURITY.md](SECURITY.md)。
+所有运行配置、API Key、VTS 认证令牌、SQLite 记忆库与本地模型均保存在 `data/` 目录下（已在 [.gitignore](.gitignore) 中默认忽略，不会提交到 Git）。所有本地服务默认仅绑定 `127.0.0.1`。启动异常与自动维护结果会写入 `data\logs\launch.log`，每次启动器失败另存独立的 `data\logs\launcher-failure-*.log`（只保留最近 8 份；`launch.log`/`launcher.log` 按 1 MiB 自动轮转保留 2 份备份），敏感信息自动脱敏。使用前请阅读 [SECURITY.md](SECURITY.md)。
 
 安装到其他磁盘时，临时文件、pip/uv 下载缓存、托管 Python、Torch/HuggingFace/ModelScope 缓存、四档语音模型与识别模型也会统一放在当前安装目录的 `data/` 下，不会修改系统环境变量或把下载写回系统盘。启动时会安全迁移可识别的旧版模型与缓存，并在确认旧副本已验证冗余且本程序独占后按清单回收；设置 → 存储管理会展示各项占用、实际释放字节、保留原因和安全清理，并单独展示共享 pip/uv/HuggingFace 缓存位置与占用（只读展示，可打开目录，不自动删除或无差别清空）。共享缓存、外部自定义路径、试听录音与未知文件不会被整删。详见 [docs/storage-management.md](docs/storage-management.md)。
 
@@ -253,9 +253,9 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.7.3-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.3.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、运行数据与缓存统一放入所选安装目录、升级支持原地或换盘并按逐文件清单校验合并（仅对可靠用户修改/自定义冲突与目录/文件同名冲突备份，保留 `data/` 与用户新增/修改文件）、卸载可选清理已下载模型和缓存并只按清单删除未修改官方程序文件，默认保留 `data/`，支持 `/S` + `/DELETEUSERDATA`）
-- `OpenVTS-Live-Lite-Setup-0.7.3.exe` — 轻量在线安装版（安装包约 1 MB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
+- `OpenVTS-Live-0.7.4-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.4.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、运行数据与缓存统一放入所选安装目录、升级支持原地或换盘并按逐文件清单校验合并（仅对可靠用户修改/自定义冲突与目录/文件同名冲突备份，保留 `data/` 与用户新增/修改文件）、卸载可选清理已下载模型和缓存并只按清单删除未修改官方程序文件，默认保留 `data/`，支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-Lite-Setup-0.7.4.exe` — 轻量在线安装版（安装包约 1 MB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。

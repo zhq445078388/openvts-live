@@ -117,6 +117,191 @@ function Assert-OpenVtsStorageSpace {
     }
 }
 
+function Get-OpenVtsAppVersion {
+    param([string]$DataRoot = '')
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_APP_VERSION)) {
+        return ([string]$env:OPENVTS_APP_VERSION).Trim()
+    }
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($DataRoot)) {
+        try {
+            $installRoot = Split-Path -Parent ([System.IO.Path]::GetFullPath($DataRoot))
+            $candidates += (Join-Path $installRoot 'runtime\app\release_manifest.json')
+        } catch { }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_APP_ROOT)) {
+        $candidates += (Join-Path $env:OPENVTS_APP_ROOT 'runtime\app\release_manifest.json')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $parent = Split-Path -Parent $PSScriptRoot
+        if (-not [string]::IsNullOrWhiteSpace($parent)) {
+            $candidates += (Join-Path $parent 'release_manifest.json')
+        }
+        $candidates += (Join-Path $PSScriptRoot 'release_manifest.json')
+    }
+    foreach ($path in $candidates) {
+        try {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $raw = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+                $match = [Regex]::Match($raw, '"version"\s*:\s*"([^"]+)"')
+                if ($match.Success) { return $match.Groups[1].Value }
+            }
+        } catch { }
+    }
+    return 'unknown'
+}
+
+function Get-OpenVtsMirrorMode {
+    param([string]$Mode = '')
+    $value = ([string]$Mode).Trim().ToLowerInvariant()
+    if ($value -eq 'cn' -or $value -eq 'global' -or $value -eq 'auto') { return $value }
+    return 'auto'
+}
+
+function Get-OpenVtsMirrorLabel {
+    param([string]$Mode = '')
+    $normalized = Get-OpenVtsMirrorMode -Mode $Mode
+    if ($normalized -eq 'cn') { return '国内源' }
+    if ($normalized -eq 'global') { return '海外源' }
+    return '自动选择'
+}
+
+function Get-OpenVtsRedactedLogText {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $value = [string]$Text
+    $value = [Regex]::Replace($value, '(?i)\b(https?|ftp|socks5?)://[^/@\s]+@', '$1://***@')
+    $value = [Regex]::Replace($value, '(?i)\b(https?://[^\s"''<>?#]+)\?[^\s"''<>]*', '$1')
+    $value = [Regex]::Replace($value, '(?i)\b(https?://[^\s"''<>#]*)#[^\s"''<>]*', '$1')
+    $value = [Regex]::Replace($value, '(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}', '$1 ***')
+    $value = [Regex]::Replace($value, '(?i)\bsk-[A-Za-z0-9_\-]{6,}', '***')
+    $value = [Regex]::Replace($value, '(?i)(\b(?:proxy[-_]?)?authorization\s*[:=]\s*)[^\r\n]+', '$1***')
+    $value = [Regex]::Replace($value, '(?i)(\b(?:proxy[-_]?)?cookie\s*[:=]\s*)("[^"]*"|''[^'']*''|[^\r\n]+)', '$1***')
+    $value = [Regex]::Replace($value, '(?i)(\b(?:proxy[-_]?password|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|token|secret|password|passwd|pwd|credential)\s*[:=]\s*)("[^"]*"|''[^'']*''|[^\s,;}{]+)', '$1***')
+    $value = [Regex]::Replace($value, '(?i)([?&](?:key|api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|auth|secret|sig|signature|sessdata|password|passwd|proxy|credential|session|code)=)[^&#\s]+', '$1***')
+    return $value
+}
+
+function Get-OpenVtsSourceDisplay {
+    param([string]$Url)
+    $value = ([string]$Url).Trim().TrimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '>', [char]0x3002, [char]0xff0c, [char]0xff1b, [char]0xff09, [char]0x300b, [char]0x300d)
+    if ([string]::IsNullOrWhiteSpace($value)) { return '' }
+    $value = [Regex]::Replace($value, '(?i)^([a-z][a-z0-9+.\-]*://)[^/@\s]+@', '$1')
+    $hashIndex = $value.IndexOf('#')
+    if ($hashIndex -ge 0) { $value = $value.Substring(0, $hashIndex) }
+    $queryIndex = $value.IndexOf('?')
+    if ($queryIndex -ge 0) { $value = $value.Substring(0, $queryIndex) }
+    return Get-OpenVtsRedactedLogText -Text $value
+}
+
+function Invoke-OpenVtsLogRotation {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [long]$IncomingBytes = 0,
+        [long]$MaxBytes = 1048576,
+        [int]$Backups = 2
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+        $current = (Get-Item -LiteralPath $Path -ErrorAction Stop).Length
+        if (($current + [Math]::Max([int64]0, $IncomingBytes)) -le $MaxBytes) { return }
+        for ($index = $Backups; $index -ge 1; $index--) {
+            $destination = '{0}.{1}' -f $Path, $index
+            $source = if ($index -eq 1) { $Path } else { '{0}.{1}' -f $Path, ($index - 1) }
+            if (Test-Path -LiteralPath $destination) {
+                Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $source) {
+                Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+}
+
+function Write-OpenVtsDataLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$DataRoot,
+        [string]$Component = 'bootstrap',
+        [string]$Message,
+        [long]$MaxBytes = 1048576
+    )
+    if ([string]::IsNullOrWhiteSpace($DataRoot)) {
+        $script:OpenVtsLastLogError = '数据目录为空'
+        return $false
+    }
+    try {
+        $dataFull = [System.IO.Path]::GetFullPath($DataRoot)
+        $logDir = Join-Path $dataFull 'logs'
+        $logPath = Join-Path $logDir 'launch.log'
+        Assert-OpenVtsNoReparseAncestors -Path $logPath -Purpose '写入日志'
+        if (-not (Test-Path -LiteralPath $logDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        }
+        if (Test-OpenVtsReparsePoint -Path $logDir) {
+            throw '日志目录是链接或联接点'
+        }
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+        $componentSafe = [Regex]::Replace(([string]$Component).Trim(), '[^A-Za-z0-9_.-]', '_')
+        if ([string]::IsNullOrWhiteSpace($componentSafe)) { $componentSafe = 'bootstrap' }
+        $safe = Get-OpenVtsRedactedLogText -Text $Message
+        $line = "[$stamp UTC] [$componentSafe] $safe" + [Environment]::NewLine
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        $pending = $encoding.GetByteCount($line)
+        Invoke-OpenVtsLogRotation -Path $logPath -IncomingBytes $pending -MaxBytes $MaxBytes
+        $attempt = 0
+        while ($true) {
+            try {
+                [System.IO.File]::AppendAllText($logPath, $line, $encoding)
+                break
+            } catch {
+                $attempt++
+                if ($attempt -ge 3) { throw }
+                Start-Sleep -Milliseconds 40
+            }
+        }
+        $script:OpenVtsLastLogError = ''
+        return $true
+    } catch {
+        $script:OpenVtsLastLogError = $_.Exception.Message
+        return $false
+    }
+}
+
+function Write-OpenVtsFailureLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$DataRoot,
+        [string]$Component = 'bootstrap',
+        [string]$Stage = '',
+        [string]$Message = '',
+        [string]$MirrorMode = 'auto',
+        [int]$ExitCode = 1,
+        [string[]]$ActualSources = @()
+    )
+    $version = Get-OpenVtsAppVersion -DataRoot $DataRoot
+    $mode = Get-OpenVtsMirrorMode -Mode $MirrorMode
+    $label = Get-OpenVtsMirrorLabel -Mode $mode
+    $parts = @(
+        ('version={0}' -f $version),
+        ('mirror_mode={0} ({1})' -f $mode, $label),
+        ('stage={0}' -f $Stage),
+        ('exit_code={0}' -f $ExitCode),
+        ('cause={0}' -f $Message)
+    )
+    $cleanSources = @()
+    foreach ($source in @($ActualSources)) {
+        $display = Get-OpenVtsSourceDisplay -Url ([string]$source)
+        if (-not [string]::IsNullOrWhiteSpace($display) -and ($cleanSources -notcontains $display)) {
+            $cleanSources += $display
+        }
+    }
+    if ($cleanSources.Count -gt 0) {
+        $parts += ('actual_sources={0}' -f ($cleanSources -join '; '))
+    } else {
+        $parts += 'actual_sources=(none recorded)'
+    }
+    return Write-OpenVtsDataLog -DataRoot $DataRoot -Component $Component -Message ($parts -join ' | ')
+}
+
 function Get-OpenVtsStoragePaths {
     param([Parameter(Mandatory = $true)][string]$DataRoot)
     $data = [System.IO.Path]::GetFullPath($DataRoot)

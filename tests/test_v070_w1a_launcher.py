@@ -155,10 +155,11 @@ def test_splash_slow_load_hint_and_failure_autorepair_prompt(launcher_src: str) 
     on_poll = _extract_method(launcher_src, "private void OnPoll(object sender, EventArgs e)")
     assert "首次加载较慢，请稍候…" in on_poll
     assert "HasSmokeExitMs" in on_poll
-    assert "启动失败了。要自动检查并修复运行环境吗？" in on_poll
-    assert "MessageBoxButtons.YesNo" in on_poll
-    assert "TransitionToManager(ManagerMode.AutoRepair)" in on_poll
-    assert '"explorer.exe"' in on_poll
+    assert 'FailureLogging.NewAttempt("启动 OpenVTS-Live"' in on_poll
+    assert "AddRelatedLogTail" in on_poll
+    assert "FailureLogging.Report(" in on_poll
+    assert "启动失败了。要自动检查并修复运行环境吗？" not in on_poll
+    assert "explorer.exe" not in on_poll
 
 
 def test_voice_install_confirm_dialog_simplified(launcher_src: str) -> None:

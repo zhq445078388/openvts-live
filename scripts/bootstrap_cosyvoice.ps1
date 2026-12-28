@@ -41,6 +41,13 @@ if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
 }
 . $StorageCommon
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+try {
+    [Console]::OutputEncoding = $Utf8NoBom
+} catch { }
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+
 $CosyVoiceCommit = '06becc8476ae40d1cb9afe8143e7311e650a301c'
 $MatchaTTSCommit = 'dd9105b34bf2be2230f4aa1e4769fb586a3c824e'
 
@@ -63,7 +70,10 @@ if ([string]::IsNullOrWhiteSpace($DataRoot)) {
     $DataRoot = $FallbackDataRoot
 }
 $DataRoot = [System.IO.Path]::GetFullPath($DataRoot)
+$script:CurrentStage = '初始化'
+$script:ActualSources = New-Object System.Collections.ArrayList
 
+try {
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
     $venvPy = Join-Path $RepoOrAppRoot '.venv\Scripts\python.exe'
     if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
@@ -98,6 +108,7 @@ function Invoke-NativeSafe {
 }
 
 # Validate Python 3.11 requirement for unified runtime compatibility.
+$script:CurrentStage = '检查 Python 3.11 环境'
 $pyVerOut = & $PythonExe -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"
 if ($LASTEXITCODE -ne 0 -or ($pyVerOut -notmatch '^3\.11\.')) {
     throw "CosyVoice2 bootstrap requires Python 3.11.x (detected: '$pyVerOut'). Pass -PythonExe pointing to Python 3.11."
@@ -109,6 +120,7 @@ $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQU
 } else {
     [int64](4GB)
 }
+$script:CurrentStage = '检查存储目录与空间'
 $StoragePaths = Initialize-OpenVtsStorage -DataRoot $DataRoot -RequiredBytes $requiredBytes -Purpose '安装高档语音运行时与模型'
 $OpLock = Enter-OpenVtsStorageOperation -DataRoot $DataRoot -Kind 'voice_install' -Info 'cosyvoice'
 try {
@@ -130,11 +142,16 @@ function Invoke-PipWithFallback {
         $indexes = @($env:OPENVTS_PIP_INDEX.Trim()) + $indexes
     }
     foreach ($idx in $indexes) {
-        Write-Host "[STAGE] Installing $Label via $idx"
+        $displayIdx = Get-OpenVtsSourceDisplay -Url $idx
+        if (-not [string]::IsNullOrWhiteSpace($displayIdx) -and ($script:ActualSources -notcontains $displayIdx)) {
+            $null = $script:ActualSources.Add($displayIdx)
+        }
+        $script:CurrentStage = "安装 $Label"
+        Write-Host "[STAGE] Installing $Label via $displayIdx"
         $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
         $code = Invoke-NativeSafe -FilePath $PythonExe -Arguments $pipArgs
         if ($code -eq 0) { return }
-        Write-Host "[STAGE] Mirror $idx failed for $Label (exit $code), trying next..."
+        Write-Host "[STAGE] Mirror $displayIdx failed for $Label (exit $code), trying next..."
     }
     throw "Failed to install $Label"
 }
@@ -218,7 +235,12 @@ function Install-ZipArchive {
         $downloaded = $false
         $dlLabel = "$Label-$($Commit.Substring(0, [Math]::Min(8, $Commit.Length))).zip"
         foreach ($url in $urls) {
-            Write-Host "[STAGE] Downloading $Label from $url"
+            $displayUrl = Get-OpenVtsSourceDisplay -Url $url
+            if (-not [string]::IsNullOrWhiteSpace($displayUrl) -and ($script:ActualSources -notcontains $displayUrl)) {
+                $null = $script:ActualSources.Add($displayUrl)
+            }
+            $script:CurrentStage = "下载 $Label"
+            Write-Host "[STAGE] Downloading $Label from $displayUrl"
             try {
                 if (Test-Path -LiteralPath $zipPath) {
                     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -227,7 +249,7 @@ function Install-ZipArchive {
                 $downloaded = $true
                 break
             } catch {
-                Write-Host "[STAGE] Download failed from $url : $($_.Exception.Message)"
+                Write-Host "[STAGE] Download failed from $displayUrl : $($_.Exception.Message)"
             }
         }
         if (-not $downloaded) {
@@ -258,9 +280,11 @@ function Install-ZipArchive {
 }
 
 Write-Host '[PROGRESS] 5% Ensuring build tools and numpy<2 pins...'
+$script:CurrentStage = '安装 CosyVoice2 构建依赖'
 Invoke-PipWithFallback -Packages @('setuptools==80.9.0', 'wheel==0.45.1', 'numpy==1.26.4') -Label 'CosyVoice2 build prerequisites'
 
 Write-Host '[PROGRESS] 15% Installing CosyVoice2-0.5B Python dependencies (preserving existing PyTorch)...'
+$script:CurrentStage = '安装 CosyVoice2 依赖'
 $cosyDeps = @(
     'matplotlib>=3.7,<3.10',
     'onnxruntime==1.18.0',
@@ -285,9 +309,11 @@ $cosyDeps = @(
 Invoke-PipWithFallback -Packages $cosyDeps -Label 'CosyVoice2 dependencies'
 
 Write-Host '[PROGRESS] 30% Installing openai-whisper==20231117 (--no-deps --no-build-isolation)...'
+$script:CurrentStage = '安装 openai-whisper'
 Invoke-PipWithFallback -Packages @('openai-whisper==20231117') -Label 'openai-whisper' -ExtraArgs @('--no-deps', '--no-build-isolation')
 
 Write-Host '[PROGRESS] 45% Downloading pinned CosyVoice + Matcha-TTS sources...'
+$script:CurrentStage = '下载 CosyVoice 源码'
 $CosySrcDir = Join-Path $TargetDir 'src\CosyVoice'
 $MatchaDir = Join-Path $CosySrcDir 'third_party\Matcha-TTS'
 Install-ZipArchive -Repo 'FunAudioLLM/CosyVoice' -Commit $CosyVoiceCommit -Destination $CosySrcDir -MarkerRelativePath 'cosyvoice\cli\cosyvoice.py' -Label 'CosyVoice' -ExpectedSha256 $CosyVoiceZipSha256
@@ -295,6 +321,7 @@ Install-ZipArchive -Repo 'shivammehta25/Matcha-TTS' -Commit $MatchaTTSCommit -De
 
 if (-not $SkipModels) {
     Write-Host '[PROGRESS] 60% Downloading iic/CosyVoice2-0.5B model weights via ModelScope...'
+    $script:CurrentStage = '下载 CosyVoice2 模型'
     $ModelDir = Join-Path $TargetDir 'models\CosyVoice2-0.5B'
     $RequiredModelFiles = @(
         'cosyvoice2.yaml',
@@ -345,6 +372,7 @@ if (-not $SkipModels) {
 
 if (-not $SkipWetext) {
     Write-Host '[PROGRESS] 85% Downloading 4 local wetext FST files (zh/en)...'
+    $script:CurrentStage = '下载 wetext 资源'
     $WetextDir = Join-Path $TargetDir 'models\wetext'
     New-Item -ItemType Directory -Force -Path $WetextDir | Out-Null
     $prevWtDir = $env:OPENVTS_DL_WETEXT_DIR
@@ -390,4 +418,13 @@ exit 0
     if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
         Exit-OpenVtsStorageOperation -LockPath $OpLock
     }
+}
+} catch {
+    $msg = $_.Exception.Message
+    $saved = Write-OpenVtsFailureLog -DataRoot $DataRoot -Component 'cosyvoice' -Stage $script:CurrentStage -Message $msg -MirrorMode $MirrorMode -ExitCode 1 -ActualSources @($script:ActualSources)
+    if (-not $saved) {
+        Write-Host ("日志无法写入：{0}（{1}）" -f (Join-Path $DataRoot 'logs\launch.log'), [string]$script:OpenVtsLastLogError)
+    }
+    Write-Host ("[ERROR] {0}（阶段：{1}）" -f (Get-OpenVtsRedactedLogText -Text $msg), $script:CurrentStage)
+    throw
 }

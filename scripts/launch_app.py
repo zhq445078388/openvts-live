@@ -2071,17 +2071,90 @@ def find_bundled_openvts_wheel(app_dir: str | Path | None = None) -> Path | None
     return wheels[-1]
 
 
+def _packaged_site_packages() -> Path:
+    return (PORTABLE_DIR / "Lib" / "site-packages").resolve()
+
+
+def _is_bundled_wheel_sys_path(entry: str) -> bool:
+    if not entry or not str(entry).lower().endswith(".whl"):
+        return False
+    try:
+        candidate = Path(entry).resolve()
+        app_root = APP_DIR.resolve()
+    except OSError:
+        return False
+    return (
+        candidate.parent == app_root
+        and candidate.name.lower().startswith("openvts_live-")
+    )
+
+
+def _strip_bundled_wheel_sys_path() -> None:
+    """Remove only packaged bundled .whl entries; never touch unrelated paths."""
+    cleaned = [entry for entry in sys.path if not _is_bundled_wheel_sys_path(entry)]
+    if len(cleaned) != len(sys.path):
+        sys.path[:] = cleaned
+
+
 def _installed_openvts_version() -> str | None:
     try:
         import importlib.metadata
 
+        if IS_PACKAGED:
+            site_root = _packaged_site_packages()
+            if not site_root.is_dir():
+                return None
+            for dist in importlib.metadata.distributions(path=[str(site_root)]):
+                name = str(dist.metadata.get("Name") or "").replace("_", "-").lower()
+                if name == "openvts-live":
+                    return dist.version
+            return None
         return importlib.metadata.version("openvts-live")
     except Exception:
         return None
 
 
 def _openvts_importable() -> bool:
+    """Verify the installed package strictly from real site-packages.
+
+    The check runs against an isolated copy of ``sys.path``/``sys.modules`` so a
+    bundled wheel entry or a partially imported package left by early storage
+    helpers can never masquerade as an installed distribution.  Previous module
+    state is restored afterwards so callers that only inspect readiness do not
+    contaminate later real imports.
+    """
+    saved_path = list(sys.path)
+    prior_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "openvts_live" or name.startswith("openvts_live.")
+    }
     try:
+        site_root = None
+        if IS_PACKAGED:
+            site_root = _packaged_site_packages()
+            site_init = site_root / "openvts_live" / "__init__.py"
+            if not site_init.is_file():
+                return False
+            filtered = [
+                entry
+                for entry in sys.path
+                if not _is_bundled_wheel_sys_path(entry)
+            ]
+            filtered = [
+                entry
+                for entry in filtered
+                if os.path.normcase(os.path.normpath(entry))
+                not in {
+                    os.path.normcase(os.path.normpath(str(site_root))),
+                    os.path.normcase(os.path.normpath(str(SRC_DIR))),
+                }
+            ]
+            sys.path[:] = [str(site_root), *filtered]
+        for name in list(sys.modules):
+            if name == "openvts_live" or name.startswith("openvts_live."):
+                sys.modules.pop(name, None)
+        importlib.invalidate_caches()
         import openvts_live
 
         module_file = getattr(openvts_live, "__file__", None)
@@ -2089,17 +2162,24 @@ def _openvts_importable() -> bool:
             return False
         if not hasattr(openvts_live, "__version__"):
             return False
+        if str(getattr(openvts_live, "__version__", "")) != str(current_app_version()):
+            return False
         if IS_PACKAGED:
-            site_root = (PORTABLE_DIR / "Lib" / "site-packages").resolve()
             try:
                 resolved = Path(module_file).resolve()
             except OSError:
                 return False
-            if site_root not in resolved.parents:
+            if site_root is None or site_root not in resolved.parents:
                 return False
         return True
     except Exception:
         return False
+    finally:
+        for name in list(sys.modules):
+            if name == "openvts_live" or name.startswith("openvts_live."):
+                sys.modules.pop(name, None)
+        sys.modules.update(prior_modules)
+        sys.path[:] = saved_path
 
 
 WHEEL_STAMP_FILENAME = ".openvts_wheel_sha256"
@@ -2153,9 +2233,21 @@ def ensure_packaged_openvts_package(
     if not IS_PACKAGED:
         return True
     say = emit or (lambda message: safe_print(message))
+    _strip_bundled_wheel_sys_path()
+
+    def _record_failure(message: str) -> None:
+        with contextlib.suppress(Exception):
+            log_launch_failure(
+                message,
+                data_dir=_active_storage_data_dir(),
+                context="maintain",
+            )
+
     wheel = find_bundled_openvts_wheel()
     if wheel is None:
-        say("未找到内置应用组件安装包（openvts_live-*.whl），无法安全启动，请重新安装。")
+        message = "未找到内置应用组件安装包（openvts_live-*.whl），无法安全启动，请重新安装。"
+        _record_failure(message)
+        say(message)
         return False
     expected_version = current_app_version()
     stamp_path = PORTABLE_DIR / WHEEL_STAMP_FILENAME
@@ -2185,6 +2277,7 @@ def ensure_packaged_openvts_package(
             purpose="恢复应用组件",
         )
     except LaunchError as exc:
+        _record_failure(str(exc))
         say(str(exc))
         return False
     pip_cache_dir = str(_storage_paths_for_data_dir(_active_storage_data_dir())["pip_cache_dir"])
@@ -2213,21 +2306,28 @@ def ensure_packaged_openvts_package(
             **_subprocess_extra_kwargs(),
         )
     except Exception as exc:
-        say(f"应用组件恢复失败：{redact_sensitive_text(str(exc))}")
+        message = f"应用组件恢复失败：{redact_sensitive_text(str(exc))}"
+        _record_failure(message)
+        say(message)
         return False
     if int(getattr(result, "returncode", 1)) != 0:
         tail = str(getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()
         lines = tail.splitlines()
         detail = lines[-1] if lines else f"exit={getattr(result, 'returncode', '?')}"
-        say(f"应用组件恢复失败：{detail}")
+        message = f"应用组件恢复失败：{redact_sensitive_text(detail)}"
+        _record_failure(message)
+        say(message)
         return False
     _purge_openvts_modules()
+    _strip_bundled_wheel_sys_path()
     verified_version = _installed_openvts_version()
     if verified_version != expected_version or not _openvts_importable():
-        say(
+        message = (
             f"应用组件恢复后校验失败（期望版本 {expected_version}，"
             f"当前版本 {verified_version or '未安装'}），请重新安装。"
         )
+        _record_failure(message)
+        say(message)
         return False
     if current_wheel_sha:
         with contextlib.suppress(OSError):
@@ -2246,7 +2346,7 @@ def maintain_runtime(
     policy: Any | None = None
     lock_token: str | None = None
     try:
-        policy = _load_storage_module("storage_policy")
+        policy = _load_storage_policy_for_startup_lock()
         try:
             lock_token = policy.acquire_operation_lock(
                 target_data_dir, "dependency_maintain", info="maintain"
@@ -2537,47 +2637,146 @@ def _load_storage_policy_for_startup_lock() -> Any:
     raise RuntimeError("找不到 storage_policy，无法获取启动维护锁")
 
 
+_MISSING_MODULE = object()
+
+
+def _exec_isolated_storage_module(
+    module_name: str,
+    source: str,
+    origin: str,
+    *,
+    policy_source: str | None = None,
+    policy_origin: str | None = None,
+) -> Any:
+    """Execute a stdlib-ish storage submodule without importing storage/__init__.
+
+    The temporary ``openvts_live.storage`` package aliases exist only while the
+    module executes, so early maintenance cannot pollute real package imports or
+    put the bundled wheel on ``sys.path``.
+    """
+    import types
+
+    alias_names = (
+        "openvts_live",
+        "openvts_live.storage",
+        "openvts_live.storage.storage_policy",
+    )
+    saved = {name: sys.modules.get(name, _MISSING_MODULE) for name in alias_names}
+    private_name = f"_openvts_isolated_{module_name}"
+    policy_name = "_openvts_isolated_storage_policy"
+    created_private: list[str] = []
+    try:
+        package = types.ModuleType("openvts_live")
+        package.__path__ = []
+        package.__package__ = "openvts_live"
+        storage_package = types.ModuleType("openvts_live.storage")
+        storage_package.__path__ = []
+        storage_package.__package__ = "openvts_live.storage"
+        sys.modules["openvts_live"] = package
+        sys.modules["openvts_live.storage"] = storage_package
+        if policy_source is not None:
+            policy_module = types.ModuleType(policy_name)
+            policy_module.__file__ = policy_origin or origin
+            policy_module.__package__ = "openvts_live.storage"
+            sys.modules[policy_name] = policy_module
+            created_private.append(policy_name)
+            sys.modules["openvts_live.storage.storage_policy"] = policy_module
+            exec(compile(policy_source, policy_module.__file__, "exec"), policy_module.__dict__)
+        module = types.ModuleType(private_name)
+        module.__file__ = origin
+        module.__package__ = "openvts_live.storage"
+        sys.modules[private_name] = module
+        created_private.append(private_name)
+        exec(compile(source, origin, "exec"), module.__dict__)
+        return module
+    except Exception:
+        for name in created_private:
+            sys.modules.pop(name, None)
+        raise
+    finally:
+        for name, previous in saved.items():
+            if previous is _MISSING_MODULE:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+
+
+def _load_packaged_storage_module(module_name: str) -> Any:
+    """Load storage helpers from bundled wheel/site-packages without sys.path mutation."""
+    import zipfile
+
+    last_error: Exception | None = None
+    member = f"openvts_live/storage/{module_name}.py"
+    policy_member = "openvts_live/storage/storage_policy.py"
+    wheels: list[Path] = []
+    preferred = find_bundled_openvts_wheel()
+    if preferred is not None and preferred.is_file():
+        wheels.append(preferred)
+    if APP_DIR.is_dir():
+        wheels.extend(sorted(APP_DIR.glob("openvts_live-*.whl"), reverse=True))
+    seen_wheels: set[str] = set()
+    for wheel in wheels:
+        key = os.path.normcase(os.path.normpath(str(wheel)))
+        if key in seen_wheels:
+            continue
+        seen_wheels.add(key)
+        try:
+            with zipfile.ZipFile(wheel) as archive:
+                names = set(archive.namelist())
+                if member not in names:
+                    continue
+                source = archive.read(member).decode("utf-8")
+                policy_source = (
+                    archive.read(policy_member).decode("utf-8")
+                    if module_name != "storage_policy" and policy_member in names
+                    else None
+                )
+            return _exec_isolated_storage_module(
+                module_name,
+                source,
+                f"{wheel}!/{member}",
+                policy_source=policy_source,
+                policy_origin=f"{wheel}!/{policy_member}",
+            )
+        except Exception as exc:
+            last_error = exc
+
+    site_packages = _packaged_site_packages()
+    site_file = site_packages / "openvts_live" / "storage" / f"{module_name}.py"
+    if site_file.is_file():
+        try:
+            policy_file = site_file.with_name("storage_policy.py")
+            policy_source = (
+                policy_file.read_text(encoding="utf-8")
+                if module_name != "storage_policy" and policy_file.is_file()
+                else None
+            )
+            return _exec_isolated_storage_module(
+                module_name,
+                site_file.read_text(encoding="utf-8"),
+                str(site_file),
+                policy_source=policy_source,
+                policy_origin=str(policy_file),
+            )
+        except Exception as exc:
+            last_error = exc
+
+    if last_error is not None:
+        raise last_error
+    raise ModuleNotFoundError(f"找不到存储模块 openvts_live.storage.{module_name}")
+
+
 def _load_storage_module(module_name: str) -> Any:
-    """Import openvts_live.storage.<name>, preferring bundled wheel in packaged layout."""
+    """Load openvts_live.storage.<name> without exposing bundled wheels on sys.path."""
     if IS_PACKAGED:
-        _prefer_bundled_openvts_wheel()
-    elif SRC_DIR.is_dir():
+        return _load_packaged_storage_module(module_name)
+    if SRC_DIR.is_dir():
         src = str(SRC_DIR)
         if src not in sys.path:
             sys.path.insert(0, src)
     try:
         return importlib.import_module(f"openvts_live.storage.{module_name}")
     except Exception:
-        if IS_PACKAGED and APP_DIR.is_dir():
-            import types
-            import zipfile
-
-            member = f"openvts_live/storage/{module_name}.py"
-            preferred = find_bundled_openvts_wheel()
-            wheels = (
-                [preferred]
-                if preferred is not None and preferred.is_file()
-                else sorted(APP_DIR.glob("openvts_live-*.whl"), reverse=True)
-            )
-            for wheel in wheels:
-                try:
-                    with zipfile.ZipFile(wheel) as zf:
-                        if member not in zf.namelist():
-                            continue
-                        source = zf.read(member).decode("utf-8")
-                except (OSError, zipfile.BadZipFile, KeyError, UnicodeDecodeError):
-                    continue
-                mod_name = f"_openvts_{module_name}"
-                module = types.ModuleType(mod_name)
-                module.__file__ = f"{wheel}!/{member}"
-                sys.modules[mod_name] = module
-                try:
-                    exec(compile(source, module.__file__, "exec"), module.__dict__)
-                except Exception:
-                    sys.modules.pop(mod_name, None)
-                    raise
-                return module
-
         candidates = [
             SRC_DIR / "openvts_live" / "storage" / f"{module_name}.py",
             PORTABLE_DIR
@@ -3088,6 +3287,7 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 _REDACT_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"(?i)(https?://)[^:/@\s]+:[^@\s]+@", r"\1***@"),
+    (r"(?i)(https?://[^\s\"'<>?#]+)\?[^\s\"'<>]*", r"\1"),
     (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/\-=]{6,}", r"\1***"),
     (r"sk-[A-Za-z0-9_\-]{6,}", "***"),
     (
@@ -3177,12 +3377,33 @@ def log_launch_failure(
     safe_message = redact_sensitive_text(message, data_dir=base_dir)
     safe_trace = redact_sensitive_text(exc_info, data_dir=base_dir) if exc_info else ""
     timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    entry = f"[{timestamp}] {context}: {safe_message}"
+    entry = f"[{timestamp}] [version={current_app_version()}] {context}: {safe_message}"
     if safe_trace:
         entry += "\n" + safe_trace.rstrip()
+    _rotate_launch_log(log_path, len(entry.encode("utf-8")) + 1)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(entry + "\n")
     return log_path
+
+
+def _rotate_launch_log(path: Path, incoming_bytes: int) -> None:
+    """Bound launch.log growth (1 MiB active + two backups) before appending."""
+    try:
+        if not path.is_file():
+            return
+        if path.stat().st_size + max(0, int(incoming_bytes)) <= 1024 * 1024:
+            return
+        for index in range(2, 0, -1):
+            source = path if index == 1 else path.with_name(f"{path.name}.{index - 1}")
+            destination = path.with_name(f"{path.name}.{index}")
+            if not source.exists():
+                continue
+            with contextlib.suppress(OSError):
+                if destination.exists():
+                    destination.unlink()
+                os.replace(source, destination)
+    except OSError:
+        pass
 
 
 def format_error_body(cause: str, log_display: str = LOG_DISPLAY_PATH) -> str:
@@ -3210,13 +3431,26 @@ def _handle_failure(
 ) -> int:
     trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     cause = redact_sensitive_text(str(exc) or exc.__class__.__name__, data_dir=data_dir)
-    with contextlib.suppress(Exception):
+    log_path = data_dir / "logs" / "launch.log"
+    log_error = ""
+    try:
         log_launch_failure(cause, data_dir=data_dir, exc_info=trace)
+    except Exception as log_exc:
+        log_error = (
+            redact_sensitive_text(str(log_exc), data_dir=data_dir)
+            or log_exc.__class__.__name__
+        )
     if show_popup and windowless:
-        show_error_popup(format_error_body(cause))
+        if log_error:
+            show_error_popup(f"软件未能正常启动。\n\n原因：{cause}\n\n日志无法写入：{log_path}\n错误：{log_error}")
+        else:
+            show_error_popup(format_error_body(cause))
     else:
         safe_print(f"OpenVTS-Live 启动失败：{cause}", stream="stderr")
-        safe_print(f"日志：{data_dir / 'logs' / 'launch.log'}", stream="stderr")
+        if log_error:
+            safe_print(f"日志无法写入：{log_path}（{log_error}）", stream="stderr")
+        else:
+            safe_print(f"日志：{log_path}", stream="stderr")
     return 1
 
 
@@ -3655,6 +3889,8 @@ def _sync_storage_migration(
     except Exception as exc:
         if emit is not None:
             detail = redact_sensitive_text(str(exc), data_dir=data_dir)
+            with contextlib.suppress(Exception):
+                log_launch_failure(detail, data_dir=data_dir, context="storage-migration")
             emit(f"检查旧版存储资源失败（已跳过）：{detail}")
         return None
     message = str(report.get("message_zh") or "").strip()

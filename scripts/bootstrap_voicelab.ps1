@@ -61,7 +61,11 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
 } catch { }
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 $InstallLogPath = ''
+$script:CurrentStage = '初始化'
+$script:ActualSources = New-Object System.Collections.ArrayList
 
 function Write-InstallLog {
     param([string]$Text)
@@ -73,8 +77,18 @@ function Write-InstallLog {
 
 function Write-Step {
     param([string]$Text)
-    Write-Host $Text
-    Write-InstallLog -Text $Text
+    $safeText = $Text
+    if (Get-Command Get-OpenVtsRedactedLogText -ErrorAction SilentlyContinue) {
+        $safeText = Get-OpenVtsRedactedLogText -Text $Text
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Text)) {
+        $script:CurrentStage = $safeText.Trim()
+    }
+    Write-Host $safeText
+    Write-InstallLog -Text $safeText
+    if (-not [string]::IsNullOrWhiteSpace($DataRoot) -and (Get-Command Write-OpenVtsDataLog -ErrorAction SilentlyContinue)) {
+        $null = Write-OpenVtsDataLog -DataRoot $DataRoot -Component 'voicelab' -Message $safeText
+    }
 }
 
 function Get-RootErrorLine {
@@ -472,7 +486,11 @@ function Invoke-DownloadWithFallback {
     }
     foreach ($url in $Urls) {
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
-        Write-Step "[STAGE] Downloading $Label from $url"
+        $displayUrl = Get-OpenVtsSourceDisplay -Url $url
+        if (-not [string]::IsNullOrWhiteSpace($displayUrl) -and ($script:ActualSources -notcontains $displayUrl)) {
+            $null = $script:ActualSources.Add($displayUrl)
+        }
+        Write-Step "[STAGE] Downloading $Label from $displayUrl"
         $tmpDest = $Destination + '.part'
         try {
             if (Test-Path -LiteralPath $tmpDest) {
@@ -726,6 +744,7 @@ $TempDir = ''
 $OpLock = ''
 
 try {
+    $script:CurrentStage = '检查存储目录与空间'
     $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
         [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
     } elseif ($WithCosyVoice) {
@@ -1328,6 +1347,10 @@ print("PREWARM_OK", flush=True)
         if ((Test-Path -LiteralPath $InstallLogPath -PathType Leaf) -and $msg -notmatch 'install\.log') {
             $msg = "$msg（详看日志：$InstallLogPath）"
         }
+    }
+    $dataLogSaved = Write-OpenVtsFailureLog -DataRoot $DataRoot -Component 'voicelab' -Stage $script:CurrentStage -Message $msg -MirrorMode $MirrorMode -ExitCode 1 -ActualSources @($script:ActualSources)
+    if (-not $dataLogSaved) {
+        $msg = "$msg（日志无法写入：$(Join-Path $DataRoot 'logs\launch.log')；$([string]$script:OpenVtsLastLogError)）"
     }
     Write-Host "[ERROR] $msg"
     exit 1

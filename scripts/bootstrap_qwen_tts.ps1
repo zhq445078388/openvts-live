@@ -51,9 +51,22 @@ if (-not (Test-Path -LiteralPath $StorageCommon -PathType Leaf)) {
 . $StorageCommon
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:CurrentStage = '初始化'
+$script:ActualSources = New-Object System.Collections.ArrayList
 try {
     [Console]::OutputEncoding = $Utf8NoBom
 } catch { }
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+
+function Add-QwenActualSource {
+    param([string]$Url)
+    $display = Get-OpenVtsSourceDisplay -Url $Url
+    if ([string]::IsNullOrWhiteSpace($display)) { return }
+    if ($script:ActualSources -notcontains $display) {
+        $null = $script:ActualSources.Add($display)
+    }
+}
 
 function Invoke-StreamingDownload {
     param(
@@ -167,7 +180,10 @@ function Install-PortableUv {
         $installed = $false
         $lastErr = ''
         foreach ($url in $urls) {
-            Write-Host "[STAGE] Downloading portable uv.exe from $url"
+            $displayUrl = Get-OpenVtsSourceDisplay -Url $url
+            Add-QwenActualSource -Url $url
+            $script:CurrentStage = '下载便携版 uv'
+            Write-Host "[STAGE] Downloading portable uv.exe from $displayUrl"
             try {
                 if (Test-Path -LiteralPath $zipPath) {
                     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -177,14 +193,14 @@ function Install-PortableUv {
                 }
                 $null = Invoke-StreamingDownload -Url $url -Destination $zipPath -Label 'uv-x86_64-pc-windows-msvc.zip' -TimeoutSec 180
                 if (-not ((Test-Path -LiteralPath $zipPath -PathType Leaf) -and ((Get-Item -LiteralPath $zipPath).Length -gt 100000))) {
-                    $lastErr = "Downloaded uv archive from $url is missing or too small."
+                    $lastErr = "Downloaded uv archive from $displayUrl is missing or too small."
                     Write-Host "[STAGE] $lastErr Trying next mirror..."
                     continue
                 }
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
                 $foundUv = Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe' -Recurse -File | Select-Object -First 1
                 if (-not $foundUv -or $foundUv.Length -le 100000) {
-                    $lastErr = "Downloaded uv archive from $url does not contain a valid uv.exe."
+                    $lastErr = "Downloaded uv archive from $displayUrl does not contain a valid uv.exe."
                     Write-Host "[STAGE] $lastErr Trying next mirror..."
                     continue
                 }
@@ -198,7 +214,7 @@ function Install-PortableUv {
                 break
             } catch {
                 $lastErr = $_.Exception.Message
-                Write-Host "[STAGE] Portable uv install failed from $url : $lastErr"
+                Write-Host "[STAGE] Portable uv install failed from $displayUrl : $lastErr"
             }
         }
         if (-not $installed) {
@@ -667,6 +683,8 @@ if ($CheckOnly) {
     exit 0
 }
 
+try {
+$script:CurrentStage = '检查基础 Python 与存储空间'
 if ([string]::IsNullOrWhiteSpace($BasePython) -or -not (Test-Path -LiteralPath $BasePython)) {
     throw "Base Python executable does not exist: $BasePython"
 }
@@ -706,14 +724,17 @@ $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQU
 }
 Assert-OpenVtsStorageSpace -TargetDir $StoragePaths.DataRoot -RequiredBytes $requiredBytes -Purpose '安装超高档语音环境'
 
+$script:CurrentStage = '探测基础 Python 环境与镜像源'
 Write-Host '[PROGRESS] 5% 正在探测基础 Python 环境与镜像源...'
 $mirror = Resolve-MirrorSettings -Mode $MirrorMode
-Write-Host "[STAGE] Mirror: pip=$($mirror.PipIndex) hf=$($mirror.HfEndpoint)"
+Add-QwenActualSource -Url $mirror.PipIndex
+Add-QwenActualSource -Url $mirror.HfEndpoint
+Write-Host "[STAGE] Mirror: pip=$(Get-OpenVtsSourceDisplay -Url $mirror.PipIndex) hf=$(Get-OpenVtsSourceDisplay -Url $mirror.HfEndpoint)"
 Write-Host "[qwen-tts] TargetDir: $TargetDir"
 Write-Host "[qwen-tts] BasePython: $BasePython ($pyVersion, has_venv=$($baseInfo.has_venv))"
 Write-Host "[qwen-tts] Base Torch: $($baseInfo.torch_version) torchaudio=$($baseInfo.has_torchaudio) backend=$($baseInfo.backend) gpu=$($baseInfo.gpu_name)"
 Write-Host "[qwen-tts] Requested DeviceMode: $DeviceMode (use_system_site=$useSystemSite)"
-Write-Host "[qwen-tts] Mirror: pip=$($mirror.PipIndex) hf=$($mirror.HfEndpoint)"
+Write-Host "[qwen-tts] Mirror: pip=$(Get-OpenVtsSourceDisplay -Url $mirror.PipIndex) hf=$(Get-OpenVtsSourceDisplay -Url $mirror.HfEndpoint)"
 
 # Invalidate any stale ready stamp BEFORE mutating the venv (P1-5).
 if (Test-Path -LiteralPath $StampPath) {
@@ -737,6 +758,7 @@ if (Test-Path -LiteralPath $VenvPython) {
 }
 
 $uvExePath = if ($uvCmd) { $uvCmd.Source } else { '' }
+$script:CurrentStage = '准备 Qwen3-TTS 隔离运行环境'
 Write-Host '[PROGRESS] 15% 正在准备 Qwen3-TTS 隔离运行环境...'
 if (-not (Test-Path -LiteralPath $VenvPython)) {
     if ([bool]$baseInfo.has_venv) {
@@ -775,6 +797,7 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
                 throw "Failed to create venv with $altPy (exit $($res.ExitCode)): $($res.Stderr)"
             }
         } else {
+            $script:CurrentStage = '下载便携版 uv 工具'
             Write-Host '[PROGRESS] 30% 正在自动下载便携版 uv 工具...'
             $uvExePath = Install-PortableUv -RuntimeTargetDir $TargetDir -Mode $MirrorMode
             $useSystemSite = $false
@@ -844,6 +867,7 @@ if (-not $useSystemSite) {
         return (Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input') + $idxArgs + $Pkgs))
     }
 
+    $script:CurrentStage = '安装 PyTorch 与 torchaudio'
     Write-Host "[PROGRESS] 50% 正在安装 PyTorch 与 torchaudio（$targetAccel）..."
     Write-Host "[qwen-tts] Installing torch + torchaudio into clean venv (target=$targetAccel, requested=$DeviceMode, gpu=$($hwGpu.name))..."
 
@@ -854,14 +878,15 @@ if (-not $useSystemSite) {
             'https://download.pytorch.org/whl/cu128'
         )
         foreach ($cidx in $cudaIndexes) {
-            Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
+            Add-QwenActualSource -Url $cidx
+            Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $(Get-OpenVtsSourceDisplay -Url $cidx)"
             $resT = Install-TorchFromIndex -IndexUrl $cidx -Pkgs @('torch', 'torchaudio')
             if ($resT.ExitCode -eq 0) {
                 $torchInstalledOk = $true
                 break
             }
             $lastTorchErr = $resT.Stderr
-            Write-Host "[STAGE] CUDA index $cidx failed (exit $($resT.ExitCode)), trying next..."
+            Write-Host "[STAGE] CUDA index $(Get-OpenVtsSourceDisplay -Url $cidx) failed (exit $($resT.ExitCode)), trying next..."
         }
         if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
             Write-Host '[STAGE] CUDA PyTorch install failed in auto mode; falling back to CPU PyTorch.'
@@ -886,14 +911,15 @@ if (-not $useSystemSite) {
             }
             $torchSpec = "torch[device-$rocmArch]"
             foreach ($ridx in $rocmIndexes) {
-                Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
+                Add-QwenActualSource -Url $ridx
+                Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $(Get-OpenVtsSourceDisplay -Url $ridx)"
                 $resT = Install-TorchFromIndex -IndexUrl $ridx -Pkgs @($torchSpec, 'torchaudio')
                 if ($resT.ExitCode -eq 0) {
                     $torchInstalledOk = $true
                     break
                 }
                 $lastTorchErr = $resT.Stderr
-                Write-Host "[STAGE] ROCm index $ridx failed (exit $($resT.ExitCode)), trying next..."
+                Write-Host "[STAGE] ROCm index $(Get-OpenVtsSourceDisplay -Url $ridx) failed (exit $($resT.ExitCode)), trying next..."
             }
             if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
                 Write-Host "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed in auto mode; falling back to CPU PyTorch."
@@ -908,14 +934,15 @@ if (-not $useSystemSite) {
             $mirror.PipIndex
         ) | Select-Object -Unique
         foreach ($cpuIdx in $cpuIndexes) {
-            Write-Host "[STAGE] Installing CPU PyTorch via $cpuIdx"
+            Add-QwenActualSource -Url $cpuIdx
+            Write-Host "[STAGE] Installing CPU PyTorch via $(Get-OpenVtsSourceDisplay -Url $cpuIdx)"
             $resT = Install-TorchFromIndex -IndexUrl $cpuIdx -Pkgs @('torch', 'torchaudio') -AllowExtraPypi
             if ($resT.ExitCode -eq 0) {
                 $torchInstalledOk = $true
                 break
             }
             $lastTorchErr = $resT.Stderr
-            Write-Host "[STAGE] CPU index $cpuIdx failed (exit $($resT.ExitCode)), trying next..."
+            Write-Host "[STAGE] CPU index $(Get-OpenVtsSourceDisplay -Url $cpuIdx) failed (exit $($resT.ExitCode)), trying next..."
         }
     }
 
@@ -925,8 +952,10 @@ if (-not $useSystemSite) {
     $installedTorchAccel = $targetAccel
 }
 
+$script:CurrentStage = '安装 Qwen3-TTS 依赖包'
 Write-Host '[PROGRESS] 70% 正在安装 Qwen3-TTS 依赖包...'
-Write-Host "[STAGE] Installing pinned dependencies via $($mirror.PipIndex)"
+Add-QwenActualSource -Url $mirror.PipIndex
+Write-Host "[STAGE] Installing pinned dependencies via $(Get-OpenVtsSourceDisplay -Url $mirror.PipIndex)"
 Write-Host '[qwen-tts] Installing pinned runtime dependencies into isolated venv...'
 # Note: uv pip install ignores --system-site-packages when resolving transitive deps (pulling CPU
 # torch for accelerate). When reusing system GPU PyTorch or AMD ROCm wheels, always use python -m pip
@@ -961,6 +990,7 @@ if (-not [string]::IsNullOrWhiteSpace($uvExePath) -and -not $usePipOnly) {
     }
 }
 
+$script:CurrentStage = '验证 Qwen3-TTS 隔离环境导入'
 Write-Host '[PROGRESS] 95% 正在验证 Qwen3-TTS 隔离环境导入...'
 # Verify isolated venv imports cleanly (incl. torchaudio.compliance.kaldi & pinned versions).
 $verifyProbe = Probe-VenvDeps -PyExe $VenvPython
@@ -1026,4 +1056,13 @@ Write-Output ($stamp | ConvertTo-Json -Compress)
     if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
         Exit-OpenVtsStorageOperation -LockPath $OpLock
     }
+}
+} catch {
+    $msg = $_.Exception.Message
+    $saved = Write-OpenVtsFailureLog -DataRoot $DataRoot -Component 'qwen_tts' -Stage $script:CurrentStage -Message $msg -MirrorMode $MirrorMode -ExitCode 1 -ActualSources @($script:ActualSources)
+    if (-not $saved) {
+        Write-Host ("日志无法写入：{0}（{1}）" -f (Join-Path $DataRoot 'logs\launch.log'), [string]$script:OpenVtsLastLogError)
+    }
+    Write-Host ("[ERROR] {0}（阶段：{1}）" -f (Get-OpenVtsRedactedLogText -Text $msg), $script:CurrentStage)
+    throw
 }
