@@ -70,9 +70,10 @@ def test_bootstrap_voicelab_pins_nltk_and_self_check() -> None:
     for pin in (
         "'numba==0.64.0'",
         "'llvmlite==0.46.0'",
-        "'protobuf>=4.25.0,<5.0.0'",
+        "'protobuf>=4.25.8,<5.0.0'",
         "'googleapis-common-protos==1.75.0'",
         "'google-api-core==2.30.0'",
+        "'proto-plus==1.28.2'",
         "'av>=12.0.0'",
     ):
         assert pin in text, f"Missing pin {pin} in bootstrap_voicelab.ps1"

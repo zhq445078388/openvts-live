@@ -25,7 +25,7 @@ OpenVTS-Live 将多协议大模型直连 API、原创多轨道混音合成、本
 
 ## 怎么打开软件（普通用户看这里）
 
-> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.4.exe` 或轻量在线安装版 `OpenVTS-Live-Lite-Setup-0.7.4.exe`（安装向导），或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
+> **不需要输入任何命令行，也不需要安装系统 Python：运行 `OpenVTS-Live-Setup-0.7.5.exe` 或轻量在线安装版 `OpenVTS-Live-Lite-Setup-0.7.5.exe`（安装向导），或解压便携版压缩包后双击 `OpenVTS-Live.exe` 即可。**
 
 **创建声音**里的「试听档位」只影响本窗口，换档时保留素材和比例。超高档开播检查会核对内置声音和声音克隆两套模型，合计约 9.07 GB。试听时只需下载所选声音需要的模型。旧版如无法读取 M4A，请在语音设置中点击「重新检查 / 修复」来更新独立环境中的 PyAV。自定义模型请使用完整的本地目录或已缓存的模型。
 
@@ -253,9 +253,9 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。产物包括：
 
 - `OpenVTS-Live/` — 严格 4 个根项目：`OpenVTS-Live.exe`、空 `data/`、`skills/`、`runtime/`
-- `OpenVTS-Live-0.7.4-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.4.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、运行数据与缓存统一放入所选安装目录、升级支持原地或换盘并按逐文件清单校验合并（仅对可靠用户修改/自定义冲突与目录/文件同名冲突备份，保留 `data/` 与用户新增/修改文件）、卸载可选清理已下载模型和缓存并只按清单删除未修改官方程序文件，默认保留 `data/`，支持 `/S` + `/DELETEUSERDATA`）
-- `OpenVTS-Live-Lite-Setup-0.7.4.exe` — 轻量在线安装版（安装包约 1 MB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
+- `OpenVTS-Live-0.7.5-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.5.exe` — NSIS v3.13 中文 MUI2 向导（`Unicode True`、按当前用户安装到 `%LOCALAPPDATA%\Programs\OpenVTS-Live`、`HKCU` 注册表、`CRCCheck on`、solid LZMA、内置更新日志页、运行数据与缓存统一放入所选安装目录、升级支持原地或换盘并按逐文件清单校验合并（仅对可靠用户修改/自定义冲突与目录/文件同名冲突备份，保留 `data/` 与用户新增/修改文件）、卸载可选清理已下载模型和缓存并只按清单删除未修改官方程序文件，默认保留 `data/`，支持 `/S` + `/DELETEUSERDATA`）
+- `OpenVTS-Live-Lite-Setup-0.7.5.exe` — 轻量在线安装版（安装包约 1 MB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
 - `release_manifest.json` 与 `SHA256SUMS.txt`
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`、`--makensis <path>`、`--skip-installer`、`--skip-zip`、`--skip-smoke`、`--skip-gui-smoke`、`--no-trim`。构建末尾会自动执行八项冒烟自检：`root_4_items`、`probe_ready`、`check`、`model_status`、`gui_smoke`、`layout_manage`、`layout_prompt`、`data_clean`。

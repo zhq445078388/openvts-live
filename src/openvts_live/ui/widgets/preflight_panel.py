@@ -337,8 +337,10 @@ def tts_tier_runtime_ready(tier: str, audio_cfg: Any) -> tuple[bool, str]:
     gpu_ready = bool(st.get("gpu_available"))
     cosy_ready = bool(st.get("cosyvoice_ready"))
     if norm == "high":
-        if vl_ready and cosy_ready:
+        if vl_ready and cosy_ready and gpu_ready:
             return True, ""
+        if vl_ready and cosy_ready:
+            return False, "高档声音还没开启显卡加速，现在安装加速组件吗？"
         return False, "高档声音还没安装好，现在安装吗？"
     if norm == "medium":
         if not vl_ready:

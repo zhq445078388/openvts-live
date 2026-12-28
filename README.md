@@ -25,7 +25,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 ## Quick Start for Users (Windows)
 
-> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.4.exe` or the lightweight `OpenVTS-Live-Lite-Setup-0.7.4.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
+> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.5.exe` or the lightweight `OpenVTS-Live-Lite-Setup-0.7.5.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
 
 **Create Voice** lets you switch the preview tier without changing live settings, recordings or blend weights. Ultra preflight checks both built-in and cloning models (about 9.07 GB total). Preview only asks for the model it needs. If an older installation cannot decode M4A, run Repair in voice settings to update PyAV in the isolated environment. For custom models, use a complete local directory or an already cached snapshot.
 
@@ -254,9 +254,9 @@ python scripts\build_windows_release.py
 The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). It produces:
 
 - `OpenVTS-Live/` — strictly 4 root items: `OpenVTS-Live.exe`, empty `data/`, `skills/`, `runtime/`
-- `OpenVTS-Live-0.7.4-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.4.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, runtime data and caches under the selected install folder, in-place or cross-drive upgrades merge the per-file build manifest with conflict-only backups and preserve `data/` plus user additions/modifications, optional uninstall cleanup of downloaded models/caches, and manifest-verified official program removal keeping `data/` by default, supporting `/S` + `/DELETEUSERDATA`)
-- `OpenVTS-Live-Lite-Setup-0.7.4.exe` — lightweight online installer (~1 MB; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
+- `OpenVTS-Live-0.7.5-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.5.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, runtime data and caches under the selected install folder, in-place or cross-drive upgrades merge the per-file build manifest with conflict-only backups and preserve `data/` plus user additions/modifications, optional uninstall cleanup of downloaded models/caches, and manifest-verified official program removal keeping `data/` by default, supporting `/S` + `/DELETEUSERDATA`)
+- `OpenVTS-Live-Lite-Setup-0.7.5.exe` — lightweight online installer (~1 MB; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
 - `release_manifest.json` and `SHA256SUMS.txt`
 
 Useful flags: `--output-dir`, `--build-dir`, `--python-source`, `--makensis <path>`, `--skip-installer`, `--skip-zip`, `--skip-smoke`, `--skip-gui-smoke`, `--no-trim`. The build finishes with eight smoke checks: `root_4_items`, `probe_ready`, `check`, `model_status`, `gui_smoke`, `layout_manage`, `layout_prompt`, `data_clean`.

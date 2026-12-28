@@ -37,6 +37,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$script:QwenTorchConstraintsPath = ''
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -426,6 +427,74 @@ print(json.dumps({
 }))
 '@
     return (Invoke-IsolatedPythonProbe -PyExe $PyExe -Code $code)
+}
+
+function Get-TorchRuntimeInfo {
+    param([Parameter(Mandatory = $true)][string]$PyExe)
+    $code = @'
+import json
+info = {
+    "has_torch": False,
+    "has_torchaudio": False,
+    "torch_version": "",
+    "torchaudio_version": "",
+    "cuda": False,
+    "backend": "cpu",
+    "gpu_name": "",
+    "hip": "",
+    "cuda_ver": "",
+}
+try:
+    import torch
+    info["has_torch"] = True
+    info["torch_version"] = str(getattr(torch, "__version__", "") or "")
+    hip = getattr(getattr(torch, "version", None), "hip", None)
+    cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
+    info["hip"] = str(hip) if hip else ""
+    info["cuda_ver"] = str(cuda_ver) if cuda_ver else ""
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+        info["cuda"] = True
+        info["backend"] = "rocm" if hip else "cuda"
+        info["gpu_name"] = str(torch.cuda.get_device_name(0) or "")
+except Exception as exc:
+    info["torch_error"] = str(exc)
+try:
+    import torchaudio
+    info["has_torchaudio"] = True
+    info["torchaudio_version"] = str(getattr(torchaudio, "__version__", "") or "")
+except Exception as exc:
+    info["torchaudio_error"] = str(exc)
+print(json.dumps(info))
+'@
+    $probe = Invoke-IsolatedPythonProbe -PyExe $PyExe -Code $code
+    if ($probe.Ok -and $null -ne $probe.Data) {
+        return $probe.Data
+    }
+    return [pscustomobject]@{
+        has_torch = $false
+        has_torchaudio = $false
+        torch_version = ''
+        torchaudio_version = ''
+        cuda = $false
+        backend = 'cpu'
+        gpu_name = ''
+        hip = ''
+        cuda_ver = ''
+    }
+}
+
+function Test-TorchRuntimeMatchesAccel {
+    param(
+        [string]$TargetAccel,
+        $Info
+    )
+    if ($null -eq $Info -or -not [bool]$Info.has_torch -or -not [bool]$Info.has_torchaudio) { return $false }
+    $target = ([string]$TargetAccel).Trim().ToLowerInvariant()
+    $backend = ([string]$Info.backend).Trim().ToLowerInvariant()
+    if ($target -eq 'cpu') { return $true }
+    if ($target -eq 'cuda') { return ([bool]$Info.cuda -and $backend -eq 'cuda') }
+    if ($target -eq 'rocm') { return ([bool]$Info.cuda -and $backend -eq 'rocm') }
+    return $false
 }
 
 function Test-BackendMatchesDeviceMode {
@@ -829,6 +898,7 @@ $packages = @(
 # If NOT reusing system torch + torchaudio, detect GPU hardware and install matching torch + torchaudio first (P1-3).
 $installedTorchAccel = 'system'
 if (-not $useSystemSite) {
+    $script:CurrentStage = '检查显卡与 PyTorch'
     $hwGpu = Get-DetectedGpuHardware
     $targetAccel = 'cpu'
     if ($DeviceMode -eq 'cuda') {
@@ -853,96 +923,105 @@ if (-not $useSystemSite) {
         param(
             [string]$IndexUrl,
             [string[]]$Pkgs,
-            [switch]$AllowExtraPypi
+            [switch]$AllowExtraPypi,
+            [switch]$ForceReplace
         )
         $idxArgs = @('--index-url', $IndexUrl)
         if ($AllowExtraPypi -and $IndexUrl -ne 'https://pypi.org/simple') {
             $idxArgs += @('--extra-index-url', 'https://pypi.org/simple')
         }
         if ($useUv) {
-            $r = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $idxArgs + $Pkgs)
+            $uvReplaceArgs = if ($ForceReplace) { @('--upgrade', '--reinstall', '--no-deps') } else { @() }
+            $r = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $idxArgs + $uvReplaceArgs + $Pkgs)
             if ($r.ExitCode -eq 0) { return $r }
             Write-Host "[qwen-tts] uv pip install torch failed via $IndexUrl; retrying with python -m pip..."
         }
-        return (Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input') + $idxArgs + $Pkgs))
+        $pipReplaceArgs = if ($ForceReplace) { @('--upgrade', '--force-reinstall', '--no-deps') } else { @() }
+        return (Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input') + $idxArgs + $pipReplaceArgs + $Pkgs))
     }
 
     $script:CurrentStage = '安装 PyTorch 与 torchaudio'
     Write-Host "[PROGRESS] 50% 正在安装 PyTorch 与 torchaudio（$targetAccel）..."
     Write-Host "[qwen-tts] Installing torch + torchaudio into clean venv (target=$targetAccel, requested=$DeviceMode, gpu=$($hwGpu.name))..."
 
+    $venvTorchBefore = Get-TorchRuntimeInfo -PyExe $VenvPython
+    $hadExistingTorch = [bool]$venvTorchBefore.has_torch
+    if (Test-TorchRuntimeMatchesAccel -TargetAccel $targetAccel -Info $venvTorchBefore) {
+        $torchInstalledOk = $true
+        Write-Host "[qwen-tts] Reusing existing matching PyTorch $($venvTorchBefore.torch_version) ($($venvTorchBefore.backend))."
+    }
+
+    $torchIndexes = @()
+    $torchPkgs = @('torch', 'torchaudio')
+    $torchLabel = 'CPU'
     if ($targetAccel -eq 'cuda') {
-        $cudaIndexes = @(
+        $torchLabel = 'NVIDIA CUDA'
+        $torchIndexes = @(
             'https://download.pytorch.org/whl/cu124',
             'https://download.pytorch.org/whl/cu126',
             'https://download.pytorch.org/whl/cu128'
         )
-        foreach ($cidx in $cudaIndexes) {
-            Add-QwenActualSource -Url $cidx
-            Write-Host "[STAGE] Installing NVIDIA CUDA PyTorch via $(Get-OpenVtsSourceDisplay -Url $cidx)"
-            $resT = Install-TorchFromIndex -IndexUrl $cidx -Pkgs @('torch', 'torchaudio')
-            if ($resT.ExitCode -eq 0) {
-                $torchInstalledOk = $true
-                break
-            }
-            $lastTorchErr = $resT.Stderr
-            Write-Host "[STAGE] CUDA index $(Get-OpenVtsSourceDisplay -Url $cidx) failed (exit $($resT.ExitCode)), trying next..."
-        }
-        if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
-            Write-Host '[STAGE] CUDA PyTorch install failed in auto mode; falling back to CPU PyTorch.'
-            $targetAccel = 'cpu'
-        }
     } elseif ($targetAccel -eq 'rocm') {
+        $torchLabel = 'AMD ROCm'
         $rocmArch = [string]$hwGpu.rocm_arch
         if ([string]::IsNullOrWhiteSpace($rocmArch)) {
-            $msg = "AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override."
-            if ($DeviceMode -in @('rocm', 'gpu')) {
-                throw "Requested -DeviceMode '$DeviceMode' failed: $msg"
+            if (-not $torchInstalledOk) {
+                $msg = "AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override."
+                if ($DeviceMode -in @('rocm', 'gpu')) {
+                    throw "Requested -DeviceMode '$DeviceMode' failed: $msg"
+                }
+                Write-Host "[STAGE] $msg"
+                $targetAccel = 'cpu'
+                $torchLabel = 'CPU'
             }
-            Write-Host "[STAGE] $msg Falling back to CPU PyTorch."
-            $targetAccel = 'cpu'
         } else {
-            $rocmIndexes = @(
+            $torchIndexes = @(
                 'https://stable.repo.amd.com/rocm/whl-next/',
                 'https://repo.amd.com/rocm/whl-multi-arch/'
             )
             if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_ROCM_INDEX)) {
-                $rocmIndexes = @($env:OPENVTS_ROCM_INDEX.Trim()) + $rocmIndexes
+                $torchIndexes = @($env:OPENVTS_ROCM_INDEX.Trim()) + $torchIndexes
             }
             $torchSpec = "torch[device-$rocmArch]"
-            foreach ($ridx in $rocmIndexes) {
-                Add-QwenActualSource -Url $ridx
-                Write-Host "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $(Get-OpenVtsSourceDisplay -Url $ridx)"
-                $resT = Install-TorchFromIndex -IndexUrl $ridx -Pkgs @($torchSpec, 'torchaudio')
-                if ($resT.ExitCode -eq 0) {
-                    $torchInstalledOk = $true
-                    break
-                }
-                $lastTorchErr = $resT.Stderr
-                Write-Host "[STAGE] ROCm index $(Get-OpenVtsSourceDisplay -Url $ridx) failed (exit $($resT.ExitCode)), trying next..."
-            }
-            if (-not $torchInstalledOk -and $DeviceMode -eq 'auto') {
-                Write-Host "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed in auto mode; falling back to CPU PyTorch."
-                $targetAccel = 'cpu'
-            }
+            $torchPkgs = @($torchSpec, 'torchaudio')
         }
     }
-
-    if (-not $torchInstalledOk -and $targetAccel -eq 'cpu') {
-        $cpuIndexes = @(
+    if ($targetAccel -eq 'cpu') {
+        $torchIndexes = @(
             'https://download.pytorch.org/whl/cpu',
             $mirror.PipIndex
         ) | Select-Object -Unique
-        foreach ($cpuIdx in $cpuIndexes) {
-            Add-QwenActualSource -Url $cpuIdx
-            Write-Host "[STAGE] Installing CPU PyTorch via $(Get-OpenVtsSourceDisplay -Url $cpuIdx)"
-            $resT = Install-TorchFromIndex -IndexUrl $cpuIdx -Pkgs @('torch', 'torchaudio') -AllowExtraPypi
-            if ($resT.ExitCode -eq 0) {
+    }
+
+    if (-not $torchInstalledOk) {
+        foreach ($torchIdx in $torchIndexes) {
+            Add-QwenActualSource -Url $torchIdx
+            Write-Host "[STAGE] Installing $torchLabel PyTorch ($($torchPkgs -join ' ')) via $(Get-OpenVtsSourceDisplay -Url $torchIdx)"
+            $resT = Install-TorchFromIndex -IndexUrl $torchIdx -Pkgs $torchPkgs -AllowExtraPypi:($targetAccel -eq 'cpu') -ForceReplace:$hadExistingTorch
+            if ($resT.ExitCode -ne 0) {
+                $lastTorchErr = $resT.Stderr
+                Write-Host "[STAGE] $torchLabel index $(Get-OpenVtsSourceDisplay -Url $torchIdx) failed (exit $($resT.ExitCode)), trying next..."
+                continue
+            }
+            $torchAfter = Get-TorchRuntimeInfo -PyExe $VenvPython
+            if (Test-TorchRuntimeMatchesAccel -TargetAccel $targetAccel -Info $torchAfter) {
                 $torchInstalledOk = $true
                 break
             }
-            $lastTorchErr = $resT.Stderr
-            Write-Host "[STAGE] CPU index $(Get-OpenVtsSourceDisplay -Url $cpuIdx) failed (exit $($resT.ExitCode)), trying next..."
+            if (-not $hadExistingTorch) {
+                Write-Host "[qwen-tts] $torchLabel index returned success but actual backend is $($torchAfter.backend); forcing GPU wheel replacement..."
+                $retryT = Install-TorchFromIndex -IndexUrl $torchIdx -Pkgs $torchPkgs -AllowExtraPypi:($targetAccel -eq 'cpu') -ForceReplace
+                if ($retryT.ExitCode -eq 0) {
+                    $torchAfter = Get-TorchRuntimeInfo -PyExe $VenvPython
+                    if (Test-TorchRuntimeMatchesAccel -TargetAccel $targetAccel -Info $torchAfter) {
+                        $torchInstalledOk = $true
+                        break
+                    }
+                }
+                $lastTorchErr = $retryT.Stderr
+            } else {
+                Write-Host "[qwen-tts] $torchLabel index returned success but actual backend is $($torchAfter.backend) ($($torchAfter.torch_version)); trying next..."
+            }
         }
     }
 
@@ -950,6 +1029,21 @@ if (-not $useSystemSite) {
         throw "Failed installing torch + torchaudio ($targetAccel / requested=$DeviceMode): $lastTorchErr"
     }
     $installedTorchAccel = $targetAccel
+}
+
+$qwenTorchInfo = Get-TorchRuntimeInfo -PyExe $VenvPython
+$qwenTorchConstraints = @()
+if (-not [string]::IsNullOrWhiteSpace([string]$qwenTorchInfo.torch_version)) {
+    $qwenTorchConstraints += "torch==$([string]$qwenTorchInfo.torch_version)"
+}
+if (-not [string]::IsNullOrWhiteSpace([string]$qwenTorchInfo.torchaudio_version)) {
+    $qwenTorchConstraints += "torchaudio==$([string]$qwenTorchInfo.torchaudio_version)"
+}
+if ($qwenTorchConstraints.Count -gt 0) {
+    $qwenConstraintPath = Join-Path $StoragePaths.TempDir ('qwen-torch-constraints-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    [System.IO.File]::WriteAllText($qwenConstraintPath, (($qwenTorchConstraints -join "`n") + "`n"), $Utf8NoBom)
+    $script:QwenTorchConstraintsPath = $qwenConstraintPath
+    $pipArgsBase += @('-c', $qwenConstraintPath)
 }
 
 $script:CurrentStage = '安装 Qwen3-TTS 依赖包'
@@ -1053,6 +1147,9 @@ try {
 $null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 Write-Output ($stamp | ConvertTo-Json -Compress)
 } finally {
+    if (-not [string]::IsNullOrWhiteSpace($script:QwenTorchConstraintsPath) -and (Test-Path -LiteralPath $script:QwenTorchConstraintsPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $script:QwenTorchConstraintsPath -Force -ErrorAction SilentlyContinue
+    }
     if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
         Exit-OpenVtsStorageOperation -LockPath $OpLock
     }
