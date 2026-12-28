@@ -67,6 +67,7 @@ function Add-QwenActualSource {
     if ($script:ActualSources -notcontains $display) {
         $null = $script:ActualSources.Add($display)
     }
+    Write-Host ("[SRC] actual={0}" -f $display)
 }
 
 function Invoke-StreamingDownload {
@@ -171,8 +172,18 @@ function Install-PortableUv {
         return $uvExe
     }
     $officialUrl = 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip'
-    $chinaUrl = 'https://gh-proxy.com/' + $officialUrl
-    $urls = @(Get-OrderedCandidates -Official @($officialUrl) -China @($chinaUrl) -Mode $Mode)
+    $mirrorPrefix = 'https://gh-proxy.com/'
+    $explicitGithubMirror = -not [string]::IsNullOrWhiteSpace($env:OPENVTS_GITHUB_MIRROR)
+    if ($explicitGithubMirror) {
+        $mirrorPrefix = $env:OPENVTS_GITHUB_MIRROR.Trim()
+        if (-not $mirrorPrefix.EndsWith('/')) { $mirrorPrefix += '/' }
+    }
+    $chinaUrl = $mirrorPrefix + $officialUrl
+    if ($explicitGithubMirror) {
+        $urls = @($chinaUrl, $officialUrl)
+    } else {
+        $urls = @(Get-OrderedCandidates -Official @($officialUrl) -China @($chinaUrl) -Mode $Mode)
+    }
     $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('ovts-uv-' + [Guid]::NewGuid().ToString('N'))
     try {
         New-Item -ItemType Directory -Force -Path $tmpRoot, $uvDir | Out-Null
@@ -214,7 +225,7 @@ function Install-PortableUv {
                 $installed = $true
                 break
             } catch {
-                $lastErr = $_.Exception.Message
+                $lastErr = Get-OpenVtsRedactedLogText -Text $_.Exception.Message
                 Write-Host "[STAGE] Portable uv install failed from $displayUrl : $lastErr"
             }
         }
@@ -277,7 +288,13 @@ function Invoke-NativeSafe {
                 } else { $_.ToString() }
             } else { [string]$_ }
             if ($isErr) { $stderrLines.Add($line) } else { $stdoutLines.Add($line) }
-            if (-not $CaptureOnly) { Write-Host $line }
+            if (-not $CaptureOnly) {
+                $safeHostLine = $line
+                if (Get-Command Get-OpenVtsRedactedLogText -ErrorAction SilentlyContinue) {
+                    $safeHostLine = Get-OpenVtsRedactedLogText -Text $line
+                }
+                Write-Host $safeHostLine
+            }
         }
         $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
     } finally {
@@ -624,28 +641,37 @@ function Test-VenvUsesSystemSite {
 
 function Resolve-MirrorSettings {
     param([string]$Mode)
+    $pipCustom = [string]$env:OPENVTS_PIP_INDEX
+    $hfCustom = [string]$env:HF_ENDPOINT
+    $resolved = $null
     if ($Mode -eq 'global') {
-        return [pscustomobject]@{
+        $resolved = [pscustomobject]@{
             PipIndex   = 'https://pypi.org/simple'
             HfEndpoint = 'https://huggingface.co'
         }
-    }
-    if ($Mode -eq 'cn') {
-        return [pscustomobject]@{
+    } elseif ($Mode -eq 'cn') {
+        $resolved = [pscustomobject]@{
+            PipIndex   = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+            HfEndpoint = 'https://hf-mirror.com'
+        }
+    } elseif (Test-UrlReachable -Url 'https://huggingface.co' -TimeoutSec 4) {
+        $resolved = [pscustomobject]@{
+            PipIndex   = 'https://pypi.org/simple'
+            HfEndpoint = 'https://huggingface.co'
+        }
+    } else {
+        $resolved = [pscustomobject]@{
             PipIndex   = 'https://pypi.tuna.tsinghua.edu.cn/simple'
             HfEndpoint = 'https://hf-mirror.com'
         }
     }
-    if (Test-UrlReachable -Url 'https://huggingface.co' -TimeoutSec 4) {
-        return [pscustomobject]@{
-            PipIndex   = 'https://pypi.org/simple'
-            HfEndpoint = 'https://huggingface.co'
-        }
+    if (-not [string]::IsNullOrWhiteSpace($pipCustom)) {
+        $resolved.PipIndex = $pipCustom.Trim()
     }
-    return [pscustomobject]@{
-        PipIndex   = 'https://pypi.tuna.tsinghua.edu.cn/simple'
-        HfEndpoint = 'https://hf-mirror.com'
+    if (-not [string]::IsNullOrWhiteSpace($hfCustom)) {
+        $resolved.HfEndpoint = $hfCustom.Trim().TrimEnd('/')
     }
+    return $resolved
 }
 
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
@@ -934,7 +960,7 @@ if (-not $useSystemSite) {
             $uvReplaceArgs = if ($ForceReplace) { @('--upgrade', '--reinstall', '--no-deps') } else { @() }
             $r = Invoke-NativeSafe -FilePath $uvExePath -Arguments (@('pip', 'install', '--python', $VenvPython) + $idxArgs + $uvReplaceArgs + $Pkgs)
             if ($r.ExitCode -eq 0) { return $r }
-            Write-Host "[qwen-tts] uv pip install torch failed via $IndexUrl; retrying with python -m pip..."
+            Write-Host "[qwen-tts] uv pip install torch failed via $(Get-OpenVtsSourceDisplay -Url $IndexUrl); retrying with python -m pip..."
         }
         $pipReplaceArgs = if ($ForceReplace) { @('--upgrade', '--force-reinstall', '--no-deps') } else { @() }
         return (Invoke-NativeSafe -FilePath $VenvPython -Arguments (@('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input') + $idxArgs + $pipReplaceArgs + $Pkgs))

@@ -231,12 +231,19 @@ def voice_track_summary(pack: VoicePack) -> str:
         if track.source_type == VoiceTrackSourceType.BUILTIN and track.voice_id:
             entry = get_voicemixer_preset(track.voice_id)
             labels.append(entry.name if entry else track.voice_id)
-        elif track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
-            first = Path(track.file_paths[0]).name
-            if len(track.file_paths) == 1:
-                labels.append(first)
-            else:
-                labels.append(f"{first} 等 {len(track.file_paths)} 个文件")
+        elif track.source_type == VoiceTrackSourceType.FILES:
+            source_paths = list(
+                getattr(track, "source_file_paths", None)
+                or getattr(track, "original_file_paths", None)
+                or getattr(track, "file_paths", None)
+                or []
+            )
+            if source_paths:
+                first = Path(source_paths[0]).name
+                if len(source_paths) == 1:
+                    labels.append(first)
+                else:
+                    labels.append(f"{first} 等 {len(source_paths)} 个文件")
     if not labels:
         return "尚未配置音色轨道，点击编辑打开混音器。"
     if len(labels) <= 2:

@@ -1,0 +1,437 @@
+"""Download source selection, redaction, and structured install progress snapshots."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import uuid
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+MIRROR_MODES: tuple[str, ...] = ("auto", "cn", "global")
+MIRROR_LABELS: dict[str, str] = {
+    "auto": "自动选择（推荐）",
+    "cn": "国内镜像",
+    "global": "海外官方",
+}
+SOURCE_MODES: tuple[str, ...] = (*MIRROR_MODES, "custom")
+CUSTOM_SOURCE_KINDS: tuple[str, ...] = ("pypi", "github", "hf")
+CUSTOM_SOURCE_LABELS: dict[str, str] = {
+    "pypi": "自定义 PyPI 源",
+    "github": "自定义 GitHub 镜像",
+    "hf": "自定义 HuggingFace 源",
+}
+CUSTOM_SOURCE_ENV: dict[str, str] = {
+    "pypi": "OPENVTS_PIP_INDEX",
+    "github": "OPENVTS_GITHUB_MIRROR",
+    "hf": "HF_ENDPOINT",
+}
+_MIRROR_LABELS_SHORT: dict[str, str] = {
+    "auto": "自动选择",
+    "cn": "国内镜像",
+    "global": "海外官方",
+    "custom": "自定义源",
+}
+_DL_KV_RE = re.compile(r"(\w+)=([^\s]+)")
+_URL_RE = re.compile(r"https?://[^\s,;，；]+")
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|sig|signature|"
+    r"sessdata|password|passwd|proxy|credential)=)[^&#\s]+"
+)
+_UNSAFE_SOURCE_RE = re.compile(r"[=\s\x00-\x1f\x7f]")
+
+
+def normalize_mirror_mode(mode: str | None) -> str:
+    value = str(mode or "").strip().lower()
+    return value if value in MIRROR_MODES else "auto"
+
+
+def derive_data_root(runtime_dir: str | Path | None) -> Path:
+    raw = str(runtime_dir or "").strip()
+    if not raw:
+        return Path("data")
+    path = Path(raw).expanduser()
+    if path.name.lower() == "tts_runtime":
+        return path.parent
+    return path.parent if path.parent != path else path
+
+
+def launcher_prefs_path(data_root: str | Path) -> Path:
+    return Path(data_root) / "runtime" / "launcher_prefs.json"
+
+
+def source_prefs_path(data_root: str | Path) -> Path:
+    return Path(data_root) / "runtime" / "voice_install_source.json"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    temp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temp_path, path)
+    return path
+
+
+def read_saved_mirror_mode(data_root: str | Path, env: dict[str, str] | None = None) -> str:
+    source_env = os.environ if env is None else env
+    env_mode = str(source_env.get("OPENVTS_MIRROR_MODE") or "").strip().lower()
+    if env_mode in MIRROR_MODES:
+        return env_mode
+    path = launcher_prefs_path(data_root)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "auto"
+    if isinstance(raw, dict):
+        mode = str(raw.get("mirror_mode") or "").strip().lower()
+        if mode in MIRROR_MODES:
+            return mode
+    return "auto"
+
+
+def save_saved_mirror_mode(data_root: str | Path, mode: str) -> None:
+    normalized = normalize_mirror_mode(mode)
+    path = launcher_prefs_path(data_root)
+    payload: dict[str, Any] = {"schema": 1, "mirror_mode": normalized, "skip_model_prompt": False}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            payload.update({k: v for k, v in existing.items() if isinstance(k, str)})
+    except (OSError, ValueError):
+        pass
+    payload["schema"] = 1
+    payload["mirror_mode"] = normalized
+    payload["skip_model_prompt"] = bool(payload.get("skip_model_prompt", False))
+    try:
+        _atomic_write_json(path, payload)
+    except OSError:
+        return
+
+
+def redact_source_url(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if parts.scheme and parts.netloc:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = host
+            try:
+                if parts.port is not None:
+                    netloc = f"{netloc}:{parts.port}"
+            except ValueError:
+                pass
+            clean = urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+        else:
+            clean = raw
+    except ValueError:
+        clean = raw
+    clean = _SECRET_QUERY_RE.sub(r"\1***", clean)
+    clean = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", r"\1 ***", clean)
+    clean = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{6,}", "***", clean)
+    return clean[:320]
+
+
+def extract_redacted_sources(text: str | None) -> str:
+    raw = str(text or "")
+    found: list[str] = []
+    for match in _URL_RE.findall(raw):
+        cleaned = redact_source_url(match.rstrip(".)]}。，；"))
+        if cleaned and cleaned not in found:
+            found.append(cleaned)
+    return "；".join(found[:4])
+
+
+def validate_custom_source_url(kind: str, value: str) -> str:
+    normalized_kind = str(kind or "").strip().lower()
+    if normalized_kind not in CUSTOM_SOURCE_KINDS:
+        raise ValueError("请选择自定义源类型（PyPI / GitHub 镜像 / HuggingFace）。")
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("请填写自定义源地址（https://）。")
+    if re.search(r"[\s\x00-\x1f\x7f]", raw):
+        raise ValueError("自定义源地址不能包含空白或控制字符。")
+    if normalized_kind == "github" and "=" in raw:
+        raise ValueError("GitHub 镜像地址不能包含等号。")
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError("自定义源地址格式无效。") from exc
+    if parts.scheme.lower() != "https" or not parts.netloc or not host:
+        raise ValueError(
+            f"自定义源必须使用 https:// 地址：{redact_source_url(raw)}"
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("自定义源地址不能包含用户名或密码。")
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or lowered.endswith(".localhost"):
+        raise ValueError("自定义源不能指向本机或内网地址。")
+    try:
+        literal = ipaddress.ip_address(lowered)
+    except ValueError:
+        literal = None
+    if literal is not None and not literal.is_global:
+        raise ValueError("自定义源不能指向本机或内网地址。")
+    if normalized_kind == "github" and not raw.endswith("/"):
+        raw += "/"
+    return raw
+
+
+@dataclass(frozen=True)
+class SourceEndpoint:
+    kind: str
+    env_var: str
+    url: str
+    display: str
+
+    @property
+    def kind_label(self) -> str:
+        return CUSTOM_SOURCE_LABELS.get(self.kind, self.kind)
+
+
+def existing_custom_sources(env: dict[str, str] | None = None) -> list[SourceEndpoint]:
+    source_env = os.environ if env is None else env
+    endpoints: list[SourceEndpoint] = []
+    for kind in CUSTOM_SOURCE_KINDS:
+        env_name = CUSTOM_SOURCE_ENV[kind]
+        raw = str(source_env.get(env_name) or "").strip()
+        if not raw:
+            continue
+        endpoints.append(
+            SourceEndpoint(
+                kind=kind,
+                env_var=env_name,
+                url=raw,
+                display=redact_source_url(raw),
+            )
+        )
+    return endpoints
+
+
+@dataclass(frozen=True)
+class DownloadSourceSelection:
+    mode: str = "auto"
+    custom_kind: str = ""
+    custom_url: str = ""
+
+    def normalized(self) -> DownloadSourceSelection:
+        mode = str(self.mode or "auto").strip().lower()
+        if mode not in SOURCE_MODES:
+            mode = "auto"
+        kind = str(self.custom_kind or "").strip().lower()
+        if kind not in CUSTOM_SOURCE_KINDS:
+            kind = "pypi" if mode == "custom" else ""
+        url = str(self.custom_url or "").strip()
+        if mode == "custom" and url:
+            url = validate_custom_source_url(kind, url)
+        return replace(self, mode=mode, custom_kind=kind, custom_url=url)
+
+    @property
+    def script_mirror_mode(self) -> str:
+        mode = str(self.mode or "auto").strip().lower()
+        return mode if mode in MIRROR_MODES else "auto"
+
+    def env_overrides(self) -> dict[str, str]:
+        selection = self.normalized()
+        if (
+            selection.mode == "custom"
+            and selection.custom_kind
+            and selection.custom_url
+        ):
+            return {CUSTOM_SOURCE_ENV[selection.custom_kind]: selection.custom_url}
+        return {}
+
+    def selected_display(self, env: dict[str, str] | None = None) -> str:
+        selection = self.normalized() if self.mode == "custom" else self
+        mode = str(selection.mode or "auto").strip().lower()
+        if mode == "custom":
+            if selection.custom_kind and selection.custom_url:
+                return (
+                    f"{CUSTOM_SOURCE_LABELS[selection.custom_kind]}："
+                    f"{redact_source_url(selection.custom_url)}"
+                )
+            endpoints = existing_custom_sources(env)
+            if endpoints:
+                summary = "；".join(f"{item.env_var}={item.display}" for item in endpoints)
+                return f"自定义源（沿用现有设置）：{summary}"
+            return "自定义源（未配置）"
+        return _MIRROR_LABELS_SHORT.get(mode, "自动选择")
+
+
+def read_saved_source_selection(
+    data_root: str | Path,
+    env: dict[str, str] | None = None,
+) -> DownloadSourceSelection:
+    mode = read_saved_mirror_mode(data_root, env)
+    saved_custom_kind = ""
+    saved_custom_url = ""
+    try:
+        raw = json.loads(source_prefs_path(data_root).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            saved_custom_kind = str(raw.get("custom_kind") or "").strip().lower()
+            saved_custom_url = str(raw.get("custom_url") or "").strip()
+            saved_mode = str(raw.get("mode") or "").strip().lower()
+            if saved_mode in SOURCE_MODES:
+                mode = saved_mode if saved_mode != "custom" or saved_custom_url else mode
+    except (OSError, ValueError):
+        pass
+    if saved_custom_kind not in CUSTOM_SOURCE_KINDS:
+        saved_custom_kind = ""
+    if saved_custom_kind and saved_custom_url:
+        try:
+            saved_custom_url = validate_custom_source_url(saved_custom_kind, saved_custom_url)
+        except ValueError:
+            saved_custom_kind = ""
+            saved_custom_url = ""
+            if mode == "custom":
+                mode = read_saved_mirror_mode(data_root, env)
+    return DownloadSourceSelection(
+        mode=mode,
+        custom_kind=saved_custom_kind,
+        custom_url=saved_custom_url,
+    )
+
+
+def save_source_selection(data_root: str | Path, selection: DownloadSourceSelection) -> None:
+    normalized = selection.normalized()
+    if normalized.mode in MIRROR_MODES:
+        save_saved_mirror_mode(data_root, normalized.mode)
+    payload = {
+        "schema": 1,
+        "mode": normalized.mode,
+        "custom_kind": normalized.custom_kind if normalized.mode == "custom" else "",
+        "custom_url": normalized.custom_url if normalized.mode == "custom" else "",
+    }
+    try:
+        _atomic_write_json(source_prefs_path(data_root), payload)
+    except OSError:
+        return
+
+
+@dataclass(frozen=True)
+class InstallProgressSnapshot:
+    stage: str = ""
+    stage_percent: int | None = None
+    package_downloaded_bytes: int | None = None
+    package_total_bytes: int | None = None
+    current_file: str = ""
+    file_downloaded_bytes: int | None = None
+    file_total_bytes: int | None = None
+    file_percent: int | None = None
+    speed_bps: int | None = None
+    selected_source: str = ""
+    actual_source: str = ""
+    busy: bool = False
+
+
+def format_bytes_amount(value: int | float | None) -> str:
+    if value is None:
+        return "未知"
+    amount = max(0.0, float(value))
+    if amount >= 1024 ** 3:
+        return f"{amount / (1024 ** 3):.2f} GB"
+    if amount >= 1024 ** 2:
+        return f"{amount / (1024 ** 2):.1f} MB"
+    if amount >= 1024:
+        return f"{amount / 1024:.0f} KB"
+    return f"{int(round(amount))} B"
+
+
+def format_speed_amount(speed_bps: int | float | None) -> str:
+    if speed_bps is None or float(speed_bps) <= 0:
+        return ""
+    speed = float(speed_bps)
+    if speed >= 1024 ** 2:
+        return f"{speed / (1024 ** 2):.1f} MB/s"
+    if speed >= 1024:
+        return f"{speed / 1024:.0f} KB/s"
+    return f"{int(round(speed))} B/s"
+
+
+def sanitize_file_label(name: str | None) -> str:
+    raw = str(name or "").strip().strip('"').strip("'")
+    raw = Path(raw).name if raw else ""
+    raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
+    return raw[:120]
+
+
+def parse_download_progress_fields(line: str) -> dict[str, Any] | None:
+    stripped = str(line or "").strip()
+    if not stripped.startswith("[DL]"):
+        return None
+    body = stripped.removeprefix("[DL]").strip()
+    fields = dict(_DL_KV_RE.findall(body))
+    filename = sanitize_file_label(fields.get("file", ""))
+    if not filename or "received" not in fields:
+        return None
+    try:
+        received = max(0, int(fields["received"]))
+        total = max(0, int(fields.get("total", "0")))
+        speed_bps = max(0, int(fields.get("speed_bps", "0")))
+        pct_raw = fields.get("pct")
+        pct_val = int(pct_raw) if pct_raw is not None else None
+    except ValueError:
+        return None
+    return {
+        "file": filename,
+        "received": received,
+        "total": total,
+        "speed_bps": speed_bps,
+        "pct": pct_val,
+    }
+
+
+def parse_package_progress_fields(line: str) -> dict[str, int] | None:
+    stripped = str(line or "").strip()
+    if not stripped.startswith("[PKG]"):
+        return None
+    fields = dict(_DL_KV_RE.findall(stripped.removeprefix("[PKG]").strip()))
+    try:
+        total = max(0, int(fields.get("total", "0")))
+        received = max(0, int(fields.get("received", "0")))
+    except ValueError:
+        return None
+    return {"received": received, "total": total}
+
+
+__all__ = [
+    "CUSTOM_SOURCE_ENV",
+    "CUSTOM_SOURCE_KINDS",
+    "CUSTOM_SOURCE_LABELS",
+    "DownloadSourceSelection",
+    "InstallProgressSnapshot",
+    "MIRROR_LABELS",
+    "MIRROR_MODES",
+    "SOURCE_MODES",
+    "SourceEndpoint",
+    "derive_data_root",
+    "existing_custom_sources",
+    "extract_redacted_sources",
+    "format_bytes_amount",
+    "format_speed_amount",
+    "launcher_prefs_path",
+    "normalize_mirror_mode",
+    "parse_download_progress_fields",
+    "parse_package_progress_fields",
+    "read_saved_mirror_mode",
+    "read_saved_source_selection",
+    "redact_source_url",
+    "sanitize_file_label",
+    "save_saved_mirror_mode",
+    "save_source_selection",
+    "source_prefs_path",
+    "validate_custom_source_url",
+]
+

@@ -87,7 +87,7 @@ class _ChunkCountSynth:
 
 
 def test_version_is_075() -> None:
-    assert __version__ == "0.7.5"
+    assert __version__ == "0.7.6"
 
 
 def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:

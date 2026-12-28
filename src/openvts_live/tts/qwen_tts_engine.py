@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import inspect
 import json
 import logging
 import math
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -35,6 +37,7 @@ from openvts_live.tts.engine import (
     SynthesizedAudio,
     _clamp_speed,
     _clamp_speed_multiplier,
+    describe_exception,
 )
 from openvts_live.tts.gpu_runtime import (
     detect_torch_gpu_runtime,
@@ -48,6 +51,14 @@ from openvts_live.tts.pitch import (
 from openvts_live.tts.postprocess import (
     normalize_postprocess_options,
     postprocess_audio,
+)
+from openvts_live.tts.progress import (
+    PreviewQueueCancelled,
+    PreviewQueueTimeout,
+    TTSProgressEvent,
+    acquire_locks_cancellable,
+    coerce_progress_event,
+    device_fallback_warning,
 )
 from openvts_live.tts.voicemixer_engine import _read_wav_file
 
@@ -362,6 +373,11 @@ def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
                 proc.kill()
             with contextlib.suppress(Exception):
                 proc.wait(timeout=2.0)
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(proc, stream_name, None)
+        with contextlib.suppress(Exception):
+            if stream is not None and not stream.closed:
+                stream.close()
 
 
 def _normalize_language(language: str | None) -> str:
@@ -670,7 +686,8 @@ class SubprocessQwenWorkerClient:
         hf_endpoint: str = "",
         hf_cache_dir: str | Path | None = None,
         worker_script: Path | None = None,
-        request_timeout_sec: float = 60.0,
+        request_timeout_sec: float = 120.0,
+        reference_timeout_sec: float = 120.0,
         load_timeout_sec: float = 300.0,
     ) -> None:
         self._python_exe = Path(python_exe)
@@ -681,12 +698,15 @@ class SubprocessQwenWorkerClient:
         self._hf_cache_dir = Path(hf_cache_dir) if hf_cache_dir else None
         self._worker_script = worker_script or _worker_script_path()
         self._request_timeout_sec = float(request_timeout_sec)
+        self._reference_timeout_sec = float(reference_timeout_sec)
         self._load_timeout_sec = float(load_timeout_sec)
         self._lock = threading.RLock()
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._proc_holder: list[subprocess.Popen[str] | None] = [None]
         self._stderr_thread: threading.Thread | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stdout_queue: queue.Queue[Any] | None = None
         self._loaded_modes: set[str] = set()
         self._in_flight: bool = False
         self._cancelled_event = threading.Event()
@@ -707,6 +727,21 @@ class SubprocessQwenWorkerClient:
                     logger.debug("[qwen-worker] %s", cleaned)
         except Exception:
             pass
+
+    @staticmethod
+    def _pump_stdout(stream: Any, out_queue: queue.Queue[Any]) -> None:
+        if stream is None:
+            out_queue.put(None)
+            return
+        try:
+            for line in stream:
+                out_queue.put(line)
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                out_queue.put(exc)
+        finally:
+            with contextlib.suppress(Exception):
+                out_queue.put(None)
 
     def _start_locked(self) -> subprocess.Popen[str]:
         with self._proc_lock:
@@ -756,6 +791,7 @@ class SubprocessQwenWorkerClient:
         proc = subprocess.Popen(cmd, **kwargs)
         kill_now = False
         closed_now = False
+        out_queue: queue.Queue[Any] | None = None
         with self._proc_lock:
             if self._cancelled_event.is_set() or self._closed:
                 kill_now = True
@@ -764,13 +800,22 @@ class SubprocessQwenWorkerClient:
                 self._proc = proc
                 self._proc_holder[0] = proc
                 self._loaded_modes.clear()
+                out_queue: queue.Queue[Any] = queue.Queue()
+                self._stdout_queue = out_queue
         if kill_now:
             _terminate_proc(proc)
             if closed_now:
                 raise RuntimeError("Qwen3-TTS worker client is closed")
             raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+        self._stdout_thread = threading.Thread(
+            target=type(self)._pump_stdout,
+            args=(proc.stdout, out_queue),
+            daemon=True,
+            name="qwen-tts-worker-stdout",
+        )
+        self._stdout_thread.start()
         self._stderr_thread = threading.Thread(
-            target=SubprocessQwenWorkerClient._drain_stderr,
+            target=type(self)._drain_stderr,
             args=(proc.stderr,),
             daemon=True,
             name="qwen-tts-worker-stderr",
@@ -804,22 +849,48 @@ class SubprocessQwenWorkerClient:
                 return self._load_timeout_sec
         return self._request_timeout_sec
 
+    @staticmethod
+    def _timeout_message(stage: str, budget: float) -> str:
+        if stage == "model_load":
+            return f"超高档模型加载超时（{budget:g} 秒），请检查显卡后端或重试。"
+        if stage == "reference":
+            return f"超高档参考音色特征提取超时（{budget:g} 秒），请重试或换档。"
+        if stage == "synthesis":
+            return f"超高档语音合成超时（{budget:g} 秒），请重试或换档。"
+        if stage in ("model_reuse", "model_loaded"):
+            return f"超高档模型准备超时（{budget:g} 秒），请重试或换档。"
+        return f"超高档加载或合成超时（{budget:g} 秒），请换档重试。"
+
     def request(
-        self, payload: dict[str, Any], *, timeout_sec: float | None = None,
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_sec: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> dict[str, Any]:
         req_id = str(payload.get("id") or uuid.uuid4().hex)
         msg = dict(payload)
         msg["id"] = req_id
+        explicit_timeout = timeout_sec is not None
 
         with self._lock:
             with self._proc_lock:
                 self._cancelled_event.clear()
                 self._in_flight = True
             try:
-                timeout = self._effective_timeout(msg, timeout_sec)
+                initial_timeout = self._effective_timeout(msg, timeout_sec)
+                cold_model = False
+                if msg.get("cmd") == "synthesize":
+                    mode = str(msg.get("mode") or "custom_voice").strip().lower()
+                    model_key = "base" if mode == "voice_clone" else "custom_voice"
+                    cold_model = model_key not in self._loaded_modes
                 proc = self._start_locked()
-                assert proc.stdin is not None and proc.stdout is not None
+                assert proc.stdin is not None
+                out_queue = self._stdout_queue
+                if out_queue is None:
+                    self._kill_locked()
+                    raise RuntimeError("Qwen3-TTS worker stdout queue unavailable")
                 if self._cancelled_event.is_set():
                     self._kill_locked()
                     raise _WorkerCancelledError("Qwen3-TTS request cancelled")
@@ -831,75 +902,114 @@ class SubprocessQwenWorkerClient:
                     if self._cancelled_event.is_set():
                         raise _WorkerCancelledError("Qwen3-TTS request cancelled") from exc
                     raise RuntimeError(f"Failed writing to Qwen3-TTS worker: {exc}") from exc
-
-                result_holder: list[str] = []
-                error_holder: list[BaseException] = []
-
-                def _read_line() -> None:
-                    try:
-                        assert proc.stdout is not None
-                        result_holder.append(proc.stdout.readline())
-                    except BaseException as exc:
-                        error_holder.append(exc)
-
-                reader = threading.Thread(target=_read_line, daemon=True)
-                reader.start()
-                deadline = time.monotonic() + timeout
-                while reader.is_alive():
+                started_at = time.monotonic()
+                current_stage = ""
+                current_budget = initial_timeout
+                deadline = started_at + initial_timeout
+                while True:
                     if self._cancelled_event.is_set() or (cancel_check and cancel_check()):
                         self._kill_locked()
                         raise _WorkerCancelledError("Qwen3-TTS request cancelled")
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        break
-                    reader.join(timeout=min(0.05, remaining))
-                if self._cancelled_event.is_set():
-                    self._kill_locked()
-                    raise _WorkerCancelledError("Qwen3-TTS request cancelled")
-                if reader.is_alive():
-                    self._kill_locked()
-                    raise TimeoutError(f"超高档加载或合成超时（{timeout:g} 秒），请换档重试。")
-                if error_holder:
-                    self._kill_locked()
-                    raise RuntimeError(f"Qwen3-TTS worker read error: {error_holder[0]}")
-                raw_line = result_holder[0] if result_holder else ""
-                if not raw_line:
-                    rc = proc.poll()
-                    self._kill_locked()
-                    if self._cancelled_event.is_set():
-                        raise _WorkerCancelledError("Qwen3-TTS request cancelled")
-                    raise RuntimeError(f"Qwen3-TTS worker exited unexpectedly (returncode={rc})")
-                try:
-                    resp = json.loads(raw_line)
-                except json.JSONDecodeError as exc:
-                    self._kill_locked()
-                    raise RuntimeError(
-                        f"Malformed JSON from Qwen3-TTS worker: {raw_line[:200]!r}"
-                    ) from exc
-                if not isinstance(resp, dict):
-                    self._kill_locked()
-                    raise RuntimeError("Qwen3-TTS worker returned non-object JSON")
-                resp_id = resp.get("id")
-                if resp_id is not None and str(resp_id) != req_id:
-                    self._kill_locked()
-                    raise RuntimeError(
-                        f"Qwen3-TTS worker protocol desync: expected id={req_id!r}, got {resp_id!r}"
-                    )
-                if msg.get("cmd") == "synthesize":
-                    if resp.get("custom_model_loaded"):
-                        self._loaded_modes.add("custom_voice")
-                    elif "custom_model_loaded" in resp:
-                        self._loaded_modes.discard("custom_voice")
-                    if resp.get("base_model_loaded"):
-                        self._loaded_modes.add("base")
-                    elif "base_model_loaded" in resp:
-                        self._loaded_modes.discard("base")
-                elif msg.get("cmd") == "unload" and resp.get("ok"):
-                    if not resp.get("custom_model_loaded"):
-                        self._loaded_modes.discard("custom_voice")
-                    if not resp.get("base_model_loaded"):
-                        self._loaded_modes.discard("base")
-                return resp
+                    now = time.monotonic()
+                    if now >= deadline:
+                        self._kill_locked()
+                        logger.warning(
+                            "Qwen3-TTS request timeout stage=%s budget_s=%g elapsed_ms=%.0f "
+                            "cmd=%s mode=%s worker_pid=%s",
+                            current_stage or "unknown",
+                            current_budget,
+                            (now - started_at) * 1000.0,
+                            msg.get("cmd"),
+                            msg.get("mode"),
+                            proc.pid,
+                        )
+                        raise TimeoutError(
+                            self._timeout_message(current_stage, current_budget)
+                        )
+                    wait_s = min(0.05, max(0.0, deadline - now))
+                    try:
+                        item = out_queue.get_nowait() if wait_s <= 0.0 else out_queue.get(
+                            timeout=wait_s
+                        )
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        rc = proc.poll()
+                        self._kill_locked()
+                        if self._cancelled_event.is_set():
+                            raise _WorkerCancelledError("Qwen3-TTS request cancelled")
+                        raise RuntimeError(
+                            f"Qwen3-TTS worker exited unexpectedly (returncode={rc})"
+                        )
+                    if isinstance(item, BaseException):
+                        self._kill_locked()
+                        raise RuntimeError(f"Qwen3-TTS worker read error: {item}") from item
+                    raw_line = str(item).strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        resp = json.loads(raw_line)
+                    except json.JSONDecodeError as exc:
+                        self._kill_locked()
+                        raise RuntimeError(
+                            f"Malformed JSON from Qwen3-TTS worker: {raw_line[:200]!r}"
+                        ) from exc
+                    if not isinstance(resp, dict):
+                        self._kill_locked()
+                        raise RuntimeError("Qwen3-TTS worker returned non-object JSON")
+                    resp_id = resp.get("id")
+                    if resp_id is not None and str(resp_id) != req_id:
+                        self._kill_locked()
+                        raise RuntimeError(
+                            "Qwen3-TTS worker protocol desync: "
+                            f"expected id={req_id!r}, got {resp_id!r}"
+                        )
+                    if resp.get("event") == "stage":
+                        event = coerce_progress_event(resp)
+                        if not explicit_timeout:
+                            now = time.monotonic()
+                            if event.stage == "model_load":
+                                current_stage = "model_load"
+                                current_budget = self._load_timeout_sec
+                                deadline = now + current_budget
+                            elif event.stage == "reference":
+                                current_stage = "reference"
+                                current_budget = self._reference_timeout_sec
+                                deadline = now + current_budget
+                            elif event.stage == "synthesis":
+                                current_stage = "synthesis"
+                                current_budget = self._request_timeout_sec
+                                deadline = now + current_budget
+                            elif event.stage in ("model_reuse", "model_loaded"):
+                                grace = max(
+                                    self._reference_timeout_sec, self._request_timeout_sec
+                                )
+                                current_stage = event.stage
+                                current_budget = grace
+                                deadline = now + grace
+                            elif event.stage == "engine" and cold_model and not current_stage:
+                                current_stage = "model_load"
+                                current_budget = self._load_timeout_sec
+                                deadline = now + current_budget
+                        if progress_event_callback is not None:
+                            with contextlib.suppress(Exception):
+                                progress_event_callback(event)
+                        continue
+                    if msg.get("cmd") == "synthesize":
+                        if resp.get("custom_model_loaded"):
+                            self._loaded_modes.add("custom_voice")
+                        elif "custom_model_loaded" in resp:
+                            self._loaded_modes.discard("custom_voice")
+                        if resp.get("base_model_loaded"):
+                            self._loaded_modes.add("base")
+                        elif "base_model_loaded" in resp:
+                            self._loaded_modes.discard("base")
+                    elif msg.get("cmd") == "unload" and resp.get("ok"):
+                        if not resp.get("custom_model_loaded"):
+                            self._loaded_modes.discard("custom_voice")
+                        if not resp.get("base_model_loaded"):
+                            self._loaded_modes.discard("base")
+                    return resp
             finally:
                 with self._proc_lock:
                     self._in_flight = False
@@ -909,6 +1019,7 @@ class SubprocessQwenWorkerClient:
             proc = self._proc
             self._proc = None
             self._proc_holder[0] = None
+            self._stdout_queue = None
             self._loaded_modes.clear()
         _terminate_proc(proc)
 
@@ -957,6 +1068,31 @@ def _finalize_engine_client(client_holder: list[Any]) -> None:
             client.close()
 
 
+def _call_worker_request(
+    client: Any,
+    payload: dict[str, Any],
+    *,
+    cancel_check: Callable[[], bool] | None,
+    progress_event_callback: Callable[[TTSProgressEvent], None] | None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    try:
+        signature = inspect.signature(client.request)
+    except (TypeError, ValueError):
+        return client.request(payload)
+    params = signature.parameters
+    accepts_kwargs = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    if cancel_check is not None and (accepts_kwargs or "cancel_check" in params):
+        kwargs["cancel_check"] = cancel_check
+    if progress_event_callback is not None and (
+        accepts_kwargs or "progress_event_callback" in params
+    ):
+        kwargs["progress_event_callback"] = progress_event_callback
+    return client.request(payload, **kwargs)
+
+
 class QwenTTSEngine:
     """Host-side ``TTSSynthesizer`` adapter for Qwen3-TTS 1.7B (``xhigh`` tier)."""
 
@@ -977,6 +1113,10 @@ class QwenTTSEngine:
         hf_cache_dir: str | Path | None = None,
         default_sample_rate: int = 24000,
         worker_client: Any | None = None,
+        request_timeout_sec: float = 120.0,
+        reference_timeout_sec: float = 120.0,
+        load_timeout_sec: float = 300.0,
+        queue_timeout_sec: float = 120.0,
     ) -> None:
         self.runtime_dir = Path(runtime_dir).expanduser()
         self.venv_dir = (
@@ -1008,6 +1148,10 @@ class QwenTTSEngine:
         )
         self.hf_cache_dir = Path(hf_cache_dir).expanduser() if hf_cache_dir else None
         self.default_sample_rate = max(8000, int(default_sample_rate))
+        self._request_timeout_sec = max(0.1, float(request_timeout_sec))
+        self._reference_timeout_sec = max(0.1, float(reference_timeout_sec))
+        self._load_timeout_sec = max(0.1, float(load_timeout_sec))
+        self._queue_timeout_sec = max(0.1, float(queue_timeout_sec))
 
         self._injected_client = worker_client
         self._worker_client: Any | None = worker_client
@@ -1077,6 +1221,9 @@ class QwenTTSEngine:
             base_model_id=self.base_model_id,
             hf_endpoint=status["hf_endpoint"],
             hf_cache_dir=self.hf_cache_dir,
+            request_timeout_sec=self._request_timeout_sec,
+            reference_timeout_sec=self._reference_timeout_sec,
+            load_timeout_sec=self._load_timeout_sec,
         )
         close_now = False
         with self._state_lock:
@@ -1225,6 +1372,7 @@ class QwenTTSEngine:
         speaking_style: str | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> SynthesizedAudio:
         cleaned = (text or "").strip()
         resolved_voice_id = (
@@ -1245,10 +1393,53 @@ class QwenTTSEngine:
                 engine_name=engine_name,
             )
 
+        warnings_list: list[str] = []
+        warnings_seen: set[str] = set()
+
+        def _record_warning(text: str) -> None:
+            warning = str(text or "").strip()
+            if not warning or warning in warnings_seen:
+                return
+            warnings_seen.add(warning)
+            warnings_list.append(warning)
+            logger.warning("Qwen3-TTS device fallback warning: %s", warning)
+
+        def _emit(event: TTSProgressEvent | Mapping[str, Any] | str) -> None:
+            normalized = coerce_progress_event(event)
+            if normalized.warning:
+                _record_warning(normalized.warning)
+            if progress_event_callback is not None:
+                with contextlib.suppress(Exception):
+                    progress_event_callback(normalized)
+            elif progress_callback is not None and normalized.message:
+                with contextlib.suppress(Exception):
+                    progress_callback(normalized.message)
+
         if self._injected_client is None:
             runtime = qwen_tts_runtime_status(self.runtime_dir, self.venv_dir, repos=())
             if not runtime["ready"]:
                 return self._fallback_result(text, resolved_voice_id, NOT_READY_MESSAGE)
+            stamp_backend = str(runtime.get("gpu_backend") or "").strip().lower()
+            stamp_warning = (
+                device_fallback_warning(self._requested_device, stamp_backend)
+                if stamp_backend
+                else ""
+            )
+            if stamp_warning:
+                _emit(
+                    TTSProgressEvent(
+                        stage="device",
+                        message="正在检查超高档推理设备…",
+                        backend=stamp_backend,
+                        requested_device=self._requested_device,
+                        warning=stamp_warning,
+                    )
+                )
+
+        if cancel_check is not None:
+            with contextlib.suppress(Exception):
+                if cancel_check():
+                    return self._fallback_result(text, resolved_voice_id, "已取消")
 
         effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
         mode, speaker, tracks, base_fallback = self._route_request(voice_profile, voice_id)
@@ -1264,7 +1455,35 @@ class QwenTTSEngine:
             else ""
         )
 
-        with self._lock:
+        lock_cm = acquire_locks_cancellable(
+            [self._lock],
+            cancel_check=cancel_check,
+            timeout_sec=self._queue_timeout_sec,
+            on_wait=lambda: _emit(
+                TTSProgressEvent(
+                    stage="queue",
+                    message="正在等待前一次语音合成完成…",
+                    requested_device=self._requested_device,
+                )
+            ),
+        )
+        try:
+            lock_cm.__enter__()
+        except PreviewQueueCancelled:
+            return self._fallback_result(text, resolved_voice_id, "已取消")
+        except PreviewQueueTimeout:
+            wait_message = (
+                f"等待前一次语音合成超时（{self._queue_timeout_sec:g} 秒），请稍后重试。"
+            )
+            logger.warning(
+                "Qwen3-TTS queue timeout budget_s=%g requested_device=%s",
+                self._queue_timeout_sec,
+                self._requested_device,
+            )
+            _emit(TTSProgressEvent(stage="queue", message=wait_message))
+            return self._fallback_result(text, resolved_voice_id, wait_message)
+
+        try:
             with self._state_lock:
                 self._cancelled = False
                 self._cancel_requested = False
@@ -1297,8 +1516,16 @@ class QwenTTSEngine:
                     if folder is None:
                         return self._fallback_result(text, resolved_voice_id, "请先下载超高档模型")
                     req["model_id"] = str(folder)
-                if progress_callback:
+                if progress_callback and progress_event_callback is None:
                     progress_callback("正在加载本地超高档模型并合成声音…")
+                else:
+                    _emit(
+                        TTSProgressEvent(
+                            stage="engine",
+                            message="正在检查超高档模型与缓存…",
+                            requested_device=self._requested_device,
+                        )
+                    )
                 resp: dict[str, Any] | None = None
                 last_exc: Exception | None = None
                 for attempt in range(2):
@@ -1308,10 +1535,12 @@ class QwenTTSEngine:
                             cancelled_now = self._cancel_requested or self._closed
                         if cancelled_now:
                             raise _WorkerCancelledError("Qwen3-TTS request cancelled")
-                        if cancel_check and isinstance(client, SubprocessQwenWorkerClient):
-                            resp = client.request(req, cancel_check=cancel_check)
-                        else:
-                            resp = client.request(req)
+                        resp = _call_worker_request(
+                            client,
+                            req,
+                            cancel_check=cancel_check,
+                            progress_event_callback=_emit,
+                        )
                         if not resp.get("ok"):
                             raise _WorkerStructuredError(
                                 str(resp.get("error") or "Worker synthesis failed")
@@ -1351,10 +1580,27 @@ class QwenTTSEngine:
                         break
 
                 if resp is None or not resp.get("ok"):
+                    if isinstance(last_exc, TimeoutError):
+                        logger.warning(
+                            "Qwen3-TTS synthesis timeout mode=%s requested_device=%s detail=%s",
+                            mode,
+                            self._requested_device,
+                            str(last_exc),
+                        )
+                    elif isinstance(last_exc, _WorkerCancelledError):
+                        logger.info("Qwen3-TTS synthesis cancelled mode=%s", mode)
+                    else:
+                        logger.warning(
+                            "Qwen3-TTS synthesis failed mode=%s error_type=%s",
+                            mode,
+                            type(last_exc).__name__ if last_exc is not None else "unknown",
+                        )
                     return self._fallback_result(
                         text,
                         resolved_voice_id,
-                        f"Qwen3-TTS 合成失败：{last_exc}",
+                        f"Qwen3-TTS 合成失败：{describe_exception(last_exc)}"
+                        if last_exc is not None
+                        else "Qwen3-TTS 合成失败：未知错误",
                     )
 
                 wav_path = Path(str(resp.get("wav_path") or tmp_wav))
@@ -1374,11 +1620,33 @@ class QwenTTSEngine:
                 worker_dev = str(resp.get("device") or "")
                 if worker_dev:
                     self._active_device = worker_dev
+                worker_backend = str(resp.get("backend") or "").strip().lower()
+                requested = str(resp.get("requested_device") or self._requested_device)
+                device_warning = str(resp.get("device_warning") or "").strip()
+                if not device_warning and worker_backend:
+                    device_warning = device_fallback_warning(requested, worker_backend)
+                if device_warning:
+                    _record_warning(device_warning)
+                    _emit(
+                        TTSProgressEvent(
+                            stage="device",
+                            backend=worker_backend,
+                            device=worker_dev,
+                            device_name=str(resp.get("device_name") or ""),
+                            requested_device=requested,
+                            warning=device_warning,
+                        )
+                    )
             except Exception as exc:
+                logger.warning(
+                    "Qwen3-TTS audio result failed mode=%s error_type=%s",
+                    mode,
+                    type(exc).__name__,
+                )
                 return self._fallback_result(
                     text,
                     resolved_voice_id,
-                    f"Qwen3-TTS 音频读取失败：{exc}",
+                    f"Qwen3-TTS 音频读取失败：{describe_exception(exc)}",
                 )
             finally:
                 with self._state_lock:
@@ -1386,6 +1654,8 @@ class QwenTTSEngine:
                 if tmp_wav.is_file():
                     with contextlib.suppress(OSError):
                         tmp_wav.unlink()
+        finally:
+            lock_cm.__exit__(None, None, None)
 
         if samples.size > 0 and abs(effective_speed - 1.0) >= 0.02:
             samples = time_stretch_preserving_pitch(samples, sample_rate, effective_speed)
@@ -1410,8 +1680,10 @@ class QwenTTSEngine:
         actual_speaker = str(resp.get("speaker") or speaker)
         clone_mode = str(resp.get("clone_mode") or "")
         cache_hit = bool(resp.get("cache_hit", False))
-        backend = str(resp.get("backend") or "cpu")
+        backend = str(resp.get("backend") or "cpu").strip().lower()
         backend_label = format_gpu_backend_label(backend)
+        worker_device = str(resp.get("device") or "")
+        worker_device_name = str(resp.get("device_name") or "")
 
         if mode == "custom_voice":
             emo_note = "原生情绪指令" if instruct else "默认语气"
@@ -1438,6 +1710,9 @@ class QwenTTSEngine:
                 f"{clone_label}{cache_note}{emo_note}）"
             )
 
+        if warnings_list:
+            mode_detail = f"{mode_detail}；⚠ {'；'.join(warnings_list)}"
+
         return SynthesizedAudio(
             samples=samples,
             sample_rate=sample_rate,
@@ -1448,6 +1723,11 @@ class QwenTTSEngine:
             blend_applied=blend_applied,
             blend_fallback_reason="",
             synthesis_mode_detail=mode_detail,
+            backend=backend,
+            device=worker_device,
+            device_name=worker_device_name,
+            cache_hit=cache_hit if mode == "voice_clone" else None,
+            warnings=tuple(warnings_list),
         )
 
     async def synthesize_async(

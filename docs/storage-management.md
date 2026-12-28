@@ -13,10 +13,13 @@ OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都�
 | ModelScope 缓存 | `cache\modelscope\` |
 | Torch / XDG / Matplotlib / Numba 等缓存 | `cache\torch\`、`cache\xdg\`、`cache\matplotlib\`、`cache\numba\`、`cache\triton\` |
 | 语音模型与源码 | `tts_runtime\checkpoints\`、`tts_runtime\models\`、`tts_runtime\sources\`、`tts_runtime\hf_cache\` |
+| 参考音频降噪缓存 | `cache\reference_denoise\<源文件SHA-256>_v1.wav` |
 | 听音识别模型 | `models\stt\` |
 | 超高档隔离环境与模型 | `tts_runtime\qwen_tts_venv\`、`tts_runtime\models\` |
 | 日志、更新包 | `logs\`、`runtime\updates\` |
 | 迁移与清理状态 | `runtime\storage_migration.json` |
+
+参考音频降噪缓存保存为 24 kHz 单声道 PCM16 WAV，文件名为源文件 SHA-256 加格式版本 `_v1.wav`。源文件内容不变时自动复用；源文件内容变化、缓存损坏或格式版本升级时失效并按需重新生成。声线包保留原始路径与降噪缓存引用，加载时若缓存缺失或无效会自动回退到原始参考文件。轨道卡片显示真实处理阶段、百分比与已用时间；处理失败或取消不会启用半成品缓存，可点击「重试」或「使用原文件」，也可取消勾选「降噪」直接使用原始文件。
 
 启动器、四个 bootstrap 脚本、C# launcher 以及 Python 运行时使用同一组路径和环境变量覆盖，包括 `TEMP`/`TMP`/`TMPDIR`、`PIP_CACHE_DIR`、`PIP_CONFIG_FILE`、`UV_CACHE_DIR`、`UV_PYTHON_INSTALL_DIR`、`HF_HOME`、`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TRANSFORMERS_CACHE`、`MODELSCOPE_CACHE`、`TORCH_HOME`、`XDG_CACHE_HOME`、`PYTHONUSERBASE` 等。覆盖前会把原默认及自定义 Hugging Face 缓存根保存到 `OPENVTS_INHERITED_HF_ROOTS`，供只读发现和按需导入；旧环境变量不会把下载写回原系统盘。
 
@@ -58,6 +61,8 @@ Windows 原生启动器（`OpenVTS-Live.exe`）的首次运行环境准备、环
 Python 主界面（设置页/语音安装弹窗）、`launch_app.py --maintain` 以及 `bootstrap_*.ps1` 子脚本不是原生启动器进程，因此只追加脱敏汇总到 `data\logs\launch.log`，不会生成 `launcher-failure-*.log`；这不代表失败没有记录。低/中/高档 VoiceLab 安装还会在本次运行重写 `data\tts_runtime\install.log` 保存完整输出；超高档不会复用旧的 VoiceLab `install.log`，失败提示会指向本次 `launch.log`。GUI 在启动子脚本前遇到迁移阻断、缺少安装脚本、操作锁或子进程启动异常时，也会将脱敏失败原因追加到 `launch.log` 并提示该路径。
 
 所有日志在写入前会隐藏 URL 用户名/密码、查询串与片段、Bearer/Basic 凭据、Cookie、API Key、Token、密码和常见 `sk-*` 凭据；不会记录配置文件内容或用户录音。`launch.log` 与 `launcher.log` 按 1 MiB 自动轮转并保留 2 份备份，启动器失败日志只保留最近 8 份。
+
+主界面语音试听还会把脱敏的结构化结果追加到 `data\logs\app.log`，包含阶段耗时、实际推理设备、模型/参考音色缓存命中情况，以及超时、取消或失败类型；不会记录试听文本、声线包名称或录音文件名。试听失败时窗口模态进度框会显示本次 `app.log` 路径并提供打开日志文件夹入口。
 
 原生启动器日志写入成功后才会弹出一个中文确认框并展示本次日志的完整路径：点击「确定」才使用系统记事本打开**本次**日志，点击「取消」或关闭窗口不会打开；静默/无界面/命令行模式（包括 `--silent`、`--headless`、`--console`、`--smoke-exit-ms` 及 passthrough 动作）不会弹框。若日志目录不可写、包含符号链接/目录联接点或磁盘不足，会明确提示无法写入的路径与错误，不尝试打开不存在的文件；若记事本启动失败，会提示日志已保存的实际路径、错误原因及手动打开方式。路径包含中文和空格时会按 Windows 参数规则正确引用，不会通过 shell 或文件关联执行日志。主界面语音安装失败时在安装弹窗内显示错误原因与「打开日志文件夹」入口，不会自动打开记事本。
 

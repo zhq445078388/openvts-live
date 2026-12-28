@@ -25,6 +25,7 @@ from openvts_live.models.assets import (
     LongTermVaultMeta,
     RolePersona,
     VoicePack,
+    VoiceTrackSourceType,
     VTSModelProfile,
     normalize_vault_key,
     suggest_unique_vault_name,
@@ -366,7 +367,10 @@ def _ensure_vault_source_note_column(conn: sqlite3.Connection) -> None:
 
 def _sanitize_voice_pack_for_transfer(pack: VoicePack, *, force_custom: bool = False) -> VoicePack:
     """Return a copy of ``pack`` with raw local reference audio paths stripped."""
-    sanitized_tracks = [track.model_copy(update={"file_paths": []}) for track in pack.tracks]
+    sanitized_tracks = [
+        track.model_copy(update={"file_paths": [], "original_file_paths": []})
+        for track in pack.tracks
+    ]
     updates: dict[str, Any] = {"tracks": sanitized_tracks}
     if force_custom:
         updates["is_builtin"] = False
@@ -395,6 +399,19 @@ class AssetRepository:
             self.short_term_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+    def _resolve_voice_pack_references(self, pack: VoicePack) -> VoicePack:
+        if not any(track.source_type == VoiceTrackSourceType.FILES for track in pack.tracks):
+            return pack
+        try:
+            from openvts_live.tts import reference_import
+
+            return reference_import.resolve_voice_pack_paths(
+                pack, reference_import.reference_cache_dir(self.base_dir)
+            )
+        except Exception:
+            logger.debug("Voice reference cache resolution skipped", exc_info=True)
+            return pack
 
     # ------------------------------------------------------------------
     # AppConfig
@@ -565,7 +582,10 @@ class AssetRepository:
             builtin_overrides.get(pack.id, pack).model_copy(deep=True)
             for pack in BUILTIN_VOICE_PACKS
         ]
-        return builtins + persisted_builtins + custom
+        return [
+            self._resolve_voice_pack_references(pack)
+            for pack in (builtins + persisted_builtins + custom)
+        ]
 
     def get_voice_pack(self, voice_id: str) -> VoicePack | None:
         path = self._voice_path(voice_id)
@@ -582,10 +602,10 @@ class AssetRepository:
             ]
             pack = pack.model_copy(update={"tracks": migrated_tracks})
             if voice_id not in BUILTIN_VOICE_IDS or pack.is_builtin:
-                return pack
+                return self._resolve_voice_pack_references(pack)
         for builtin in BUILTIN_VOICE_PACKS:
             if builtin.id == voice_id:
-                return builtin.model_copy(deep=True)
+                return self._resolve_voice_pack_references(builtin.model_copy(deep=True))
         return None
 
     def save_voice_pack(self, pack: VoicePack) -> Path:

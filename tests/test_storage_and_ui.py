@@ -560,12 +560,40 @@ def test_running_view_without_controller_reports_vts_offline(qt_app, tmp_path: P
     view.close()
 
 
-def test_preset_wizard_step4_voice_preview_with_pitch_and_cancel(qt_app, tmp_path: Path) -> None:
+def test_preset_wizard_step4_voice_preview_with_pitch_and_cancel(
+    qt_app, tmp_path: Path, monkeypatch
+) -> None:
     import time
 
+    import numpy as np
+
     from openvts_live.models.assets import VoicePack, VoiceTrack, VoiceTrackSourceType
+    from openvts_live.tts.engine import SynthesizedAudio
     from openvts_live.ui.widgets import voice_picker as vp_mod
     from openvts_live.ui.widgets.wizard import PresetWizardWidget
+
+    class _FakeWizardEngine:
+        def is_real_model_ready(self) -> bool:
+            return True
+
+        def synthesize(self, text: str, **_kwargs) -> SynthesizedAudio:
+            return SynthesizedAudio(
+                samples=np.ones(2400, dtype=np.float32) * 0.05,
+                sample_rate=24000,
+                duration_sec=0.1,
+                voice_id="v",
+                text=text,
+                engine_name="openvoice-v2-melo",
+                synthesis_mode_detail="wizard-test",
+            )
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "openvts_live.tts.factory.create_tts_engine",
+        lambda *_a, **_kw: _FakeWizardEngine(),
+    )
 
     repo = AssetRepository(tmp_path / "wizard_preview_data")
     wizard = PresetWizardWidget(repo)
@@ -592,7 +620,14 @@ def test_preset_wizard_step4_voice_preview_with_pitch_and_cancel(qt_app, tmp_pat
     wizard._on_preview_voice()
     assert wizard._preview_worker is not None
     wizard._on_preview_voice()
-    qt_app.processEvents()
+    assert wizard._preview_worker is not None
+    progress = wizard._preview_progress_dialog
+    assert progress is not None
+    progress.cancel_btn.click()
+    deadline = time.monotonic() + 3.0
+    while wizard._preview_worker is not None and time.monotonic() < deadline:
+        qt_app.processEvents()
+        time.sleep(0.02)
     assert wizard._preview_worker is None
     assert wizard.preview_status_label.text() == "试听已取消"
 
@@ -600,7 +635,10 @@ def test_preset_wizard_step4_voice_preview_with_pitch_and_cancel(qt_app, tmp_pat
     wizard._on_preview_voice()
     assert wizard._preview_worker is not None
     wizard._go_to_step(2)
-    qt_app.processEvents()
+    deadline = time.monotonic() + 3.0
+    while wizard._preview_worker is not None and time.monotonic() < deadline:
+        qt_app.processEvents()
+        time.sleep(0.02)
     assert wizard._preview_worker is None
     assert wizard.preview_voice_btn.text() == "试听当前声音"
 
@@ -625,6 +663,10 @@ def test_preset_wizard_step4_voice_preview_with_pitch_and_cancel(qt_app, tmp_pat
 
     wizard.close()
     qt_app.processEvents()
+    deadline = time.monotonic() + 2.0
+    while vp_mod._ACTIVE_PREVIEW_WORKERS and time.monotonic() < deadline:
+        qt_app.processEvents()
+        time.sleep(0.02)
     assert not vp_mod._ACTIVE_PREVIEW_WORKERS
 
 

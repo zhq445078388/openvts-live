@@ -162,6 +162,22 @@ class VoiceTrack(BaseModel):
     file_paths: list[str] = Field(default_factory=list)
     weight: float = Field(default=1.0, ge=0.0, le=2.0)
     reference_text: str = ""
+    denoise: bool = True
+    original_file_paths: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_original_file_paths(self) -> VoiceTrack:
+        if (
+            self.source_type == VoiceTrackSourceType.FILES
+            and self.file_paths
+            and not self.original_file_paths
+        ):
+            self.original_file_paths = list(self.file_paths)
+        return self
+
+    @property
+    def source_file_paths(self) -> list[str]:
+        return list(self.original_file_paths or self.file_paths)
 
 
 class VoicePack(BaseModel):

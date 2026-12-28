@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import SIGNAL, Qt, Signal
+from PySide6.QtCore import SIGNAL, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -41,6 +41,8 @@ from openvts_live.models.assets import (
 from openvts_live.models.config import collect_available_llm_models
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.voicemixer_catalog import DEFAULT_FEMALE_VOICE_ID
+from openvts_live.tts import reference_import as reference_import_mod
+from openvts_live.tts.capabilities import normalize_tts_tier
 from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
     MUTED_TEXT_STYLE,
@@ -63,12 +65,22 @@ from openvts_live.ui.widgets.vault_picker import (
     LongTermVaultPickerWidget,
     default_vault_name_for,
 )
+from openvts_live.ui.widgets.voice_install_dialog import prompt_and_install_voice_engine
 from openvts_live.ui.widgets.voice_picker import (
     _ACTIVE_PREVIEW_WORKERS,
     STAGED_VOICE_ID,
     VoicePickerWidget,
     _ensure_preview_model,
+    _looks_like_missing_preview_dep,
+    _open_preview_progress_dialog,
+    _preview_log_path,
+    _preview_tooltip_with_log,
+    _qvariant_alive,
+    _request_worker_stop,
+    _split_preview_status,
+    _VoicePreviewProgressDialog,
     _VoicePreviewWorker,
+    invalidate_cached_preview_engine,
 )
 
 logger = get_logger("ui.wizard")
@@ -137,6 +149,13 @@ class PresetWizardWidget(QWidget):
         self._imported_notes: str = ""
         self._staged_import: dict[str, Any] | None = None
         self._preview_worker: _VoicePreviewWorker | None = None
+        self._preview_generation = 0
+        self._preview_progress_dialog: _VoicePreviewProgressDialog | None = None
+        self._preview_tier_hint = "low"
+        self._install_retry_attempted = False
+        self._pending_install_needed: tuple[str, str] | None = None
+        self._pending_retry_voice_preview = False
+        self._retrying_voice_preview_after_install = False
         self._build_ui()
         self.reset_wizard()
 
@@ -341,6 +360,7 @@ class PresetWizardWidget(QWidget):
 
         self.voice_picker = VoicePickerWidget(self.repo, page)
         self.voice_picker.voice_selected.connect(self._on_voice_selected)
+        self.voice_picker.set_preview_pitch_provider(lambda: self._pitch_shift)
         layout.addWidget(self.voice_picker)
 
         pitch_card, pitch_layout = make_card(page)
@@ -691,22 +711,45 @@ class PresetWizardWidget(QWidget):
         return self.repo.get_voice_pack(voice_id)
 
     def _on_preview_voice(self) -> None:
-        if self._preview_worker is not None and self._preview_worker.isRunning():
-            self._stop_preview_worker()
-            self.preview_status_label.setText("试听已取消")
-            return
+        if not self._retrying_voice_preview_after_install:
+            self._install_retry_attempted = False
+        self._pending_install_needed = None
+        if self._preview_worker is not None:
+            if self._preview_worker.isRunning():
+                dialog = self._preview_progress_dialog
+                if dialog is not None and dialog.isVisible():
+                    dialog.raise_()
+                return
+            self._preview_worker = None
+            self._preview_generation += 1
+            dialog = self._preview_progress_dialog
+            if dialog is not None and not dialog._failure_mode:
+                dialog.force_close()
         pack = self._resolve_preview_voice_pack()
         if pack is None:
             self.preview_status_label.setText("请先选择一个声线")
             return
+        pack = reference_import_mod.resolve_voice_pack_paths(
+            pack, reference_import_mod.cache_dir_for_repository(self.repo)
+        )
         cfg = self.repo.load_config()
-        headless = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+        headless = self._is_headless_mode()
         if not headless and not _ensure_preview_model(
             self, cfg.audio, pack, self.preview_status_label
         ):
             return
+        self._preview_tier_hint = str(getattr(cfg.audio, "tts_tier", "low") or "low")
+        log_path = _preview_log_path(self.repo.base_dir)
+        _open_preview_progress_dialog(
+            self,
+            log_path=log_path,
+            tier_hint=self._preview_tier_hint,
+            on_cancel=self._cancel_active_preview,
+        )
         self.preview_voice_btn.setText("停止试听")
         self.preview_status_label.setText("正在生成并试听…")
+        self._preview_generation += 1
+        generation = self._preview_generation
         worker = _VoicePreviewWorker(
             pack,
             models_dir=cfg.audio.tts_runtime_dir,
@@ -716,41 +759,257 @@ class PresetWizardWidget(QWidget):
             pitch_shift=self._pitch_shift,
             speed=self._imported_speed,
             preview_text="你好，这是当前声线和音调的试听效果。",
+            log_path=log_path,
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
         worker.finished.connect(lambda w=worker: _ACTIVE_PREVIEW_WORKERS.discard(w))
-        worker.finished_preview.connect(self._on_preview_finished)
+        worker.finished.connect(
+            lambda w=worker, g=generation: self._on_preview_worker_finished(w, g)
+        )
+        worker.status_changed.connect(
+            lambda message, w=worker, g=generation: self._on_preview_status(message, w, g)
+        )
+        progress_sig = getattr(worker, "progress_changed", None)
+        if progress_sig is not None:
+            progress_sig.connect(
+                lambda event, w=worker, g=generation: self._on_preview_progress(event, w, g)
+            )
+        warning_sig = getattr(worker, "warning_raised", None)
+        if warning_sig is not None:
+            warning_sig.connect(
+                lambda warning, w=worker, g=generation: self._on_preview_warning(
+                    warning, w, g
+                )
+            )
+        install_sig = getattr(worker, "install_needed", None)
+        if install_sig is not None:
+            install_sig.connect(
+                lambda tier, reason, w=worker, g=generation: self._on_preview_install_needed(
+                    tier, reason, w, g
+                )
+            )
+        worker.finished_preview.connect(
+            lambda ok, message, w=worker, g=generation: self._on_preview_finished(
+                ok, message, w, g
+            )
+        )
         self._preview_worker = worker
         worker.start()
 
-    def _on_preview_finished(self, ok: bool, message: str) -> None:
-        del ok
-        self._preview_worker = None
-        self.preview_voice_btn.setText("试听当前声音")
-        self.preview_status_label.setText(message)
+    def _preview_log_path(self) -> Path | None:
+        return _preview_log_path(self.repo.base_dir)
 
-    def _stop_preview_worker(self) -> None:
-        worker = self._preview_worker
+    def _is_headless_mode(self) -> bool:
+        return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+
+    def _cancel_active_preview(self) -> None:
+        self._stop_preview_worker()
+
+    def _on_preview_status(
+        self,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
+        self.preview_status_label.setText(message)
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.set_status(message)
+
+    def _on_preview_progress(
+        self,
+        event: Any,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.apply_event(event)
+
+    def _on_preview_warning(
+        self,
+        warning: str,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog._show_warning(warning)
+
+    def _on_preview_install_needed(
+        self,
+        tier: str,
+        reason: str,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
+        self._pending_install_needed = (normalize_tts_tier(tier), str(reason or ""))
+
+    def _retry_voice_preview_after_install(self) -> None:
+        if not _qvariant_alive(self):
+            return
+        self._retrying_voice_preview_after_install = True
+        try:
+            self._on_preview_voice()
+        finally:
+            self._retrying_voice_preview_after_install = False
+
+    def _on_preview_finished(
+        self,
+        ok: bool,
+        message: str,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
+        pending = self._pending_install_needed
+        self._pending_install_needed = None
+        if (
+            pending is not None
+            and not self._install_retry_attempted
+            and not self._is_headless_mode()
+        ):
+            tier, reason = pending
+            self._install_retry_attempted = True
+            cfg = self.repo.load_config()
+            from openvts_live.storage import qwen_models
+
+            install_ok, install_msg = prompt_and_install_voice_engine(
+                self,
+                tier=tier,
+                runtime_dir=cfg.audio.tts_runtime_dir,
+                reason=reason,
+                qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""),
+                qwen_repos=qwen_models.configured_repos(cfg.audio),
+            )
+            dialog = self._preview_progress_dialog
+            if install_ok:
+                invalidate_cached_preview_engine()
+                self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+                self.preview_status_label.setToolTip("")
+                self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
+                self._pending_retry_voice_preview = True
+                if dialog is not None and _qvariant_alive(dialog):
+                    if dialog._failure_mode:
+                        dialog.force_close()
+                    else:
+                        dialog.finish_cancel()
+                return
+            self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setToolTip("")
+            self.preview_status_label.setText(
+                install_msg or "已取消安装。需要时可再次点击试听。"
+            )
+            if dialog is not None and _qvariant_alive(dialog):
+                if dialog._failure_mode:
+                    dialog.force_close()
+                else:
+                    dialog.finish_cancel()
+            return
+        display_text, tooltip_detail = _split_preview_status(message)
+        self.preview_status_label.setStyleSheet(
+            "color: #b45309; font-size: 12px;"
+            if display_text.startswith("⚠")
+            else MUTED_TEXT_STYLE
+        )
+        self.preview_status_label.setText(display_text)
+        self.preview_status_label.setToolTip(
+            _preview_tooltip_with_log(self, ok, message, tooltip_detail)
+        )
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog) and dialog.isVisible():
+            if ok:
+                dialog.finish_success()
+            elif message == "试听已取消" or _looks_like_missing_preview_dep(message):
+                dialog.finish_cancel()
+            else:
+                dialog.show_failure(message, log_path=self._preview_log_path())
+
+    def _on_preview_worker_finished(
+        self,
+        worker: _VoicePreviewWorker | None = None,
+        generation: int | None = None,
+    ) -> None:
+        if not _qvariant_alive(self):
+            return
+        if worker is not None and worker is not self._preview_worker:
+            return
+        if generation is not None and generation != self._preview_generation:
+            return
         self._preview_worker = None
+        if hasattr(self, "preview_voice_btn"):
+            self.preview_voice_btn.setText("试听当前声音")
+        dialog = self._preview_progress_dialog
+        if (
+            dialog is not None
+            and _qvariant_alive(dialog)
+            and dialog.isVisible()
+            and not dialog._failure_mode
+            and dialog._state in ("running", "ending")
+        ):
+            dialog.force_close()
+        if self._pending_retry_voice_preview:
+            self._pending_retry_voice_preview = False
+            QTimer.singleShot(0, self._retry_voice_preview_after_install)
+
+    def _stop_preview_worker(self, *, reason: str = "user") -> None:
+        worker = self._preview_worker
+        self._pending_install_needed = None
+        self._pending_retry_voice_preview = False
         if hasattr(self, "preview_voice_btn"):
             self.preview_voice_btn.setText("试听当前声音")
         if worker is None:
             return
-        with contextlib.suppress(RuntimeError, TypeError):
-            worker.finished_preview.disconnect(self._on_preview_finished)
-        worker.request_stop()
-        if worker.isRunning() and not worker.wait(3000):
-            logger.warning("Wizard voice preview worker still finishing after 3s; detaching.")
-            worker.setParent(None)
-            _ACTIVE_PREVIEW_WORKERS.add(worker)
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog) and dialog.isVisible():
+            if dialog._failure_mode:
+                dialog.force_close()
+            else:
+                dialog.set_ending("正在结束当前语音合成，请稍候…")
+        _request_worker_stop(worker, reason=reason)
 
     def hideEvent(self, event) -> None:  # noqa: N802
-        self._stop_preview_worker()
+        self._stop_preview_worker(reason="window_close")
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.force_close()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._stop_preview_worker()
+        self._stop_preview_worker(reason="window_close")
+        dialog = self._preview_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.force_close()
         super().closeEvent(event)
 
     def _on_pitch_slider_changed(self, slider_val: int) -> None:
@@ -1045,6 +1304,7 @@ class PresetWizardWidget(QWidget):
                     voice_id=track.voice_id,
                     file_paths=[],
                     weight=track.weight,
+                    denoise=track.denoise,
                 )
                 for idx, track in enumerate(
                     track
