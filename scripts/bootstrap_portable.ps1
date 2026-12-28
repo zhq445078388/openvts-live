@@ -69,10 +69,15 @@ $LogDir = Join-Path $DataRoot 'logs'
 $LogFile = Join-Path $LogDir 'launch.log'
 $TempDir = ''
 $OpLock = ''
+$script:CurrentStage = '初始化'
+$script:ActualSources = New-Object System.Collections.ArrayList
+$script:LogWriteError = ''
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 try {
     [Console]::OutputEncoding = $Utf8NoBom
 } catch { }
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 
 # Official SHA256 of python-3.11.9-embed-amd64.zip, verified against the
 # python.org release page MD5 and sigstore bundle digest (2026-12-22).
@@ -99,14 +104,86 @@ function Get-RedactedText {
 
 function Write-BootstrapLog {
     param([string]$Message)
-    try {
-        if (-not (Test-Path -LiteralPath $LogDir)) {
-            New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $ok = Write-OpenVtsDataLog -DataRoot $DataRoot -Component 'bootstrap' -Message $Message
+    if (-not $ok) {
+        $script:LogWriteError = [string]$script:OpenVtsLastLogError
+    }
+}
+
+function Add-BootstrapActualSource {
+    param([string]$Url)
+    $display = Get-OpenVtsSourceDisplay -Url $Url
+    if ([string]::IsNullOrWhiteSpace($display)) { return }
+    if ($script:ActualSources -notcontains $display) {
+        $null = $script:ActualSources.Add($display)
+    }
+}
+
+function ConvertTo-BootstrapQuotedArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    if ($Value.Length -eq 0) { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $builder = New-Object System.Text.StringBuilder
+    $slash = [char]92
+    [void]$builder.Append([char]34)
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq $slash) {
+            $backslashes++
+        } elseif ($ch -eq [char]34) {
+            [void]$builder.Append($slash, ($backslashes * 2) + 1)
+            [void]$builder.Append([char]34)
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$builder.Append($slash, $backslashes)
+                $backslashes = 0
+            }
+            [void]$builder.Append($ch)
         }
-        $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
-        $safeMessage = Get-RedactedText -Text $Message
-        [System.IO.File]::AppendAllText($LogFile, "[$stamp UTC] [bootstrap] $safeMessage" + [Environment]::NewLine, $Utf8NoBom)
-    } catch { }
+    }
+    if ($backslashes -gt 0) { [void]$builder.Append($slash, ($backslashes * 2)) }
+    [void]$builder.Append([char]34)
+    return $builder.ToString()
+}
+
+function Invoke-BootstrapNativeCapture {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [string]$WorkingDirectory = ''
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $quoted = @()
+    foreach ($arg in $Arguments) {
+        $quoted += (ConvertTo-BootstrapQuotedArgument -Value ([string]$arg))
+    }
+    $psi.Arguments = ($quoted -join ' ')
+    if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        $psi.WorkingDirectory = $WorkingDirectory
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw ("无法启动进程：{0}" -f $FilePath) }
+    try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $proc.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = [int]$proc.ExitCode
+            StdOut = [string]$outTask.Result
+            StdErr = [string]$errTask.Result
+        }
+    } finally {
+        $proc.Dispose()
+    }
 }
 
 function Resolve-HttpsMirrorPrefix {
@@ -255,8 +332,10 @@ function Invoke-DownloadWithFallback {
     foreach ($url in $Urls) {
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
         $safeUrl = Get-RedactedText -Text $url
+        $displayUrl = Get-OpenVtsSourceDisplay -Url $url
+        Add-BootstrapActualSource -Url $url
         Write-Host "正在尝试下载 $Label：$safeUrl"
-        Write-BootstrapLog "Downloading $Label from $safeUrl"
+        Write-BootstrapLog ("stage={0} | Downloading {1} from {2}" -f $script:CurrentStage, $Label, $displayUrl)
         try {
             if (Test-Path -LiteralPath $Destination) {
                 Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
@@ -266,10 +345,10 @@ function Invoke-DownloadWithFallback {
                 return $true
             }
             Write-Host '下载内容无效，正在尝试下一个镜像...'
-            Write-BootstrapLog "Downloaded file too small from $safeUrl"
+            Write-BootstrapLog "Downloaded file too small from $displayUrl"
         } catch {
             Write-Host '该下载源不可用，正在尝试下一个镜像...'
-            Write-BootstrapLog ("Download failed from {0}: {1}" -f $safeUrl, $_.Exception.Message)
+            Write-BootstrapLog ("Download failed from {0}: {1}" -f $displayUrl, $_.Exception.Message)
         }
     }
     return $false
@@ -341,6 +420,7 @@ function Test-ExtractedPython {
 }
 
 function Install-PortablePython {
+    $script:CurrentStage = '下载 Python 3.11.9 便携包'
     $mode = Get-MirrorMode
     $urls = @(Get-OrderedCandidates -Official $PythonOfficialUrls -China $PythonChinaUrls -Mode $mode)
     $zipPath = Join-Path $TempDir 'python-3.11.9-embed-amd64.zip'
@@ -348,8 +428,10 @@ function Install-PortablePython {
     foreach ($url in $urls) {
         if ([string]::IsNullOrWhiteSpace($url)) { continue }
         $safeUrl = Get-RedactedText -Text $url
+        $displayUrl = Get-OpenVtsSourceDisplay -Url $url
+        Add-BootstrapActualSource -Url $url
         Write-Host "正在尝试下载 Python 3.11.9 便携包：$safeUrl"
-        Write-BootstrapLog "Downloading Python 3.11.9 from $safeUrl"
+        Write-BootstrapLog ("stage={0} | Downloading Python 3.11.9 from {1}" -f $script:CurrentStage, $displayUrl)
         try {
             if (Test-Path -LiteralPath $zipPath) {
                 Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
@@ -360,16 +442,17 @@ function Install-PortablePython {
                 break
             }
             Write-Host '下载的便携包校验失败（ZIP/SHA256），正在尝试下一个镜像...'
-            Write-BootstrapLog "Python zip validation failed for $safeUrl"
+            Write-BootstrapLog "Python zip validation failed for $displayUrl"
         } catch {
             Write-Host '该下载源不可用，正在尝试下一个镜像...'
-            Write-BootstrapLog ("Download failed from {0}: {1}" -f $safeUrl, $_.Exception.Message)
+            Write-BootstrapLog ("Download failed from {0}: {1}" -f $displayUrl, $_.Exception.Message)
         }
     }
     if (-not $downloaded) {
         throw '无法下载或校验 Python 3.11.9 便携包，请检查网络连接后重试。'
     }
 
+    $script:CurrentStage = '解压 Python 便携包'
     if ($IsPackagedLayout) {
         $stageDir = Join-Path $PortableParent ('python.new.' + [Guid]::NewGuid().ToString('N'))
     } else {
@@ -434,6 +517,7 @@ function Test-PipAvailable {
 
 function Ensure-Pip {
     if (Test-PipAvailable) { return }
+    $script:CurrentStage = '安装 pip'
 
     $mode = Get-MirrorMode
     $rawGithub = 'https://raw.githubusercontent.com/pypa/get-pip/main/public/get-pip.py'
@@ -461,6 +545,7 @@ function Ensure-Pip {
     }
     $getPipUrls += @(Get-OrderedCandidates -Official $officialUrls -China $chinaUrls -Mode $mode)
     $getPipUrls = @($getPipUrls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    foreach ($candidate in $getPipUrls) { Add-BootstrapActualSource -Url $candidate }
 
     $getPipFile = Join-Path $TempDir 'get-pip.py'
     if (-not (Invoke-DownloadWithFallback -Urls $getPipUrls -Destination $getPipFile -Label 'get-pip.py' -TimeoutSec 90)) {
@@ -493,8 +578,10 @@ function Ensure-Pip {
     $installed = $false
     foreach ($index in $indexes) {
         $safeIndex = Get-RedactedText -Text $index
+        $displayIndex = Get-OpenVtsSourceDisplay -Url $index
+        Add-BootstrapActualSource -Url $index
         Write-Host "正在安装 pip（下载源：$safeIndex）..."
-        Write-BootstrapLog "Bootstrapping pip with index $safeIndex"
+        Write-BootstrapLog ("stage={0} | Bootstrapping pip with index {1}" -f $script:CurrentStage, $displayIndex)
         try {
             & $PythonExe $getPipFile --no-warn-script-location --progress-bar off --index-url $index
             if ($LASTEXITCODE -eq 0 -and (Test-PipAvailable)) {
@@ -502,7 +589,7 @@ function Ensure-Pip {
                 break
             }
         } catch {
-            Write-BootstrapLog ("pip bootstrap failed with {0}: {1}" -f $safeIndex, $_.Exception.Message)
+            Write-BootstrapLog ("pip bootstrap failed with {0}: {1}" -f $displayIndex, $_.Exception.Message)
         }
         Write-Host '该下载源不可用，正在尝试下一个镜像...'
     }
@@ -512,6 +599,9 @@ function Ensure-Pip {
 }
 
 try {
+    $selectedMirror = Get-MirrorMode
+    Write-BootstrapLog ("start version={0} mirror_mode={1} ({2}) data_root={3} app_root={4}" -f (Get-OpenVtsAppVersion -DataRoot $DataRoot), $selectedMirror, (Get-OpenVtsMirrorLabel -Mode $selectedMirror), $DataRoot, $Root)
+    $script:CurrentStage = '检查存储目录与空间'
     $needsPython = -not (Test-PortablePython)
     $requiredBytes = if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_STORAGE_REQUIRED_BYTES)) {
         [int64]$env:OPENVTS_STORAGE_REQUIRED_BYTES
@@ -528,15 +618,18 @@ try {
     }
 
     if (-not (Test-Path -LiteralPath $PortableDir) -and (Test-Path -LiteralPath $BackupDir)) {
+        $script:CurrentStage = '恢复上次中断的 Python 环境'
         Move-Item -LiteralPath $BackupDir -Destination $PortableDir
         Write-BootstrapLog 'Restored python_embeded from .bak after interrupted swap.'
         $needsPython = -not (Test-PortablePython)
     }
 
     Write-Host '[1/4] 正在检查便携版 Python 运行环境...'
+    $script:CurrentStage = '检查便携版 Python 运行环境'
     Write-BootstrapLog 'Step 1/4: checking portable Python runtime'
 
     Write-Host '[2/4] 正在下载/解压 Python 3.11.9 便携包（自动检测并切换大陆镜像）...'
+    $script:CurrentStage = '下载 Python 3.11.9 便携包'
     if ($needsPython) {
         Install-PortablePython
         if (-not (Test-PortablePython)) {
@@ -548,6 +641,7 @@ try {
     }
 
     Write-Host '[3/4] 正在配置便携环境与 pip（自动检测并切换大陆镜像）...'
+    $script:CurrentStage = '配置便携 Python 与 pip'
     Set-PortablePth
     Ensure-Pip
     $AppDir = Split-Path -Parent $LaunchApp
@@ -556,10 +650,17 @@ try {
         $BundledWheel = Get-ChildItem -LiteralPath $AppDir -Filter 'openvts_live-*.whl' -ErrorAction SilentlyContinue | Select-Object -First 1
     }
     if ($BundledWheel) {
+        $script:CurrentStage = '安装内置应用组件'
         Write-Host '正在写入内置应用组件...'
-        & $PythonExe -m pip install --disable-pip-version-check --no-input --progress-bar off --no-index --no-deps --force-reinstall $BundledWheel.FullName
-        if ($LASTEXITCODE -ne 0) {
-            throw '内置应用组件安装失败，请查看日志：data\logs\launch.log'
+        $wheelResult = Invoke-BootstrapNativeCapture -FilePath $PythonExe -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--progress-bar', 'off', '--no-index', '--no-deps', '--force-reinstall', $BundledWheel.FullName) -WorkingDirectory $Root
+        foreach ($outLine in @($wheelResult.StdOut -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($outLine)) { Write-Host $outLine; Write-BootstrapLog ("[pip-wheel] {0}" -f $outLine) }
+        }
+        foreach ($errLine in @($wheelResult.StdErr -split "`r?`n")) {
+            if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Host $errLine; Write-BootstrapLog ("[pip-wheel:stderr] {0}" -f $errLine) }
+        }
+        if ($wheelResult.ExitCode -ne 0) {
+            throw ('内置应用组件安装失败（退出码 {0}）。请查看日志：{1}' -f $wheelResult.ExitCode, $LogFile)
         }
         $wheelSha = Get-Sha256Hex -Path $BundledWheel.FullName
         $wheelStampPath = Join-Path $PortableDir '.openvts_wheel_sha256'
@@ -569,31 +670,69 @@ try {
     Write-BootstrapLog 'Portable python311._pth configured and pip available.'
 
     Write-Host '[4/4] 正在检查并自动维护运行依赖...'
+    $script:CurrentStage = '安装运行依赖与应用组件'
     Write-BootstrapLog 'Step 4/4: running launch_app.py --maintain'
     if (-not (Test-Path -LiteralPath $LaunchApp)) {
         throw '缺少 scripts\launch_app.py，无法继续安装运行依赖。'
     }
     $env:PYTHONUNBUFFERED = '1'
-    & $PythonExe $LaunchApp --maintain --data-dir $DataRoot
-    if ($LASTEXITCODE -ne 0) {
-        throw ('运行依赖安装/维护失败（退出码 {0}）。请查看日志：data\logs\launch.log' -f $LASTEXITCODE)
+    $env:PYTHONUTF8 = '1'
+    $env:PYTHONIOENCODING = 'utf-8'
+    $maintainResult = Invoke-BootstrapNativeCapture -FilePath $PythonExe -Arguments @($LaunchApp, '--maintain', '--data-dir', $DataRoot) -WorkingDirectory $Root
+    $maintainLines = @()
+    foreach ($outLine in @($maintainResult.StdOut -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($outLine)) {
+            $maintainLines += [string]$outLine
+            Write-Host $outLine
+            Write-BootstrapLog ("[maintain] {0}" -f $outLine)
+        }
     }
-    & $PythonExe $LaunchApp --probe-ready *> $null
-    if ($LASTEXITCODE -ne 0) {
-        throw '运行环境自检未通过。请查看日志：data\logs\launch.log'
+    foreach ($errLine in @($maintainResult.StdErr -split "`r?`n")) {
+        if (-not [string]::IsNullOrWhiteSpace($errLine)) {
+            $maintainLines += [string]$errLine
+            Write-Host $errLine
+            Write-BootstrapLog ("[maintain:stderr] {0}" -f $errLine)
+        }
+    }
+    if ($maintainResult.ExitCode -ne 0) {
+        $detail = ''
+        for ($index = $maintainLines.Count - 1; $index -ge 0; $index--) {
+            $candidate = ([string]$maintainLines[$index]).Trim()
+            if ($candidate -match '(失败|错误|异常|无法|No module named|ERROR|Traceback|Exception)') {
+                $detail = $candidate
+                break
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($detail)) {
+            throw ('运行依赖安装/维护失败（退出码 {0}）：{1}。请查看日志：{2}' -f $maintainResult.ExitCode, (Get-OpenVtsRedactedLogText -Text $detail), $LogFile)
+        }
+        throw ('运行依赖安装/维护失败（退出码 {0}）。请查看日志：{1}' -f $maintainResult.ExitCode, $LogFile)
+    }
+    $script:CurrentStage = '运行环境自检'
+    $probeResult = Invoke-BootstrapNativeCapture -FilePath $PythonExe -Arguments @($LaunchApp, '--probe-ready') -WorkingDirectory $Root
+    if ($probeResult.ExitCode -ne 0) {
+        if (-not [string]::IsNullOrWhiteSpace($probeResult.StdOut)) { Write-BootstrapLog ("[probe] {0}" -f $probeResult.StdOut.Trim()) }
+        if (-not [string]::IsNullOrWhiteSpace($probeResult.StdErr)) { Write-BootstrapLog ("[probe:stderr] {0}" -f $probeResult.StdErr.Trim()) }
+        throw ('运行环境自检未通过（退出码 {0}）。请查看日志：{1}' -f $probeResult.ExitCode, $LogFile)
     }
     Write-Host '便携版运行环境已就绪。'
     Write-BootstrapLog 'Portable runtime ready.'
+    $script:CurrentStage = '清理安装缓存'
     try {
         & $PythonExe $LaunchApp --cleanup-install-caches --data-dir $DataRoot *> $null
     } catch { }
     $null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 } catch {
     $message = $_.Exception.Message
-    Write-BootstrapLog ("Bootstrap failed: {0}" -f $message)
+    $failedMirror = Get-MirrorMode
+    $logSaved = Write-OpenVtsFailureLog -DataRoot $DataRoot -Component 'bootstrap' -Stage $script:CurrentStage -Message $message -MirrorMode $failedMirror -ExitCode 1 -ActualSources @($script:ActualSources)
     Write-Host ''
     Write-Host ("启动环境准备失败：{0}" -f $message)
-    Write-Host '请查看日志：data\logs\launch.log'
+    if ($logSaved) {
+        Write-Host ("请查看日志：{0}" -f $LogFile)
+    } else {
+        Write-Host ("日志无法写入：{0}（{1}）。请检查目标目录是否只读或磁盘空间是否充足。" -f $LogFile, [string]$script:OpenVtsLastLogError)
+    }
     exit 1
 } finally {
     if (-not [string]::IsNullOrWhiteSpace($OpLock)) {

@@ -25,7 +25,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 
 ## Quick Start for Users (Windows)
 
-> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.3.exe` or the lightweight `OpenVTS-Live-Lite-Setup-0.7.3.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
+> **No command line or Python installation required: run `OpenVTS-Live-Setup-0.7.4.exe` or the lightweight `OpenVTS-Live-Lite-Setup-0.7.4.exe` (NSIS wizard), or unzip the portable package and double-click `OpenVTS-Live.exe`.**
 
 **Create Voice** lets you switch the preview tier without changing live settings, recordings or blend weights. Ultra preflight checks both built-in and cloning models (about 9.07 GB total). Preview only asks for the model it needs. If an older installation cannot decode M4A, run Repair in voice settings to update PyAV in the isolated environment. For custom models, use a complete local directory or an already cached snapshot.
 
@@ -33,7 +33,7 @@ OpenVTS-Live connects direct multi-protocol LLM APIs, original multi-track voice
 2. **Launch**: Double-click `OpenVTS-Live.exe`. The release ships a self-contained portable Python 3.11.9 runtime under `runtime\python\` — no system Python, no `venv`, and no manual model or dependency setup are required. When official download endpoints are slow or blocked (for models/updates), the launcher automatically probes and falls back to mainland China mirrors (control with `OPENVTS_MIRROR_MODE=cn|auto|global`, default `auto`).
 3. **Opening it again while already running**: A confirmation dialog warns that continuing will close the old instance and restart (default button is **No**), so an active livestream is never closed by accident. Choosing No keeps the existing instance and exits.
 4. **Subsequent launches**: No black console window appears; the desktop UI opens directly.
-5. **If startup fails**: Check `data\logs\launch.log` (API keys, tokens and other secrets are redacted automatically).
+5. **If startup or maintenance fails**: The app first writes the failure stage, selected mirror and actual download sources, exit code, and useful stdout/stderr to `data\logs` with credentials, tokens, proxy credentials and URL query strings redacted and size-bounded rotation. It then shows one Chinese confirmation dialog with the exact log path. Only choosing **OK** opens that specific log with system Notepad; Cancel or closing the dialog does not open it. Silent, CLI and headless modes never show the dialog. If the log is unwritable or Notepad cannot start, the message reports the actual path/error and how to open it manually.
 6. Once the app opens, fill in your LLM API key in the left panel / wizard to start creating a VTuber preset. Persona editing is manual-first, and the right-hand prompt card lets you hand setup to your preferred AI assistant. If VTube Studio is not running yet, you can still explore the local UI preview.
 7. **Speech & mic recognition (voice pack)**: STT/VAD (`SenseVoice` + `Silero VAD`) downloads automatically with one click (「一键下载语音包」 or `openvts-live download-models`). The low-tier TTS engine (`OpenVoice V2 + MeloTTS`, unified Python 3.11.9) installs on demand from Settings or the Launcher (non-commercial pretrained weights confirmation required).
 
@@ -56,7 +56,7 @@ For the open-source source repository itself, `src/`, `tests/`, `scripts/`, `pac
 
 ## Configuration & Privacy
 
-All runtime configuration, API keys, VTS auth tokens, SQLite vaults, and downloaded models live locally under `data/` (excluded from Git via [.gitignore](.gitignore)). Network services bind to `127.0.0.1` by default. Startup errors and maintenance results are written to `data\logs\launch.log` with sensitive values redacted. Review [SECURITY.md](SECURITY.md) before connecting external APIs or exposing any local port.
+All runtime configuration, API keys, VTS auth tokens, SQLite vaults, and downloaded models live locally under `data/` (excluded from Git via [.gitignore](.gitignore)). Network services bind to `127.0.0.1` by default. Startup errors and maintenance results are written to `data\logs\launch.log`; each launcher failure is also stored as a separate `data\logs\launcher-failure-*.log` report (newest 8 kept; `launch.log`/`launcher.log` rotate at 1 MiB with 2 backups) with sensitive values redacted. Review [SECURITY.md](SECURITY.md) before connecting external APIs or exposing any local port.
 
 When installed on another drive, temporary files, pip/uv download caches, managed Python, Torch/HuggingFace/ModelScope caches, voice models and STT models stay under the selected installation's `data/` directory. No system environment variables are modified and downloads never fall back to the system drive. On startup, recognisable legacy models and caches are migrated safely; redundant verified copies are reclaimed file by file only when the handoff is trusted and this app exclusively owns them. **Settings → Storage** shows usage, actual bytes freed, retained reasons, safe cleanup, and read-only locations/usage of shared pip/uv/HuggingFace caches with an open-folder entry (they are never auto-deleted or bulk-cleared). Shared caches, external custom paths, audition recordings and unknown files are never bulk-deleted. See [docs/storage-management.md](docs/storage-management.md).
 
@@ -254,9 +254,9 @@ python scripts\build_windows_release.py
 The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). It produces:
 
 - `OpenVTS-Live/` — strictly 4 root items: `OpenVTS-Live.exe`, empty `data/`, `skills/`, `runtime/`
-- `OpenVTS-Live-0.7.3-win64-portable.zip`
-- `OpenVTS-Live-Setup-0.7.3.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, runtime data and caches under the selected install folder, in-place or cross-drive upgrades merge the per-file build manifest with conflict-only backups and preserve `data/` plus user additions/modifications, optional uninstall cleanup of downloaded models/caches, and manifest-verified official program removal keeping `data/` by default, supporting `/S` + `/DELETEUSERDATA`)
-- `OpenVTS-Live-Lite-Setup-0.7.3.exe` — lightweight online installer (~1 MB; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
+- `OpenVTS-Live-0.7.4-win64-portable.zip`
+- `OpenVTS-Live-Setup-0.7.4.exe` — NSIS v3.13 Chinese MUI2 wizard (`Unicode True`, per-user `HKCU` install under `%LOCALAPPDATA%\Programs\OpenVTS-Live`, `CRCCheck on`, solid LZMA, built-in changelog page, runtime data and caches under the selected install folder, in-place or cross-drive upgrades merge the per-file build manifest with conflict-only backups and preserve `data/` plus user additions/modifications, optional uninstall cleanup of downloaded models/caches, and manifest-verified official program removal keeping `data/` by default, supporting `/S` + `/DELETEUSERDATA`)
+- `OpenVTS-Live-Lite-Setup-0.7.4.exe` — lightweight online installer (~1 MB; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
 - `release_manifest.json` and `SHA256SUMS.txt`
 
 Useful flags: `--output-dir`, `--build-dir`, `--python-source`, `--makensis <path>`, `--skip-installer`, `--skip-zip`, `--skip-smoke`, `--skip-gui-smoke`, `--no-trim`. The build finishes with eight smoke checks: `root_4_items`, `probe_ready`, `check`, `model_status`, `gui_smoke`, `layout_manage`, `layout_prompt`, `data_clean`.

@@ -1606,7 +1606,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.3"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.4"
 
 
 def test_build_release_find_tools(
@@ -1982,11 +1982,12 @@ def test_nsis_installer_script_contract() -> None:
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.3"' in text
-    assert '!define VERSION_4 "0.7.3.0"' in text
+    assert '!define VERSION "0.7.4"' in text
+    assert '!define VERSION_4 "0.7.4.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
+    assert "v0.7.4" in changelog_text
     assert "v0.7.3" in changelog_text
     assert "v0.7.2" in changelog_text
     assert "v0.7.1" in changelog_text
