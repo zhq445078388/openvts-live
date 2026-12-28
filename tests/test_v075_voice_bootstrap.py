@@ -35,6 +35,7 @@ def _clean_env(**updates: str) -> dict[str, str]:
         "OVTS_TEST_PIP_TORCH_EXIT",
         "OVTS_TEST_SIMULATE_PIP_OVERWRITE",
         "OVTS_TEST_PIP_FAIL_TORCH",
+        "OPENVTS_TEST_PYTHON311_PROBE",
     ):
         env.pop(key, None)
     env.update(updates)
@@ -51,6 +52,17 @@ def _make_venv(base: Path) -> tuple[Path, Path]:
     python_exe = venv_dir / "Scripts" / "python.exe"
     site_packages = venv_dir / "Lib" / "site-packages"
     site_packages.mkdir(parents=True, exist_ok=True)
+    # CI also runs tests on Python 3.12. These script tests exercise a
+    # bundled-Python-3.11 runtime; the fixture reports 3.11.9 while every
+    # Python call executes on the real interpreter.
+    # The production rejection of Python 3.12 is asserted separately below.
+    (site_packages / "sitecustomize.py").write_text(
+        "import os\n"
+        "import sys\n"
+        "if os.environ.get('OPENVTS_TEST_PYTHON311_PROBE') == '1':\n"
+        "    sys.version_info = (3, 11, 9, 'final', 0)\n",
+        encoding="utf-8",
+    )
     return python_exe, site_packages
 
 
@@ -430,6 +442,7 @@ def _run_voicelab_script(
         OVTS_TEST_PY=str(fixture["python_exe"]),
         OVTS_TEST_MODE=device_mode,
         OVTS_TEST_HW_JSON=json.dumps(hardware or [], ensure_ascii=False),
+        OPENVTS_TEST_PYTHON311_PROBE="1",
     )
     if extra_env:
         env.update(extra_env)
@@ -737,6 +750,7 @@ def test_bootstrap_cosyvoice_modelscope_real_script_ps51_and_pwsh(
         OPENVTS_STORAGE_REQUIRED_BYTES="1",
         OPENVTS_TEST_MODELSCOPE_RECORD=str(record_file),
         OPENVTS_TEST_MODELSCOPE_FAIL="0",
+        OPENVTS_TEST_PYTHON311_PROBE="1",
     )
     result = subprocess.run(
         [
@@ -811,6 +825,7 @@ def test_bootstrap_cosyvoice_modelscope_failure_exit_and_log(
         OPENVTS_TEST_MODELSCOPE_RECORD=str(record_file),
         OPENVTS_TEST_MODELSCOPE_FAIL="1",
         OPENVTS_TEST_MODELSCOPE_EXIT="7",
+        OPENVTS_TEST_PYTHON311_PROBE="1",
     )
     result = subprocess.run(
         [
@@ -899,6 +914,61 @@ def test_bootstrap_voicelab_cpu_to_cuda_verifies_backend_and_constraints(
         "custom-pypi.example" in " ".join(e["args"]) for e in dep_events
     )
     assert list((fixture["data_dir"] / "temp").glob("torch-constraints-*.txt")) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
+def test_bootstrap_voicelab_rejects_python_312_and_logs_reason(tmp_path: Path) -> None:
+    shell = _find_shell("powershell.exe")
+    if not shell:
+        pytest.skip("powershell.exe unavailable")
+    root = tmp_path / "D 盘 312 拒绝"
+    app_dir = root / "runtime" / "app"
+    app_dir.mkdir(parents=True)
+    for name in ("bootstrap_voicelab.ps1", "storage_common.ps1"):
+        shutil.copy2(SCRIPTS / name, app_dir / name)
+    data_dir = root / "data"
+    python_312 = tmp_path / "python_312.cmd"
+    python_312.write_text("@echo off\r\necho 3.12.16\r\nexit /b 0\r\n", encoding="ascii")
+    env = _clean_env(
+        OPENVTS_APP_ROOT=str(root),
+        OPENVTS_PACKAGED="1",
+        OPENVTS_APP_VERSION="0.7.5-test",
+        OPENVTS_STORAGE_REQUIRED_BYTES="1",
+    )
+    result = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(app_dir / "bootstrap_voicelab.ps1"),
+            "-TargetDir",
+            str(data_dir / "tts_runtime"),
+            "-DataRoot",
+            str(data_dir),
+            "-PythonExe",
+            str(python_312),
+            "-DeviceMode",
+            "cpu",
+            "-MirrorMode",
+            "global",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        env=env,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "requires Python 3.11.x, got 3.12.16" in result.stdout
+    log_path = data_dir / "logs" / "launch.log"
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    assert "[voicelab]" in log_text
+    assert "requires Python 3.11.x, got 3.12.16" in log_text
+    assert "exit_code=1" in log_text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
