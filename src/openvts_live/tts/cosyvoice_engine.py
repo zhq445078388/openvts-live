@@ -56,6 +56,7 @@ from openvts_live.tts.engine import (
     ENGINE_NAME_FALLBACK,
     SynthesizedAudio,
     _clamp_speed_multiplier,
+    describe_exception,
 )
 from openvts_live.tts.gpu_runtime import (
     GLOBAL_TTS_ENGINE_LOCK,
@@ -75,6 +76,14 @@ from openvts_live.tts.pitch import shift_pitch_formant_preserving
 from openvts_live.tts.postprocess import (
     normalize_postprocess_options,
     postprocess_audio,
+)
+from openvts_live.tts.progress import (
+    PreviewQueueCancelled,
+    PreviewQueueTimeout,
+    TTSProgressEvent,
+    acquire_locks_cancellable,
+    coerce_progress_event,
+    device_fallback_warning,
 )
 from openvts_live.tts.voicemixer_engine import (
     SUPPORTED_LANGUAGES,
@@ -746,7 +755,8 @@ def _trim_wav_if_too_long(
         return out_path
     except Exception as exc:
         raise ValueError(
-            f"参考音频时长 {dur:.1f}s 超过 CosyVoice2 上限（{max_sec:.0f}s），且自动裁剪失败：{exc}"
+            f"参考音频时长 {dur:.1f}s 超过 CosyVoice2 上限（{max_sec:.0f}s），"
+            f"且自动裁剪失败：{describe_exception(exc)}"
         ) from exc
 
 
@@ -782,6 +792,7 @@ class CosyVoiceTTSEngine:
         backend_model: Any | None = None,
         fallback_engine: Any | None = None,
         reference_synthesizer_factory: Callable[[], Any] | None = None,
+        queue_timeout_sec: float = 120.0,
     ) -> None:
         self.runtime_dir = Path(runtime_dir).expanduser().resolve() if runtime_dir else None
         (
@@ -831,6 +842,17 @@ class CosyVoiceTTSEngine:
         self._directml_warned: bool = False
         self._closed: bool = False
         self._wetext_loaded: bool = False
+        self.queue_timeout_sec = max(0.1, float(queue_timeout_sec))
+
+    def _progress_device_fields(self) -> dict[str, Any]:
+        resolved = self._resolve_device()
+        return {
+            "backend": resolved.backend,
+            "device": resolved.device,
+            "device_name": resolved.gpu_name or "",
+            "requested_device": resolved.requested,
+            "warning": device_fallback_warning(resolved.requested, resolved.backend),
+        }
 
     @staticmethod
     def _prompt_text_for_language(language: str) -> str:
@@ -1576,6 +1598,9 @@ class CosyVoiceTTSEngine:
         stream: bool = False,
         reference_wav: Path | str | None = None,
         prompt_text: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> SynthesizedAudio:
         """Synthesize ``text`` using CosyVoice2-0.5B (with OpenVoice V2 bridge & fallback)."""
         resolved_voice_id = (
@@ -1584,6 +1609,32 @@ class CosyVoiceTTSEngine:
             else resolve_legacy_voice_id(voice_id)
         )
         cleaned = (text or "").strip()
+
+        def _emit_event(event: TTSProgressEvent) -> None:
+            if progress_event_callback is not None:
+                with contextlib.suppress(Exception):
+                    progress_event_callback(coerce_progress_event(event))
+            if progress_callback is not None and event.message:
+                with contextlib.suppress(Exception):
+                    progress_callback(event.message)
+
+        def _cancel_requested() -> bool:
+            if cancel_check is None:
+                return False
+            with contextlib.suppress(Exception):
+                return bool(cancel_check())
+            return False
+
+        def _cancelled_audio() -> SynthesizedAudio:
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=cleaned,
+                engine_name=ENGINE_NAME_FALLBACK,
+                synthesis_mode_detail="已取消",
+            )
 
         # P2-7: Check _closed FIRST before any readiness check or fallback construction.
         if self._closed:
@@ -1673,8 +1724,57 @@ class CosyVoiceTTSEngine:
         model: Any | None = None
         session_keys_before: dict[str, set[str]] = {}
         synth_error: Exception | None = None
+        ref_cached = False
 
-        with GLOBAL_TTS_ENGINE_LOCK, self._lock:
+        device_fields = self._progress_device_fields()
+        device_warning = str(device_fields.get("warning") or "")
+        _emit_event(
+            TTSProgressEvent(
+                stage="device",
+                message="正在检查语音推理设备…",
+                **device_fields,
+            )
+        )
+        if _cancel_requested():
+            return _cancelled_audio()
+
+        def _on_queue_wait() -> None:
+            message = "正在等待前一次语音合成完成…"
+            if progress_callback is not None:
+                with contextlib.suppress(Exception):
+                    progress_callback(message)
+            _emit_event(
+                TTSProgressEvent(stage="queue", message=message, **device_fields)
+            )
+
+        lock_cm = acquire_locks_cancellable(
+            [GLOBAL_TTS_ENGINE_LOCK, self._lock],
+            cancel_check=cancel_check,
+            timeout_sec=self.queue_timeout_sec,
+            on_wait=_on_queue_wait,
+        )
+        try:
+            lock_cm.__enter__()
+        except PreviewQueueCancelled:
+            return _cancelled_audio()
+        except PreviewQueueTimeout:
+            message = f"等待前一次语音合成超时（{self.queue_timeout_sec:g} 秒），请稍后重试。"
+            logger.warning(
+                "CosyVoice2 queue timeout budget_s=%g",
+                self.queue_timeout_sec,
+            )
+            _emit_event(TTSProgressEvent(stage="queue", message=message, **device_fields))
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=cleaned,
+                engine_name=ENGINE_NAME_FALLBACK,
+                synthesis_mode_detail=message,
+            )
+
+        try:
             if self._closed:
                 return SynthesizedAudio(
                     samples=np.zeros(0, dtype=np.float32),
@@ -1686,8 +1786,48 @@ class CosyVoiceTTSEngine:
                     synthesis_mode_detail="语音引擎已关闭，本次合成已取消",
                 )
             resolved = self._resolve_device()
+            model_was_loaded = self._model is not None
+            if model_was_loaded:
+                _emit_event(
+                    TTSProgressEvent(
+                        stage="model_reuse",
+                        message="正在复用已加载的语音模型…",
+                        cache_kind="model",
+                        cache_hit=True,
+                        **device_fields,
+                    )
+                )
+            else:
+                _emit_event(
+                    TTSProgressEvent(
+                        stage="model_load",
+                        message="正在加载本地高档语音模型…",
+                        cache_kind="model",
+                        cache_hit=False,
+                        **device_fields,
+                    )
+                )
             try:
                 model = self._ensure_model()
+                if not model_was_loaded:
+                    _emit_event(
+                        TTSProgressEvent(
+                            stage="model_loaded",
+                            message="高档语音模型已加载…",
+                            cache_kind="model",
+                            cache_hit=False,
+                            **device_fields,
+                        )
+                    )
+                if _cancel_requested():
+                    return _cancelled_audio()
+                _emit_event(
+                    TTSProgressEvent(
+                        stage="reference",
+                        message="正在准备参考音色特征…",
+                        **device_fields,
+                    )
+                )
                 ref_wav, cache_key = self._resolve_reference_wav(
                     voice_profile=voice_profile,
                     voice_id=voice_id,
@@ -1695,7 +1835,30 @@ class CosyVoiceTTSEngine:
                     prompt_text=resolved_prompt_text,
                     language=self.language,
                 )
+                ref_cached = cache_key in self._spk_cache
+                _emit_event(
+                    TTSProgressEvent(
+                        stage="reference",
+                        message=(
+                            "正在复用已缓存的参考音色特征…"
+                            if ref_cached
+                            else "正在提取参考音色特征（首次可能较慢）…"
+                        ),
+                        cache_kind="reference",
+                        cache_hit=ref_cached,
+                        **device_fields,
+                    )
+                )
+                if _cancel_requested():
+                    return _cancelled_audio()
                 session_keys_before = _snapshot_session_keys(model)
+                _emit_event(
+                    TTSProgressEvent(
+                        stage="synthesis",
+                        message="正在合成试听音频…",
+                        **device_fields,
+                    )
+                )
                 with (
                     _force_cpu_cuda_mask(resolved.backend == "cpu"),
                     torch_cuda_device_context(resolved.device),
@@ -1733,6 +1896,8 @@ class CosyVoiceTTSEngine:
                     samples = _extract_speech_numpy(
                         gen, sample_rate, join_silence_sec=join_silence
                     )
+                    if _cancel_requested() or self._closed:
+                        return _cancelled_audio()
             except FileNotFoundError:
                 raise
             except Exception as exc:
@@ -1744,9 +1909,12 @@ class CosyVoiceTTSEngine:
                             "Pruned %d stale CosyVoice2 session dict entries after error.", pruned
                         )
                 logger.warning("CosyVoice2 synthesis failed: %s", exc)
+        finally:
+            lock_cm.__exit__(None, None, None)
 
         # P1-6: Attempt bounded OpenVoice V2 fallback on synthesis error before returning empty.
         if synth_error is not None:
+            synth_detail = describe_exception(synth_error)
             if not self._closed:
                 try:
                     return self._fallback_synthesize(
@@ -1756,7 +1924,7 @@ class CosyVoiceTTSEngine:
                         speed=speed,
                         pitch_shift=clamped_pitch,
                         emotion=emotion,
-                        reason=f"CosyVoice2 合成失败（{synth_error}），已回退到 OpenVoice V2",
+                        reason=f"CosyVoice2 合成失败（{synth_detail}），已回退到 OpenVoice V2",
                     )
                 except Exception as fb_exc:
                     logger.warning("OpenVoice V2 fallback also failed: %s", fb_exc)
@@ -1767,7 +1935,7 @@ class CosyVoiceTTSEngine:
                 voice_id=resolved_voice_id,
                 text=cleaned,
                 engine_name=ENGINE_NAME_FALLBACK,
-                synthesis_mode_detail=f"CosyVoice2 合成失败：{synth_error}",
+                synthesis_mode_detail=f"CosyVoice2 合成失败：{synth_detail}",
             )
 
         if samples.size == 0:
@@ -1808,6 +1976,8 @@ class CosyVoiceTTSEngine:
         mode_detail = (
             f"CosyVoice2-0.5B（{self.language}，{synth_mode}，{device_tag} {prec_tag}{emo_tag}）"
         )
+        if device_warning:
+            mode_detail = f"{mode_detail}；⚠ {device_warning}"
 
         return SynthesizedAudio(
             samples=samples,
@@ -1819,6 +1989,11 @@ class CosyVoiceTTSEngine:
             blend_applied=False,
             blend_fallback_reason="",
             synthesis_mode_detail=mode_detail,
+            backend=resolved.backend,
+            device=resolved.device,
+            device_name=resolved.gpu_name or "",
+            cache_hit=ref_cached,
+            warnings=(device_warning,) if device_warning else (),
         )
 
     async def synthesize_async(

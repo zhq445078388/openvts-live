@@ -141,14 +141,28 @@ def test_voice_mixer_dialog_stop_is_nonblocking_and_ignores_stale_callbacks(
         assert len(created) == 1
         old_worker = created[0]
         assert mixer._preview_buttons["normal"].text() == "停止试听"
+        dialog = mixer._preview_progress_dialog
+        assert dialog is not None and dialog.isVisible()
 
+        # Programmatic duplicate activation is blocked while the modal dialog is open.
         elapsed = _timed_click(mixer._preview_buttons["normal"])
+        assert elapsed < 0.2
+        assert len(created) == 1
+        assert old_worker.stop_called is False
+
+        # Cancelling from the modal dialog is non-blocking and keeps the worker alive
+        # until its thread really exits.
+        elapsed = _timed_click(dialog.cancel_btn)
         assert elapsed < 0.2
         assert old_worker.stop_called is True
         assert old_worker.wait_called is False
-        assert mixer._preview_worker is None
+        assert mixer._preview_worker is old_worker
         assert mixer._preview_buttons["normal"].text() == PREVIEW_BUTTON_LABELS["normal"]
         assert old_worker in vp_mod._ACTIVE_PREVIEW_WORKERS
+        assert dialog._state == "ending"
+
+        old_worker.finish(False, "试听已取消")
+        assert mixer._preview_worker is None
 
         mixer._preview_buttons["normal"].click()
         assert len(created) == 2
@@ -183,15 +197,24 @@ def test_voice_picker_widget_stop_is_nonblocking_and_ignores_stale_callbacks(
         assert len(created) == 1
         old_worker = created[0]
         assert picker.preview_btn.text() == "停止试听"
+        dialog = picker._preview_progress_dialog
+        assert dialog is not None and dialog.isVisible()
 
         elapsed = _timed_click(picker.preview_btn)
         assert elapsed < 0.2
+        assert len(created) == 1
+        assert old_worker.stop_called is False
+
+        elapsed = _timed_click(dialog.cancel_btn)
+        assert elapsed < 0.2
         assert old_worker.stop_called is True
         assert old_worker.wait_called is False
-        assert picker._preview_worker is None
+        assert picker._preview_worker is old_worker
         assert picker.preview_btn.text() == "试听"
-        assert picker.preview_status_label.text() == "试听已停止"
         assert old_worker in vp_mod._ACTIVE_PREVIEW_WORKERS
+        assert dialog._state == "ending"
+        old_worker.finish(False, "试听已取消")
+        assert picker._preview_worker is None
 
         picker.preview_btn.click()
         assert len(created) == 2
@@ -248,15 +271,24 @@ def test_track_voice_picker_dialog_stop_is_nonblocking_and_ignores_stale_callbac
         assert len(created) == 1
         old_worker = created[0]
         assert dialog.preview_btn.text() == "停止试听"
+        progress_dialog = dialog._preview_progress_dialog
+        assert progress_dialog is not None and progress_dialog.isVisible()
 
         elapsed = _timed_click(dialog.preview_btn)
         assert elapsed < 0.2
+        assert len(created) == 1
+        assert old_worker.stop_called is False
+
+        elapsed = _timed_click(progress_dialog.cancel_btn)
+        assert elapsed < 0.2
         assert old_worker.stop_called is True
         assert old_worker.wait_called is False
-        assert dialog._preview_worker is None
+        assert dialog._preview_worker is old_worker
         assert dialog.preview_btn.text() == "试听"
-        assert dialog.preview_status_label.text() == "试听已停止"
         assert old_worker in vp_mod._ACTIVE_PREVIEW_WORKERS
+        assert progress_dialog._state == "ending"
+        old_worker.finish(False, "试听已取消")
+        assert dialog._preview_worker is None
 
         dialog.preview_btn.click()
         assert len(created) == 2

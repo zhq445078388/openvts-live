@@ -71,6 +71,7 @@ from openvts_live.ui.widgets.voice_install_dialog import (
     TIER_FRIENDLY_ZH,
     VOICE_TIER_NAMES_ZH,
     VoiceEngineInstallWorker,
+    VoiceInstallProgressDialog,
     _append_log_path_hint,
     _append_voice_install_failure_log,
     _format_voicelab_install_error,
@@ -195,6 +196,10 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
         qwen_venv_dir: str = "",
         qwen_repos: tuple[str, ...] | None = None,
         data_root: str = "",
+        mirror_mode: str = "auto",
+        source_selection: Any | None = None,
+        custom_source_kind: str = "",
+        custom_source_url: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
@@ -207,6 +212,10 @@ class _VoiceLabInstallWorker(VoiceEngineInstallWorker):
             qwen_venv_dir=qwen_venv_dir,
             qwen_repos=qwen_repos or configured_repos(),
             data_root=data_root,
+            mirror_mode=mirror_mode,
+            source_selection=source_selection,
+            custom_source_kind=custom_source_kind,
+            custom_source_url=custom_source_url,
             script_resolver=lambda t: (
                 _resolve_bootstrap_qwen_tts_script()
                 if t == "xhigh"
@@ -2378,14 +2387,6 @@ class SettingsDialog(QDialog):
                 self.voicelab_cancel_btn.setVisible(False)
                 self.voicelab_install_btn.setEnabled(True)
                 return
-        cancel_event = threading.Event()
-        self.voicelab_install_btn.setEnabled(False)
-        self.voicelab_cancel_btn.setVisible(True)
-        self.voicelab_cancel_btn.setEnabled(True)
-        self.voicelab_progress_bar.setValue(0)
-        self.voicelab_progress_bar.setVisible(True)
-        self.voicelab_progress_label.setText("正在启动安装程序…")
-        self.voicelab_progress_label.setVisible(True)
         from openvts_live.storage.runtime_paths import resolve_console_python_exe
 
         raw_rt = str(self._config.audio.tts_runtime_dir or "").strip()
@@ -2395,23 +2396,45 @@ class SettingsDialog(QDialog):
         qwen_venv_dir = str(
             getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""
         ).strip()
-        worker = _VoiceLabInstallWorker(
+        self.voicelab_install_btn.setEnabled(False)
+        self.voicelab_cancel_btn.setVisible(False)
+        self.voicelab_progress_bar.setVisible(False)
+        self.voicelab_progress_label.setText("请选择下载来源并开始下载…")
+        self.voicelab_progress_label.setVisible(True)
+        dialog = VoiceInstallProgressDialog(
+            self,
+            tier=selected_tier,
             runtime_dir=runtime_dir,
             python_exe=resolve_console_python_exe(sys.executable),
-            cancel_event=cancel_event,
-            tier=selected_tier,
             qwen_venv_dir=qwen_venv_dir,
             qwen_repos=configured_repos(self._config.audio),
             data_root=str(self.repo.base_dir),
-            parent=None,
         )
-        _ACTIVE_VOICELAB_WORKERS.add(worker)
-        worker.finished.connect(lambda w=worker: _ACTIVE_VOICELAB_WORKERS.discard(w))
-        worker.finished.connect(worker.deleteLater)
-        worker.progress.connect(self._on_voicelab_progress)
-        worker.completed.connect(self._on_voicelab_completed)
-        self._voicelab_worker = worker
-        worker.start()
+        try:
+            ok, msg = dialog.run_install()
+        finally:
+            dialog.deleteLater()
+            self.voicelab_install_btn.setEnabled(True)
+        from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
+
+        invalidate_gpu_runtime_cache()
+        if ok:
+            from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
+
+            refresh_voicelab_import_paths(self._config.audio.tts_runtime_dir)
+            self.voicelab_progress_label.setText(
+                msg or "语音引擎已就绪，保存设置后立即生效。"
+            )
+            self.voicelab_progress_label.setVisible(True)
+            tier_value = str(selected_tier)
+            if tier_value == str(self.tts_tier_combo.currentData() or "").strip().lower():
+                self._prev_tts_tier = tier_value
+            self.voice_pack_changed.emit(True)
+        elif msg:
+            self.voicelab_progress_label.setText(msg)
+            self.voicelab_progress_label.setVisible(True)
+        self._refresh_voicelab_status()
+        self._refresh_tts_device_hint()
 
     def _on_voicelab_cancel_clicked(self) -> None:
         if self._voicelab_worker is not None:
@@ -2424,6 +2447,38 @@ class SettingsDialog(QDialog):
             self.voicelab_progress_bar.setValue(min(100, pct))
         if message:
             self.voicelab_progress_label.setText(message)
+
+    def _on_voicelab_progress_detail(self, snapshot: object) -> None:
+        from openvts_live.storage.download_sources import (
+            InstallProgressSnapshot,
+            format_bytes_amount,
+            format_speed_amount,
+        )
+
+        if not isinstance(snapshot, InstallProgressSnapshot):
+            return
+        parts: list[str] = []
+        if snapshot.package_total_bytes and snapshot.package_downloaded_bytes is not None:
+            parts.append(
+                f"整包 {format_bytes_amount(snapshot.package_downloaded_bytes)} / "
+                f"{format_bytes_amount(snapshot.package_total_bytes)}"
+            )
+        elif snapshot.package_downloaded_bytes is not None:
+            parts.append(
+                f"整包已下载 {format_bytes_amount(snapshot.package_downloaded_bytes)}（总大小未知）"
+            )
+        if snapshot.current_file:
+            parts.append(
+                f"当前文件 {snapshot.current_file} "
+                f"{format_bytes_amount(snapshot.file_downloaded_bytes)}"
+            )
+        speed = format_speed_amount(snapshot.speed_bps)
+        if speed:
+            parts.append(f"速度 {speed}")
+        if snapshot.actual_source:
+            parts.append(f"实际来源 {snapshot.actual_source}")
+        if parts:
+            self.voicelab_progress_label.setToolTip(" · ".join(parts))
 
     def _on_voicelab_completed(self, report: object) -> None:
         data = report if isinstance(report, dict) else {}

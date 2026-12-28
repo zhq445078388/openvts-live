@@ -33,6 +33,26 @@ def _clamp_speed_multiplier(multiplier: float) -> float:
     return max(_MIN_SPEED_MULTIPLIER, min(_MAX_SPEED_MULTIPLIER, float(multiplier)))
 
 
+def describe_exception(exc: BaseException) -> str:
+    """Return a non-empty user-facing detail for any synthesis exception.
+
+    Some audio backends raise exceptions without message text (for example
+    ``librosa``/``audioread`` ``NoBackendError()`` when an undecoded M4A reaches
+    the speaker extractor). Falling back to the exception type prevents the UI
+    from showing a bare ``语音引擎合成失败：`` with no reason.
+    """
+    detail = str(exc).strip()
+    if detail:
+        return detail
+    name = type(exc).__name__
+    if name == "NoBackendError":
+        return (
+            "缺少可用的音频解码后端（NoBackendError）。"
+            "请改用 WAV 参考音频，或到「设置 → 声音与弹幕」点击「重新检查 / 修复」。"
+        )
+    return f"{name}（无详细错误信息）"
+
+
 @dataclass(frozen=True, slots=True)
 class SynthesizedAudio:
     """Synthesized mono float32 PCM waveform with provenance metadata."""
@@ -46,6 +66,11 @@ class SynthesizedAudio:
     blend_applied: bool = False
     blend_fallback_reason: str = ""
     synthesis_mode_detail: str = ""
+    backend: str = ""
+    device: str = ""
+    device_name: str = ""
+    cache_hit: bool | None = None
+    warnings: tuple[str, ...] = ()
 
 
 def _split_syllables(text: str) -> list[tuple[str, float]]:

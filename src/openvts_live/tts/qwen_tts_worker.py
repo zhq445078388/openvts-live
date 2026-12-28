@@ -144,6 +144,31 @@ def _detect_torch_info(torch_mod: Any, requested_device: str) -> dict[str, Any]:
     }
 
 
+def _device_fallback_warning(requested_device: str, info: dict[str, Any]) -> str:
+    requested = (requested_device or "").strip().lower()
+    actual = str(info.get("backend") or "cpu").strip().lower()
+    if not requested or requested == "cpu":
+        return ""
+    if requested == "auto":
+        requested = "gpu"
+    if requested == "gpu":
+        matches = actual in ("cuda", "rocm")
+    elif requested.startswith("cuda"):
+        matches = actual == "cuda"
+    elif requested.startswith("rocm") or requested.startswith("hip"):
+        matches = actual == "rocm"
+    else:
+        matches = actual != "cpu"
+    if matches and actual != "cpu":
+        return ""
+    if actual == "cpu":
+        return (
+            "请求使用显卡加速，但超高档推理实际回落到 CPU，生成会明显变慢；"
+            "请检查 PyTorch 显卡后端和驱动，或明确选择 CPU。"
+        )
+    return f"请求的推理后端为 {requested_device}，实际使用 {actual}。"
+
+
 @contextlib.contextmanager
 def _rocm_miopen_context(torch_mod: Any, backend: str) -> Iterator[None]:
     """Apply MIOpen toggle on AMD ROCm controlled by ``OPENVTS_QWEN_ROCM_USE_MIOPEN``.
@@ -238,7 +263,7 @@ def _extract_first_audio(result: Any) -> tuple[Any, int]:
 
 def _reference_audio(path: Path) -> str | tuple[Any, int]:
     """Decode AAC in-process even when Windows has no ffmpeg executable."""
-    if path.suffix.lower() not in (".m4a", ".aac", ".mp4"):
+    if path.suffix.lower() not in (".m4a", ".aac", ".mp4", ".webm"):
         return str(path)
     try:
         import av
@@ -247,17 +272,41 @@ def _reference_audio(path: Path) -> str | tuple[Any, int]:
         return str(path)
     import numpy as np
 
-    with av.open(str(path)) as container:
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=24000)
-        chunks = [
-            part.to_ndarray().reshape(-1)
-            for frame in container.decode(audio=0)
-            for part in resampler.resample(frame)
-        ]
-        chunks.extend(part.to_ndarray().reshape(-1) for part in resampler.resample(None))
+    def _collect(parts: Any) -> None:
+        if parts is None:
+            return
+        if not isinstance(parts, (list, tuple)):
+            parts = [parts]
+        for part in parts:
+            arr = np.asarray(part.to_ndarray(), dtype=np.float32).reshape(-1)
+            if arr.size:
+                chunks.append(arr)
+
+    chunks: list[Any] = []
+    try:
+        with av.open(str(path)) as container:
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            if not audio_streams:
+                raise ValueError("录音中没有可用的音频，请更换素材。")
+            resampler = av.audio.resampler.AudioResampler(
+                format="flt",
+                layout="mono",
+                rate=24000,
+            )
+            for frame in container.decode(audio_streams[0]):
+                _collect(resampler.resample(frame))
+            _collect(resampler.resample(None))
+    except Exception as exc:
+        detail = str(exc).strip() or type(exc).__name__
+        raise ValueError(
+            f"无法解码参考音频文件（{path.suffix or '未知格式'}）：{path.name}。（{detail}）"
+        ) from exc
     if not chunks:
         raise ValueError("录音中没有可用的音频，请更换素材。")
-    return np.concatenate(chunks), 24000
+    samples = np.concatenate(chunks).astype(np.float32, copy=False)
+    if samples.size == 0 or float(np.max(np.abs(samples))) < 1e-7:
+        raise ValueError("录音中没有可用的音频，请更换素材。")
+    return samples, 24000
 
 
 def _extract_prompt_item(raw_prompt: Any) -> Any:
@@ -329,6 +378,7 @@ class QwenWorkerState:
         model_loader: Callable[..., Any] | None = None,
         prompt_item_cls: type[Any] | None = None,
         torch_module: Any | None = None,
+        progress_reporter: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.custom_model_id = (
             custom_model_id
@@ -360,9 +410,45 @@ class QwenWorkerState:
         self._torch_mod = torch_module
         self._custom_model: Any | None = None
         self._base_model: Any | None = None
+        self._custom_model_id_loaded = ""
+        self._base_model_id_loaded = ""
+        self._device_warning_logged = False
+        self._progress_reporter = progress_reporter
+        self._active_request_id: Any = None
         self._device_info: dict[str, Any] | None = None
         self._prompt_cache: OrderedDict[tuple[str, str, bool], Any] = OrderedDict()
         self._should_exit = False
+
+    def _emit_progress(self, stage: str, message: str, **fields: Any) -> None:
+        reporter = self._progress_reporter
+        if reporter is None:
+            return
+        payload = {
+            "id": self._active_request_id,
+            "event": "stage",
+            "stage": stage,
+            "message": message,
+        }
+        for key, value in fields.items():
+            if value is not None and value != "":
+                payload[key] = value
+        with contextlib.suppress(Exception):
+            reporter(payload)
+
+    def _device_warning(self) -> str:
+        return _device_fallback_warning(self.requested_device, self._get_device_info())
+
+    def _maybe_log_device_warning(self, info: dict[str, Any]) -> str:
+        warning = _device_fallback_warning(self.requested_device, info)
+        if warning and not self._device_warning_logged:
+            self._device_warning_logged = True
+            logger.warning(
+                "Qwen3-TTS requested_device=%s but resolved backend=%s device=%s",
+                self.requested_device,
+                info.get("backend"),
+                info.get("device"),
+            )
+        return warning
 
     def _get_torch(self) -> Any:
         if self._torch_mod is None:
@@ -409,8 +495,10 @@ class QwenWorkerState:
     def _unload_model(self, mode: str) -> None:
         if mode == "custom_voice":
             self._custom_model = None
+            self._custom_model_id_loaded = ""
         elif mode == "base":
             self._base_model = None
+            self._base_model_id_loaded = ""
             self._prompt_cache.clear()
         gc.collect()
         if self._torch_mod is not None:
@@ -438,23 +526,64 @@ class QwenWorkerState:
 
     def _ensure_model(self, mode: str, model_id_override: str = "") -> tuple[Any, str, float]:
         t0 = time.perf_counter()
+        info = self._get_device_info()
+        backend = str(info.get("backend") or "cpu")
+        device = str(info.get("device") or "cpu")
+        warning = self._maybe_log_device_warning(info)
         if mode == "custom_voice":
             target_id = model_id_override.strip() or self.custom_model_id
-            if self._custom_model is not None:
+            if self._custom_model is not None and self._custom_model_id_loaded == target_id:
+                self._emit_progress(
+                    "model_reuse",
+                    "正在复用已加载的超高档模型…",
+                    backend=backend,
+                    device=device,
+                    device_name=str(info.get("gpu_name") or ""),
+                    requested_device=self.requested_device,
+                    cache_kind="model",
+                    cache_hit=True,
+                    warning=warning,
+                )
                 return self._custom_model, target_id, 0.0
+            if self._custom_model is not None:
+                self._unload_model("custom_voice")
             if self._base_model is not None and self._should_evict_other():
                 self._unload_model("base")
         else:
             target_id = model_id_override.strip() or self.base_model_id
-            if self._base_model is not None:
+            if self._base_model is not None and self._base_model_id_loaded == target_id:
+                self._emit_progress(
+                    "model_reuse",
+                    "正在复用已加载的超高档模型…",
+                    backend=backend,
+                    device=device,
+                    device_name=str(info.get("gpu_name") or ""),
+                    requested_device=self.requested_device,
+                    cache_kind="model",
+                    cache_hit=True,
+                    warning=warning,
+                )
                 return self._base_model, target_id, 0.0
+            if self._base_model is not None:
+                self._unload_model("base")
             if self._custom_model is not None and self._should_evict_other():
                 self._unload_model("custom_voice")
 
         torch_mod = self._get_torch()
-        info = self._get_device_info()
-        device = str(info["device"])
         dtype = torch_mod.bfloat16 if info["backend"] != "cpu" else torch_mod.float32
+
+        mode_label = "声音克隆" if mode == "base" else "内置声音"
+        self._emit_progress(
+            "model_load",
+            f"正在加载超高档{mode_label}模型（首次较慢）…",
+            backend=backend,
+            device=device,
+            device_name=str(info.get("gpu_name") or ""),
+            requested_device=self.requested_device,
+            cache_kind="model",
+            cache_hit=False,
+            warning=warning,
+        )
 
         if self._model_loader is not None:
             model = self._model_loader(
@@ -469,9 +598,23 @@ class QwenWorkerState:
 
         if mode == "custom_voice":
             self._custom_model = model
+            self._custom_model_id_loaded = target_id
         else:
             self._base_model = model
+            self._base_model_id_loaded = target_id
         load_ms = (time.perf_counter() - t0) * 1000.0
+        self._emit_progress(
+            "model_loaded",
+            "超高档语音模型已加载…",
+            backend=backend,
+            device=device,
+            device_name=str(info.get("gpu_name") or ""),
+            requested_device=self.requested_device,
+            cache_kind="model",
+            cache_hit=False,
+            warning=warning,
+            elapsed_ms=round(load_ms, 2),
+        )
         return model, target_id, load_ms
 
     def _resolve_speaker(self, model: Any, requested: str, qwen_lang: str) -> str:
@@ -502,6 +645,8 @@ class QwenWorkerState:
         audio_path: Path,
         ref_text: str,
         x_vector_only: bool,
+        *,
+        progress: Callable[[bool], None] | None = None,
     ) -> tuple[Any, bool]:
         file_hash = _sha256_file(audio_path)
         text_hash = _sha256_text(ref_text if not x_vector_only else "")
@@ -509,7 +654,12 @@ class QwenWorkerState:
         cached = self._prompt_cache.get(key)
         if cached is not None:
             self._prompt_cache.move_to_end(key)
+            if progress is not None:
+                progress(True)
             return cached, True
+
+        if progress is not None:
+            progress(False)
 
         kwargs: dict[str, Any] = {
             "ref_audio": _reference_audio(audio_path),
@@ -595,14 +745,45 @@ class QwenWorkerState:
         output_path: Path | None = None
 
         t_start = time.perf_counter()
-        model, resolved_model_id, load_ms = self._ensure_model(model_key, model_id_override)
         info = self._get_device_info()
         torch_mod = self._get_torch()
         backend = str(info["backend"])
+        device = str(info["device"])
+        device_warning = self._maybe_log_device_warning(info)
+        self._emit_progress(
+            "device",
+            "正在检查超高档推理设备…",
+            backend=backend,
+            device=device,
+            device_name=str(info.get("gpu_name") or ""),
+            requested_device=self.requested_device,
+            warning=device_warning,
+        )
+        model, resolved_model_id, load_ms = self._ensure_model(model_key, model_id_override)
 
         cache_hit = False
         clone_mode = ""
         resolved_speaker = ""
+        reference_ms = 0.0
+        generate_ms = 0.0
+
+        def _reference_progress(hit: bool, index: int, total: int) -> None:
+            message = (
+                "正在复用已缓存的参考音色特征…"
+                if hit
+                else "正在提取参考音色特征（首次可能较慢）…"
+            )
+            self._emit_progress(
+                "reference",
+                message,
+                backend=backend,
+                device=device,
+                requested_device=self.requested_device,
+                cache_kind="reference",
+                cache_hit=hit,
+                reference_index=index,
+                reference_count=total,
+            )
 
         try:
             with _rocm_miopen_context(torch_mod, backend):
@@ -617,27 +798,53 @@ class QwenWorkerState:
                     }
                     if instruct:
                         gen_kwargs["instruct"] = instruct
+                    self._emit_progress(
+                        "synthesis",
+                        "正在合成试听音频…",
+                        backend=backend,
+                        device=device,
+                        requested_device=self.requested_device,
+                    )
+                    t_gen0 = time.perf_counter()
                     if hasattr(torch_mod, "inference_mode"):
                         with torch_mod.inference_mode():
                             result = model.generate_custom_voice(**gen_kwargs)
                     else:
                         result = model.generate_custom_voice(**gen_kwargs)
+                    generate_ms += (time.perf_counter() - t_gen0) * 1000.0
                 else:
                     if len(valid_tracks) == 1:
                         audio_path, _w, ref_text = valid_tracks[0]
                         use_xvec = not bool(ref_text)
                         clone_mode = "x_vector_only" if use_xvec else "icl"
+                        t_ref0 = time.perf_counter()
                         prompt_item, cache_hit = self._get_or_create_prompt(
-                            model, audio_path, ref_text, use_xvec
+                            model,
+                            audio_path,
+                            ref_text,
+                            use_xvec,
+                            progress=lambda hit: _reference_progress(hit, 1, 1),
                         )
+                        reference_ms += (time.perf_counter() - t_ref0) * 1000.0
                         prompt_arg = [prompt_item]
                     else:
                         clone_mode = "multitrack_blend"
                         prompt_items: list[Any] = []
                         weights: list[float] = []
                         all_hits = True
-                        for audio_path, w, _rt in valid_tracks:
-                            item, hit = self._get_or_create_prompt(model, audio_path, "", True)
+                        track_total = len(valid_tracks)
+                        for idx, (audio_path, w, _rt) in enumerate(valid_tracks, start=1):
+                            t_ref0 = time.perf_counter()
+                            item, hit = self._get_or_create_prompt(
+                                model,
+                                audio_path,
+                                "",
+                                True,
+                                progress=lambda h, i=idx, n=track_total: _reference_progress(
+                                    h, i, n
+                                ),
+                            )
+                            reference_ms += (time.perf_counter() - t_ref0) * 1000.0
                             all_hits = all_hits and hit
                             prompt_items.append(item)
                             weights.append(w)
@@ -650,11 +857,21 @@ class QwenWorkerState:
                         "language": qwen_lang,
                         "voice_clone_prompt": prompt_arg,
                     }
+                    self._emit_progress(
+                        "synthesis",
+                        "正在合成试听音频…",
+                        backend=backend,
+                        device=device,
+                        requested_device=self.requested_device,
+                        clone_mode=clone_mode,
+                    )
+                    t_gen0 = time.perf_counter()
                     if hasattr(torch_mod, "inference_mode"):
                         with torch_mod.inference_mode():
                             result = model.generate_voice_clone(**gen_kwargs)
                     else:
                         result = model.generate_voice_clone(**gen_kwargs)
+                    generate_ms += (time.perf_counter() - t_gen0) * 1000.0
 
             wav_arr, sample_rate = _extract_first_audio(result)
 
@@ -682,6 +899,8 @@ class QwenWorkerState:
             "elapsed_ms": round(elapsed_ms, 2),
             "load_ms": round(load_ms, 2),
             "synth_ms": round(synth_ms, 2),
+            "reference_ms": round(reference_ms, 2),
+            "generate_ms": round(generate_ms, 2),
             "model_mode": mode,
             "model_id": resolved_model_id,
             "speaker": resolved_speaker,
@@ -693,7 +912,10 @@ class QwenWorkerState:
             "custom_model_loaded": self._custom_model is not None,
             "base_model_loaded": self._base_model is not None,
             "backend": backend,
-            "device": str(info["device"]),
+            "device": device,
+            "requested_device": self.requested_device,
+            "device_warning": device_warning,
+            "device_name": str(info.get("gpu_name") or ""),
             "miopen_enabled": (
                 _env_truthy("OPENVTS_QWEN_ROCM_USE_MIOPEN", default=False)
                 if backend == "rocm"
@@ -705,6 +927,7 @@ class QwenWorkerState:
         """Handle a single JSON-line command and attach the caller's ``id``."""
         req_id = req.get("id")
         cmd = str(req.get("cmd") or "").strip().lower()
+        self._active_request_id = req_id
         try:
             if cmd == "ping":
                 payload: dict[str, Any] = {"ok": True, "pong": True, "pid": os.getpid()}
@@ -757,6 +980,7 @@ class QwenWorkerState:
         payload.setdefault("base_model_loaded", self._base_model is not None)
         if req_id is not None:
             payload["id"] = req_id
+        self._active_request_id = None
         return payload
 
     @property
@@ -770,6 +994,12 @@ def _send_response(payload: dict[str, Any]) -> None:
     _PROTOCOL_OUT.flush()
 
 
+def _send_progress(payload: dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False)
+    _PROTOCOL_OUT.write(line + "\n")
+    _PROTOCOL_OUT.flush()
+
+
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
@@ -777,7 +1007,7 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     logging.getLogger("sox").setLevel(logging.ERROR)
-    state = QwenWorkerState()
+    state = QwenWorkerState(progress_reporter=_send_progress)
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

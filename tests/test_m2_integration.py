@@ -548,6 +548,8 @@ async def test_subtitle_broadcaster_stalled_client_times_out_and_isolates() -> N
 
 def test_voice_mixer_preview_reject_and_accept_never_leaks_qthread(tmp_path: Path) -> None:
     """P1-2 regression: rejecting or accepting during preview stops & cleans up QThread safely."""
+    import time
+
     from PySide6.QtWidgets import QApplication
 
     from openvts_live.ui.widgets import voice_picker as vp_mod
@@ -563,6 +565,10 @@ def test_voice_mixer_preview_reject_and_accept_never_leaks_qthread(tmp_path: Pat
             dlg.reject()
         else:
             dlg.accept()
+        deadline = time.monotonic() + 3.0
+        while dlg._preview_worker is not None and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
         app.processEvents()
         assert dlg._preview_worker is None
     assert not vp_mod._ACTIVE_PREVIEW_WORKERS

@@ -4,22 +4,27 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import inspect
 import os
 import re
 import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QVBoxLayout,
     QWidget,
@@ -27,6 +32,26 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import PushButton
 
 from openvts_live.storage import qwen_models
+from openvts_live.storage.download_sources import (
+    CUSTOM_SOURCE_KINDS,
+    CUSTOM_SOURCE_LABELS,
+    MIRROR_LABELS,
+    MIRROR_MODES,
+    DownloadSourceSelection,
+    InstallProgressSnapshot,
+    derive_data_root,
+    existing_custom_sources,
+    extract_redacted_sources,
+    format_bytes_amount,
+    format_speed_amount,
+    normalize_mirror_mode,
+    parse_download_progress_fields,
+    parse_package_progress_fields,
+    read_saved_source_selection,
+    redact_source_url,
+    save_source_selection,
+    validate_custom_source_url,
+)
 from openvts_live.storage.model_downloader import voicelab_runtime_status
 from openvts_live.storage.runtime_paths import (
     resolve_bootstrap_qwen_tts_script,
@@ -40,6 +65,35 @@ from openvts_live.ui.widgets.confirm import ask_confirm
 
 # Shared active worker pool so shutdown draining catches both SettingsDialog and modal installs.
 _ACTIVE_VOICE_INSTALL_WORKERS: set[VoiceEngineInstallWorker] = set()
+_ACTIVE_INSTALL_DIALOGS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
+def _install_worker_running() -> bool:
+    for worker in list(_ACTIVE_VOICE_INSTALL_WORKERS):
+        try:
+            if worker.isRunning():
+                return True
+        except RuntimeError:
+            _ACTIVE_VOICE_INSTALL_WORKERS.discard(worker)
+    return False
+
+
+def _other_install_in_progress(current: Any | None = None) -> bool:
+    if _install_worker_running():
+        return True
+    for dialog in list(_ACTIVE_INSTALL_DIALOGS):
+        if dialog is current:
+            continue
+        try:
+            if getattr(dialog, "_started", False) and not getattr(dialog, "_finished", True):
+                return True
+            if getattr(dialog, "isVisible", lambda: False)() and not getattr(
+                dialog, "_finished", True
+            ):
+                return True
+        except RuntimeError:
+            _ACTIVE_INSTALL_DIALOGS.discard(dialog)
+    return False
 
 VOICE_TIER_NAMES_ZH: dict[str, str] = {
     "low": "低档语音",
@@ -132,13 +186,17 @@ def _format_voicelab_install_error(
         return s
 
     chosen = _clean(last_error)
+    if chosen.startswith(("[SRC]", "[PKG]")):
+        chosen = ""
     if _is_voicelab_noise_line(chosen):
         chosen = ""
         for raw in reversed(lines):
             cand = _clean(raw)
             if _is_voicelab_noise_line(cand):
                 continue
-            if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]", "[DL]")):
+            if cand.startswith(
+                ("[PROGRESS]", "[STAGE]", "[READY]", "[DL]", "[SRC]", "[PKG]")
+            ):
                 continue
             if _VOICELAB_ERROR_LINE_RE.match(cand):
                 chosen = cand
@@ -148,12 +206,20 @@ def _format_voicelab_install_error(
                 cand = _clean(raw)
                 if _is_voicelab_noise_line(cand):
                     continue
-                if cand.startswith(("[PROGRESS]", "[STAGE]", "[READY]", "[DL]")):
+                if cand.startswith(
+                    ("[PROGRESS]", "[STAGE]", "[READY]", "[DL]", "[SRC]", "[PKG]")
+                ):
                     continue
                 chosen = cand
                 break
     if not chosen:
         chosen = f"退出码 {exit_code}"
+    try:
+        from openvts_live.storage.updater import redact_sensitive_text
+
+        chosen = redact_sensitive_text(chosen)
+    except Exception:
+        pass
 
     resolved_log: Path | None = None
     if log_path is not None:
@@ -281,23 +347,24 @@ def _format_speed_bps(speed_bps: int) -> str:
 
 def format_download_progress_line(line: str) -> tuple[int | None, str] | None:
     """Parse a ``[DL] file=... received=... total=... speed_bps=... pct=...`` line."""
-    stripped = str(line or "").strip()
-    if not stripped.startswith("[DL]"):
+    parsed = parse_download_progress_line(line)
+    if parsed is None:
         return None
-    body = stripped.removeprefix("[DL]").strip()
-    fields = dict(_DL_KV_RE.findall(body))
-    filename = fields.get("file", "").strip().strip('"').strip("'")
-    if not filename or "received" not in fields:
-        return None
-    try:
-        received = max(0, int(fields["received"]))
-        total = max(0, int(fields.get("total", "0")))
-        speed_bps = max(0, int(fields.get("speed_bps", "0")))
-        pct_raw = fields.get("pct")
-        pct_val = int(pct_raw) if pct_raw is not None else None
-    except ValueError:
-        return None
+    _snapshot, pct, text = parsed
+    return pct, text
 
+
+def parse_download_progress_line(
+    line: str,
+) -> tuple[InstallProgressSnapshot, int | None, str] | None:
+    fields = parse_download_progress_fields(line)
+    if fields is None:
+        return None
+    filename = str(fields["file"])
+    received = int(fields["received"])
+    total = int(fields["total"])
+    speed_bps = int(fields["speed_bps"])
+    pct_val = fields.get("pct")
     received_mb = received / (1024 * 1024)
     speed_str = _format_speed_bps(speed_bps)
     if total > 0:
@@ -311,7 +378,16 @@ def format_download_progress_line(line: str) -> tuple[int | None, str] | None:
         pct = max(0, min(100, pct_val))
     elif total > 0:
         pct = max(0, min(100, int(round(received * 100 / total))))
-    return pct, text
+    snapshot = InstallProgressSnapshot(
+        stage="正在下载",
+        current_file=filename,
+        file_downloaded_bytes=received,
+        file_total_bytes=total if total > 0 else None,
+        file_percent=pct,
+        speed_bps=speed_bps if speed_bps > 0 else None,
+        busy=True,
+    )
+    return snapshot, pct, text
 
 
 def friendly_install_stage_text(stage: str) -> str:
@@ -539,6 +615,7 @@ class VoiceEngineInstallWorker(QThread):
     """Unified background installer worker for ``low`` / ``medium`` / ``high`` / ``xhigh``."""
 
     progress = Signal(int, str)
+    progress_detail = Signal(object)
     completed = Signal(object)
 
     def __init__(
@@ -554,6 +631,10 @@ class VoiceEngineInstallWorker(QThread):
         qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
         data_root: str = "",
         script_resolver: Callable[[str], Path | None] | None = None,
+        mirror_mode: str = "auto",
+        source_selection: DownloadSourceSelection | None = None,
+        custom_source_kind: str = "",
+        custom_source_url: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -564,6 +645,32 @@ class VoiceEngineInstallWorker(QThread):
         self._data_root = str(data_root or "").strip()
         self._script_resolver = script_resolver
         self._qwen_repos = qwen_repos
+        if source_selection is None:
+            source_selection = DownloadSourceSelection(
+                mode=normalize_mirror_mode(mirror_mode),
+                custom_kind=custom_source_kind,
+                custom_url=custom_source_url,
+            )
+        try:
+            self._source_selection = source_selection.normalized()
+        except ValueError:
+            self._source_selection = DownloadSourceSelection(
+                mode=normalize_mirror_mode(mirror_mode)
+            )
+        self._mirror_mode = self._source_selection.script_mirror_mode
+        self._selected_source_text = self._source_selection.selected_display()
+        self._actual_source_text = ""
+        self._stage_text = "正在准备安装环境，请稍候…"
+        self._stage_percent: int | None = None
+        self._package_downloaded_bytes: int | None = None
+        self._package_total_bytes: int | None = None
+        self._current_file = ""
+        self._current_file_received: int | None = None
+        self._current_file_total: int | None = None
+        self._current_file_percent: int | None = None
+        self._speed_bps: int | None = None
+        self._file_bytes: dict[str, int] = {}
+        self._file_totals: dict[str, int] = {}
 
         if tier is not None:
             norm_tier = normalize_tts_tier(tier)
@@ -601,6 +708,56 @@ class VoiceEngineInstallWorker(QThread):
     @property
     def tier(self) -> str:
         return self._tier
+
+    @property
+    def source_selection(self) -> DownloadSourceSelection:
+        return self._source_selection
+
+    @property
+    def selected_source_label(self) -> str:
+        return self._selected_source_text
+
+    def _snapshot(self, **updates: Any) -> InstallProgressSnapshot:
+        values: dict[str, Any] = {
+            "stage": self._stage_text,
+            "stage_percent": self._stage_percent,
+            "package_downloaded_bytes": self._package_downloaded_bytes,
+            "package_total_bytes": self._package_total_bytes,
+            "current_file": self._current_file,
+            "file_downloaded_bytes": self._current_file_received,
+            "file_total_bytes": self._current_file_total,
+            "file_percent": self._current_file_percent,
+            "speed_bps": self._speed_bps,
+            "selected_source": self._selected_source_text,
+            "actual_source": self._actual_source_text,
+            "busy": True,
+        }
+        values.update(updates)
+        return InstallProgressSnapshot(**values)
+
+    def _emit_detail(self, snapshot: InstallProgressSnapshot | None = None) -> None:
+        self.progress_detail.emit(snapshot if snapshot is not None else self._snapshot())
+
+    def _set_source_selection(self, selection: DownloadSourceSelection) -> None:
+        self._source_selection = selection.normalized()
+        self._mirror_mode = self._source_selection.script_mirror_mode
+        self._selected_source_text = self._source_selection.selected_display()
+
+    def _source_env_for_child(self, base_env: Mapping[str, str]) -> dict[str, str]:
+        env = dict(base_env)
+        mode = self._source_selection.mode
+        if mode in ("cn", "global"):
+            for key in (
+                "OPENVTS_PIP_INDEX",
+                "OPENVTS_GITHUB_MIRROR",
+                "HF_ENDPOINT",
+                "OPENVTS_ROCM_INDEX",
+            ):
+                env.pop(key, None)
+        elif mode == "custom":
+            env.update(self._source_selection.env_overrides())
+        env["OPENVTS_MIRROR_MODE"] = self._mirror_mode
+        return env
 
     def _kill_proc(
         self,
@@ -666,7 +823,7 @@ class VoiceEngineInstallWorker(QThread):
             "-DeviceMode",
             self._device_mode,
             "-MirrorMode",
-            "auto",
+            self._mirror_mode,
         ]
         if self._tier != "xhigh" and self._with_cosyvoice:
             cmd.append("-WithCosyVoice")
@@ -744,10 +901,24 @@ class VoiceEngineInstallWorker(QThread):
 
     def _download_qwen_models(self, status: dict[str, Any], *, repair: bool = False) -> None:
         try:
+            selection = self._source_selection
+            status_endpoint = str(status.get("hf_endpoint", "") or "").strip()
+            endpoint_arg = ""
+            custom_hf = ""
+            if selection.mode == "auto":
+                endpoint_arg = status_endpoint
+            elif selection.mode == "custom" and selection.custom_kind == "hf":
+                custom_hf = selection.custom_url or str(os.environ.get("HF_ENDPOINT", "")).strip()
+            elif selection.mode == "custom":
+                custom_hf = str(os.environ.get("HF_ENDPOINT", "")).strip()
             qwen_models.download_models(
                 Path(self._runtime_dir).expanduser(), self._qwen_repos,
-                status.get("hf_endpoint", ""), self._cancel_event, self.progress.emit,
+                endpoint_arg, self._cancel_event, self.progress.emit,
                 repair=repair,
+                mirror_mode=self._mirror_mode,
+                custom_endpoint=custom_hf,
+                selected_source=self._selected_source_text,
+                progress_detail=self._emit_detail,
             )
             status = self._check_status()
             if self._cancel_event.is_set():
@@ -810,6 +981,86 @@ class VoiceEngineInstallWorker(QThread):
             }
         )
 
+    def _reset_progress_state(self) -> None:
+        self._actual_source_text = ""
+        self._stage_text = "正在准备安装环境，请稍候…"
+        self._stage_percent = None
+        self._package_downloaded_bytes = None
+        self._package_total_bytes = None
+        self._current_file = ""
+        self._current_file_received = None
+        self._current_file_total = None
+        self._current_file_percent = None
+        self._speed_bps = None
+        self._file_bytes.clear()
+        self._file_totals.clear()
+
+    def _handle_stdout_line(self, line: str) -> bool:
+        stripped = str(line or "").strip()
+        if not stripped:
+            return False
+        if stripped.startswith("[DL]"):
+            parsed = parse_download_progress_line(stripped)
+            if parsed is None:
+                return False
+            snapshot, dl_pct, dl_text = parsed
+            filename = snapshot.current_file
+            received = snapshot.file_downloaded_bytes or 0
+            total = snapshot.file_total_bytes or 0
+            self._file_bytes[filename] = max(self._file_bytes.get(filename, 0), received)
+            if total > 0:
+                self._file_totals[filename] = total
+            self._package_downloaded_bytes = sum(self._file_bytes.values())
+            self._current_file = filename
+            self._current_file_received = received
+            self._current_file_total = total if total > 0 else None
+            self._current_file_percent = snapshot.file_percent
+            self._speed_bps = snapshot.speed_bps
+            self._stage_text = f"正在下载 {filename}"
+            self.progress.emit(dl_pct if dl_pct is not None else -1, dl_text)
+            self._emit_detail()
+            return True
+        if stripped.startswith("[PKG]"):
+            package = parse_package_progress_fields(stripped)
+            if package is None:
+                return False
+            self._package_downloaded_bytes = package["received"]
+            self._package_total_bytes = package["total"] if package["total"] > 0 else None
+            self._emit_detail()
+            return True
+        if stripped.startswith("[SRC]"):
+            body = stripped.removeprefix("[SRC]").strip()
+            if body.lower().startswith("actual="):
+                body = body.split("=", 1)[1].strip()
+            actual = extract_redacted_sources(body) or redact_source_url(body)
+            if actual:
+                self._actual_source_text = actual
+                self._emit_detail()
+            return True
+        progress_match = _PROGRESS_RE.match(stripped)
+        if progress_match:
+            percent = max(0, min(100, int(progress_match.group(1))))
+            message = progress_match.group(2).strip()
+            self._stage_percent = percent
+            if message:
+                self._stage_text = friendly_install_stage_text(message)
+            self.progress.emit(percent, message)
+            self._emit_detail()
+            return True
+        if stripped.startswith("[STAGE]"):
+            raw_stage = stripped.removeprefix("[STAGE]").strip()
+            stage = friendly_install_stage_text(raw_stage)
+            if stage:
+                self._stage_text = stage
+            sources = extract_redacted_sources(raw_stage)
+            if sources:
+                self._actual_source_text = sources
+            if stage:
+                self.progress.emit(-1, stage)
+            self._emit_detail()
+            return True
+        return False
+
     def run(self) -> None:
         if self._cancel_event.is_set():
             self._emit_cancelled()
@@ -823,6 +1074,8 @@ class VoiceEngineInstallWorker(QThread):
         if migration_message:
             self._emit_prelaunch_failure(migration_message)
             return
+        self._reset_progress_state()
+        self._emit_detail()
         if self._tier == "xhigh":
             status = self._check_status()
             if status.get("external_missing"):
@@ -902,7 +1155,7 @@ class VoiceEngineInstallWorker(QThread):
                 "voice_install",
                 info=f"tier={self._tier}",
             )
-            child_env = os.environ.copy()
+            child_env = self._source_env_for_child(os.environ)
             child_env["OPENVTS_OPERATION_LOCK_TOKEN"] = lock_token
             kwargs["env"] = child_env
             proc = subprocess.Popen(cmd, **kwargs)
@@ -927,24 +1180,16 @@ class VoiceEngineInstallWorker(QThread):
                 recent_lines.append(line)
                 if len(recent_lines) > 120:
                     recent_lines.pop(0)
-                dl_parsed = format_download_progress_line(line)
-                if dl_parsed is not None:
-                    dl_pct, dl_text = dl_parsed
-                    self.progress.emit(dl_pct if dl_pct is not None else -1, dl_text)
+                if self._handle_stdout_line(line):
                     continue
-                match = _PROGRESS_RE.match(line)
-                if match:
-                    self.progress.emit(int(match.group(1)), match.group(2).strip())
-                elif line.startswith("[ERROR]"):
+                if line.startswith("[ERROR]"):
                     err_text = line.removeprefix("[ERROR]").strip()
                     if err_text and not _is_voicelab_noise_line(err_text):
                         last_error = err_text
                         # Keep the bar where it was: errors are often recoverable retries.
                         self.progress.emit(-1, INSTALL_RETRY_HINT_ZH)
-                elif line.startswith("[STAGE]"):
-                    stage = friendly_install_stage_text(line.removeprefix("[STAGE]").strip())
-                    if stage:
-                        self.progress.emit(-1, stage)
+                        self._stage_text = INSTALL_RETRY_HINT_ZH
+                        self._emit_detail()
             code = proc.wait()
             release_operation_lock(lock_data_root, lock_token)
             lock_token = None
@@ -1036,12 +1281,16 @@ class VoiceInstallProgressDialog(QDialog):
         qwen_venv_dir: str = "",
         qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
         worker_factory: Callable[..., Any] | None = None,
+        data_root: str | Path | None = None,
     ) -> None:
         super().__init__(parent)
         install_global_wheel_guard()
         self._tier = normalize_tts_tier(tier)
         raw_rt = str(runtime_dir or "").strip()
         self._runtime_dir = str(Path(raw_rt).expanduser().resolve()) if raw_rt else ""
+        self._data_root = (
+            Path(data_root).expanduser() if data_root is not None else derive_data_root(raw_rt)
+        )
         self._python_exe = resolve_console_python_exe(python_exe or sys.executable)
         self._qwen_venv_dir = str(qwen_venv_dir or "").strip()
         self._worker_factory = worker_factory
@@ -1050,31 +1299,100 @@ class VoiceInstallProgressDialog(QDialog):
         self._worker: Any | None = None
         self._started = False
         self._finished = False
+        self._closed = False
+        self._retrying = False
+        self._cancel_requested = False
+        self._last_progress_value = 0
+        self._last_file_progress_value = 0
+        self._started_at: float | None = None
+        self._elapsed_sec = 0.0
+        self._snapshot = InstallProgressSnapshot()
+        self._selection = read_saved_source_selection(self._data_root)
         self.install_ok: bool = False
         self.install_message: str = ""
         self._log_path: Path | None = None
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(200)
+        self._elapsed_timer.timeout.connect(self._on_elapsed_tick)
+        _ACTIVE_INSTALL_DIALOGS.add(self)
 
         tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
         self.setWindowTitle(f"正在安装 / 修复「{tier_label}」语音组件")
         self.setModal(True)
-        self.resize(480, 168)
+        self.resize(580, 380)
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
-        self.status_label = QLabel("正在准备安装环境，请稍候…", self)
+        self.source_title_label = QLabel("下载来源（开始前可选择）", self)
+        self.source_title_label.setStyleSheet("font-weight: 600;")
+        root.addWidget(self.source_title_label)
+
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
+        self.source_combo = QComboBox(self)
+        for mode in MIRROR_MODES:
+            self.source_combo.addItem(MIRROR_LABELS[mode], mode)
+        self.source_combo.addItem("自定义源", "custom")
+        source_row.addWidget(self.source_combo, 1)
+        self.custom_kind_combo = QComboBox(self)
+        for kind in CUSTOM_SOURCE_KINDS:
+            self.custom_kind_combo.addItem(CUSTOM_SOURCE_LABELS[kind], kind)
+        source_row.addWidget(self.custom_kind_combo, 1)
+        root.addLayout(source_row)
+
+        self.custom_url_edit = QLineEdit(self)
+        self.custom_url_edit.setPlaceholderText("自定义源地址（https://…）")
+        root.addWidget(self.custom_url_edit)
+
+        self.source_hint_label = QLabel("", self)
+        self.source_hint_label.setWordWrap(True)
+        self.source_hint_label.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(self.source_hint_label)
+
+        self.source_selected_label = QLabel("", self)
+        self.source_selected_label.setWordWrap(True)
+        root.addWidget(self.source_selected_label)
+        self.source_actual_label = QLabel("实际来源：等待下载器报告…", self)
+        self.source_actual_label.setWordWrap(True)
+        root.addWidget(self.source_actual_label)
+
+        self.status_label = QLabel("请选择下载来源，然后点击「开始下载」。", self)
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         root.addWidget(self.status_label)
 
+        self.package_label = QLabel("整包进度：等待开始", self)
+        self.package_label.setWordWrap(True)
+        root.addWidget(self.package_label)
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         root.addWidget(self.progress_bar)
+
+        self.file_label = QLabel("", self)
+        self.file_label.setWordWrap(True)
+        self.file_label.setVisible(False)
+        root.addWidget(self.file_label)
+        self.file_progress_bar = QProgressBar(self)
+        self.file_progress_bar.setRange(0, 100)
+        self.file_progress_bar.setValue(0)
+        self.file_progress_bar.setTextVisible(True)
+        self.file_progress_bar.setVisible(False)
+        root.addWidget(self.file_progress_bar)
+
+        detail_row = QHBoxLayout()
+        self.speed_label = QLabel("下载速度：暂不可用", self)
+        self.speed_label.setStyleSheet(MUTED_TEXT_STYLE)
+        detail_row.addWidget(self.speed_label, 1)
+        self.elapsed_label = QLabel("已用时间：0.0 秒", self)
+        self.elapsed_label.setStyleSheet(MUTED_TEXT_STYLE)
+        detail_row.addWidget(self.elapsed_label)
+        root.addLayout(detail_row)
 
         btn_row = QHBoxLayout()
         self.open_log_btn = PushButton("打开日志文件夹", self)
@@ -1083,31 +1401,137 @@ class VoiceInstallProgressDialog(QDialog):
         self.open_log_btn.setVisible(False)
         btn_row.addWidget(self.open_log_btn)
         btn_row.addStretch(1)
+        self.start_btn = PushButton("开始下载", self)
+        self.start_btn.clicked.connect(self._on_start_clicked)
+        btn_row.addWidget(self.start_btn)
         self.retry_btn = PushButton("重试", self)
         self.retry_btn.clicked.connect(self.retry_install)
         self.retry_btn.setVisible(False)
         btn_row.addWidget(self.retry_btn)
-        self.cancel_btn = PushButton("取消安装", self)
+        self.cancel_btn = PushButton("取消", self)
         self.cancel_btn.clicked.connect(self._on_action_btn_clicked)
         btn_row.addWidget(self.cancel_btn)
         root.addLayout(btn_row)
+
+        self._load_source_controls()
+
+    def _load_source_controls(self) -> None:
+        selection = self._selection
+        mode_index = self.source_combo.findData(selection.mode)
+        if mode_index < 0:
+            mode_index = 0
+        self.source_combo.setCurrentIndex(mode_index)
+        custom_kind = selection.custom_kind
+        custom_url = selection.custom_url
+        existing = existing_custom_sources()
+        if not custom_kind and existing:
+            custom_kind = existing[0].kind
+        if not custom_url and existing:
+            custom_url = existing[0].url
+        kind_index = self.custom_kind_combo.findData(custom_kind or "pypi")
+        if kind_index >= 0:
+            self.custom_kind_combo.setCurrentIndex(kind_index)
+        self.custom_url_edit.setText(custom_url)
+        if existing:
+            summary = "；".join(f"{item.env_var}={item.display}" for item in existing)
+            self.source_hint_label.setText(
+                f"检测到现有自定义源设置：{summary}。选择「自定义源」可直接沿用。"
+            )
+        else:
+            self.source_hint_label.setText(
+                "沿用当前镜像设置；也可选择「自定义源」填写 https:// 地址。"
+            )
+        self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
+        self.custom_kind_combo.currentIndexChanged.connect(self._on_source_edited)
+        self.custom_url_edit.textEdited.connect(self._on_source_edited)
+        self._sync_source_controls()
+
+    def _sync_source_controls(self, *_args: Any) -> None:
+        is_custom = self.source_combo.currentData() == "custom"
+        self.custom_kind_combo.setVisible(is_custom)
+        self.custom_url_edit.setVisible(is_custom)
+        self._on_source_edited()
+
+    def _on_source_edited(self, *_args: Any) -> None:
+        if self._started and not self._finished:
+            return
+        try:
+            selection = self.current_source_selection()
+            text = selection.selected_display()
+        except ValueError as exc:
+            text = f"自定义源无效：{exc}"
+        self.source_selected_label.setText(f"选用来源：{text}")
+
+    def current_source_selection(self) -> DownloadSourceSelection:
+        mode = str(self.source_combo.currentData() or "auto")
+        kind = str(self.custom_kind_combo.currentData() or "pypi") if mode == "custom" else ""
+        url = self.custom_url_edit.text().strip() if mode == "custom" else ""
+        if mode == "custom" and not url:
+            existing = existing_custom_sources()
+            if existing:
+                match = next((item for item in existing if item.kind == kind), existing[0])
+                kind = match.kind
+                url = match.url
+        if mode == "custom" and url:
+            url = validate_custom_source_url(kind, url)
+        if mode == "custom" and not url:
+            raise ValueError("请填写自定义源地址（https://），或先配置自定义源环境变量。")
+        return DownloadSourceSelection(mode=mode, custom_kind=kind, custom_url=url).normalized()
+
+    def _set_source_controls_enabled(self, enabled: bool) -> None:
+        self.source_title_label.setEnabled(enabled)
+        self.source_combo.setEnabled(enabled)
+        self.custom_kind_combo.setEnabled(enabled)
+        self.custom_url_edit.setEnabled(enabled)
+
+    def _on_start_clicked(self) -> None:
+        self.start_install()
+
+    def _set_progress_value(self, value: int) -> None:
+        clamped = max(0, min(100, int(value)))
+        self._last_progress_value = clamped
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(clamped)
+        self.progress_bar.setTextVisible(True)
+
+    def _set_file_progress_value(self, value: int) -> None:
+        clamped = max(0, min(100, int(value)))
+        self._last_file_progress_value = clamped
+        self.file_progress_bar.setRange(0, 100)
+        self.file_progress_bar.setValue(clamped)
+        self.file_progress_bar.setTextVisible(True)
+
+    def _freeze_progress_bars(self) -> None:
+        if self.progress_bar.minimum() == 0 and self.progress_bar.maximum() == 0:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(self._last_progress_value)
+            self.progress_bar.setTextVisible(True)
+        if self.file_progress_bar.minimum() == 0 and self.file_progress_bar.maximum() == 0:
+            self.file_progress_bar.setRange(0, 100)
+            self.file_progress_bar.setValue(self._last_file_progress_value)
+            self.file_progress_bar.setTextVisible(True)
 
     def retry_install(self) -> None:
         """Restart a failed install in place (keeps the dialog and the last progress)."""
         if not self._finished or self.install_ok:
             return
+        if _other_install_in_progress(self):
+            self.status_label.setText("已有语音组件安装任务正在进行，请先等待完成或取消当前任务。")
+            return
         self._started = False
         self._finished = False
+        self._retrying = True
         self._cancel_event = threading.Event()
         self.install_ok = False
         self.install_message = ""
         self._log_path = None
         self.retry_btn.setVisible(False)
+        self.start_btn.setVisible(False)
         self.open_log_btn.setVisible(False)
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         self.status_label.setToolTip("")
         self.status_label.setText("正在重新尝试安装，请稍候…")
-        self.cancel_btn.setText("取消安装")
+        self.cancel_btn.setText("取消下载")
         self.cancel_btn.setEnabled(True)
         self.start_install()
 
@@ -1134,23 +1558,83 @@ class VoiceInstallProgressDialog(QDialog):
     def start_install(self) -> None:
         if self._started:
             return
-        self._started = True
-        if self._worker_factory is not None:
-            worker = self._worker_factory(
-                runtime_dir=self._runtime_dir,
-                python_exe=self._python_exe,
-                cancel_event=self._cancel_event,
-                tier=self._tier,
-                qwen_venv_dir=self._qwen_venv_dir,
+        was_retry = self._retrying
+        self._retrying = False
+        if _other_install_in_progress(self):
+            self.status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.status_label.setText(
+                "已有语音组件安装任务正在进行，请先等待完成或取消当前任务。"
             )
+            self._started = False
+            self._finished = was_retry
+            self.start_btn.setVisible(not was_retry)
+            self.retry_btn.setVisible(was_retry)
+            self._set_source_controls_enabled(True)
+            return
+        try:
+            selection = self.current_source_selection()
+        except ValueError as exc:
+            self.status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.status_label.setText(f"下载来源无效：{exc}")
+            self._started = False
+            self._finished = was_retry
+            self.start_btn.setVisible(not was_retry)
+            self.retry_btn.setVisible(was_retry)
+            self.cancel_btn.setText("关闭" if was_retry else "取消")
+            self._set_source_controls_enabled(True)
+            return
+        self._selection = selection
+        save_source_selection(self._data_root, selection)
+        self._started = True
+        self._finished = False
+        self._closed = False
+        self._cancel_requested = False
+        self._last_progress_value = 0
+        self._last_file_progress_value = 0
+        self._started_at = _monotonic()
+        self._elapsed_sec = 0.0
+        self._snapshot = InstallProgressSnapshot(
+            stage="正在准备安装环境，请稍候…",
+            selected_source=selection.selected_display(),
+            busy=True,
+        )
+        self._set_source_controls_enabled(False)
+        self.start_btn.setVisible(False)
+        self.retry_btn.setVisible(False)
+        self.open_log_btn.setVisible(False)
+        self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.status_label.setToolTip("")
+        self.status_label.setText("正在准备安装环境，请稍候…")
+        self.source_selected_label.setText(f"选用来源：{selection.selected_display()}")
+        self.source_actual_label.setText("实际来源：等待下载器报告…")
+        self.package_label.setText("整包进度：正在准备…")
+        self._set_progress_value(0)
+        self._set_file_progress_value(0)
+        self.file_label.setVisible(False)
+        self.file_progress_bar.setVisible(False)
+        self.speed_label.setText("下载速度：暂不可用")
+        self.elapsed_label.setText("已用时间：0.0 秒")
+        self.cancel_btn.setText("取消下载")
+        self.cancel_btn.setEnabled(True)
+        self._elapsed_timer.start()
+        worker_kwargs = {
+            "runtime_dir": self._runtime_dir,
+            "python_exe": self._python_exe,
+            "cancel_event": self._cancel_event,
+            "tier": self._tier,
+            "qwen_venv_dir": self._qwen_venv_dir,
+            "qwen_repos": self._qwen_repos,
+            "data_root": str(self._data_root),
+            "mirror_mode": selection.script_mirror_mode,
+            "source_selection": selection,
+            "custom_source_kind": selection.custom_kind if selection.mode == "custom" else "",
+            "custom_source_url": selection.custom_url if selection.mode == "custom" else "",
+        }
+        if self._worker_factory is not None:
+            worker = self._call_worker_factory(self._worker_factory, worker_kwargs)
         else:
             worker = VoiceEngineInstallWorker(
-                runtime_dir=self._runtime_dir,
-                python_exe=self._python_exe,
-                cancel_event=self._cancel_event,
-                tier=self._tier,
-                qwen_venv_dir=self._qwen_venv_dir,
-                qwen_repos=self._qwen_repos,
+                **worker_kwargs,
                 parent=None,
             )
         if isinstance(worker, VoiceEngineInstallWorker):
@@ -1158,34 +1642,201 @@ class VoiceInstallProgressDialog(QDialog):
             worker.finished.connect(lambda w=worker: _ACTIVE_VOICE_INSTALL_WORKERS.discard(w))
             worker.finished.connect(worker.deleteLater)
         worker.progress.connect(self._on_progress)
+        detail_signal = getattr(worker, "progress_detail", None)
+        if detail_signal is not None:
+            detail_signal.connect(self._on_progress_detail)
         worker.completed.connect(self._on_completed)
         self._worker = worker
         worker.start()
 
+    @staticmethod
+    def _call_worker_factory(factory: Callable[..., Any], worker_kwargs: dict[str, Any]) -> Any:
+        try:
+            signature = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return factory(**worker_kwargs)
+        accepts_var_kw = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in signature.parameters.values()
+        )
+        if accepts_var_kw:
+            return factory(**worker_kwargs)
+        filtered = {
+            key: value
+            for key, value in worker_kwargs.items()
+            if key in signature.parameters
+        }
+        return factory(**filtered)
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        if not self._started:
-            self.start_install()
+        # Download starts only after the user picks a source and clicks Start.
+        self._sync_source_controls()
 
     def _on_action_btn_clicked(self) -> None:
+        if not self._started and not self._finished:
+            self.reject()
+            return
         if self._finished:
             self.reject()
             return
+        self._cancel_requested = True
+        self._freeze_progress_bars()
         self.cancel_btn.setEnabled(False)
-        self.status_label.setText("正在取消安装…")
+        self.status_label.setText("正在取消下载…")
         if self._worker is not None and hasattr(self._worker, "request_cancel"):
             self._worker.request_cancel()
 
     def _on_progress(self, pct: int, message: str) -> None:
+        if self._finished or self._cancel_requested:
+            return
         if pct >= 0:
-            self.progress_bar.setValue(max(0, min(100, int(pct))))
+            self._set_progress_value(pct)
         if message:
             self.status_label.setText(message)
+            parsed_legacy = re.match(
+                r"^正在下载 (?P<file>.+?)：(?P<received>\d+(?:\.\d+)?)"
+                r"(?: / (?P<total>\d+(?:\.\d+)?))?\s*MB（(?P<speed>[^）]+)）$",
+                message.strip(),
+            )
+            if parsed_legacy is not None:
+                self._apply_legacy_download_message(parsed_legacy)
+
+    def _apply_legacy_download_message(self, match: re.Match[str]) -> None:
+        file_name = match.group("file")
+        received = float(match.group("received")) * 1024 * 1024
+        total_raw = match.group("total")
+        total = float(total_raw) * 1024 * 1024 if total_raw else None
+        speed_text = match.group("speed").strip()
+        speed_bps: int | None = None
+        speed_match = re.search(r"(\d+(?:\.\d+)?)\s*([KMG]?B)/s", speed_text)
+        if speed_match:
+            scale = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}[
+                speed_match.group(2)
+            ]
+            speed_bps = max(1, int(float(speed_match.group(1)) * scale))
+        snapshot = InstallProgressSnapshot(
+            stage=f"正在下载 {file_name}",
+            package_downloaded_bytes=int(received) if total is None else None,
+            package_total_bytes=None,
+            current_file=file_name,
+            file_downloaded_bytes=int(received),
+            file_total_bytes=int(total) if total is not None else None,
+            file_percent=(
+                min(100, int(round(received * 100 / total))) if total else None
+            ),
+            speed_bps=speed_bps,
+            selected_source=self._selection.selected_display(),
+            actual_source=self._snapshot.actual_source,
+            busy=True,
+        )
+        self._apply_snapshot(snapshot, update_progress_bar=False)
+
+    def _on_progress_detail(self, snapshot: object) -> None:
+        if self._finished or self._cancel_requested:
+            return
+        if isinstance(snapshot, InstallProgressSnapshot):
+            self._apply_snapshot(snapshot)
+            return
+        if isinstance(snapshot, dict):
+            with contextlib.suppress(TypeError):
+                self._apply_snapshot(InstallProgressSnapshot(**snapshot))
+
+    def _apply_snapshot(
+        self, snapshot: InstallProgressSnapshot, *, update_progress_bar: bool = True
+    ) -> None:
+        self._snapshot = snapshot
+        if snapshot.selected_source:
+            self.source_selected_label.setText(f"选用来源：{snapshot.selected_source}")
+        if snapshot.actual_source:
+            self.source_actual_label.setText(
+                f"实际来源：{redact_source_url(snapshot.actual_source)}"
+            )
+        if snapshot.stage:
+            self.status_label.setText(snapshot.stage)
+        package_done = snapshot.package_downloaded_bytes
+        package_total = snapshot.package_total_bytes
+        if not update_progress_bar:
+            package_text = ""
+        elif package_total is not None and package_total > 0 and package_done is not None:
+            pct = max(0, min(100, int(round(package_done * 100 / package_total))))
+            self._set_progress_value(pct)
+            package_text = (
+                f"整包进度：{format_bytes_amount(package_done)} / "
+                f"{format_bytes_amount(package_total)}（{pct}%）"
+            )
+        elif snapshot.stage_percent is not None:
+            pct = max(0, min(100, int(snapshot.stage_percent)))
+            self._set_progress_value(pct)
+            downloaded = (
+                f"，已下载 {format_bytes_amount(package_done)}"
+                if package_done is not None
+                else ""
+            )
+            package_text = (
+                f"整包进度：{snapshot.stage or '当前阶段'} {pct}%"
+                f"（总大小未知{downloaded}）"
+            )
+        elif package_done is not None:
+            self.progress_bar.setRange(0, 0)
+            package_text = (
+                f"整包已下载：{format_bytes_amount(package_done)} · 总大小未知"
+            )
+        elif not self._finished:
+            self.progress_bar.setRange(0, 0)
+            package_text = "整包进度：总大小未知（显示阶段与已用时间）"
+        else:
+            package_text = ""
+        if package_text:
+            self.package_label.setText(package_text)
+
+        if snapshot.current_file:
+            self.file_label.setVisible(True)
+            self.file_progress_bar.setVisible(True)
+            file_received = snapshot.file_downloaded_bytes or 0
+            file_total = snapshot.file_total_bytes
+            if file_total is not None and file_total > 0:
+                file_pct = (
+                    snapshot.file_percent
+                    if snapshot.file_percent is not None
+                    else int(round(file_received * 100 / file_total))
+                )
+                file_pct = max(0, min(100, file_pct))
+                self._set_file_progress_value(file_pct)
+                self.file_label.setText(
+                    f"当前文件：{snapshot.current_file} · "
+                    f"{format_bytes_amount(file_received)} / "
+                    f"{format_bytes_amount(file_total)}（{file_pct}%）"
+                )
+            else:
+                self.file_progress_bar.setRange(0, 0)
+                self.file_label.setText(
+                    f"当前文件：{snapshot.current_file} · "
+                    f"已下载 {format_bytes_amount(file_received)} · 总大小未知"
+                )
+        else:
+            self.file_label.setVisible(False)
+            self.file_progress_bar.setVisible(False)
+        speed_text = format_speed_amount(snapshot.speed_bps)
+        self.speed_label.setText(
+            f"下载速度：{speed_text}" if speed_text else "下载速度：暂不可用"
+        )
+
+    def _on_elapsed_tick(self) -> None:
+        if self._started_at is None:
+            return
+        if self._started and not self._finished:
+            self._elapsed_sec = max(0.0, _monotonic() - self._started_at)
+            self.elapsed_label.setText(f"已用时间：{self._elapsed_sec:.1f} 秒")
 
     def _on_completed(self, report: object) -> None:
         data = report if isinstance(report, dict) else {}
         self._worker = None
         self._finished = True
+        self._elapsed_timer.stop()
+        if self._started_at is not None:
+            self._elapsed_sec = max(0.0, _monotonic() - self._started_at)
+            self.elapsed_label.setText(f"已用时间：{self._elapsed_sec:.1f} 秒")
 
         from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
 
@@ -1201,16 +1852,35 @@ class VoiceInstallProgressDialog(QDialog):
                 from openvts_live.tts.voicemixer_engine import refresh_voicelab_import_paths
 
                 refresh_voicelab_import_paths(self._runtime_dir)
-            self.progress_bar.setValue(100)
+            self._set_progress_value(100)
+            if self.file_progress_bar.isVisibleTo(self):
+                self._set_file_progress_value(100)
+            self.package_label.setText("整包进度：下载与安装完成（100%）")
             self.status_label.setText(msg)
+            self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.start_btn.setVisible(False)
+            self.retry_btn.setVisible(False)
             self.accept()
             return
 
         if cancelled:
-            self.reject()
+            self._freeze_progress_bars()
+            self.status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.status_label.setText("下载已取消，可更换来源后重试。")
+            self.install_message = msg or "下载已取消"
+            self._set_source_controls_enabled(True)
+            self.start_btn.setVisible(False)
+            self.retry_btn.setVisible(True)
+            self.retry_btn.setText("重新下载")
+            self.retry_btn.setEnabled(True)
+            self.cancel_btn.setText("关闭")
+            self.cancel_btn.setEnabled(True)
+            self.retry_btn.setToolTip("可选择其他来源后重新下载")
+            self._retrying = False
             return
 
         # Keep the last reached percentage so the user sees how far it got.
+        self._freeze_progress_bars()
         self.status_label.setStyleSheet("color: #b91c1c; font-size: 12px;")
         self.status_label.setText(msg)
         raw_err = str(data.get("raw_error") or "")
@@ -1226,20 +1896,30 @@ class VoiceInstallProgressDialog(QDialog):
             resolved = _resolve_install_log_path(self._runtime_dir, tier=self._tier)
             if resolved is not None:
                 self._log_path = resolved
+        self._set_source_controls_enabled(True)
+        self.start_btn.setVisible(False)
         self.retry_btn.setVisible(True)
+        self.retry_btn.setText("重试")
+        self.retry_btn.setEnabled(True)
         self.open_log_btn.setVisible(self._log_dir() is not None)
         if self._log_path is not None:
             self.open_log_btn.setToolTip(f"打开日志所在文件夹：{self._log_path.parent}")
         self.cancel_btn.setText("关闭")
         self.cancel_btn.setEnabled(True)
+        self._retrying = False
 
     def _stop_worker(self) -> None:
+        self._elapsed_timer.stop()
         worker = self._worker
         self._worker = None
         if worker is None:
             return
         with contextlib.suppress(RuntimeError, TypeError):
             worker.progress.disconnect(self._on_progress)
+        detail_signal = getattr(worker, "progress_detail", None)
+        if detail_signal is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                detail_signal.disconnect(self._on_progress_detail)
         with contextlib.suppress(RuntimeError, TypeError):
             worker.completed.disconnect(self._on_completed)
         if hasattr(worker, "request_cancel"):
@@ -1251,11 +1931,20 @@ class VoiceInstallProgressDialog(QDialog):
                 _ACTIVE_VOICE_INSTALL_WORKERS.add(worker)
 
     def reject(self) -> None:
+        self._closed = True
         self._stop_worker()
+        _ACTIVE_INSTALL_DIALOGS.discard(self)
         super().reject()
 
+    def done(self, result: int) -> None:
+        self._elapsed_timer.stop()
+        _ACTIVE_INSTALL_DIALOGS.discard(self)
+        super().done(result)
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
         self._stop_worker()
+        _ACTIVE_INSTALL_DIALOGS.discard(self)
         super().closeEvent(event)
 
     def run_install(self) -> tuple[bool, str]:
@@ -1274,12 +1963,15 @@ def prompt_and_install_voice_engine(
     qwen_repos: tuple[str, ...] = (qwen_models.BASE, qwen_models.CUSTOM),
 ) -> tuple[bool, str]:
     """Ask confirmation and run the modal installer with live progress bar."""
+    if _other_install_in_progress(None):
+        return False, "已有语音组件安装任务正在进行，请先等待完成或取消当前任务。"
     status = None
     if tier == "xhigh":
         from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
 
         status = qwen_tts_runtime_status(runtime_dir, qwen_venv_dir or None, repos=qwen_repos)
     title, body = build_voice_install_confirm_copy(tier, reason=reason, qwen_status=status)
+    body = f"{body}\n\n下一步可选择下载来源后再开始下载，下载中可取消并换源重试。"
     confirmed = ask_confirm(
         parent,
         title,
@@ -1304,6 +1996,8 @@ def prompt_and_install_voice_engine(
 
 
 __all__ = [
+    "DownloadSourceSelection",
+    "InstallProgressSnapshot",
     "TIER_FRIENDLY_ZH",
     "VOICE_TIER_NAMES_ZH",
     "VoiceEngineInstallWorker",
@@ -1314,6 +2008,7 @@ __all__ = [
     "build_voice_install_confirm_copy",
     "format_download_progress_line",
     "friendly_install_stage_text",
+    "parse_download_progress_line",
     "prompt_and_install_voice_engine",
     "tier_friendly_tooltip",
 ]

@@ -734,32 +734,42 @@ def test_ui_exposes_compact_speech_style_selectors(qt_app, tmp_path: Path, monke
     mixer._tracks[0].label = "zf_001"
     mixer._rebuild_track_rows()
 
-    # Click each direct button, verifying immediate start & mid-preview switch
+    # Clicking directly starts a modal preview; changing style is blocked until it ends
     mixer._preview_buttons["normal"].click()
     assert started == ["normal"]
     assert mixer._preview_buttons["normal"].text() == "停止试听"
     assert mixer._preview_buttons["tongue_out"].text() == "试听（吐舌）"
     assert mixer._preview_buttons["cheek_puff"].text() == "试听（鼓嘴）"
+    progress = mixer._preview_progress_dialog
+    assert progress is not None and progress.isVisible()
 
-    # Clicking another style stops previous and immediately starts the new one
+    # Mid-preview switch does not overlap; the modal dialog must be cancelled first
     mixer._preview_buttons["tongue_out"].click()
+    assert stopped == []
+    assert started == ["normal"]
+    progress.cancel_btn.click()
     assert stopped == ["normal"]
-    assert started == ["normal", "tongue_out"]
+    assert mixer._preview_worker is None
     assert mixer._preview_buttons["normal"].text() == "试听（正常）"
-    assert mixer._preview_buttons["tongue_out"].text() == "停止试听"
+
+    mixer._preview_buttons["tongue_out"].click()
+    assert started == ["normal", "tongue_out"]
+    progress = mixer._preview_progress_dialog
+    assert progress is not None
+    progress.cancel_btn.click()
+    assert stopped == ["normal", "tongue_out"]
+    assert mixer._preview_worker is None
 
     mixer._preview_buttons["cheek_puff"].click()
-    assert stopped == ["normal", "tongue_out"]
     assert started == ["normal", "tongue_out", "cheek_puff"]
     assert mixer._preview_buttons["cheek_puff"].text() == "停止试听"
-
-    # Clicking the active button again stops playback and resets all 3 labels
-    mixer._preview_buttons["cheek_puff"].click()
+    progress = mixer._preview_progress_dialog
+    assert progress is not None
+    progress.cancel_btn.click()
     assert stopped == ["normal", "tongue_out", "cheek_puff"]
     assert [mixer._preview_buttons[sid].text() for sid in SPEECH_STYLE_IDS] == [
         PREVIEW_BUTTON_LABELS[sid] for sid in SPEECH_STYLE_IDS
     ]
-    assert mixer.preview_status_label.text() == "试听已取消"
 
     # Worker finishing resets all labels cleanly
     mixer._preview_buttons["normal"].click()

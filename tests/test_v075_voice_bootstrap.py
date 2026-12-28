@@ -164,6 +164,12 @@ def _prepare_voicelab_fixture(
     *,
     state: dict[str, Any],
 ) -> dict[str, Any]:
+    state = dict(state)
+    state.setdefault("av_installed", True)
+    state.setdefault("av_version", "12.3.0" if state["av_installed"] else "")
+    state.setdefault("av_broken", False)
+    state.setdefault("av_skip_batch", False)
+    state.setdefault("av_repair_noop", False)
     root = tmp_path / "D 盘 语音 安装 测试"
     app_dir = root / "runtime" / "app"
     app_dir.mkdir(parents=True)
@@ -290,6 +296,42 @@ if torch_requested:
     state_path.write_text(json.dumps(state), encoding='utf-8')
     print('Successfully installed torch', flush=True)
 else:
+    av_specs = [
+        arg for arg in args
+        if arg.strip().lower() == 'av'
+        or arg.strip().lower().startswith('av>=')
+        or arg.strip().lower().startswith('av==')
+    ]
+    if av_specs:
+        force_av = ('--force-reinstall' in args) or ('--reinstall' in args)
+        batch_deps = any(
+            arg.strip().lower().startswith(('numpy==', 'scipy==', 'transformers=='))
+            for arg in args
+        )
+        installed = bool(state.get('av_installed'))
+        version = str(state.get('av_version', '') or '')
+        try:
+            major = int(version.split('.')[0]) if version else 0
+        except ValueError:
+            major = 0
+        satisfied = installed and major >= 12 and not force_av
+        if state.get('av_repair_noop'):
+            print('Requirement already satisfied: av (simulated noop)', flush=True)
+            raise SystemExit(0)
+        if satisfied:
+            print('Requirement already satisfied: av', flush=True)
+            raise SystemExit(0)
+        if batch_deps and state.get('av_skip_batch') and not force_av:
+            print('Requirement already satisfied: av (batch skip)', flush=True)
+            raise SystemExit(0)
+        state.update({
+            'av_installed': True,
+            'av_version': '12.3.0',
+            'av_broken': False,
+        })
+        state_path.write_text(json.dumps(state), encoding='utf-8')
+        print('Successfully installed av-12.3.0', flush=True)
+        raise SystemExit(0)
     overwrite = os.environ.get('OVTS_TEST_SIMULATE_PIP_OVERWRITE') == '1'
     if overwrite and state.get('backend') in ('cuda', 'rocm'):
         if 'torch==' not in constraint_content or 'torchaudio==' not in constraint_content:
@@ -380,6 +422,35 @@ __version__ = str(_state.get('torchaudio_version', ''))
     _write_package_file(site_packages, "openvoice/api.py", "")
     _write_package_file(site_packages, "melo/__init__.py", "")
     _write_package_file(site_packages, "melo/api.py", "")
+    _write_package_file(
+        site_packages,
+        "av/__init__.py",
+        """
+import json
+import os
+import pathlib
+
+_state_path = pathlib.Path(os.environ['OPENVTS_TEST_TORCH_STATE'])
+_state = json.loads(_state_path.read_text(encoding='utf-8'))
+if not _state.get('av_installed'):
+    raise ImportError("No module named 'av'")
+if _state.get('av_broken'):
+    raise ImportError('PyAV native decoder failed to load')
+__version__ = str(_state.get('av_version', '') or '')
+
+def open(*_args, **_kwargs):
+    raise RuntimeError('stub av.open must not be called in bootstrap tests')
+""",
+    )
+    _write_package_file(site_packages, "av/audio/__init__.py", "")
+    _write_package_file(
+        site_packages,
+        "av/audio/resampler.py",
+        """
+class AudioResampler:
+    pass
+""",
+    )
     return {
         "root": root,
         "app_dir": app_dir,
@@ -463,6 +534,64 @@ def _run_voicelab_script(
         env=env,
         check=False,
     )
+
+
+def _run_voicelab_check(
+    shell: str,
+    fixture: dict[str, Any],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = _clean_env(
+        OPENVTS_APP_ROOT=str(fixture["root"]),
+        OPENVTS_PACKAGED="1",
+        OPENVTS_APP_VERSION="0.7.6-test",
+        OPENVTS_TEST_TORCH_STATE=str(fixture["state_path"]),
+        OVTS_TEST_PIP_LOG=str(fixture["pip_log"]),
+        OVTS_TEST_UNIDIC_DIR=str(fixture["unidic_dir"]),
+        OPENVTS_TEST_PYTHON311_PROBE="1",
+    )
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(fixture["script"]),
+            "-CheckOnly",
+            "-TargetDir",
+            str(fixture["target_dir"]),
+            "-PythonExe",
+            str(fixture["python_exe"]),
+            "-DeviceMode",
+            "cpu",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        env=env,
+        check=False,
+    )
+
+
+def _write_voicelab_state(fixture: dict[str, Any], **updates: Any) -> None:
+    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
+    state.update(updates)
+    fixture["state_path"].write_text(json.dumps(state), encoding="utf-8")
+
+
+def _dedicated_av_pip_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        event
+        for event in events
+        if any(arg.strip().lower().startswith("av>=") for arg in event["args"])
+        and not any(arg.strip().lower().startswith("numpy==") for arg in event["args"])
+    ]
 
 
 def _prepare_qwen_fixture(tmp_path: Path, *, state: dict[str, Any]) -> dict[str, Any]:
@@ -1115,6 +1244,251 @@ def test_bootstrap_voicelab_low_tier_cpu_install_remains_ready(tmp_path: Path) -
     assert stamp["ready"] is True
     assert stamp["device_mode"] == "cpu"
     assert stamp["gpu_available"] is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
+@pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
+def test_voicelab_checkonly_requires_ready_av_decoder_contrast(
+    shell_name: str,
+    tmp_path: Path,
+) -> None:
+    shell = _find_shell(shell_name)
+    if not shell:
+        pytest.skip(f"{shell_name} unavailable")
+    fixture = _prepare_voicelab_fixture(
+        tmp_path,
+        state={**_cpu_state(), "av_installed": True, "av_version": "12.3.0"},
+    )
+    cases = [
+        (
+            "missing",
+            {"av_installed": False, "av_version": "", "av_broken": False},
+            "",
+            "No module named 'av'",
+        ),
+        (
+            "old",
+            {"av_installed": True, "av_version": "11.9.0", "av_broken": False},
+            "11.9.0",
+            "12.0.0",
+        ),
+        (
+            "broken",
+            {"av_installed": True, "av_version": "12.3.0", "av_broken": True},
+            "",
+            "PyAV native decoder failed",
+        ),
+        (
+            "ready",
+            {"av_installed": True, "av_version": "12.3.0", "av_broken": False},
+            "12.3.0",
+            "",
+        ),
+    ]
+    for name, updates, expect_version, expect_error in cases:
+        _write_voicelab_state(fixture, **updates)
+        result = _run_voicelab_check(
+            shell,
+            fixture,
+            extra_env={"OPENVTS_PIP_INDEX": "https://127.0.0.1:9/unreachable/simple"},
+        )
+        assert result.returncode == 0, f"{name}: {result.stderr or result.stdout}"
+        assert result.stderr == "", f"{name}: {result.stderr}"
+        payload = json.loads(result.stdout)
+        expect_ready = name == "ready"
+        assert payload["av_ready"] is expect_ready, name
+        assert payload["deps_ready"] is expect_ready, name
+        assert payload["ready"] is expect_ready, name
+        assert payload["av_version"] == expect_version, name
+        if expect_error:
+            assert expect_error in payload["av_error"], (name, payload["av_error"])
+        else:
+            assert payload["av_error"] == "", name
+    assert not fixture["pip_log"].exists()
+    assert not (fixture["target_dir"] / "install.log").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
+def test_voicelab_repair_installs_skipped_av_from_custom_source(tmp_path: Path) -> None:
+    shell = _find_shell("powershell.exe")
+    if not shell:
+        pytest.skip("powershell.exe unavailable")
+    fixture = _prepare_voicelab_fixture(
+        tmp_path,
+        state={
+            **_cpu_state(),
+            "av_installed": False,
+            "av_version": "",
+            "av_skip_batch": True,
+        },
+    )
+
+    before = _run_voicelab_check(shell, fixture)
+    assert before.returncode == 0, before.stderr or before.stdout
+    before_payload = json.loads(before.stdout)
+    assert before_payload["av_ready"] is False
+    assert before_payload["deps_ready"] is False
+    assert before_payload["ready"] is False
+
+    custom_index = "https://custom.example/simple/"
+    result = _run_voicelab_script(
+        shell,
+        fixture,
+        tmp_path,
+        device_mode="cpu",
+        hardware=[],
+        extra_env={"OPENVTS_PIP_INDEX": custom_index},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PyAV M4A decoder is not ready" in result.stdout
+    assert f"Installing PyAV M4A decoder via {custom_index}" in result.stdout
+
+    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
+    assert state["av_installed"] is True
+    assert state["av_version"] == "12.3.0"
+    assert state["av_broken"] is False
+    events = _read_jsonl(fixture["pip_log"])
+    assert any(
+        "av>=12.0.0" in event["args"] and "numpy==1.26.4" in event["args"]
+        for event in events
+    )
+    dedicated = _dedicated_av_pip_events(events)
+    assert len(dedicated) == 1, dedicated
+    assert custom_index in dedicated[0]["args"], dedicated[0]["args"]
+    assert "--force-reinstall" not in dedicated[0]["args"]
+
+    stamp = json.loads(
+        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
+    )
+    assert stamp["ready"] is True
+    assert stamp["av_ready"] is True
+    assert stamp["av_version"] == "12.3.0"
+
+    after = _run_voicelab_check(shell, fixture)
+    assert after.returncode == 0, after.stderr or after.stdout
+    after_payload = json.loads(after.stdout)
+    assert after_payload["av_ready"] is True
+    assert after_payload["deps_ready"] is True
+    assert after_payload["ready"] is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
+def test_voicelab_repair_force_reinstalls_satisfied_but_broken_av(tmp_path: Path) -> None:
+    shell = _find_shell("powershell.exe")
+    if not shell:
+        pytest.skip("powershell.exe unavailable")
+    fixture = _prepare_voicelab_fixture(
+        tmp_path,
+        state={
+            **_cpu_state(),
+            "av_installed": True,
+            "av_version": "12.3.0",
+            "av_broken": True,
+        },
+    )
+
+    before = _run_voicelab_check(shell, fixture)
+    assert before.returncode == 0, before.stderr or before.stdout
+    before_payload = json.loads(before.stdout)
+    assert before_payload["av_ready"] is False
+    assert before_payload["deps_ready"] is False
+    assert "PyAV native decoder failed" in before_payload["av_error"]
+
+    custom_index = "https://custom.example/simple/"
+    result = _run_voicelab_script(
+        shell,
+        fixture,
+        tmp_path,
+        device_mode="cpu",
+        hardware=[],
+        extra_env={"OPENVTS_PIP_INDEX": custom_index},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "forcing reinstall of av>=12.0.0" in result.stdout
+
+    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
+    assert state["av_installed"] is True
+    assert state["av_version"] == "12.3.0"
+    assert state["av_broken"] is False
+    events = _read_jsonl(fixture["pip_log"])
+    dedicated = _dedicated_av_pip_events(events)
+    assert len(dedicated) == 2, dedicated
+    assert "--force-reinstall" not in dedicated[0]["args"]
+    force_event = dedicated[1]
+    assert "--force-reinstall" in force_event["args"]
+    assert "--no-deps" in force_event["args"]
+    assert "av>=12.0.0" in force_event["args"]
+    assert custom_index in force_event["args"], force_event["args"]
+    assert not any(_pip_requests_torch(event["args"]) for event in events)
+
+    stamp = json.loads(
+        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
+    )
+    assert stamp["ready"] is True
+    assert stamp["av_ready"] is True
+    assert stamp["av_version"] == "12.3.0"
+
+    after = _run_voicelab_check(shell, fixture)
+    assert after.returncode == 0, after.stderr or after.stdout
+    assert json.loads(after.stdout)["ready"] is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
+def test_voicelab_install_fails_without_stamp_when_av_repair_cannot_recover(
+    tmp_path: Path,
+) -> None:
+    shell = _find_shell("powershell.exe")
+    if not shell:
+        pytest.skip("powershell.exe unavailable")
+    fixture = _prepare_voicelab_fixture(
+        tmp_path,
+        state={
+            **_cpu_state(),
+            "av_installed": False,
+            "av_version": "",
+            "av_skip_batch": True,
+            "av_repair_noop": True,
+        },
+    )
+
+    result = _run_voicelab_script(
+        shell,
+        fixture,
+        tmp_path,
+        device_mode="cpu",
+        hardware=[],
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "PyAV M4A decoder" in (result.stdout + result.stderr)
+    assert not (fixture["target_dir"] / ".voicelab_ready.json").exists()
+    events = _read_jsonl(fixture["pip_log"])
+    dedicated = _dedicated_av_pip_events(events)
+    assert len(dedicated) == 2, dedicated
+    assert "--force-reinstall" in dedicated[1]["args"]
+    install_log = fixture["target_dir"] / "install.log"
+    assert install_log.is_file()
+    assert "PyAV M4A decoder" in install_log.read_text(encoding="utf-8", errors="replace")
+
+
+def test_av_decoder_gate_is_scoped_to_unified_voicelab_bootstrap() -> None:
+    import tomllib
+
+    voicelab = (SCRIPTS / "bootstrap_voicelab.ps1").read_text(encoding="utf-8-sig")
+    assert "function Get-AvDecoderStatus" in voicelab
+    assert "function Ensure-AvDecoderReady" in voicelab
+    assert "av_ready = $avReady" in voicelab
+    assert "av_ready = $true" in voicelab
+    for name in (
+        "bootstrap_portable.ps1",
+        "bootstrap_qwen_tts.ps1",
+        "bootstrap_cosyvoice.ps1",
+    ):
+        text = (SCRIPTS / name).read_text(encoding="utf-8-sig")
+        assert "Get-AvDecoderStatus" not in text, name
+        assert "Ensure-AvDecoderReady" not in text, name
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    audio_deps = [str(dep).lower() for dep in data["project"]["optional-dependencies"]["audio"]]
+    assert not any(dep.startswith("av") or "pyav" in dep for dep in audio_deps)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")

@@ -241,6 +241,27 @@ class AudioPlayer:
             logger.debug("Ignoring error closing audio stream", exc_info=True)
 
     @staticmethod
+    def _close_stream_gracefully(stream: Any) -> None:
+        """Drain queued output on natural completion instead of discarding the tail."""
+        stopped = False
+        stop_fn = getattr(stream, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+                stopped = True
+            except Exception:  # pragma: no cover - defensive cleanup
+                logger.debug("Ignoring error stopping audio stream", exc_info=True)
+        if not stopped:
+            try:
+                stream.abort()
+            except Exception:  # pragma: no cover - defensive cleanup
+                logger.debug("Ignoring error aborting audio stream", exc_info=True)
+        try:
+            stream.close()
+        except Exception:  # pragma: no cover - defensive cleanup
+            logger.debug("Ignoring error closing audio stream", exc_info=True)
+
+    @staticmethod
     def _apply_fade(
         chunk: Any,
         is_numpy: bool,
@@ -287,6 +308,7 @@ class AudioPlayer:
         self._active_token = token
         stream: Any | None = None
         completed = True
+        natural_completion = False
         self.lipsync_analyzer.reset()
 
         try:
@@ -370,10 +392,14 @@ class AudioPlayer:
 
             if token.stop_requested:
                 completed = False
+            natural_completion = bool(completed)
             return completed
         finally:
             if stream is not None:
-                await asyncio.to_thread(self._close_stream, stream)
+                if natural_completion:
+                    await asyncio.to_thread(self._close_stream_gracefully, stream)
+                else:
+                    await asyncio.to_thread(self._close_stream, stream)
             self.lipsync_analyzer.reset()
             _safe_emit_float(on_lipsync, 0.0)
             if self._active_token is token:

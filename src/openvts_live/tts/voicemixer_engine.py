@@ -49,6 +49,7 @@ from openvts_live.tts.engine import (
     SynthesizedAudio,
     _clamp_speed,
     _clamp_speed_multiplier,
+    describe_exception,
 )
 from openvts_live.tts.gpu_runtime import (
     GLOBAL_TTS_ENGINE_LOCK,
@@ -66,6 +67,14 @@ from openvts_live.tts.pitch import shift_pitch_formant_preserving
 from openvts_live.tts.postprocess import (
     normalize_postprocess_options,
     postprocess_audio,
+)
+from openvts_live.tts.progress import (
+    PreviewQueueCancelled,
+    PreviewQueueTimeout,
+    TTSProgressEvent,
+    acquire_locks_cancellable,
+    coerce_progress_event,
+    device_fallback_warning,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,11 +156,22 @@ def _notify_progress(
         progress_callback(message)
 
 
+def _emit_progress_event(
+    progress_event_callback: Callable[[TTSProgressEvent], None] | None,
+    event: TTSProgressEvent | Mapping[str, Any],
+) -> None:
+    if progress_event_callback is None:
+        return
+    with contextlib.suppress(Exception):
+        progress_event_callback(coerce_progress_event(event))
+
+
 def _call_with_optional_controls(
     callback: Callable[..., Any],
     *args: Any,
     cancel_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     **kwargs: Any,
 ) -> Any:
     call_kwargs = dict(kwargs)
@@ -160,6 +180,7 @@ def _call_with_optional_controls(
     except (TypeError, ValueError):
         call_kwargs["cancel_check"] = cancel_check
         call_kwargs["progress_callback"] = progress_callback
+        call_kwargs["progress_event_callback"] = progress_event_callback
         return callback(*args, **call_kwargs)
     params = signature.parameters
     accepts_var_kw = any(
@@ -169,6 +190,8 @@ def _call_with_optional_controls(
         call_kwargs["cancel_check"] = cancel_check
     if accepts_var_kw or "progress_callback" in params:
         call_kwargs["progress_callback"] = progress_callback
+    if accepts_var_kw or "progress_event_callback" in params:
+        call_kwargs["progress_event_callback"] = progress_event_callback
     return callback(*args, **call_kwargs)
 
 _MELO_BERT_MODULES: tuple[str, ...] = (
@@ -633,6 +656,7 @@ class OpenVoiceMixerTTSEngine:
         backend_engine: Any | None = None,
         storage_mod: Any | None = None,
         embeddings_mod: Any | None = None,
+        queue_timeout_sec: float = 120.0,
     ) -> None:
         self.runtime_dir = Path(runtime_dir).expanduser().resolve() if runtime_dir else None
         self.vendor_dir = (
@@ -663,6 +687,17 @@ class OpenVoiceMixerTTSEngine:
         self._preset_ready_cache: set[str] = set()
         self._file_sha_to_speaker: dict[str, str] = {}
         self._closed = False
+        self.queue_timeout_sec = max(0.1, float(queue_timeout_sec))
+
+    def _progress_device_fields(self) -> dict[str, Any]:
+        resolved = self._resolve_device()
+        return {
+            "backend": resolved.backend,
+            "device": resolved.device,
+            "device_name": resolved.gpu_name or "",
+            "requested_device": resolved.requested,
+            "warning": device_fallback_warning(resolved.requested, resolved.backend),
+        }
 
     def _maybe_fallback_hf_endpoint(self, exc: BaseException) -> bool:
         """Bidirectionally fall back ``HF_ENDPOINT`` between mirror and official hub."""
@@ -857,10 +892,28 @@ class OpenVoiceMixerTTSEngine:
         *,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> tuple[Any, Any, Any]:
         global _LAST_ACTIVE_TORCH_DEVICE, _LAST_ACTIVE_ENGINE_ID, _AUTO_INJECTED_HF_ENDPOINT
         _raise_if_cancelled(cancel_check)
         _notify_progress(progress_callback, "正在准备语音引擎…")
+        device_fields = self._progress_device_fields()
+        _emit_progress_event(
+            progress_event_callback,
+            TTSProgressEvent(
+                stage="device",
+                message="正在检查语音推理设备…",
+                **device_fields,
+            ),
+        )
+        _emit_progress_event(
+            progress_event_callback,
+            TTSProgressEvent(
+                stage="engine",
+                message="正在准备语音引擎…",
+                **device_fields,
+            ),
+        )
         with _GLOBAL_ENGINE_LOCK, self._lock:
             _raise_if_cancelled(cancel_check)
             if self._closed:
@@ -893,6 +946,16 @@ class OpenVoiceMixerTTSEngine:
                     _LAST_ACTIVE_ENGINE_ID = id(self)
                     _LAST_ACTIVE_TORCH_DEVICE = self._resolve_device().device
                 _raise_if_cancelled(cancel_check)
+                _emit_progress_event(
+                    progress_event_callback,
+                    TTSProgressEvent(
+                        stage="model_reuse",
+                        message="语音引擎已就绪，正在复用已加载模型…",
+                        cache_kind="model",
+                        cache_hit=True,
+                        **device_fields,
+                    ),
+                )
                 return self._engine, self._storage, self._embeddings
 
             _raise_if_cancelled(cancel_check)
@@ -945,6 +1008,16 @@ class OpenVoiceMixerTTSEngine:
             _LAST_ACTIVE_TORCH_DEVICE = resolved.device
             _LAST_ACTIVE_ENGINE_ID = id(self)
             _raise_if_cancelled(cancel_check)
+            _emit_progress_event(
+                progress_event_callback,
+                TTSProgressEvent(
+                    stage="model_loaded",
+                    message="语音引擎模型已初始化…",
+                    cache_kind="model",
+                    cache_hit=False,
+                    **device_fields,
+                ),
+            )
             return self._engine, self._storage, self._embeddings
 
     def _ensure_preset_recording(
@@ -955,14 +1028,35 @@ class OpenVoiceMixerTTSEngine:
         *,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> str:
         _raise_if_cancelled(cancel_check)
         if preset_id in self._preset_ready_cache:
+            _emit_progress_event(
+                progress_event_callback,
+                TTSProgressEvent(
+                    stage="reference",
+                    message="正在复用已缓存的参考音色特征…",
+                    cache_kind="reference",
+                    cache_hit=True,
+                    **self._progress_device_fields(),
+                ),
+            )
             return preset_id
 
         existing = storage_mod.list_recordings(preset_id)
         if existing:
             self._preset_ready_cache.add(preset_id)
+            _emit_progress_event(
+                progress_event_callback,
+                TTSProgressEvent(
+                    stage="reference",
+                    message="正在复用已缓存的参考音色特征…",
+                    cache_kind="reference",
+                    cache_hit=True,
+                    **self._progress_device_fields(),
+                ),
+            )
             return preset_id
 
         _raise_if_cancelled(cancel_check)
@@ -972,7 +1066,18 @@ class OpenVoiceMixerTTSEngine:
         assert preset is not None
 
         lang_zh = _LANGUAGE_NAMES_ZH.get(preset.language, preset.language)
-        _notify_progress(progress_callback, f"正在准备{lang_zh}参考音色（首次稍慢）…")
+        reference_message = f"正在准备{lang_zh}参考音色（首次稍慢）…"
+        _notify_progress(progress_callback, reference_message)
+        _emit_progress_event(
+            progress_event_callback,
+            TTSProgressEvent(
+                stage="reference",
+                message=reference_message,
+                cache_kind="reference",
+                cache_hit=False,
+                **self._progress_device_fields(),
+            ),
+        )
         resolved = self._resolve_device()
         for attempt in range(2):
             _raise_if_cancelled(cancel_check)
@@ -1038,6 +1143,8 @@ class OpenVoiceMixerTTSEngine:
         arr = np.clip(arr, -1.0, 1.0)
         if arr.size == 0:
             raise ValueError("Decoded audio contains zero samples")
+        if not np.any(np.abs(arr) > 1e-6):
+            raise ValueError("Decoded audio is silent")
         pcm16 = (arr * 32767.0).astype("<i2")
         with wave.open(str(dest_wav), "wb") as wf:
             wf.setnchannels(1)
@@ -1098,6 +1205,11 @@ class OpenVoiceMixerTTSEngine:
                 pcm_bytes = b"".join(chunks)
                 if not pcm_bytes:
                     raise ValueError("PyAV decoded zero audio frames")
+                pcm_samples = np.frombuffer(pcm_bytes, dtype="<i2")
+                if pcm_samples.size == 0:
+                    raise ValueError("PyAV decoded zero audio frames")
+                if not np.any(pcm_samples):
+                    raise ValueError("PyAV decoded silent audio")
                 with wave.open(str(dest_wav), "wb") as wf:
                     wf.setnchannels(1)
                     wf.setsampwidth(2)
@@ -1105,7 +1217,7 @@ class OpenVoiceMixerTTSEngine:
                     wf.writeframes(pcm_bytes)
                 return dest_wav
         except Exception as exc:
-            errors.append(f"av: {exc}")
+            errors.append(f"av: {describe_exception(exc)}")
 
         # 2. soundfile
         try:
@@ -1119,7 +1231,7 @@ class OpenVoiceMixerTTSEngine:
             cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
             return dest_wav
         except Exception as exc:
-            errors.append(f"soundfile: {exc}")
+            errors.append(f"soundfile: {describe_exception(exc)}")
 
         # 3. torchaudio
         try:
@@ -1134,7 +1246,7 @@ class OpenVoiceMixerTTSEngine:
             cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
             return dest_wav
         except Exception as exc:
-            errors.append(f"torchaudio: {exc}")
+            errors.append(f"torchaudio: {describe_exception(exc)}")
 
         # 4. librosa
         try:
@@ -1144,7 +1256,7 @@ class OpenVoiceMixerTTSEngine:
             cls._write_pcm16_mono_wav(dest_wav, np.asarray(arr, dtype=np.float32), target_sr)
             return dest_wav
         except Exception as exc:
-            errors.append(f"librosa: {exc}")
+            errors.append(f"librosa: {describe_exception(exc)}")
 
         with contextlib.suppress(OSError):
             dest_wav.unlink(missing_ok=True)
@@ -1156,17 +1268,115 @@ class OpenVoiceMixerTTSEngine:
             f"（解码详情：{detail}）"
         )
 
+    @staticmethod
+    def _is_valid_transcoded_wav(path: Path) -> bool:
+        try:
+            if not path.is_file() or path.stat().st_size <= 44:
+                return False
+            with wave.open(str(path), "rb") as wf:
+                return (
+                    wf.getnchannels() == 1
+                    and wf.getsampwidth() == 2
+                    and wf.getframerate() == 24000
+                    and wf.getnframes() > 0
+                )
+        except Exception:
+            return False
+
+    @classmethod
+    def _cached_recordings_valid(
+        cls,
+        recordings: list[Path] | tuple[Path, ...] | list[Any],
+        *,
+        transcoded_required: bool,
+    ) -> bool:
+        if not recordings:
+            return False
+        if not transcoded_required:
+            return True
+        return all(
+            Path(rec).suffix.lower() == ".wav" and cls._is_valid_transcoded_wav(Path(rec))
+            for rec in recordings
+        )
+
+    @staticmethod
+    def _remove_cached_recordings(
+        storage_mod: Any,
+        speaker_id: str,
+        recordings: list[Any],
+    ) -> None:
+        remove_fn = getattr(storage_mod, "remove_recording", None)
+        for rec in recordings:
+            path = Path(rec)
+            if callable(remove_fn):
+                try:
+                    remove_fn(speaker_id, path.name)
+                    continue
+                except Exception:
+                    pass
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                path.with_suffix(path.suffix + ".json").unlink(missing_ok=True)
+
+    def _file_reference_is_cached(self, storage_mod: Any, file_path: Path) -> bool:
+        try:
+            checksum = _sha256_file(file_path)
+            speaker_id = f"f_{checksum[:12]}"
+            recordings = list(storage_mod.list_recordings(speaker_id) or ())
+            if not self._cached_recordings_valid(
+                recordings,
+                transcoded_required=file_path.suffix.lower() != ".wav",
+            ):
+                return False
+            cfg = self._voicelab_config
+            embedding_dir = getattr(cfg, "EMBEDDING_CACHE_DIR", None) if cfg is not None else None
+            if embedding_dir is None:
+                return False
+            # voicelab.embeddings caches by the first 16 hex chars of the
+            # *stored* recording (which is the transcoded WAV for M4A/MP3).
+            cache_dir = Path(embedding_dir) / speaker_id
+            return any(
+                (cache_dir / f"{_sha256_file(Path(rec))[:16]}.pt").is_file()
+                for rec in recordings
+            )
+        except Exception:
+            return False
+
     def _register_file_recording(self, storage_mod: Any, file_path: Path) -> str:
         if not file_path.is_file():
             raise FileNotFoundError(f"Reference audio file not found: {file_path}")
         checksum = _sha256_file(file_path)
+        transcoded_required = file_path.suffix.lower() != ".wav"
         cached = self._file_sha_to_speaker.get(checksum)
-        if cached and storage_mod.list_recordings(cached):
-            return cached
+        if cached:
+            cached_recordings = list(storage_mod.list_recordings(cached) or ())
+            if self._cached_recordings_valid(
+                cached_recordings,
+                transcoded_required=transcoded_required,
+            ):
+                return cached
+            if cached_recordings:
+                self._remove_cached_recordings(storage_mod, cached, cached_recordings)
 
         speaker_id = f"f_{checksum[:12]}"
-        if not storage_mod.list_recordings(speaker_id):
-            if file_path.suffix.lower() != ".wav":
+        existing = list(storage_mod.list_recordings(speaker_id) or ())
+        if existing and not self._cached_recordings_valid(
+            existing,
+            transcoded_required=transcoded_required,
+        ):
+            # Older builds copied raw M4A/MP3 files into voices/f_<hash>/;
+            # later builds skip transcoding when a recording exists. Replace
+            # that stale raw file so OpenVoice never receives undecoded M4A.
+            self._remove_cached_recordings(storage_mod, speaker_id, existing)
+            existing = list(storage_mod.list_recordings(speaker_id) or ())
+            if existing:
+                raise RuntimeError(
+                    "检测到旧版缓存中的原始参考音频，但无法清理旧缓存；"
+                    "请关闭占用该文件的程序后重试，或在设置中重新检查 / 修复语音组件。"
+                )
+        if not existing:
+            if transcoded_required:
                 tmp_dir = Path(tempfile.mkdtemp(prefix="openvts-transcode-"))
                 try:
                     transcoded = tmp_dir / f"{file_path.stem}.wav"
@@ -1201,6 +1411,7 @@ class OpenVoiceMixerTTSEngine:
         *,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> list[Any]:
         _raise_if_cancelled(cancel_check)
         weighted: dict[str, float] = {}
@@ -1226,8 +1437,23 @@ class OpenVoiceMixerTTSEngine:
                     per_file_w = raw_weight / float(len(valid_paths))
                     for fp in valid_paths:
                         _raise_if_cancelled(cancel_check)
+                        reference_cached = self._file_reference_is_cached(storage_mod, fp)
                         sid = self._register_file_recording(storage_mod, fp)
                         _raise_if_cancelled(cancel_check)
+                        _emit_progress_event(
+                            progress_event_callback,
+                            TTSProgressEvent(
+                                stage="reference",
+                                message=(
+                                    "正在复用已缓存的参考音色特征…"
+                                    if reference_cached
+                                    else "正在提取参考音色特征（首次可能较慢）…"
+                                ),
+                                cache_kind="reference",
+                                cache_hit=reference_cached,
+                                **self._progress_device_fields(),
+                            ),
+                        )
                         weighted[sid] = weighted.get(sid, 0.0) + per_file_w
                 elif src_type in ("builtin", "voicetracksourcetype.builtin"):
                     _raise_if_cancelled(cancel_check)
@@ -1239,6 +1465,7 @@ class OpenVoiceMixerTTSEngine:
                         preset_id,
                         cancel_check=cancel_check,
                         progress_callback=progress_callback,
+                        progress_event_callback=progress_event_callback,
                     )
                     _raise_if_cancelled(cancel_check)
                     weighted[sid] = weighted.get(sid, 0.0) + raw_weight
@@ -1253,6 +1480,7 @@ class OpenVoiceMixerTTSEngine:
                 preset_id,
                 cancel_check=cancel_check,
                 progress_callback=progress_callback,
+                progress_event_callback=progress_event_callback,
             )
             _raise_if_cancelled(cancel_check)
             weighted[sid] = 1.0
@@ -1330,6 +1558,7 @@ class OpenVoiceMixerTTSEngine:
         emotion: str | None = None,
         cancel_check: Callable[[], bool] | None = None,
         progress_callback: Callable[[str], None] | None = None,
+        progress_event_callback: Callable[[TTSProgressEvent], None] | None = None,
     ) -> SynthesizedAudio:
         """Synthesize ``text`` directly in-process with ``OpenVoice V2 + MeloTTS``.
 
@@ -1363,8 +1592,54 @@ class OpenVoiceMixerTTSEngine:
             return self._fallback_result(text, resolved_voice_id, NOT_READY_MESSAGE)
 
         effective_speed = _clamp_speed(float(speed) * self.speed_multiplier)
+        device_fields = self._progress_device_fields()
+        device_warning = str(device_fields.get("warning") or "")
+        _emit_progress_event(
+            progress_event_callback,
+            TTSProgressEvent(
+                stage="device",
+                message="正在检查语音推理设备…",
+                **device_fields,
+            ),
+        )
 
-        with _GLOBAL_ENGINE_LOCK, self._lock:
+        def _on_queue_wait() -> None:
+            queue_message = "正在等待前一次语音合成完成…"
+            _notify_progress(progress_callback, queue_message)
+            _emit_progress_event(
+                progress_event_callback,
+                TTSProgressEvent(
+                    stage="queue",
+                    message=queue_message,
+                    **device_fields,
+                ),
+            )
+
+        lock_cm = acquire_locks_cancellable(
+            [_GLOBAL_ENGINE_LOCK, self._lock],
+            cancel_check=cancel_check,
+            timeout_sec=self.queue_timeout_sec,
+            on_wait=_on_queue_wait,
+        )
+        try:
+            lock_cm.__enter__()
+        except PreviewQueueCancelled:
+            return self._cancelled_result(text or "", resolved_voice_id)
+        except PreviewQueueTimeout:
+            wait_message = f"等待前一次语音合成超时（{self.queue_timeout_sec:g} 秒），请稍后重试。"
+            logger.warning(
+                "OpenVoice+Melo queue timeout budget_s=%g requested_device=%s",
+                self.queue_timeout_sec,
+                device_fields.get("requested_device"),
+            )
+            _emit_progress_event(
+                progress_event_callback,
+                TTSProgressEvent(stage="queue", message=wait_message, **device_fields),
+            )
+            return self._fallback_result(text, resolved_voice_id, wait_message)
+
+        result_cache_flags: list[bool] = []
+        try:
             try:
                 _raise_if_cancelled(cancel_check)
                 if self._closed:
@@ -1382,6 +1657,7 @@ class OpenVoiceMixerTTSEngine:
                                 self._ensure_backend,
                                 cancel_check=cancel_check,
                                 progress_callback=progress_callback,
+                                progress_event_callback=progress_event_callback,
                             )
                             _raise_if_cancelled(cancel_check)
                             mix_entries = _call_with_optional_controls(
@@ -1393,6 +1669,7 @@ class OpenVoiceMixerTTSEngine:
                                 voice_id,
                                 cancel_check=cancel_check,
                                 progress_callback=progress_callback,
+                                progress_event_callback=progress_event_callback,
                             )
                             _raise_if_cancelled(cancel_check)
                             blend_applied = len(mix_entries) > 1
@@ -1404,6 +1681,14 @@ class OpenVoiceMixerTTSEngine:
                             for chunk in chunks:
                                 _raise_if_cancelled(cancel_check)
                                 _notify_progress(progress_callback, "正在合成试听音频…")
+                                _emit_progress_event(
+                                    progress_event_callback,
+                                    TTSProgressEvent(
+                                        stage="synthesis",
+                                        message="正在合成试听音频…",
+                                        **device_fields,
+                                    ),
+                                )
                                 result = engine.synthesize(
                                     chunk,
                                     mix_entries,
@@ -1414,6 +1699,23 @@ class OpenVoiceMixerTTSEngine:
                                     backend="melo",
                                     postprocess=self.postprocess_options,
                                 )
+                                cached_flag = getattr(result, "cached", None)
+                                if cached_flag is not None:
+                                    result_cache_flags.append(bool(cached_flag))
+                                    _emit_progress_event(
+                                        progress_event_callback,
+                                        TTSProgressEvent(
+                                            stage="synthesis",
+                                            message=(
+                                                "已复用合成缓存，正在读取试听音频…"
+                                                if cached_flag
+                                                else ""
+                                            ),
+                                            cache_kind="result",
+                                            cache_hit=bool(cached_flag),
+                                            **device_fields,
+                                        ),
+                                    )
                                 part, sr = _read_wav_file(Path(result.item.audio_path))
                                 sample_rate = sr
                                 if part.size > 0:
@@ -1450,14 +1752,21 @@ class OpenVoiceMixerTTSEngine:
                     except Exception as exc:
                         if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
                             continue
-                        logger.warning("In-process OpenVoice+Melo synthesis failed: %s", exc)
+                        detail = describe_exception(exc)
+                        logger.warning(
+                            "In-process OpenVoice+Melo synthesis failed error_type=%s detail=%s",
+                            type(exc).__name__,
+                            detail,
+                        )
                         return self._fallback_result(
                             text,
                             resolved_voice_id,
-                            f"语音引擎合成失败：{exc}",
+                            f"语音引擎合成失败：{detail}",
                         )
             except _SynthesisCancelled:
                 return self._cancelled_result(text or "", resolved_voice_id)
+        finally:
+            lock_cm.__exit__(None, None, None)
 
         if _cancel_requested(cancel_check):
             return self._cancelled_result(text or "", resolved_voice_id)
@@ -1488,6 +1797,9 @@ class OpenVoiceMixerTTSEngine:
             if blend_applied
             else f"OpenVoice V2 + MeloTTS（{self.language}，{device_tag}）"
         )
+        if device_warning:
+            mode_detail = f"{mode_detail}；⚠ {device_warning}"
+        result_cache_hit = all(result_cache_flags) if result_cache_flags else None
         return SynthesizedAudio(
             samples=samples,
             sample_rate=sample_rate,
@@ -1498,6 +1810,11 @@ class OpenVoiceMixerTTSEngine:
             blend_applied=blend_applied,
             blend_fallback_reason="",
             synthesis_mode_detail=mode_detail,
+            backend=resolved.backend,
+            device=resolved.device,
+            device_name=resolved.gpu_name or "",
+            cache_hit=result_cache_hit,
+            warnings=(device_warning,) if device_warning else (),
         )
 
     async def synthesize_async(

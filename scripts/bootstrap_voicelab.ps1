@@ -72,7 +72,11 @@ function Write-InstallLog {
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($InstallLogPath)) { return }
     try {
-        [System.IO.File]::AppendAllText($InstallLogPath, ($Text + [Environment]::NewLine), $Utf8NoBom)
+        $safeLogText = [string]$Text
+        if (Get-Command Get-OpenVtsRedactedLogText -ErrorAction SilentlyContinue) {
+            $safeLogText = Get-OpenVtsRedactedLogText -Text $Text
+        }
+        [System.IO.File]::AppendAllText($InstallLogPath, ($safeLogText + [Environment]::NewLine), $Utf8NoBom)
     } catch { }
 }
 
@@ -175,7 +179,11 @@ function Invoke-NativeCommand {
                 Write-InstallLog -Text $line
             }
             if (-not $Quiet) {
-                Write-Host $line
+                $safeHostLine = $line
+                if (Get-Command Get-OpenVtsRedactedLogText -ErrorAction SilentlyContinue) {
+                    $safeHostLine = Get-OpenVtsRedactedLogText -Text $line
+                }
+                Write-Host $safeHostLine
             }
         }
         $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
@@ -492,6 +500,7 @@ function Invoke-DownloadWithFallback {
             $null = $script:ActualSources.Add($displayUrl)
         }
         Write-Step "[STAGE] Downloading $Label from $displayUrl"
+        Write-Step ("[SRC] actual={0}" -f $displayUrl)
         $tmpDest = $Destination + '.part'
         try {
             if (Test-Path -LiteralPath $tmpDest) {
@@ -709,6 +718,74 @@ function Test-TorchBackendMatchesDeviceMode {
     }
 }
 
+function Get-AvDecoderStatus {
+    param([string]$PythonPath)
+    $fallback = [ordered]@{
+        ready = $false
+        version = ''
+        error = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($PythonPath) -or -not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
+        $fallback.error = 'Python executable not found'
+        return $fallback
+    }
+    $probeCode = @'
+import importlib.metadata
+import json
+import re
+
+out = {"ready": False, "version": "", "error": ""}
+version = ""
+try:
+    try:
+        version = str(importlib.metadata.version("av") or "")
+    except Exception:
+        version = ""
+    import av
+    from av.audio.resampler import AudioResampler
+    version = str(getattr(av, "__version__", "") or version or "")
+    out["version"] = version
+    match = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", version)
+    if match is None:
+        raise RuntimeError("PyAV version metadata is missing or invalid")
+    parsed = tuple(int(part or 0) for part in match.groups())
+    if parsed < (12, 0, 0):
+        raise RuntimeError(f"PyAV >= 12.0.0 is required, got {version}")
+    if not callable(getattr(av, "open", None)):
+        raise RuntimeError("PyAV av.open is unavailable")
+    if AudioResampler is None:
+        raise RuntimeError("PyAV AudioResampler is unavailable")
+    out["ready"] = True
+except Exception as exc:
+    out["version"] = version
+    out["error"] = f"{type(exc).__name__}: {exc}"
+print(json.dumps(out))
+'@
+    try {
+        $probeBytes = [System.Text.Encoding]::UTF8.GetBytes($probeCode)
+        $probeB64 = [Convert]::ToBase64String($probeBytes)
+        $probeRes = Invoke-NativeCommand -FilePath $PythonPath -Arguments @('-c', "import base64; exec(base64.b64decode('$probeB64').decode('utf-8'))") -Quiet -NoLog
+        if ($probeRes.ExitCode -eq 0 -and $probeRes.StdOut.Count -gt 0) {
+            $nonEmpty = @($probeRes.StdOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            if ($nonEmpty.Count -gt 0) {
+                $parsed = ([string]$nonEmpty[-1]).Trim() | ConvertFrom-Json
+                $fallback.ready = [bool]$parsed.ready
+                $fallback.version = [string]$parsed.version
+                $fallback.error = [string]$parsed.error
+            } elseif (-not [string]::IsNullOrWhiteSpace($probeRes.RootError)) {
+                $fallback.error = [string]$probeRes.RootError
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($probeRes.RootError)) {
+            $fallback.error = [string]$probeRes.RootError
+        } else {
+            $fallback.error = 'PyAV decoder probe failed'
+        }
+    } catch {
+        $fallback.error = [string]$_.Exception.Message
+    }
+    return $fallback
+}
+
 $StampPath = Join-Path $TargetDir '.voicelab_ready.json'
 $CkptDir = Join-Path $TargetDir 'checkpoints'
 $HfCacheDir = Join-Path $TargetDir 'hf_cache'
@@ -719,6 +796,8 @@ if ($CheckOnly) {
     $pyFound = ''
     $pyVersion = ''
     $depsReady = $false
+    $avReady = $false
+    $avStatus = [ordered]@{ ready = $false; version = ''; error = 'Python executable not found' }
     $gpuStatus = Get-TorchGpuStatus -PythonPath ''
     try {
         $pyFound = Resolve-TargetPython -Explicit $PythonExe
@@ -727,7 +806,9 @@ if ($CheckOnly) {
             $pyVersion = ([string]($pyVerRes.StdOut | Out-String)).Trim()
         }
         $depsRes = Invoke-NativeCommand -FilePath $pyFound -Arguments @('-c', 'import torch, openvoice, melo, librosa, transformers, numpy') -Quiet -NoLog
-        $depsReady = ($depsRes.ExitCode -eq 0)
+        $avStatus = Get-AvDecoderStatus -PythonPath $pyFound
+        $avReady = [bool]$avStatus.ready
+        $depsReady = ($depsRes.ExitCode -eq 0 -and $avReady)
         $gpuStatus = Get-TorchGpuStatus -PythonPath $pyFound
     } catch { }
     $ckptInfo = Get-CheckpointsStatus -CkptRoot $CkptDir
@@ -746,6 +827,9 @@ if ($CheckOnly) {
         requested_device_mode = $DeviceMode
         stamp_ready = $stampReady
         deps_ready = $depsReady
+        av_ready = $avReady
+        av_version = [string]$avStatus.version
+        av_error = [string]$avStatus.error
         checkpoints_ready = $ckptsReady
         zh_ready = [bool]$ckptInfo.zh_ready
         jp_ready = [bool]$ckptInfo.jp_ready
@@ -810,34 +894,42 @@ try {
     $selectedHfEndpoint = ''
     if ($hasPreExistingHfEndpoint) {
         $selectedHfEndpoint = ''
-        Write-Step "[STAGE] Preserving user-configured HF_ENDPOINT: $($preExistingHfEndpoint.Trim())"
+        $configuredHfDisplay = Get-OpenVtsSourceDisplay -Url $preExistingHfEndpoint
+        Write-Step "[STAGE] Preserving user-configured HF_ENDPOINT: $configuredHfDisplay"
+        Write-Step ("[SRC] actual={0}" -f $configuredHfDisplay)
     } elseif ($MirrorMode -eq 'cn') {
         if (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
             Write-Step '[STAGE] Using HF mirror: https://hf-mirror.com'
+            Write-Step '[SRC] actual=https://hf-mirror.com'
         } elseif (Test-UrlReachable -Url 'https://huggingface.co') {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
             Write-Step '[STAGE] hf-mirror.com redirects to huggingface.co (308); keeping default official HF_ENDPOINT.'
+            Write-Step '[SRC] actual=https://huggingface.co'
         } else {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
             Write-Step '[STAGE] hf-mirror.com HEAD probe failed; not persisting hf_endpoint in ready stamp.'
+            Write-Step '[SRC] actual=https://huggingface.co'
         }
     } elseif ($MirrorMode -eq 'global') {
         Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
         $selectedHfEndpoint = ''
         Write-Step '[STAGE] Using official HuggingFace endpoint.'
+        Write-Step '[SRC] actual=https://huggingface.co'
     } else {
         if (Test-UrlReachable -Url 'https://huggingface.co') {
             Remove-Item Env:HF_ENDPOINT -ErrorAction SilentlyContinue
             $selectedHfEndpoint = ''
             Write-Step '[STAGE] Official huggingface.co reachable; keeping default HF_ENDPOINT.'
+            Write-Step '[SRC] actual=https://huggingface.co'
         } elseif (Test-HfEndpointUsable -Endpoint 'https://hf-mirror.com') {
             $env:HF_ENDPOINT = 'https://hf-mirror.com'
             $selectedHfEndpoint = 'https://hf-mirror.com'
             Write-Step '[STAGE] huggingface.co unreachable; switching HF_ENDPOINT to https://hf-mirror.com'
+            Write-Step '[SRC] actual=https://hf-mirror.com'
         }
     }
 
@@ -870,7 +962,9 @@ try {
         $lastCode = 1
         $lastErr = ''
         foreach ($idx in $pipIndexes) {
-            Write-Step "[STAGE] Installing $Label via $idx"
+            $pipDisplay = Get-OpenVtsSourceDisplay -Url $idx
+            Write-Step "[STAGE] Installing $Label via $pipDisplay"
+            Write-Step ("[SRC] actual={0}" -f $pipDisplay)
             $argsList = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx)
             if (-not [string]::IsNullOrWhiteSpace($script:TorchConstraintsPath) -and (Test-Path -LiteralPath $script:TorchConstraintsPath -PathType Leaf)) {
                 $argsList += @('-c', $script:TorchConstraintsPath)
@@ -884,6 +978,23 @@ try {
         }
         $detail = if (-not [string]::IsNullOrWhiteSpace($lastErr)) { ": $lastErr" } else { '' }
         throw "Failed to install $Label (exit $lastCode)$detail"
+    }
+
+    function Ensure-AvDecoderReady {
+        $status = Get-AvDecoderStatus -PythonPath $ResolvedPy
+        if ([bool]$status.ready) { return $status }
+        $detail = if (-not [string]::IsNullOrWhiteSpace([string]$status.error)) { ": $($status.error)" } else { '' }
+        Write-Step "[STAGE] PyAV M4A decoder is not ready$detail; repairing av>=12.0.0..."
+        Invoke-PipInstall -Packages @('av>=12.0.0') -Label 'PyAV M4A decoder'
+        $status = Get-AvDecoderStatus -PythonPath $ResolvedPy
+        if ([bool]$status.ready) { return $status }
+        $detail = if (-not [string]::IsNullOrWhiteSpace([string]$status.error)) { ": $($status.error)" } else { '' }
+        Write-Step "[STAGE] PyAV still not importable$detail; forcing reinstall of av>=12.0.0..."
+        Invoke-PipInstall -Packages @('av>=12.0.0') -Label 'PyAV M4A decoder (force reinstall)' -ExtraArgs @('--force-reinstall', '--no-deps')
+        $status = Get-AvDecoderStatus -PythonPath $ResolvedPy
+        if ([bool]$status.ready) { return $status }
+        $detail = if (-not [string]::IsNullOrWhiteSpace([string]$status.error)) { ": $($status.error)" } else { '' }
+        throw "PyAV M4A decoder self-check failed after repair$detail. Ready stamp was NOT written."
     }
 
     $script:CurrentStage = '检查显卡与 PyTorch'
@@ -1155,6 +1266,7 @@ try {
         'loguru==0.7.2'
     )
     Invoke-PipInstall -Packages $deps -Label 'OpenVoice+MeloTTS deps'
+    $avStatus = Ensure-AvDecoderReady
 
     function Install-GitHubArchive {
         param(
@@ -1179,7 +1291,11 @@ try {
             if (-not $prefix.EndsWith('/')) { $prefix += '/' }
             $chinaZips = @($prefix + $officialZip) + $chinaZips
         }
-        $urls = @(Get-OrderedCandidates -Official @($officialZip) -China $chinaZips -Mode $MirrorMode)
+        if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_GITHUB_MIRROR)) {
+            $urls = @($chinaZips + @($officialZip))
+        } else {
+            $urls = @(Get-OrderedCandidates -Official @($officialZip) -China $chinaZips -Mode $MirrorMode)
+        }
         $zipPath = Join-Path $TempDir "$DirName-$Commit.zip"
         if (-not (Invoke-DownloadWithFallback -Urls $urls -Destination $zipPath -Label "$DirName archive" -MinBytes 10000 -TimeoutSec 300)) {
             throw "Failed to download $DirName source archive ($Commit)."
@@ -1419,6 +1535,11 @@ print("PREWARM_OK", flush=True)
         $detail = if (-not [string]::IsNullOrWhiteSpace($verifyRes.RootError)) { ": $($verifyRes.RootError)" } else { '' }
         throw "Unified Python OpenVoice V2 + MeloTTS import self-check failed$detail"
     }
+    $finalAvStatus = Get-AvDecoderStatus -PythonPath $ResolvedPy
+    if (-not [bool]$finalAvStatus.ready) {
+        $detail = if (-not [string]::IsNullOrWhiteSpace([string]$finalAvStatus.error)) { ": $($finalAvStatus.error)" } else { '' }
+        throw "Unified Python PyAV M4A decoder self-check failed$detail. Ready stamp was NOT written."
+    }
 
     $convSha = Get-Sha256Hex -Path (Join-Path $CkptDir 'converter\checkpoint.pth')
     $finalGpu = Get-TorchGpuStatus -PythonPath $ResolvedPy
@@ -1439,6 +1560,8 @@ print("PREWARM_OK", flush=True)
         hip_version = [string]$finalGpu.hip_version
         python_exe = $ResolvedPy
         python_version = $pyVer
+        av_ready = $true
+        av_version = [string]$finalAvStatus.version
         openvoice_commit = $OpenVoiceCommit
         melotts_commit = $MeloTTSCommit
         converter_sha256 = $convSha

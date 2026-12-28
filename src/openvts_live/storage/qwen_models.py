@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -16,6 +17,11 @@ from typing import Any
 import httpx
 
 from openvts_live.storage import model_downloader as dl
+from openvts_live.storage.download_sources import (
+    InstallProgressSnapshot,
+    normalize_mirror_mode,
+    redact_source_url,
+)
 
 BASE = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 CUSTOM = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
@@ -306,7 +312,17 @@ def download_models(
     progress: Callable[[int, str], None],
     *,
     repair: bool = False,
+    mirror_mode: str | None = None,
+    custom_endpoint: str = "",
+    selected_source: str = "",
+    progress_detail: Callable[[InstallProgressSnapshot], None] | None = None,
 ) -> None:
+    def _emit_detail(snapshot: InstallProgressSnapshot) -> None:
+        if progress_detail is None:
+            return
+        with contextlib.suppress(Exception):
+            progress_detail(snapshot)
+
     if not _install_lock.acquire(blocking=False):
         raise dl.ModelDownloadError("另一处正在下载超高档模型，请稍后重试。")
     from openvts_live.storage.storage_policy import (
@@ -382,9 +398,43 @@ def download_models(
                 raise dl.ModelDownloadError(str(exc)) from exc
         done = 0
         official = "https://huggingface.co"
-        sources = [official, dl.HF_MIRROR_BASE]
-        if endpoint.rstrip("/") == dl.HF_MIRROR_BASE:
-            sources.reverse()
+        mirror = dl.HF_MIRROR_BASE
+        clean_endpoint = str(endpoint or "").strip().rstrip("/")
+        custom = str(custom_endpoint or "").strip().rstrip("/")
+        mode = normalize_mirror_mode(mirror_mode) if mirror_mode is not None else "auto"
+        if mirror_mode is not None and mode in ("cn", "global"):
+            clean_endpoint = ""
+        if not custom and clean_endpoint and clean_endpoint not in (official, mirror):
+            custom = clean_endpoint
+        if custom:
+            sources = [custom]
+            if mode == "cn" or (mode == "auto" and clean_endpoint == mirror):
+                fallbacks = [mirror, official]
+            elif mode == "global":
+                fallbacks = [official, mirror]
+            else:
+                fallbacks = [official, mirror]
+            for candidate in fallbacks:
+                if candidate not in sources:
+                    sources.append(candidate)
+        elif mode == "cn":
+            sources = [mirror, official]
+        elif mode == "global":
+            sources = [official, mirror]
+        else:
+            sources = [official, mirror]
+            if clean_endpoint == mirror:
+                sources.reverse()
+        package_total = total if total > 0 else None
+        _emit_detail(
+            InstallProgressSnapshot(
+                stage="正在准备下载声音模型…",
+                package_downloaded_bytes=0 if package_total is not None else None,
+                package_total_bytes=package_total,
+                selected_source=str(selected_source or ""),
+                busy=True,
+            )
+        )
         with httpx.Client(
             follow_redirects=True,
             timeout=httpx.Timeout(30, connect=10),
@@ -397,7 +447,25 @@ def download_models(
                 for source in sources:
                     if cancel.is_set():
                         raise dl.ModelDownloadCancelled("已取消下载")
+                    actual_source = redact_source_url(source)
+                    current_file = label
+                    current_bytes = 0 if size > 0 else None
                     progress(int(100 * done / total), f"正在连接下载源 · {label}")
+                    _emit_detail(
+                        InstallProgressSnapshot(
+                            stage=f"正在连接下载源 · {label}",
+                            package_downloaded_bytes=(
+                                done if package_total is not None else None
+                            ),
+                            package_total_bytes=package_total,
+                            current_file=current_file,
+                            file_downloaded_bytes=current_bytes,
+                            file_total_bytes=size if size > 0 else None,
+                            selected_source=str(selected_source or ""),
+                            actual_source=actual_source,
+                            busy=True,
+                        )
+                    )
                     try:
                         dl._download_with_retry(
                             client,
@@ -405,9 +473,35 @@ def download_models(
                             pending,
                             total_hint=size,
                             cancel_event=cancel,
-                            on_progress=_file_progress(progress, label, done, total, size),
+                            on_progress=_file_progress(
+                                progress,
+                                label,
+                                done,
+                                total,
+                                size,
+                                progress_detail=progress_detail,
+                                selected_source=str(selected_source or ""),
+                                actual_source=actual_source,
+                                current_file=current_file,
+                            ),
                         )
                         progress(min(99, int(100 * (done + size) / total)), f"正在校验 · {label}")
+                        _emit_detail(
+                            InstallProgressSnapshot(
+                                stage=f"正在校验 · {label}",
+                                package_downloaded_bytes=(
+                                    done + size if package_total is not None else None
+                                ),
+                                package_total_bytes=package_total,
+                                current_file=current_file,
+                                file_downloaded_bytes=size if size > 0 else None,
+                                file_total_bytes=size if size > 0 else None,
+                                file_percent=100 if size > 0 else None,
+                                selected_source=str(selected_source or ""),
+                                actual_source=actual_source,
+                                busy=True,
+                            )
+                        )
                         dl._verify_file_sha256(pending, sha, cancel_event=cancel)
                         if cancel.is_set():
                             raise dl.ModelDownloadCancelled("已取消下载")
@@ -423,6 +517,18 @@ def download_models(
                         if source == sources[-1]:
                             raise
                         progress(-1, "下载遇到问题，正在切换下载源…")
+                        _emit_detail(
+                            InstallProgressSnapshot(
+                                stage="下载遇到问题，正在切换下载源…",
+                                package_downloaded_bytes=(
+                                    done if package_total is not None else None
+                                ),
+                                package_total_bytes=package_total,
+                                selected_source=str(selected_source or ""),
+                                actual_source=actual_source,
+                                busy=True,
+                            )
+                        )
     finally:
         if op_token is not None:
             release_operation_lock(lock_root, op_token)
@@ -430,7 +536,16 @@ def download_models(
 
 
 def _file_progress(
-    callback: Callable[[int, str], None], label: str, done: int, total: int, size: int
+    callback: Callable[[int, str], None],
+    label: str,
+    done: int,
+    total: int,
+    size: int,
+    *,
+    progress_detail: Callable[[InstallProgressSnapshot], None] | None = None,
+    selected_source: str = "",
+    actual_source: str = "",
+    current_file: str = "",
 ) -> Callable[[object, int], None]:
     counts: dict[object, int] = {}
     lock = threading.Lock()
@@ -448,10 +563,32 @@ def _file_progress(
             speed = max(0, current - previous) / max(0.001, now - last)
             previous, last = current, now
             unit, scale = ("MB", 1e6) if size >= 1e6 else ("KB", 1e3)
+            percent = min(99, int(100 * (done + current) / total))
             callback(
-                min(99, int(100 * (done + current) / total)),
+                percent,
                 f"{label} · {current / scale:.1f}/{size / scale:.1f} {unit} · "
                 f"{speed / scale:.1f} {unit}/s",
             )
+            if progress_detail is not None:
+                with contextlib.suppress(Exception):
+                    progress_detail(
+                        InstallProgressSnapshot(
+                            stage=f"正在下载 · {label}",
+                            package_downloaded_bytes=(
+                                done + current if total > 0 else None
+                            ),
+                            package_total_bytes=total if total > 0 else None,
+                            current_file=current_file or label,
+                            file_downloaded_bytes=current,
+                            file_total_bytes=size if size > 0 else None,
+                            file_percent=(
+                                min(100, int(100 * current / size)) if size > 0 else None
+                            ),
+                            speed_bps=speed if speed > 0 else None,
+                            selected_source=selected_source,
+                            actual_source=actual_source,
+                            busy=True,
+                        )
+                    )
 
     return update
