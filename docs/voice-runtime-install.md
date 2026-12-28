@@ -35,4 +35,3 @@ VoiceLab 与 CosyVoice2 安装统一固定兼容的 protobuf / Google API 依赖
 - Windows 原生启动器（`OpenVTS-Live.exe`）交互失败的独立报告：`data\logs\launcher-failure-*.log`。
 
 主界面设置页和语音安装弹窗直接触发的高档安装不会生成 `launcher-failure-*.log`，这是入口不同，不是漏记。失败时界面会显示原因和日志路径；弹窗内可通过「打开日志文件夹」定位本次 `install.log` 或 `launch.log`。更多日志脱敏、轮转与打开规则见 [storage-management.md](storage-management.md)。
-

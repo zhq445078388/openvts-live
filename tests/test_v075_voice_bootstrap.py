@@ -1485,4 +1485,3 @@ def test_settings_first_open_migration_block_shows_reason_and_log_without_starti
         dialog.close()
         dialog.deleteLater()
         QApplication.processEvents()
-
