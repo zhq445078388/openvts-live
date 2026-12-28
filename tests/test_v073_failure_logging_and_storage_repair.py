@@ -62,6 +62,13 @@ def _clean_fixture_env(**updates: str) -> dict[str, str]:
     return env
 
 
+def _write_python_version_shim(directory: Path, version: str) -> Path:
+    """Write a tiny Windows command shim for deterministic bootstrap version checks."""
+    path = directory / f"python_{version.replace('.', '_')}.cmd"
+    path.write_text(f"@echo off\r\necho {version}\r\nexit /b 0\r\n", encoding="ascii")
+    return path
+
+
 def _copy_packaged_launcher(root: Path, launcher_source: Path | None = None) -> Path:
     app_dir = root / "runtime" / "app"
     app_dir.mkdir(parents=True, exist_ok=True)
@@ -921,6 +928,16 @@ def test_bootstrap_cosyvoice_and_qwen_preflight_failures_log_to_app_data(tmp_pat
         ),
     )
     for component, script_name, extra_args, component_tag, mirror_line in cases:
+        if component == "cosyvoice":
+            python_311 = _write_python_version_shim(tmp_path, "3.11.9")
+            extra_args = [
+                "-PythonExe",
+                str(python_311),
+                "-MirrorMode",
+                "global",
+                "-SkipModels",
+                "-SkipWetext",
+            ]
         root = tmp_path / f"D 盘 {component} 安装"
         app_dir = root / "runtime" / "app"
         app_dir.mkdir(parents=True)
@@ -966,6 +983,73 @@ def test_bootstrap_cosyvoice_and_qwen_preflight_failures_log_to_app_data(tmp_pat
         assert mirror_line in text, component
         assert "exit_code=1" in text, component
         assert "磁盘空间不足" in text, component
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows bootstrap fixture only")
+def test_bootstrap_cosyvoice_rejects_python_312_and_logs_chinese_reason(
+    tmp_path: Path,
+) -> None:
+    shell = _find_powershell()
+    if not shell:
+        pytest.skip("Windows PowerShell unavailable")
+    root = tmp_path / "D 盘 cosyvoice 312 安装"
+    app_dir = root / "runtime" / "app"
+    app_dir.mkdir(parents=True)
+    for name in ("bootstrap_cosyvoice.ps1", "storage_common.ps1"):
+        shutil.copy2(SCRIPTS / name, app_dir / name)
+    python_312 = _write_python_version_shim(tmp_path, "3.12.16")
+    data_dir = root / "data"
+    env = _clean_fixture_env()
+    env.update(
+        {
+            "OPENVTS_APP_ROOT": str(root),
+            "OPENVTS_PACKAGED": "1",
+            "OPENVTS_STORAGE_REQUIRED_BYTES": "999999999999999",
+            "OPENVTS_APP_VERSION": "0.7.4",
+        }
+    )
+    result = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(app_dir / "bootstrap_cosyvoice.ps1"),
+            "-TargetDir",
+            str(data_dir / "tts_runtime"),
+            "-DataRoot",
+            str(data_dir),
+            "-PythonExe",
+            str(python_312),
+            "-MirrorMode",
+            "global",
+            "-SkipModels",
+            "-SkipWetext",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
+        env=env,
+    )
+    assert result.returncode == 1
+    assert "[ERROR]" in result.stdout
+    log = data_dir / "logs" / "launch.log"
+    assert log.is_file()
+    text = log.read_text(encoding="utf-8", errors="replace")
+    for expected in (
+        "[cosyvoice]",
+        "version=0.7.4",
+        "mirror_mode=global (海外源)",
+        "stage=检查 Python 3.11 环境",
+        "exit_code=1",
+        "Python 3.11.x (detected: '3.12.16')",
+        "actual_sources=(none recorded)",
+    ):
+        assert expected in text, expected
+    assert "\ufffd" not in text
 
 
 def test_packaged_storage_loader_does_not_pollute_sys_path_or_modules(
