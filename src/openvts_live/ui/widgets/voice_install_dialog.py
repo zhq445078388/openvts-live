@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +119,9 @@ def _format_voicelab_install_error(
     last_error: str,
     exit_code: int,
     runtime_dir: str,
+    tier: str | None = None,
+    log_path: str | Path | None = None,
+    resolve_log_fallback: bool = True,
 ) -> str:
     """Extract an actionable failure summary without stopping at 'Traceback (...):'."""
 
@@ -151,12 +155,118 @@ def _format_voicelab_install_error(
     if not chosen:
         chosen = f"退出码 {exit_code}"
 
-    rt = str(runtime_dir or "").strip()
-    if rt and "install.log" not in chosen.lower():
-        log_path = Path(rt) / "install.log"
-        if log_path.is_file():
-            chosen = f"{chosen}（详看日志：{log_path}）"
+    resolved_log: Path | None = None
+    if log_path is not None:
+        candidate = Path(log_path)
+        if candidate.is_file():
+            resolved_log = candidate
+    if resolved_log is None and resolve_log_fallback:
+        resolved_log = _resolve_install_log_path(runtime_dir, tier=tier)
+    if resolved_log is not None:
+        lower = chosen.lower()
+        if "install.log" not in lower and "launch.log" not in lower:
+            chosen = f"{chosen}（详看日志：{resolved_log}）"
     return f"安装失败：{chosen}"
+
+
+def _runtime_data_root(runtime_dir: str | Path | None) -> Path | None:
+    raw = str(runtime_dir or "").strip()
+    if not raw:
+        return None
+    runtime = Path(raw).expanduser()
+    if runtime.name.lower() == "tts_runtime":
+        return runtime.parent
+    return runtime.parent if runtime.parent != runtime else None
+
+
+def _resolve_install_log_path(
+    runtime_dir: str | Path | None, *, tier: str | None = None
+) -> Path | None:
+    raw = str(runtime_dir or "").strip()
+    runtime = Path(raw).expanduser() if raw else None
+    data_root = _runtime_data_root(runtime)
+    launch_log = (data_root / "logs" / "launch.log") if data_root is not None else None
+    if tier == "xhigh":
+        return launch_log if launch_log is not None and launch_log.is_file() else None
+    if runtime is not None:
+        install_log = runtime / "install.log"
+        if install_log.is_file():
+            return install_log
+    if launch_log is not None and launch_log.is_file():
+        return launch_log
+    return None
+
+
+def _append_voice_install_failure_log(
+    data_root: str | Path | None,
+    *,
+    tier: str,
+    message: str,
+) -> Path | None:
+    """Append a redacted pre-launch failure entry to ``data/logs/launch.log``."""
+    if not data_root:
+        return None
+    try:
+        from openvts_live import __version__
+        from openvts_live.storage.storage_policy import (
+            assert_no_reparse_ancestors,
+            is_reparse_or_symlink,
+        )
+        from openvts_live.storage.updater import redact_sensitive_text
+
+        log_path = Path(data_root).expanduser() / "logs" / "launch.log"
+        assert_no_reparse_ancestors(log_path, purpose="写入语音安装失败日志")
+        logs_dir = log_path.parent
+        if logs_dir.exists() and is_reparse_or_symlink(logs_dir):
+            return None
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        if is_reparse_or_symlink(log_path):
+            return None
+        safe = redact_sensitive_text(str(message or "未知错误")).replace("\r", " ")
+        safe = safe.replace("\n", " ")
+        if len(safe) > 2000:
+            safe = safe[:1980] + "..."
+        stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+        entry = (
+            f"[{stamp} UTC] [version={__version__}] [voice_install] "
+            f"tier={tier} stage=启动安装 exit_code=1 cause={safe}\n"
+        )
+        with contextlib.suppress(OSError):
+            if (
+                log_path.is_file()
+                and log_path.stat().st_size + len(entry.encode("utf-8")) > 1024 * 1024
+            ):
+                backup_path = log_path.with_name("launch.log.1")
+                older_backup = log_path.with_name("launch.log.2")
+                if older_backup.exists():
+                    older_backup.unlink()
+                if backup_path.exists():
+                    os.replace(backup_path, older_backup)
+                os.replace(log_path, backup_path)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(entry)
+        return log_path
+    except Exception:
+        return None
+
+
+def _append_log_path_hint(message: str, log_path: Path | None) -> str:
+    if log_path is None:
+        return message
+    lower = message.lower()
+    if "install.log" in lower or "launch.log" in lower:
+        return message
+    return f"{message}（详看日志：{log_path}）"
+
+
+def _file_signature(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def _format_speed_bps(speed_bps: int) -> str:
@@ -583,6 +693,7 @@ class VoiceEngineInstallWorker(QThread):
         status: dict[str, Any],
         recent_lines: list[str],
         last_error: str,
+        log_path: str | Path | None = None,
     ) -> tuple[bool, str]:
         if self._cancel_event.is_set():
             return False, "已取消安装。"
@@ -591,17 +702,31 @@ class VoiceEngineInstallWorker(QThread):
             if self._tier == "xhigh" and status.get("ready"):
                 return True, f"{tier_label}（Qwen3-TTS 1.7B）已就绪！"
             if self._tier == "high":
-                if status.get("ready") and status.get("cosyvoice_ready"):
+                if (
+                    status.get("ready")
+                    and status.get("cosyvoice_ready")
+                    and status.get("gpu_available")
+                ):
                     return True, f"{tier_label}（CosyVoice2）已就绪！"
                 if status.get("ready") and not status.get("cosyvoice_ready"):
                     return (
                         False,
                         "高档语音组件（CosyVoice2）尚未完成安装，请检查网络或日志后重试。",
                     )
+                if status.get("ready") and not status.get("gpu_available"):
+                    return (
+                        False,
+                        "高档语音需要显卡加速，但安装后未检测到可用 GPU，"
+                        "请检查显卡驱动或日志后重试。",
+                    )
             elif self._tier == "medium" and status.get("ready"):
                 if status.get("gpu_available"):
                     return True, f"{tier_label}（显卡加速）已就绪！"
-                return True, "基础语音组件已就绪，但未检测到可用的显卡加速环境。"
+                return (
+                    False,
+                    "中档语音需要显卡加速，但安装后未检测到可用 GPU，"
+                    "请检查显卡驱动或日志后重试。",
+                )
             elif status.get("ready"):
                 return True, "内置语音引擎已就绪！"
         return (
@@ -611,6 +736,9 @@ class VoiceEngineInstallWorker(QThread):
                 last_error=last_error,
                 exit_code=code,
                 runtime_dir=self._runtime_dir,
+                tier=self._tier,
+                log_path=log_path,
+                resolve_log_fallback=False,
             ),
         )
 
@@ -640,16 +768,47 @@ class VoiceEngineInstallWorker(QThread):
                 friendly_message = detail
             else:
                 friendly_message = "模型下载失败，请检查网络和磁盘剩余空间后重试。"
+            log_path = _append_voice_install_failure_log(
+                self._lock_data_root(), tier=self._tier, message=detail
+            )
+            friendly_message = _append_log_path_hint(friendly_message, log_path)
             self.completed.emit({
                 "success": False, "cancelled": False, "tier": self._tier,
                 "message_zh": friendly_message,
                 "raw_error": detail, "status": status,
+                "log_path": str(log_path) if log_path else "",
             })
             return
         self.completed.emit({
             "success": True, "cancelled": False, "tier": self._tier,
             "message_zh": "所需的超高档语音模型已就绪", "status": status,
         })
+
+    def _emit_prelaunch_failure(
+        self,
+        message: str,
+        *,
+        raw_error: str | None = None,
+        status: dict[str, Any] | None = None,
+    ) -> None:
+        log_path = _append_voice_install_failure_log(
+            self._lock_data_root(), tier=self._tier, message=message
+        )
+        message_zh = _append_log_path_hint(message, log_path)
+        if status is None:
+            with contextlib.suppress(Exception):
+                status = self._check_status()
+        self.completed.emit(
+            {
+                "success": False,
+                "cancelled": False,
+                "tier": self._tier,
+                "message_zh": message_zh,
+                "raw_error": raw_error if raw_error is not None else message,
+                "status": status if status is not None else {},
+                "log_path": str(log_path) if log_path else "",
+            }
+        )
 
     def run(self) -> None:
         if self._cancel_event.is_set():
@@ -662,22 +821,16 @@ class VoiceEngineInstallWorker(QThread):
         except Exception:
             migration_message = ""
         if migration_message:
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": migration_message,
-                    "raw_error": migration_message,
-                    "status": self._check_status(),
-                }
-            )
+            self._emit_prelaunch_failure(migration_message)
             return
         if self._tier == "xhigh":
             status = self._check_status()
             if status.get("external_missing"):
-                self.completed.emit({"success": False, "cancelled": False, "tier": self._tier,
-                                     "message_zh": status["model_hint"], "status": status})
+                self._emit_prelaunch_failure(
+                    status["model_hint"],
+                    raw_error=status["model_hint"],
+                    status=status,
+                )
                 return
             if (status.get("engine_ready") and status.get("missing_models")
                     and not status.get("decoder_upgrade")):
@@ -686,14 +839,8 @@ class VoiceEngineInstallWorker(QThread):
         script = self._resolve_script()
         if script is None:
             tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": f"未找到「{tier_label}」安装组件，请确认软件安装包完整。",
-                    "status": self._check_status(),
-                }
+            self._emit_prelaunch_failure(
+                f"未找到「{tier_label}」安装组件，请确认软件安装包完整。"
             )
             return
 
@@ -716,6 +863,33 @@ class VoiceEngineInstallWorker(QThread):
             return
         guard: _ProcessTreeGuard | None = None
         lock_token: str | None = None
+        runtime_path = Path(self._runtime_dir).expanduser() if self._runtime_dir else None
+        install_log_path = runtime_path / "install.log" if runtime_path is not None else None
+        lock_root = self._lock_data_root()
+        data_root_path = Path(lock_root).expanduser() if lock_root else None
+        launch_log_path = (
+            data_root_path / "logs" / "launch.log" if data_root_path is not None else None
+        )
+        install_log_before = _file_signature(install_log_path)
+        launch_log_before = _file_signature(launch_log_path)
+
+        def _fresh_log(path: Path | None, before: tuple[int, int] | None) -> Path | None:
+            if path is None or not path.is_file():
+                return None
+            current = _file_signature(path)
+            if current is None:
+                return None
+            return path if before is None or current != before else None
+
+        def _current_log_path() -> Path | None:
+            fresh_install = (
+                _fresh_log(install_log_path, install_log_before)
+                if self._tier != "xhigh"
+                else None
+            )
+            fresh_launch = _fresh_log(launch_log_path, launch_log_before)
+            return fresh_install or fresh_launch
+
         try:
             from openvts_live.storage.storage_policy import (
                 acquire_operation_lock,
@@ -778,12 +952,22 @@ class VoiceEngineInstallWorker(QThread):
             if code == 0 and self._tier == "xhigh" and status.get("engine_ready"):
                 self._download_qwen_models(status, repair=not status.get("missing_models"))
                 return
+            actual_log = _current_log_path()
             ok, msg = self._evaluate_result(
                 code=code,
                 status=status,
                 recent_lines=recent_lines,
                 last_error=last_error,
+                log_path=actual_log,
             )
+            if not ok and not self._cancel_event.is_set() and actual_log is None:
+                actual_log = _append_voice_install_failure_log(
+                    data_root_path,
+                    tier=self._tier,
+                    message=last_error or msg,
+                )
+                if actual_log is not None:
+                    msg = _append_log_path_hint(msg, actual_log)
             self.completed.emit(
                 {
                     "success": ok,
@@ -791,6 +975,7 @@ class VoiceEngineInstallWorker(QThread):
                     "tier": self._tier,
                     "message_zh": msg,
                     "status": status,
+                    "log_path": str(actual_log) if actual_log else "",
                 }
             )
         except Exception as exc:
@@ -802,16 +987,24 @@ class VoiceEngineInstallWorker(QThread):
                 or "目标位置不可写" in detail
                 or "请等待完成后再操作" in detail
             )
+            actual_log = _current_log_path()
+            if not self._cancel_event.is_set() and actual_log is None:
+                actual_log = _append_voice_install_failure_log(
+                    data_root_path, tier=self._tier, message=detail
+                )
+            message_zh = (
+                detail if is_storage_error else f"安装没能开始：{friendly_error_zh(exc)}"
+            )
+            message_zh = _append_log_path_hint(message_zh, actual_log)
             self.completed.emit(
                 {
                     "success": False,
                     "cancelled": self._cancel_event.is_set(),
                     "tier": self._tier,
-                    "message_zh": (
-                        detail if is_storage_error else f"安装没能开始：{friendly_error_zh(exc)}"
-                    ),
+                    "message_zh": message_zh,
                     "raw_error": detail,
                     "status": self._check_status(),
+                    "log_path": str(actual_log) if actual_log else "",
                 }
             )
         finally:
@@ -859,6 +1052,7 @@ class VoiceInstallProgressDialog(QDialog):
         self._finished = False
         self.install_ok: bool = False
         self.install_message: str = ""
+        self._log_path: Path | None = None
 
         tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
         self.setWindowTitle(f"正在安装 / 修复「{tier_label}」语音组件")
@@ -907,6 +1101,7 @@ class VoiceInstallProgressDialog(QDialog):
         self._cancel_event = threading.Event()
         self.install_ok = False
         self.install_message = ""
+        self._log_path = None
         self.retry_btn.setVisible(False)
         self.open_log_btn.setVisible(False)
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
@@ -917,6 +1112,10 @@ class VoiceInstallProgressDialog(QDialog):
         self.start_install()
 
     def _log_dir(self) -> Path | None:
+        if self._log_path is not None:
+            parent = self._log_path.parent
+            if parent.is_dir():
+                return parent
         rt = str(self._runtime_dir or "").strip()
         if not rt:
             return None
@@ -1017,8 +1216,20 @@ class VoiceInstallProgressDialog(QDialog):
         raw_err = str(data.get("raw_error") or "")
         if raw_err:
             self.status_label.setToolTip(raw_err)
+        if "log_path" in data:
+            reported_log = str(data.get("log_path") or "").strip()
+            if reported_log:
+                candidate = Path(reported_log)
+                if candidate.is_file():
+                    self._log_path = candidate
+        elif self._log_path is None:
+            resolved = _resolve_install_log_path(self._runtime_dir, tier=self._tier)
+            if resolved is not None:
+                self._log_path = resolved
         self.retry_btn.setVisible(True)
         self.open_log_btn.setVisible(self._log_dir() is not None)
+        if self._log_path is not None:
+            self.open_log_btn.setToolTip(f"打开日志所在文件夹：{self._log_path.parent}")
         self.cancel_btn.setText("关闭")
         self.cancel_btn.setEnabled(True)
 

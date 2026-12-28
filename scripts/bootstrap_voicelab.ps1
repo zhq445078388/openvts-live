@@ -66,6 +66,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 $InstallLogPath = ''
 $script:CurrentStage = '初始化'
 $script:ActualSources = New-Object System.Collections.ArrayList
+$script:TorchConstraintsPath = ''
 
 function Write-InstallLog {
     param([string]$Text)
@@ -610,6 +611,7 @@ function Get-TorchGpuStatus {
         torch_installed = $false
         torchaudio_installed = $false
         torch_version = ''
+        torchaudio_version = ''
         gpu_available = $false
         gpu_backend = 'cpu'
         gpu_name = ''
@@ -623,6 +625,7 @@ out = {
     "torch_installed": False,
     "torchaudio_installed": False,
     "torch_version": "",
+    "torchaudio_version": "",
     "gpu_available": False,
     "gpu_backend": "cpu",
     "gpu_name": "",
@@ -641,6 +644,7 @@ try:
     try:
         import torchaudio  # noqa: F401
         out["torchaudio_installed"] = True
+        out["torchaudio_version"] = str(getattr(torchaudio, "__version__", "") or "")
     except Exception:
         pass
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
@@ -673,6 +677,7 @@ print(json.dumps(out, ensure_ascii=False))
                 $fallback.torch_installed = [bool]$parsed.torch_installed
                 $fallback.torchaudio_installed = [bool]$parsed.torchaudio_installed
                 $fallback.torch_version = [string]$parsed.torch_version
+                $fallback.torchaudio_version = [string]$parsed.torchaudio_version
                 $fallback.gpu_available = [bool]$parsed.gpu_available
                 $fallback.gpu_backend = [string]$parsed.gpu_backend
                 $fallback.gpu_name = [string]$parsed.gpu_name
@@ -682,6 +687,26 @@ print(json.dumps(out, ensure_ascii=False))
         }
     } catch { }
     return $fallback
+}
+
+function Test-TorchBackendMatchesDeviceMode {
+    param(
+        [string]$RequestedMode,
+        $Status
+    )
+    if ($null -eq $Status) { return $false }
+    if (-not ([bool]$Status.torch_installed -and [bool]$Status.torchaudio_installed)) { return $false }
+    $mode = ([string]$RequestedMode).Trim().ToLowerInvariant()
+    $backend = ([string]$Status.gpu_backend).Trim().ToLowerInvariant()
+    $gpuOk = [bool]$Status.gpu_available -and ($backend -eq 'cuda' -or $backend -eq 'rocm')
+    switch ($mode) {
+        'cpu' { return $true }
+        'auto' { return $true }
+        'cuda' { return ($gpuOk -and $backend -eq 'cuda') }
+        'rocm' { return ($gpuOk -and $backend -eq 'rocm') }
+        'gpu' { return $gpuOk }
+        default { return $false }
+    }
 }
 
 $StampPath = Join-Path $TargetDir '.voicelab_ready.json'
@@ -707,6 +732,7 @@ if ($CheckOnly) {
     } catch { }
     $ckptInfo = Get-CheckpointsStatus -CkptRoot $CkptDir
     $ckptsReady = [bool]$ckptInfo.checkpoints_ready
+    $deviceModeReady = Test-TorchBackendMatchesDeviceMode -RequestedMode $DeviceMode -Status $gpuStatus
     $stampReady = $false
     if (Test-Path -LiteralPath $StampPath -PathType Leaf) {
         try {
@@ -715,7 +741,9 @@ if ($CheckOnly) {
         } catch { }
     }
     $status = [ordered]@{
-        ready = ($depsReady -and $ckptsReady)
+        ready = ($depsReady -and $ckptsReady -and $deviceModeReady)
+        device_mode_ready = $deviceModeReady
+        requested_device_mode = $DeviceMode
         stamp_ready = $stampReady
         deps_ready = $depsReady
         checkpoints_ready = $ckptsReady
@@ -727,6 +755,7 @@ if ($CheckOnly) {
         gpu_backend = [string]$gpuStatus.gpu_backend
         gpu_name = [string]$gpuStatus.gpu_name
         torch_version = [string]$gpuStatus.torch_version
+        torchaudio_version = [string]$gpuStatus.torchaudio_version
         cuda_version = [string]$gpuStatus.cuda_version
         hip_version = [string]$gpuStatus.hip_version
         python_exe = $pyFound
@@ -842,7 +871,11 @@ try {
         $lastErr = ''
         foreach ($idx in $pipIndexes) {
             Write-Step "[STAGE] Installing $Label via $idx"
-            $argsList = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
+            $argsList = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx)
+            if (-not [string]::IsNullOrWhiteSpace($script:TorchConstraintsPath) -and (Test-Path -LiteralPath $script:TorchConstraintsPath -PathType Leaf)) {
+                $argsList += @('-c', $script:TorchConstraintsPath)
+            }
+            $argsList += $ExtraArgs + $Packages
             $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $argsList
             $lastCode = $res.ExitCode
             if ($lastCode -eq 0) { return }
@@ -853,12 +886,10 @@ try {
         throw "Failed to install $Label (exit $lastCode)$detail"
     }
 
-    Write-Step '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
-    Invoke-PipInstall -Packages @('setuptools==80.9.0', 'wheel') -Label 'build helpers'
-
-    Write-Step '[PROGRESS] 25% Checking / installing PyTorch (CPU / NVIDIA CUDA / AMD ROCm)...'
+    $script:CurrentStage = '检查显卡与 PyTorch'
     $existingTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
     $hwGpu = Get-DetectedGpuHardware
+    $strictGpuMode = $DeviceMode -in @('gpu', 'cuda', 'rocm')
 
     $targetAccel = 'cpu'
     if ($DeviceMode -eq 'cuda') {
@@ -868,7 +899,11 @@ try {
     } elseif ($DeviceMode -eq 'gpu') {
         if ($hwGpu.has_nvidia) { $targetAccel = 'cuda' }
         elseif ($hwGpu.has_amd) { $targetAccel = 'rocm' }
-        else { $targetAccel = 'cpu' }
+        elseif ($existingTorch.gpu_available -and $existingTorch.gpu_backend -in @('cuda', 'rocm')) {
+            $targetAccel = [string]$existingTorch.gpu_backend
+        } else {
+            throw "Requested -DeviceMode 'gpu' but no supported NVIDIA CUDA or AMD ROCm GPU was detected. Ready stamp was NOT written."
+        }
     } elseif ($DeviceMode -eq 'auto') {
         if ($existingTorch.gpu_available) {
             $targetAccel = [string]$existingTorch.gpu_backend
@@ -881,6 +916,30 @@ try {
         }
     }
 
+    $existingRocmUsable = (
+        $existingTorch.gpu_available -and
+        $existingTorch.torchaudio_installed -and
+        $existingTorch.gpu_backend -eq 'rocm'
+    )
+    if ($targetAccel -eq 'rocm' -and [string]::IsNullOrWhiteSpace([string]$hwGpu.rocm_arch) -and -not $existingRocmUsable) {
+        $rocmMissingMsg = "AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override."
+        if ($strictGpuMode) {
+            throw "Requested -DeviceMode '$DeviceMode' failed: $rocmMissingMsg Ready stamp was NOT written."
+        }
+        Write-Step "[STAGE] $rocmMissingMsg Falling back to CPU PyTorch 2.3.1 so low tier remains usable."
+        $targetAccel = 'cpu'
+    }
+
+    Write-Step '[PROGRESS] 15% Ensuring setuptools==80.9.0 and wheel...'
+    $script:TorchConstraintsPath = ''
+    if (-not [string]::IsNullOrWhiteSpace($StampPath) -and (Test-Path -LiteralPath $StampPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $StampPath -Force -ErrorAction SilentlyContinue
+        Write-Step '[STAGE] Invalidated previous ready stamp before modifying the runtime.'
+    }
+    Invoke-PipInstall -Packages @('setuptools==80.9.0', 'wheel') -Label 'build helpers'
+
+    Write-Step '[PROGRESS] 25% Checking / installing PyTorch (CPU / NVIDIA CUDA / AMD ROCm)...'
+
     $keepExistingGpu = (
         $existingTorch.gpu_available -and
         $existingTorch.torchaudio_installed -and
@@ -891,11 +950,12 @@ try {
     )
     if ($keepExistingGpu) {
         Write-Step ("[STAGE] Keeping existing GPU PyTorch {0} ({1}: {2})." -f $existingTorch.torch_version, $existingTorch.gpu_backend, $existingTorch.gpu_name)
-    } elseif ($targetAccel -eq 'cpu' -and $existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
+    } elseif ($targetAccel -eq 'cpu' -and $existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and -not $existingTorch.gpu_available -and $existingTorch.torch_version.StartsWith('2.3.1')) {
         Write-Step '[STAGE] CPU PyTorch 2.3.1 already installed, skipping.'
     } else {
         $torchOk = $false
-
+        $lastTorchErr = ''
+        $torchInstallCandidates = @()
         if ($targetAccel -eq 'cuda') {
             $cudaIndexes = @(
                 'https://download.pytorch.org/whl/cu124',
@@ -903,21 +963,15 @@ try {
                 'https://download.pytorch.org/whl/cu128'
             )
             foreach ($cidx in $cudaIndexes) {
-                Write-Step "[STAGE] Installing NVIDIA CUDA PyTorch via $cidx"
-                $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $cidx, 'torch', 'torchaudio')
-                if ($res.ExitCode -eq 0) {
-                    $torchOk = $true
-                    break
+                $torchInstallCandidates += [pscustomobject]@{
+                    Label = 'NVIDIA CUDA'
+                    Index = $cidx
+                    Packages = @('torch', 'torchaudio')
                 }
-            }
-            if (-not $torchOk) {
-                Write-Step '[STAGE] CUDA PyTorch install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable.'
             }
         } elseif ($targetAccel -eq 'rocm') {
             $rocmArch = [string]$hwGpu.rocm_arch
-            if ([string]::IsNullOrWhiteSpace($rocmArch)) {
-                Write-Step "[STAGE] AMD GPU ($($hwGpu.name)) has no mapped Windows ROCm gfx target; set OPENVTS_ROCM_ARCH (e.g. gfx1201/gfx1100) to override. Falling back to CPU PyTorch 2.3.1."
-            } else {
+            if (-not [string]::IsNullOrWhiteSpace($rocmArch)) {
                 $rocmIndexes = @(
                     'https://stable.repo.amd.com/rocm/whl-next/',
                     'https://repo.amd.com/rocm/whl-multi-arch/'
@@ -927,54 +981,134 @@ try {
                 }
                 $torchSpec = "torch[device-$rocmArch]"
                 foreach ($ridx in $rocmIndexes) {
-                    Write-Step "[STAGE] Installing AMD ROCm PyTorch ($torchSpec) via $ridx"
-                    $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $ridx, $torchSpec, 'torchaudio')
-                    if ($res.ExitCode -eq 0) {
-                        $torchOk = $true
-                        break
+                    $torchInstallCandidates += [pscustomobject]@{
+                        Label = 'AMD ROCm'
+                        Index = $ridx
+                        Packages = @($torchSpec, 'torchaudio')
                     }
-                }
-                if (-not $torchOk) {
-                    Write-Step "[STAGE] AMD ROCm PyTorch ($torchSpec) install failed; falling back to CPU PyTorch 2.3.1 so low tier remains usable."
                 }
             }
         }
 
-        if (-not $torchOk) {
-            # Re-probe before falling back so a failed GPU install never overwrites a working GPU torch.
-            $postFailTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
-            if ($postFailTorch.gpu_available -and $postFailTorch.torchaudio_installed) {
-                $torchOk = $true
-                Write-Step ("[STAGE] GPU install failed; retaining existing usable GPU PyTorch {0} ({1}: {2})." -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_name)
-            } elseif ($existingTorch.torch_installed -and $existingTorch.torchaudio_installed -and $existingTorch.torch_version.StartsWith('2.3.1')) {
-                $torchOk = $true
-                Write-Step '[STAGE] Keeping existing CPU PyTorch 2.3.1.'
-            } else {
-                $torchIndexes = @(
-                    'https://download.pytorch.org/whl/cpu',
-                    'https://pypi.tuna.tsinghua.edu.cn/simple',
-                    'https://pypi.org/simple'
-                )
-                if ($MirrorMode -eq 'cn') {
-                    $torchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
-                }
-                $lastTorchErr = ''
-                foreach ($tidx in $torchIndexes) {
-                    Write-Step "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
-                    $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $tidx, 'torch==2.3.1', 'torchaudio==2.3.1')
-                    if ($res.ExitCode -eq 0) {
+        $cpuTorchIndexes = @(
+            'https://download.pytorch.org/whl/cpu',
+            'https://pypi.tuna.tsinghua.edu.cn/simple',
+            'https://pypi.org/simple'
+        )
+        if ($MirrorMode -eq 'cn') {
+            $cpuTorchIndexes = @('https://pypi.tuna.tsinghua.edu.cn/simple', 'https://download.pytorch.org/whl/cpu', 'https://pypi.org/simple')
+        }
+
+        if ($targetAccel -eq 'cpu') {
+            foreach ($tidx in $cpuTorchIndexes) {
+                Write-Step "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
+                $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $tidx, 'torch==2.3.1', 'torchaudio==2.3.1')
+                if ($res.ExitCode -eq 0) {
+                    $cpuProbe = Get-TorchGpuStatus -PythonPath $ResolvedPy
+                    if ($cpuProbe.torch_installed -and $cpuProbe.torchaudio_installed) {
                         $torchOk = $true
                         break
                     }
+                }
+                $lastTorchErr = $res.RootError
+            }
+        } else {
+            foreach ($candidate in $torchInstallCandidates) {
+                $installArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $candidate.Index)
+                if ($existingTorch.torch_installed) {
+                    $installArgs += @('--upgrade', '--force-reinstall', '--no-deps')
+                }
+                $installArgs += $candidate.Packages
+                Write-Step ("[STAGE] Installing {0} PyTorch ({1}) via {2}" -f $candidate.Label, ($candidate.Packages -join ' '), $candidate.Index)
+                $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $installArgs
+                if ($res.ExitCode -ne 0) {
                     $lastTorchErr = $res.RootError
+                    Write-Step ("[STAGE] {0} PyTorch install failed via {1} (exit {2})." -f $candidate.Label, $candidate.Index, $res.ExitCode)
+                    continue
+                }
+                $probeAfter = Get-TorchGpuStatus -PythonPath $ResolvedPy
+                if (Test-TorchBackendMatchesDeviceMode -RequestedMode $targetAccel -Status $probeAfter) {
+                    $torchOk = $true
+                    break
+                }
+                if (-not $existingTorch.torch_installed) {
+                    $retryArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $candidate.Index, '--upgrade', '--force-reinstall', '--no-deps') + $candidate.Packages
+                    Write-Step ("[STAGE] {0} index returned success but actual backend is {1}; forcing GPU wheel replacement..." -f $candidate.Label, [string]$probeAfter.gpu_backend)
+                    $retryRes = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments $retryArgs
+                    if ($retryRes.ExitCode -eq 0) {
+                        $probeAfter = Get-TorchGpuStatus -PythonPath $ResolvedPy
+                        if (Test-TorchBackendMatchesDeviceMode -RequestedMode $targetAccel -Status $probeAfter) {
+                            $torchOk = $true
+                            break
+                        }
+                    }
+                    $lastTorchErr = $retryRes.RootError
+                } else {
+                    Write-Step ("[STAGE] {0} index returned success but actual backend is {1} ({2}); trying next source..." -f $candidate.Label, [string]$probeAfter.gpu_backend, [string]$probeAfter.torch_version)
+                }
+            }
+
+            if (-not $torchOk) {
+                # Re-probe before deciding whether a non-strict auto install can retain a usable backend.
+                $postFailTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
+                if ($strictGpuMode) {
+                    $actual = if ($postFailTorch.torch_installed) {
+                        "{0} ({1}, gpu_available={2})" -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_available
+                    } else {
+                        'torch unavailable'
+                    }
+                    $detail = if (-not [string]::IsNullOrWhiteSpace($lastTorchErr)) { ": $lastTorchErr" } else { '' }
+                    throw ("PyTorch {0} GPU backend verification failed for -DeviceMode '{1}' (actual: {2}){3}. Ready stamp was NOT written." -f $targetAccel, $DeviceMode, $actual, $detail)
+                }
+                if ($postFailTorch.torch_installed -and $postFailTorch.torchaudio_installed) {
+                    $torchOk = $true
+                    if ($postFailTorch.gpu_available) {
+                        $targetAccel = [string]$postFailTorch.gpu_backend
+                        Write-Step ("[STAGE] GPU install failed; retaining existing usable GPU PyTorch {0} ({1}: {2})." -f $postFailTorch.torch_version, $postFailTorch.gpu_backend, $postFailTorch.gpu_name)
+                    } else {
+                        $targetAccel = 'cpu'
+                        Write-Step ("[STAGE] GPU install failed in auto mode; retaining existing usable CPU PyTorch {0}." -f $postFailTorch.torch_version)
+                    }
+                } else {
+                    Write-Step '[STAGE] GPU PyTorch install failed in auto mode; falling back to CPU PyTorch 2.3.1 so low tier remains usable.'
+                    foreach ($tidx in $cpuTorchIndexes) {
+                        Write-Step "[STAGE] Installing CPU torch==2.3.1 torchaudio==2.3.1 via $tidx"
+                        $res = Invoke-NativeCommand -FilePath $ResolvedPy -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $tidx, 'torch==2.3.1', 'torchaudio==2.3.1')
+                        if ($res.ExitCode -eq 0) {
+                            $cpuProbe = Get-TorchGpuStatus -PythonPath $ResolvedPy
+                            if ($cpuProbe.torch_installed -and $cpuProbe.torchaudio_installed) {
+                                $targetAccel = 'cpu'
+                                $torchOk = $true
+                                break
+                            }
+                        }
+                        $lastTorchErr = $res.RootError
+                    }
                 }
             }
         }
 
         if (-not $torchOk) {
             $detail = if (-not [string]::IsNullOrWhiteSpace($lastTorchErr)) { ": $lastTorchErr" } else { '' }
-            throw "Failed to install PyTorch and torchaudio$detail"
+            throw "Failed to install PyTorch and torchaudio$detail. Ready stamp was NOT written."
         }
+    }
+
+    $selectedTorch = Get-TorchGpuStatus -PythonPath $ResolvedPy
+    if (-not (Test-TorchBackendMatchesDeviceMode -RequestedMode $DeviceMode -Status $selectedTorch)) {
+        throw ("Device mode verification failed after PyTorch setup: requested -DeviceMode '{0}', actual backend '{1}' (torch={2}, gpu_available={3}). Ready stamp was NOT written." -f $DeviceMode, $selectedTorch.gpu_backend, $selectedTorch.torch_version, $selectedTorch.gpu_available)
+    }
+    $torchConstraintLines = @()
+    if (-not [string]::IsNullOrWhiteSpace([string]$selectedTorch.torch_version)) {
+        $torchConstraintLines += "torch==$([string]$selectedTorch.torch_version)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$selectedTorch.torchaudio_version)) {
+        $torchConstraintLines += "torchaudio==$([string]$selectedTorch.torchaudio_version)"
+    }
+    if ($torchConstraintLines.Count -gt 0) {
+        $torchConstraintPath = Join-Path $TempDir ('torch-constraints-' + [Guid]::NewGuid().ToString('N') + '.txt')
+        [System.IO.File]::WriteAllText($torchConstraintPath, (($torchConstraintLines -join "`n") + "`n"), $Utf8NoBom)
+        $script:TorchConstraintsPath = $torchConstraintPath
     }
 
     Write-Step '[PROGRESS] 45% Installing OpenVoice V2 + MeloTTS dependencies (Python 3.11 unified pins for OpenVoice + optional CosyVoice2)...'
@@ -985,9 +1119,10 @@ try {
         'scipy==1.11.4',
         'numba==0.64.0',
         'llvmlite==0.46.0',
-        'protobuf>=4.25.0,<5.0.0',
+        'protobuf>=4.25.8,<5.0.0',
         'googleapis-common-protos==1.75.0',
         'google-api-core==2.30.0',
+        'proto-plus==1.28.2',
         'av>=12.0.0',
         'transformers==4.51.3',
         'tokenizers==0.21.4',
@@ -1287,11 +1422,16 @@ print("PREWARM_OK", flush=True)
 
     $convSha = Get-Sha256Hex -Path (Join-Path $CkptDir 'converter\checkpoint.pth')
     $finalGpu = Get-TorchGpuStatus -PythonPath $ResolvedPy
+    if (-not (Test-TorchBackendMatchesDeviceMode -RequestedMode $DeviceMode -Status $finalGpu)) {
+        throw ("Device mode verification failed: requested -DeviceMode '{0}', but final backend is '{1}' (torch={2}, gpu_available={3}). Ready stamp was NOT written." -f $DeviceMode, $finalGpu.gpu_backend, $finalGpu.torch_version, $finalGpu.gpu_available)
+    }
     $stamp = [ordered]@{
         ready = $true
         architecture = 'unified-python-3.11-in-process'
         device_mode = $DeviceMode
+        requested_device_mode = $DeviceMode
         torch_version = [string]$finalGpu.torch_version
+        torchaudio_version = [string]$finalGpu.torchaudio_version
         gpu_available = [bool]$finalGpu.gpu_available
         gpu_backend = [string]$finalGpu.gpu_backend
         gpu_name = [string]$finalGpu.gpu_name

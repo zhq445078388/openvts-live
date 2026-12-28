@@ -72,6 +72,7 @@ if ([string]::IsNullOrWhiteSpace($DataRoot)) {
 $DataRoot = [System.IO.Path]::GetFullPath($DataRoot)
 $script:CurrentStage = '初始化'
 $script:ActualSources = New-Object System.Collections.ArrayList
+$script:TorchConstraintsPath = ''
 
 try {
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
@@ -148,7 +149,11 @@ function Invoke-PipWithFallback {
         }
         $script:CurrentStage = "安装 $Label"
         Write-Host "[STAGE] Installing $Label via $displayIdx"
-        $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx) + $ExtraArgs + $Packages
+        $pipArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--no-warn-script-location', '--index-url', $idx)
+        if (-not [string]::IsNullOrWhiteSpace($script:TorchConstraintsPath) -and (Test-Path -LiteralPath $script:TorchConstraintsPath -PathType Leaf)) {
+            $pipArgs += @('-c', $script:TorchConstraintsPath)
+        }
+        $pipArgs += $ExtraArgs + $Packages
         $code = Invoke-NativeSafe -FilePath $PythonExe -Arguments $pipArgs
         if ($code -eq 0) { return }
         Write-Host "[STAGE] Mirror $displayIdx failed for $Label (exit $code), trying next..."
@@ -281,6 +286,52 @@ function Install-ZipArchive {
 
 Write-Host '[PROGRESS] 5% Ensuring build tools and numpy<2 pins...'
 $script:CurrentStage = '安装 CosyVoice2 构建依赖'
+
+$torchProbeCode = @'
+import json
+out = {"torch": "", "torchaudio": ""}
+try:
+    import torch
+    out["torch"] = str(getattr(torch, "__version__", "") or "")
+except Exception:
+    pass
+try:
+    import torchaudio
+    out["torchaudio"] = str(getattr(torchaudio, "__version__", "") or "")
+except Exception:
+    pass
+print(json.dumps(out))
+'@
+$torchProbeBytes = [System.Text.Encoding]::UTF8.GetBytes($torchProbeCode)
+$torchProbeB64 = [Convert]::ToBase64String($torchProbeBytes)
+$prevProbeEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    $torchProbeRaw = @(& $PythonExe -c "import base64; exec(base64.b64decode('$torchProbeB64').decode('utf-8'))" 2>$null)
+    $torchProbeCodeExit = $LASTEXITCODE
+} catch {
+    $torchProbeRaw = @()
+    $torchProbeCodeExit = 1
+} finally {
+    $ErrorActionPreference = $prevProbeEap
+}
+if ($torchProbeCodeExit -eq 0) {
+    try {
+        $torchInfo = (($torchProbeRaw -join "`n").Trim() | ConvertFrom-Json)
+        $torchConstraintLines = @()
+        if (-not [string]::IsNullOrWhiteSpace([string]$torchInfo.torch)) {
+            $torchConstraintLines += "torch==$([string]$torchInfo.torch)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$torchInfo.torchaudio)) {
+            $torchConstraintLines += "torchaudio==$([string]$torchInfo.torchaudio)"
+        }
+        if ($torchConstraintLines.Count -gt 0) {
+            $constraintPath = Join-Path $StoragePaths.TempDir ('ovts-cosy-torch-' + [Guid]::NewGuid().ToString('N') + '.txt')
+            [System.IO.File]::WriteAllText($constraintPath, (($torchConstraintLines -join "`n") + "`n"), $Utf8NoBom)
+            $script:TorchConstraintsPath = $constraintPath
+        }
+    } catch { }
+}
 Invoke-PipWithFallback -Packages @('setuptools==80.9.0', 'wheel==0.45.1', 'numpy==1.26.4') -Label 'CosyVoice2 build prerequisites'
 
 Write-Host '[PROGRESS] 15% Installing CosyVoice2-0.5B Python dependencies (preserving existing PyTorch)...'
@@ -299,7 +350,10 @@ $cosyDeps = @(
     'wetext==0.0.4',
     'kaldifst>=1.7,<2.0',
     'modelscope>=1.37.1,<2.0',
-    'protobuf>=4.25,<5.0',
+    'protobuf>=4.25.8,<5.0',
+    'googleapis-common-protos==1.75.0',
+    'google-api-core==2.30.0',
+    'proto-plus==1.28.2',
     'gdown>=5.0,<6.0',
     'wget==3.2',
     'rich>=13.0,<15.0',
@@ -357,15 +411,24 @@ if (-not $SkipModels) {
         }
         New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
         $prevModelDir = $env:OPENVTS_DL_MODEL_DIR
+        $dlHelperPath = Join-Path $StoragePaths.TempDir ('ovts-cosyvoice-download-' + [Guid]::NewGuid().ToString('N') + '.py')
         try {
             $env:OPENVTS_DL_MODEL_DIR = $ModelDir
-            $dlCode = 'import os; from modelscope import snapshot_download; snapshot_download("iic/CosyVoice2-0.5B", local_dir=os.environ["OPENVTS_DL_MODEL_DIR"]); print("OK")'
-            $dlExit = Invoke-NativeSafe -FilePath $PythonExe -Arguments @('-c', $dlCode)
+            $dlCode = @'
+import os
+from modelscope import snapshot_download
+
+snapshot_download("iic/CosyVoice2-0.5B", local_dir=os.environ["OPENVTS_DL_MODEL_DIR"])
+print("OK")
+'@
+            [System.IO.File]::WriteAllText($dlHelperPath, $dlCode, $Utf8NoBom)
+            $dlExit = Invoke-NativeSafe -FilePath $PythonExe -Arguments @($dlHelperPath)
             if ($dlExit -ne 0) {
                 throw "Failed to download iic/CosyVoice2-0.5B via ModelScope (exit $dlExit)"
             }
         } finally {
             $env:OPENVTS_DL_MODEL_DIR = $prevModelDir
+            Remove-Item -LiteralPath $dlHelperPath -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -415,6 +478,9 @@ try {
 $null = Clear-OpenVtsAppCache -DataRoot $DataRoot
 exit 0
 } finally {
+    if (-not [string]::IsNullOrWhiteSpace($script:TorchConstraintsPath) -and (Test-Path -LiteralPath $script:TorchConstraintsPath -PathType Leaf)) {
+        Remove-Item -LiteralPath $script:TorchConstraintsPath -Force -ErrorAction SilentlyContinue
+    }
     if (-not [string]::IsNullOrWhiteSpace($OpLock)) {
         Exit-OpenVtsStorageOperation -LockPath $OpLock
     }

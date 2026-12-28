@@ -71,6 +71,8 @@ from openvts_live.ui.widgets.voice_install_dialog import (
     TIER_FRIENDLY_ZH,
     VOICE_TIER_NAMES_ZH,
     VoiceEngineInstallWorker,
+    _append_log_path_hint,
+    _append_voice_install_failure_log,
     _format_voicelab_install_error,
     _is_voicelab_noise_line,
     build_voice_install_confirm_copy,
@@ -1970,8 +1972,10 @@ class SettingsDialog(QDialog):
         gpu_ready = bool(st.get("gpu_available"))
         cosy_ready = bool(st.get("cosyvoice_ready"))
         if tier == "high":
-            if vl_ready and cosy_ready:
+            if vl_ready and cosy_ready and gpu_ready:
                 return True, ""
+            if vl_ready and cosy_ready:
+                return False, "高档声音还没开启显卡加速，现在安装加速组件吗？"
             return False, "高档声音还没安装好，现在安装吗？"
         if tier == "medium":
             if not vl_ready:
@@ -2351,12 +2355,27 @@ class SettingsDialog(QDialog):
 
     def _start_voicelab_install(self, *, tier: str | None = None) -> None:
         self._stop_voicelab_worker()
+        selected_tier = (
+            str(tier).strip().lower()
+            if tier is not None
+            else str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        )
         with contextlib.suppress(Exception):
             from openvts_live.storage.storage_migration import migration_block_message
 
             block_message = migration_block_message(self.repo.base_dir)
             if block_message:
-                self.voicelab_progress_label.setText(block_message)
+                log_path = _append_voice_install_failure_log(
+                    self.repo.base_dir,
+                    tier=selected_tier,
+                    message=block_message,
+                )
+                self.voicelab_progress_label.setText(
+                    _append_log_path_hint(block_message, log_path)
+                )
+                self.voicelab_progress_label.setVisible(True)
+                self.voicelab_progress_bar.setVisible(False)
+                self.voicelab_cancel_btn.setVisible(False)
                 self.voicelab_install_btn.setEnabled(True)
                 return
         cancel_event = threading.Event()
@@ -2372,11 +2391,6 @@ class SettingsDialog(QDialog):
         raw_rt = str(self._config.audio.tts_runtime_dir or "").strip()
         runtime_dir = (
             str(Path(raw_rt).expanduser().resolve()) if raw_rt else raw_rt
-        )
-        selected_tier = (
-            str(tier).strip().lower()
-            if tier is not None
-            else str(self.tts_tier_combo.currentData() or "low").strip().lower()
         )
         qwen_venv_dir = str(
             getattr(self._config.audio, "tts_qwen_venv_dir", "") or ""

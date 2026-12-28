@@ -1,6 +1,13 @@
 OpenVTS-Live 更新日志
 ====================
 
+v0.7.5（2026-12-28）
+--------------------
+- 修复 Windows PowerShell 5.1 下安装高档 CosyVoice2-0.5B 时 ModelScope 下载命令内嵌引号丢失导致的 `SyntaxError: invalid decimal literal`；改用安装目录内的临时 UTF-8 Python 脚本执行下载并在结束后清理，兼容中文和空格路径，同时处理同类内联 Python 调用。
+- 修复 GPU 模式下已有 CPU 版 Torch 未替换、后续依赖安装覆盖 GPU Torch 或安装失败后仍显示就绪的问题：CUDA/ROCm 安装后会重新验证实际后端，仅在真实 GPU 后端可用时写入就绪标记；保留低档 CPU、既有 GPU 复用、自定义来源与离线复用。
+- 统一 VoiceLab 与 CosyVoice2 安装的 protobuf / Google API 依赖固定组合，修复 `googleapis-common-protos`、`google-api-core`、`proto-plus` 与 protobuf 的版本冲突，兼顾已有环境修复与新装。
+- 修复首次打开设置页点击语音安装遇到旧资源迁移阻断时原因和日志路径不显示的问题；核对并统一语音安装与环境管理的失败日志入口和路径提示，补充语音运行时安装与故障排查文档。
+
 v0.7.4（2026-12-28）
 --------------------
 - 修复轻量版首次启动与环境管理自动修复中的运行组件校验阻断：早期存储模块不再把内置 wheel 暴露到 Python 导入路径，应用组件严格从真实 `site-packages` 安装并校验，支持缺失、损坏、过期版本的重新恢复与重复维护。
