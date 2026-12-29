@@ -42,6 +42,7 @@ from openvts_live.tts.lipsync import LipSyncAnalyzer, LipSyncFrame
 from openvts_live.tts.pitch import (
     shift_pitch_formant_preserving,
     time_stretch_preserving_pitch,
+    transform_speed_and_pitch,
 )
 from openvts_live.tts.playback import AudioOutputDevice, AudioPlayer, list_output_devices
 from openvts_live.tts.postprocess import (
@@ -79,6 +80,7 @@ from openvts_live.tts.speech_style import (
     normalize_speech_style,
 )
 from openvts_live.tts.subtitles import SubtitleBroadcaster, render_obs_subtitle_html
+from openvts_live.tts.voice_features import FrozenVoiceRef
 from openvts_live.tts.voicemixer_engine import (
     ENGINE_NAME_OPENVOICE_MELO,
     OpenVoiceMixerTTSEngine,
@@ -95,6 +97,7 @@ __all__ = [
     "ENGINE_NAME_FALLBACK",
     "ENGINE_NAME_OPENVOICE_MELO",
     "ENGINE_NAME_QWEN3_TTS",
+    "FrozenVoiceRef",
     "GPUBackend",
     "GPUDeviceEntry",
     "GPUVendor",
@@ -155,4 +158,5 @@ __all__ = [
     "suggest_amd_rocm_arch",
     "synthesize_rich_text_async",
     "time_stretch_preserving_pitch",
+    "transform_speed_and_pitch",
 ]

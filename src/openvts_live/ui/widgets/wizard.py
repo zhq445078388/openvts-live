@@ -34,15 +34,14 @@ from openvts_live.models.assets import (
     LongTermVaultMeta,
     RolePersona,
     VoicePack,
-    VoiceTrack,
     VoiceTrackSourceType,
     suggest_unique_vault_name,
 )
 from openvts_live.models.config import collect_available_llm_models
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.voicemixer_catalog import DEFAULT_FEMALE_VOICE_ID
-from openvts_live.tts import reference_import as reference_import_mod
 from openvts_live.tts.capabilities import normalize_tts_tier
+from openvts_live.tts.voice_features import QWEN_ENGINE_FAMILY
 from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
     MUTED_TEXT_STYLE,
@@ -67,10 +66,12 @@ from openvts_live.ui.widgets.vault_picker import (
 )
 from openvts_live.ui.widgets.voice_install_dialog import prompt_and_install_voice_engine
 from openvts_live.ui.widgets.voice_picker import (
+    _ACTIVE_FREEZE_WORKERS,
     _ACTIVE_PREVIEW_WORKERS,
     STAGED_VOICE_ID,
     VoicePickerWidget,
     _ensure_preview_model,
+    _inspect_frozen_voice_state,
     _looks_like_missing_preview_dep,
     _open_preview_progress_dialog,
     _preview_log_path,
@@ -78,6 +79,8 @@ from openvts_live.ui.widgets.voice_picker import (
     _qvariant_alive,
     _request_worker_stop,
     _split_preview_status,
+    _VoiceFreezeProgressDialog,
+    _VoiceFreezeWorker,
     _VoicePreviewProgressDialog,
     _VoicePreviewWorker,
     invalidate_cached_preview_engine,
@@ -156,6 +159,13 @@ class PresetWizardWidget(QWidget):
         self._pending_install_needed: tuple[str, str] | None = None
         self._pending_retry_voice_preview = False
         self._retrying_voice_preview_after_install = False
+        self._freeze_worker: _VoiceFreezeWorker | None = None
+        self._freeze_generation = 0
+        self._freeze_progress_dialog: _VoiceFreezeProgressDialog | None = None
+        self._pending_freeze_voice_id: str | None = None
+        self._pending_freeze_recipe_digest: str = ""
+        self._pending_freeze_audio: Any | None = None
+        self._pending_freeze_features_dir: Path | None = None
         self._build_ui()
         self.reset_wizard()
 
@@ -729,9 +739,7 @@ class PresetWizardWidget(QWidget):
         if pack is None:
             self.preview_status_label.setText("请先选择一个声线")
             return
-        pack = reference_import_mod.resolve_voice_pack_paths(
-            pack, reference_import_mod.cache_dir_for_repository(self.repo)
-        )
+        pack = self.repo.resolve_voice_pack_references(pack)
         cfg = self.repo.load_config()
         headless = self._is_headless_mode()
         if not headless and not _ensure_preview_model(
@@ -750,16 +758,21 @@ class PresetWizardWidget(QWidget):
         self.preview_status_label.setText("正在生成并试听…")
         self._preview_generation += 1
         generation = self._preview_generation
+        synth_provider = getattr(self.voice_picker, "_synthesizer_provider", None)
+        shared_engine = synth_provider() if callable(synth_provider) else None
         worker = _VoicePreviewWorker(
             pack,
             models_dir=cfg.audio.tts_runtime_dir,
             output_device=cfg.audio.output_device or None,
             headless=headless,
             audio_config=cfg.audio,
+            shared_engine=shared_engine,
+            hardware_report=getattr(self.voice_picker, "_hardware_report", None),
             pitch_shift=self._pitch_shift,
             speed=self._imported_speed,
             preview_text="你好，这是当前声线和音调的试听效果。",
             log_path=log_path,
+            features_dir=self.repo.frozen_features_dir(),
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -998,7 +1011,203 @@ class PresetWizardWidget(QWidget):
                 dialog.set_ending("正在结束当前语音合成，请稍候…")
         _request_worker_stop(worker, reason=reason)
 
+    def _stop_freeze_worker(self) -> None:
+        self._freeze_generation += 1
+        worker = self._freeze_worker
+        self._freeze_worker = None
+        if worker is not None:
+            with contextlib.suppress(RuntimeError):
+                worker.request_cancel()
+        self._pending_freeze_voice_id = None
+        self._pending_freeze_recipe_digest = ""
+        self._pending_freeze_audio = None
+        self._pending_freeze_features_dir = None
+        if hasattr(self, "next_btn") and _qvariant_alive(self.next_btn):
+            self.next_btn.setEnabled(True)
+        if hasattr(self, "prev_btn") and _qvariant_alive(self.prev_btn):
+            self.prev_btn.setEnabled(True)
+        dialog = self._freeze_progress_dialog
+        self._freeze_progress_dialog = None
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.force_close()
+
+    def _launch_step3_freeze(
+        self,
+        pack: VoicePack,
+        *,
+        audio: Any,
+        features_dir: Path,
+        recipe_digest: str,
+        reuse_dialog: _VoiceFreezeProgressDialog | None = None,
+    ) -> None:
+        self._pending_freeze_voice_id = pack.id
+        self._pending_freeze_recipe_digest = recipe_digest
+        self._pending_freeze_audio = audio
+        self._pending_freeze_features_dir = features_dir
+        self._freeze_generation += 1
+        generation = self._freeze_generation
+        self.next_btn.setEnabled(False)
+        self.prev_btn.setEnabled(False)
+
+        dialog = reuse_dialog
+        if dialog is None or not _qvariant_alive(dialog):
+            dialog = _VoiceFreezeProgressDialog(self)
+            dialog.cancel_requested.connect(self._on_step3_freeze_cancel_requested)
+            dialog.retry_requested.connect(self._on_step3_freeze_retry_requested)
+            self._freeze_progress_dialog = dialog
+            dialog.show()
+        else:
+            dialog.reset_for_retry()
+
+        synth_provider = getattr(self.voice_picker, "_synthesizer_provider", None)
+        shared_engine = synth_provider() if callable(synth_provider) else None
+        worker = _VoiceFreezeWorker(
+            pack,
+            audio_config=audio,
+            features_dir=features_dir,
+            shared_engine=shared_engine,
+            hardware_report=getattr(self.voice_picker, "_hardware_report", None),
+            parent=None,
+        )
+        _ACTIVE_FREEZE_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_FREEZE_WORKERS.discard(w))
+        worker.progress_changed.connect(
+            lambda ev, w=worker, g=generation: self._on_step3_freeze_progress(ev, w, g)
+        )
+        worker.freeze_finished.connect(
+            lambda ok, cancelled, res, err, w=worker, g=generation: self._on_step3_freeze_finished(
+                ok, cancelled, res, err, w, g
+            )
+        )
+        self._freeze_worker = worker
+        worker.start()
+
+    def _on_step3_freeze_cancel_requested(self) -> None:
+        worker = self._freeze_worker
+        if worker is not None and worker.isRunning():
+            with contextlib.suppress(RuntimeError):
+                worker.request_cancel()
+            return
+        self._stop_freeze_worker()
+
+    def _on_step3_freeze_retry_requested(self) -> None:
+        voice_id = self._pending_freeze_voice_id
+        if (
+            not voice_id
+            or self._pending_freeze_audio is None
+            or self._pending_freeze_features_dir is None
+        ):
+            self._stop_freeze_worker()
+            return
+        pack = self.repo.get_voice_pack(voice_id)
+        if pack is None:
+            self._stop_freeze_worker()
+            return
+        self._launch_step3_freeze(
+            pack,
+            audio=self._pending_freeze_audio,
+            features_dir=self._pending_freeze_features_dir,
+            recipe_digest=self._pending_freeze_recipe_digest,
+            reuse_dialog=self._freeze_progress_dialog,
+        )
+
+    def _on_step3_freeze_progress(
+        self,
+        event: Any,
+        worker: _VoiceFreezeWorker,
+        generation: int,
+    ) -> None:
+        if not _qvariant_alive(self) or worker is not self._freeze_worker:
+            return
+        if generation != self._freeze_generation:
+            return
+        dialog = self._freeze_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.apply_event(event)
+
+    def _on_step3_freeze_finished(
+        self,
+        ok: bool,
+        cancelled: bool,
+        result: Any,
+        error_message: str,
+        worker: _VoiceFreezeWorker,
+        generation: int,
+    ) -> None:
+        if not _qvariant_alive(self) or worker is not self._freeze_worker:
+            return
+        if generation != self._freeze_generation:
+            return
+        self._freeze_worker = None
+        dialog = self._freeze_progress_dialog
+        voice_id = self._pending_freeze_voice_id
+        recipe_digest = self._pending_freeze_recipe_digest
+        self.next_btn.setEnabled(True)
+        self.prev_btn.setEnabled(True)
+        if cancelled:
+            self._pending_freeze_voice_id = None
+            self._pending_freeze_recipe_digest = ""
+            self._pending_freeze_audio = None
+            self._pending_freeze_features_dir = None
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.finish_cancel()
+            self._freeze_progress_dialog = None
+            self.preview_status_label.setText("已取消固定声线固化，原有声音未改动。")
+            return
+        if not ok or not isinstance(result, dict):
+            msg = error_message or "固化固定声线失败，请重试。"
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.show_failure(msg)
+            self.preview_status_label.setText(msg)
+            return
+        ref_dict = result.get("feature_ref_dict")
+        if (
+            not voice_id
+            or not isinstance(ref_dict, dict)
+            or self._current_step != 3
+            or self.voice_picker.selected_voice_id() != voice_id
+        ):
+            self._pending_freeze_voice_id = None
+            self._pending_freeze_recipe_digest = ""
+            self._pending_freeze_audio = None
+            self._pending_freeze_features_dir = None
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.force_close()
+            self._freeze_progress_dialog = None
+            return
+        updated = self.repo.update_voice_pack_frozen_profile(
+            voice_id,
+            QWEN_ENGINE_FAMILY,
+            ref_dict,
+            expected_recipe_digest=recipe_digest or None,
+        )
+        self._pending_freeze_voice_id = None
+        self._pending_freeze_recipe_digest = ""
+        self._pending_freeze_audio = None
+        self._pending_freeze_features_dir = None
+        if updated is None:
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.show_failure("声线在固化期间已发生变化或被删除，请重试。")
+            return
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.finish_success()
+        self._freeze_progress_dialog = None
+        reused = bool(result.get("reused_preview", False))
+        InfoBar.success(
+            title="固定声线已就绪",
+            content=(
+                "已复用当前试听特征并固化固定声线。"
+                if reused
+                else "已提取并固化固定声线。"
+            ),
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
+        self._selected_voice_id = voice_id
+        self._go_to_step(4)
+
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
@@ -1006,6 +1215,7 @@ class PresetWizardWidget(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
@@ -1025,6 +1235,7 @@ class PresetWizardWidget(QWidget):
     def _go_to_step(self, step: int) -> None:
         next_step = max(self._min_step(), min(_REVIEW_STEP, step))
         if next_step != 3:
+            self._stop_freeze_worker()
             self._stop_preview_worker()
         self._current_step = next_step
         self.stack.setCurrentIndex(self._current_step)
@@ -1205,7 +1416,145 @@ class PresetWizardWidget(QWidget):
         return True
 
     def _on_next(self) -> None:
-        if self._current_step in (1, 2, 3):
+        if self._current_step == 3:
+            if self._freeze_worker is not None and self._freeze_worker.isRunning():
+                dialog = self._freeze_progress_dialog
+                if dialog is not None and _qvariant_alive(dialog) and dialog.isVisible():
+                    dialog.raise_()
+                return
+            voice_id = self.voice_picker.selected_voice_id()
+            self._selected_voice_id = voice_id
+            if voice_id and voice_id != STAGED_VOICE_ID:
+                pack = self.repo.get_voice_pack(voice_id)
+                if pack is not None:
+                    pack = self.repo.resolve_voice_pack_references(pack)
+                    cfg = self.repo.load_config()
+                    synth_provider = getattr(self.voice_picker, "_synthesizer_provider", None)
+                    shared_engine = synth_provider() if callable(synth_provider) else None
+                    state = _inspect_frozen_voice_state(
+                        self.repo,
+                        cfg.audio,
+                        pack,
+                        shared_engine=shared_engine,
+                    )
+                    status = state.get("status")
+                    if status == "unrecoverable_missing_files":
+                        InfoBar.error(
+                            title="无法使用该声线",
+                            content=str(
+                                state.get("message")
+                                or "参考音频原件缺失且无可用的固定声线特征。"
+                            ),
+                            position=InfoBarPosition.TOP,
+                            parent=self,
+                        )
+                        return
+                    if status != "already_frozen":
+                        from openvts_live.storage.voice_assets import (
+                            file_sha256,
+                            is_valid_effective_wav,
+                            verify_effective_denoised_media,
+                        )
+
+                        bundle_dir: Path | None = None
+                        with contextlib.suppress(ValueError):
+                            bundle_dir = self.repo.voice_bundle_dir(pack.id)
+                        cache_root = (
+                            self.repo.base_dir / "cache" / "reference_denoise"
+                        ).resolve()
+
+                        for track in pack.tracks:
+                            try:
+                                w_val = float(getattr(track, "weight", 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                w_val = 0.0
+                            if (
+                                track.source_type != VoiceTrackSourceType.FILES
+                                or w_val <= 0.0
+                                or not bool(getattr(track, "denoise", True))
+                            ):
+                                continue
+                            eff_paths = [p for p in (track.file_paths or ()) if p]
+                            if not eff_paths or not all(
+                                is_valid_effective_wav(p) for p in eff_paths
+                            ):
+                                InfoBar.warning(
+                                    title="参考音频降噪未就绪",
+                                    content=(
+                                        "当前声线已开启降噪，但有效 24kHz 单声道 WAV "
+                                        "尚未就绪或格式无效；请先在声音编辑器完成降噪"
+                                        "或改用原始文件。"
+                                    ),
+                                    position=InfoBarPosition.TOP,
+                                    parent=self,
+                                )
+                                return
+                            if status == "needs_freeze":
+                                orig_paths = list(track.original_file_paths or ())
+                                verified_eff_resolved: set[Path] = set()
+                                if bundle_dir is not None and track.managed_media:
+                                    for entry in track.managed_media:
+                                        if not isinstance(entry, dict):
+                                            continue
+                                        verified = verify_effective_denoised_media(
+                                            bundle_dir, entry
+                                        )
+                                        if verified is not None:
+                                            with contextlib.suppress(OSError):
+                                                verified_eff_resolved.add(verified.resolve())
+
+                                for idx, ep in enumerate(eff_paths):
+                                    ep_path = Path(ep)
+                                    try:
+                                        ep_resolved = ep_path.resolve()
+                                    except OSError:
+                                        ep_resolved = ep_path
+                                    if ep_resolved in verified_eff_resolved:
+                                        continue
+                                    try:
+                                        in_cache = cache_root in ep_resolved.parents
+                                    except OSError:
+                                        in_cache = False
+                                    if in_cache:
+                                        continue
+                                    if idx < len(orig_paths) and orig_paths[idx]:
+                                        op_path = Path(orig_paths[idx])
+                                        if (
+                                            op_path.is_file()
+                                            and ep_path.is_file()
+                                            and file_sha256(op_path) == file_sha256(ep_path)
+                                        ):
+                                            InfoBar.warning(
+                                                title="参考音频尚未降噪",
+                                                content=(
+                                                    "当前声线开启了降噪，但引用的是未处理的原始文件；"
+                                                    "请先在声音编辑器完成降噪或取消勾选降噪后再继续。"
+                                                ),
+                                                position=InfoBarPosition.TOP,
+                                                parent=self,
+                                            )
+                                            return
+                    if status == "needs_freeze":
+                        self._launch_step3_freeze(
+                            pack,
+                            audio=cfg.audio,
+                            features_dir=Path(state["features_dir"]),
+                            recipe_digest=str(state.get("recipe_digest") or ""),
+                        )
+                        return
+                    if status == "no_model":
+                        note = str(state.get("message") or "").strip()
+                        if note:
+                            InfoBar.info(
+                                title="已跳过固定声线提取",
+                                content=note,
+                                position=InfoBarPosition.TOP,
+                                parent=self,
+                            )
+            self._go_to_step(4)
+            return
+
+        if self._current_step in (1, 2):
             if self._complete_step(self._current_step):
                 self._go_to_step(self._current_step + 1)
             return
@@ -1294,22 +1643,29 @@ class PresetWizardWidget(QWidget):
             if existing_persona is not None:
                 persona_id = existing_persona.id
 
+        staged_voice_assets = bundle.get("portable_voice_assets")
         if bundle.get("voice_pack") is not None:
             voice_data = bundle["voice_pack"]
             raw_pack = VoicePack.model_validate(voice_data)
-            safe_tracks = [
-                VoiceTrack(
-                    index=idx,
-                    source_type=track.source_type,
-                    voice_id=track.voice_id,
-                    file_paths=[],
-                    weight=track.weight,
-                    denoise=track.denoise,
+            preserved_tracks = [
+                track.model_copy(
+                    update={
+                        "index": idx,
+                        "file_paths": []
+                        if track.source_type == VoiceTrackSourceType.FILES
+                        else list(track.file_paths),
+                        "original_file_paths": []
+                        if track.source_type == VoiceTrackSourceType.FILES
+                        else list(track.original_file_paths),
+                    }
                 )
                 for idx, track in enumerate(
                     track
                     for track in raw_pack.tracks
-                    if track.source_type == VoiceTrackSourceType.BUILTIN and track.voice_id
+                    if (
+                        (track.source_type == VoiceTrackSourceType.BUILTIN and track.voice_id)
+                        or track.source_type == VoiceTrackSourceType.FILES
+                    )
                 )
             ]
             unique_voice_name = self._unique_import_name(
@@ -1322,7 +1678,12 @@ class PresetWizardWidget(QWidget):
                 is_builtin=False,
                 gender=raw_pack.gender,
                 description=raw_pack.description,
-                tracks=safe_tracks,
+                tracks=preserved_tracks,
+                frozen_profiles={
+                    str(k): dict(v)
+                    for k, v in (raw_pack.frozen_profiles or {}).items()
+                    if isinstance(v, dict)
+                },
             )
             voice_id = STAGED_VOICE_ID
         elif preset_meta.get("voice_pack_id"):
@@ -1349,6 +1710,7 @@ class PresetWizardWidget(QWidget):
         self._staged_import = {
             "persona": staged_persona,
             "voice_pack": staged_voice,
+            "portable_voice_assets": staged_voice_assets,
             "vault": staged_vault,
         }
 
@@ -1448,6 +1810,11 @@ class PresetWizardWidget(QWidget):
                 if staged_voice is None:
                     raise ValueError("导入声线数据缺失，请重新选择声线。")
                 if self.repo.get_voice_pack(staged_voice.id) is None:
+                    staged_voice_assets = staged.get("portable_voice_assets")
+                    if staged_voice_assets:
+                        staged_voice = self.repo.install_portable_voice_assets(
+                            staged_voice, staged_voice_assets
+                        )
                     self.repo.save_voice_pack(staged_voice)
                     created_voice_id = staged_voice.id
                 voice_id = staged_voice.id

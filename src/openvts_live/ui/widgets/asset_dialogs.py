@@ -829,25 +829,42 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
         return None
 
     def _apply_import_file(self, path: Path) -> None:
-        pack = self.repo.parse_voice_pack_file(path)
+        bundle = self.repo.parse_voice_pack_bundle(path)
+        pack = bundle["pack"]
+        self._imported_portable_assets = bundle.get("assets")
+        self._imported_frozen_profiles = dict(pack.frozen_profiles or {})
         self.name_edit.setText(pack.name)
         self.gender_combo.setCurrentText(voice_gender_option(pack.gender))
         active_tracks = [
             track for track in pack.tracks if track.source_type != VoiceTrackSourceType.EMPTY
         ]
+        note = (
+            "（含原始参考录音与声线特征）"
+            if bundle.get("includes_voice_assets")
+            else "（仅配置）"
+        )
         self.description_edit.setPlainText(
-            f"由声线文件导入，共 {len(active_tracks)} 条音色轨道，可在下一步继续调整。"
+            f"由声线文件导入{note}，共 {len(active_tracks)} 条音色轨道，可在下一步继续调整。"
         )
         self.mixer_panel.set_tracks(pack.tracks)
 
     def build_voice_pack(self) -> VoicePack:
+        from openvts_live.storage.voice_assets import has_declared_file_tracks
+
         payload = self.get_payload()
+        tracks = self.mixer_panel.tracks()
+        frozen_profiles = (
+            dict(getattr(self, "_imported_frozen_profiles", {}) or {})
+            if has_declared_file_tracks(tracks)
+            else {}
+        )
         return VoicePack(
             id=self.repo.generate_id("voice"),
             name=payload["name"].strip(),
             is_builtin=False,
             gender=voice_gender_from_label(payload["gender"]),
-            tracks=self.mixer_panel.tracks(),
+            tracks=tracks,
+            frozen_profiles=frozen_profiles,
         )
 
     def accept(self) -> None:
@@ -859,6 +876,9 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
                 return
         pack = self.build_voice_pack()
         try:
+            imported_assets = getattr(self, "_imported_portable_assets", None)
+            if imported_assets:
+                pack = self.repo.install_portable_voice_assets(pack, imported_assets)
             self.repo.save_voice_pack(pack)
         except (OSError, ValueError) as exc:
             self.set_error(f"创建声音失败：{exc}")
@@ -955,20 +975,35 @@ class VoiceEditDialog(VoiceMixerDialog):
             self.pack = self.saved_pack
             self.setWindowTitle(f"编辑声线 · {self.pack.name}")
 
-    def export_to(self, dest_path: str | Path) -> Path:
-        return self.repo.export_voice_pack(self.pack.id, dest_path)
+    def export_to(self, dest_path: str | Path, *, include_assets: bool = True) -> Path:
+        return self.repo.export_voice_pack(
+            self.pack.id, dest_path, include_assets=include_assets
+        )
 
     def _on_export(self) -> None:
+        has_assets = self.repo.voice_pack_has_portable_assets(self.pack.id)
+        include_assets = True
+        if has_assets and self.isVisible():
+            include_assets = ask_confirm(
+                self,
+                "导出包含可复用原音与声线特征",
+                (
+                    "完整导出会包含原始参考录音、有效参考音频与已固化的 Qwen 特征，"
+                    "请仅分享给信任对象。选择「仅导出配置」可只分享配比与参数。"
+                ),
+                confirm_text="完整导出（含原音）",
+                cancel_text="仅导出配置",
+            )
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出声线文件",
-            f"{self.pack.name}.voice.json",
-            "声线文件 (*.voice.json *.json);;声线包 (*.voicepack)",
+            f"{self.pack.name}.voicepack",
+            "声线包 (*.voicepack);;声线文件 (*.voice.json *.json)",
         )
         if not file_path:
             return
         try:
-            self.export_to(file_path)
+            self.export_to(file_path, include_assets=include_assets)
         except Exception as exc:
             InfoBar.error(
                 title="导出失败",
@@ -1955,9 +1990,18 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
         if self.save_changes():
             self.accept()
 
-    def export_to(self, dest_path: str | Path, *, include_memory: bool = True) -> Path:
+    def export_to(
+        self,
+        dest_path: str | Path,
+        *,
+        include_memory: bool = True,
+        include_voice_assets: bool = True,
+    ) -> Path:
         return self.repo.export_preset_yaml(
-            self.preset.id, dest_path, include_memory=include_memory
+            self.preset.id,
+            dest_path,
+            include_memory=include_memory,
+            include_voice_assets=include_voice_assets,
         )
 
     def _vault_has_memory(self) -> bool:
@@ -1977,6 +2021,20 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
             if answer is None:
                 return
             include_memory = answer
+        include_voice_assets = True
+        if self.isVisible() and self.repo.voice_pack_has_portable_assets(
+            self.preset.voice_pack_id
+        ):
+            include_voice_assets = ask_confirm(
+                self,
+                "预设导出包含可复用原音与声线特征",
+                (
+                    "完整导出会包含所引用声线的原始参考录音、有效参考音频与已固化的 Qwen 特征，"
+                    "可在新设备上直接恢复和重新调整。请仅分享给信任对象。"
+                ),
+                confirm_text="完整导出（含原音）",
+                cancel_text="仅导出配置",
+            )
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出预设文件",
@@ -1986,7 +2044,11 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
         if not file_path:
             return
         try:
-            self.export_to(file_path, include_memory=include_memory)
+            self.export_to(
+                file_path,
+                include_memory=include_memory,
+                include_voice_assets=include_voice_assets,
+            )
         except Exception as exc:
             InfoBar.error(
                 title="导出失败",

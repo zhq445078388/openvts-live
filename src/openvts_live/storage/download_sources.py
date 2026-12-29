@@ -30,6 +30,13 @@ CUSTOM_SOURCE_ENV: dict[str, str] = {
     "github": "OPENVTS_GITHUB_MIRROR",
     "hf": "HF_ENDPOINT",
 }
+OFFICIAL_PYPI_INDEX = "https://pypi.org/simple"
+CN_PYPI_MIRRORS: tuple[str, ...] = (
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://pypi.mirrors.ustc.edu.cn/simple/",
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
+)
 _MIRROR_LABELS_SHORT: dict[str, str] = {
     "auto": "自动选择",
     "cn": "国内镜像",
@@ -270,6 +277,46 @@ class DownloadSourceSelection:
         return _MIRROR_LABELS_SHORT.get(mode, "自动选择")
 
 
+def select_pypi_indexes(
+    selection: DownloadSourceSelection | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    probe_fn: Any | None = None,
+) -> list[str]:
+    """Return an ordered PyPI index chain consistent with project source settings."""
+    source_env = os.environ if env is None else env
+    override = str(source_env.get("OPENVTS_PIP_INDEX") or "").strip()
+    if override:
+        return [validate_custom_source_url("pypi", override)]
+    if selection is None:
+        mode = normalize_mirror_mode(source_env.get("OPENVTS_MIRROR_MODE"))
+        selection = DownloadSourceSelection(mode=mode)
+    else:
+        selection = selection.normalized()
+    if selection.mode == "custom" and selection.custom_kind == "pypi" and selection.custom_url:
+        return [selection.custom_url]
+    mode = selection.script_mirror_mode
+    official = [OFFICIAL_PYPI_INDEX]
+    cn = list(CN_PYPI_MIRRORS)
+    if mode == "cn":
+        ordered = cn + official
+    elif mode == "global":
+        ordered = official + cn
+    else:
+        official_ok = True
+        if probe_fn is not None:
+            try:
+                official_ok = bool(probe_fn(OFFICIAL_PYPI_INDEX))
+            except Exception:
+                official_ok = False
+        ordered = (official + cn) if official_ok else (cn + official)
+    deduped: list[str] = []
+    for url in ordered:
+        if url not in deduped:
+            deduped.append(url)
+    return deduped
+
+
 def read_saved_source_selection(
     data_root: str | Path,
     env: dict[str, str] | None = None,
@@ -407,6 +454,7 @@ def parse_package_progress_fields(line: str) -> dict[str, int] | None:
 
 
 __all__ = [
+    "CN_PYPI_MIRRORS",
     "CUSTOM_SOURCE_ENV",
     "CUSTOM_SOURCE_KINDS",
     "CUSTOM_SOURCE_LABELS",
@@ -414,6 +462,7 @@ __all__ = [
     "InstallProgressSnapshot",
     "MIRROR_LABELS",
     "MIRROR_MODES",
+    "OFFICIAL_PYPI_INDEX",
     "SOURCE_MODES",
     "SourceEndpoint",
     "derive_data_root",
@@ -431,6 +480,7 @@ __all__ = [
     "sanitize_file_label",
     "save_saved_mirror_mode",
     "save_source_selection",
+    "select_pypi_indexes",
     "source_prefs_path",
     "validate_custom_source_url",
 ]

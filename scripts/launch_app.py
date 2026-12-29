@@ -2386,6 +2386,7 @@ def maintain_runtime(
         ok, detail = run_pip_install_with_fallback(emit=say)
         if ok:
             say(detail)
+            _ensure_optional_audio_decoder(target_data_dir, emit=say)
             with contextlib.suppress(Exception):
                 policy.cleanup_install_artifacts(target_data_dir, respect_lock=False)
             return 0
@@ -2397,6 +2398,81 @@ def maintain_runtime(
         if policy is not None and lock_token is not None:
             with contextlib.suppress(Exception):
                 policy.release_operation_lock(target_data_dir, lock_token)
+
+
+def _portable_decoder_python_executable() -> str | None:
+    try:
+        raw = Path(sys.executable)
+        name = raw.name.lower()
+        if name in {"pythonw.exe", "pythonw"}:
+            sibling = raw.with_name("python.exe" if name == "pythonw.exe" else "python")
+            if sibling.is_file():
+                raw = sibling
+        exe = raw.resolve()
+        portable = PORTABLE_DIR.resolve()
+    except OSError:
+        return None
+    if exe.parent != portable and portable not in exe.parents:
+        return None
+    if not exe.is_file():
+        return None
+    return str(exe)
+
+
+def _ensure_optional_audio_decoder(
+    data_dir: str | Path,
+    *,
+    emit: Callable[[str], None] | None = None,
+    timeout: float = 45.0,
+) -> bool:
+    say = emit or (lambda message: safe_print(message))
+    python_exe = _portable_decoder_python_executable()
+    if not python_exe:
+        return False
+    try:
+        ensure_src_on_path()
+        _refresh_site_packages_paths()
+        from openvts_live.storage import audio_decoder as decoder_mod
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            say(
+                "可选音频解码组件检查跳过："
+                + redact_sensitive_text(str(exc), data_dir=data_dir)
+            )
+        return False
+    attempted: dict[str, bool] = {"value": False}
+
+    def _progress(stage: str, _fraction: float | None, detail: str) -> None:
+        if stage in {"prepare", "source", "download", "install", "retry", "verify"}:
+            attempted["value"] = True
+        if detail:
+            with contextlib.suppress(Exception):
+                say(detail)
+
+    try:
+        status = decoder_mod.ensure_audio_decoder_best_effort(
+            data_dir,
+            python_executable=python_exe,
+            progress=_progress,
+            total_timeout=timeout,
+        )
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            say(
+                "可选音频解码组件暂未就绪（不影响 WAV 与基础功能）："
+                + redact_sensitive_text(str(exc), data_dir=data_dir)
+            )
+        return False
+    if status.ready:
+        with contextlib.suppress(Exception):
+            _refresh_site_packages_paths()
+        if status.repaired or attempted["value"]:
+            version_text = f"（PyAV {status.version}）" if status.version else ""
+            say(f"音频解码组件已就绪{version_text}。")
+        return True
+    with contextlib.suppress(Exception):
+        say("可选音频解码组件尚未就绪；不影响 WAV 与基础功能，导入 M4A 时可一键修复。")
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -4203,6 +4279,17 @@ def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -
                             data_dir, respect_lock=False
                         )
                     safe_print("运行环境已就绪。")
+                if (
+                    not args.no_install
+                    and not args.smoke_exit_ms
+                    and _portable_decoder_python_executable()
+                ):
+                    try:
+                        _ensure_startup_maintenance_lock("audio_decoder")
+                    except LaunchError as exc:
+                        safe_print(f"可选音频解码组件自动补齐已跳过：{exc}")
+                    else:
+                        _ensure_optional_audio_decoder(data_dir, emit=safe_print)
             finally:
                 if maintenance_policy is not None and maintenance_token is not None:
                     with contextlib.suppress(Exception):

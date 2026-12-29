@@ -805,11 +805,43 @@ def test_resolve_initial_desktop_config_upgrades_fresh_install_before_engine_bui
     assert cfg2.audio.tts_tier == "xhigh"
 
     # launch_desktop_app must resolve the tier BEFORE building the TTS engine/service.
+    import ast
+    import textwrap
+
     launch_target = getattr(win_mod, "_launch_desktop_app_impl", win_mod.launch_desktop_app)
-    src = inspect.getsource(launch_target)
-    resolve_at = src.index("resolve_initial_desktop_config(")
-    assert resolve_at < src.index("create_tts_engine(cfg.audio")
-    assert resolve_at < src.index("TTSService(")
+    src = textwrap.dedent(inspect.getsource(launch_target))
+    tree = ast.parse(src)
+    resolve_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "resolve_initial_desktop_config"
+    ]
+    create_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "create_tts_engine"
+    ]
+    service_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "TTSService"
+    ]
+    assert resolve_calls and create_calls and service_calls
+    resolve_call = min(resolve_calls, key=lambda n: (n.lineno, n.col_offset))
+    create_call = min(create_calls, key=lambda n: (n.lineno, n.col_offset))
+    service_call = min(service_calls, key=lambda n: (n.lineno, n.col_offset))
+    assert resolve_call.lineno < create_call.lineno < service_call.lineno
+    assert len(create_call.args) >= 1
+    assert ast.unparse(create_call.args[0]) == "cfg.audio"
+    create_kw = {k.arg: ast.unparse(k.value) for k in create_call.keywords if k.arg is not None}
+    assert create_kw.get("hardware_report") == "hw_report"
+    assert create_kw.get("features_dir") == "repo.frozen_features_dir()"
 
 
 @pytest.mark.parametrize(

@@ -6,7 +6,7 @@ import hashlib
 import re
 from collections.abc import Iterable
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -164,6 +164,10 @@ class VoiceTrack(BaseModel):
     reference_text: str = ""
     denoise: bool = True
     original_file_paths: list[str] = Field(default_factory=list)
+    managed_media: list[dict[str, Any]] = Field(default_factory=list)
+    original_missing_legacy: bool = False
+    partial_original_missing: bool = False
+    missing_original_indices: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _sync_original_file_paths(self) -> VoiceTrack:
@@ -191,6 +195,7 @@ class VoicePack(BaseModel):
     gender: VoiceGender = VoiceGender.FEMALE
     description: str = ""
     tracks: list[VoiceTrack] = Field(default_factory=list)
+    frozen_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 def normalize_vault_key(name: str) -> str:

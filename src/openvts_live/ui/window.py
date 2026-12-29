@@ -2735,10 +2735,15 @@ class OpenVTSMainWindow(FluentWindow):
                     downgrade_reason,
                 )
             headless_audio = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
-            engine = create_tts_engine(cfg.audio, hardware_report=hw_report)
+            engine = create_tts_engine(
+                cfg.audio,
+                hardware_report=hw_report,
+                features_dir=self.repo.frozen_features_dir(),
+            )
             player = AudioPlayer(
                 device=cfg.audio.output_device or None,
                 headless=headless_audio,
+                keep_stream_alive_ms=500,
             )
             self.tts_service = _TTSService(
                 synthesizer=engine,
@@ -3172,6 +3177,13 @@ class OpenVTSMainWindow(FluentWindow):
             pitch_shift=float(getattr(active_preset, "pitch_shift", 0.0)),
             speaker_name=str(getattr(active_preset, "name", "")),
         )
+        invalidate_ack = getattr(orch, "invalidate_ack_cache", None)
+        if callable(invalidate_ack):
+            invalidate_ack()
+        else:
+            clear_ack = getattr(orch, "clear_ack_cache", None)
+            if callable(clear_ack):
+                clear_ack()
 
     def _is_headless_mode(self) -> bool:
         return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
@@ -3647,6 +3659,7 @@ class OpenVTSMainWindow(FluentWindow):
         new_engine = create_tts_engine(
             audio_cfg,  # type: ignore[arg-type]
             hardware_report=hardware_report,
+            features_dir=self.repo.frozen_features_dir(),
         )
         replace_fn = getattr(self.tts_service, "replace_synthesizer", None)
         if callable(replace_fn):
@@ -4018,10 +4031,15 @@ def _launch_desktop_app_impl(
             eff_startup_tier,
             rsn_startup,
         )
-    tts_engine = create_tts_engine(cfg.audio, hardware_report=hw_report)
+    tts_engine = create_tts_engine(
+        cfg.audio,
+        hardware_report=hw_report,
+        features_dir=repo.frozen_features_dir(),
+    )
     audio_player = AudioPlayer(
         device=cfg.audio.output_device or None,
         headless=headless_audio,
+        keep_stream_alive_ms=500,
     )
     subtitle_broadcaster: SubtitleBroadcaster | None = (
         SubtitleBroadcaster(

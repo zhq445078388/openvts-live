@@ -8,10 +8,10 @@ ManifestDPIAware true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.7.6"
+  !define VERSION "0.7.7"
 !endif
 !ifndef VERSION_4
-  !define VERSION_4 "0.7.6.0"
+  !define VERSION_4 "0.7.7.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\..\dist\OpenVTS-Live"

@@ -13,13 +13,19 @@ OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都�
 | ModelScope 缓存 | `cache\modelscope\` |
 | Torch / XDG / Matplotlib / Numba 等缓存 | `cache\torch\`、`cache\xdg\`、`cache\matplotlib\`、`cache\numba\`、`cache\triton\` |
 | 语音模型与源码 | `tts_runtime\checkpoints\`、`tts_runtime\models\`、`tts_runtime\sources\`、`tts_runtime\hf_cache\` |
-| 参考音频降噪缓存 | `cache\reference_denoise\<源文件SHA-256>_v1.wav` |
+| 参考音频降噪缓存 | `cache\reference_denoise\<源文件SHA-256>_v2.wav` |
+| 自包含声线预设目录 | `voices\<voice_id>\{manifest.json, originals\, effective\, features\}` |
+| 固定声线运行时特征投影（超高档） | `voices\_features\<feature_id>.ovts_voice.npz` |
 | 听音识别模型 | `models\stt\` |
 | 超高档隔离环境与模型 | `tts_runtime\qwen_tts_venv\`、`tts_runtime\models\` |
 | 日志、更新包 | `logs\`、`runtime\updates\` |
 | 迁移与清理状态 | `runtime\storage_migration.json` |
 
-参考音频降噪缓存保存为 24 kHz 单声道 PCM16 WAV，文件名为源文件 SHA-256 加格式版本 `_v1.wav`。源文件内容不变时自动复用；源文件内容变化、缓存损坏或格式版本升级时失效并按需重新生成。声线包保留原始路径与降噪缓存引用，加载时若缓存缺失或无效会自动回退到原始参考文件。轨道卡片显示真实处理阶段、百分比与已用时间；处理失败或取消不会启用半成品缓存，可点击「重试」或「使用原文件」，也可取消勾选「降噪」直接使用原始文件。
+参考音频降噪缓存保存为 24 kHz 单声道 PCM16 WAV，文件名为源文件 SHA-256 加格式版本 `_v2.wav`（旧版 `_v1.wav` 自动失效重建）。源文件内容不变时自动复用；源文件内容变化、缓存损坏或格式版本升级时失效并按需重新生成。声线包保留原始路径与降噪缓存引用，加载时若缓存缺失或无效会自动回退到原始参考文件。轨道卡片显示真实处理阶段、百分比与已用时间；处理失败或取消不会启用半成品缓存，可点击「重试」或「使用原文件」，也可取消勾选「降噪」直接使用原始文件。
+
+每个保存的文件参考声线在受保护的用户数据目录 `data\voices\<voice_id>\` 下拥有独立的自包含目录，包含 `manifest.json`（仅相对引用并完整保留可编辑参数，如各轨顺序/权重/降噪/参考文字）、`originals\`（每轨原始录音字节，含伪 WAV）、`effective\`（每轨有效 24 kHz 单声道 WAV，不合并多轨）与 `features\`（已确认的 `.ovts_voice.npz` 固定特征，`allow_pickle=False`）。安全清理不会触碰 `voices\`。`voices\_features\` 仅作为当前引擎的运行时投影，缺失时会从 `voices\<voice_id>\features\` 自动恢复。复制声线会生成独立预设目录（支持同卷硬链接减少占用），删除预设会删除对应目录并回收无引用的运行时特征投影。完整导出 `.voicepack`、`.voice.json` 与 `.preset.yaml` 默认打包上述原件、可编辑参数、每轨有效 WAV 与确认特征（剥离本机绝对路径与无关文件），并提示包含可复用原音；同时保留仅配置导出/导入选项兼容。旧包仅含处理件无原件时明确标记，不伪装原件。
+
+音频解码组件（PyAV）按需安装在主程序 Python 环境（`runtime\python`），独立于语音档位与超高档隔离环境 `tts_runtime\qwen_tts_venv`。安装或修复只写入当前安装目录，使用 `data\cache\pip` 缓存并沿用项目下载源配置、离线 pip 配置（`PIP_NO_INDEX` / `PIP_FIND_LINKS`）及 pip 通用完整性校验；不会下载语音模型，也不会修改原始录音或参考素材。默认全局下载源策略仍仅允许 HTTPS 公网源；仅在解码器安装路径，用户可通过本机环境变量同时显式设置 `OPENVTS_PIP_INDEX` 与 `OPENVTS_DECODER_ALLOW_LOCAL_HTTP_PIP=1` 选用单个本机/内网 PyPI 源（普通 UI 配置、远程清单或失败回退均不会自动启用，HTTP 仅限本机或内网地址，且失败不换源、保留 pip 摘要校验与地址脱敏）。取消、失败或切换/移除轨道不会启用半成品缓存；离线缺少该可选组件时，已有 WAV 导入与基础功能仍可正常使用。
 
 启动器、四个 bootstrap 脚本、C# launcher 以及 Python 运行时使用同一组路径和环境变量覆盖，包括 `TEMP`/`TMP`/`TMPDIR`、`PIP_CACHE_DIR`、`PIP_CONFIG_FILE`、`UV_CACHE_DIR`、`UV_PYTHON_INSTALL_DIR`、`HF_HOME`、`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TRANSFORMERS_CACHE`、`MODELSCOPE_CACHE`、`TORCH_HOME`、`XDG_CACHE_HOME`、`PYTHONUSERBASE` 等。覆盖前会把原默认及自定义 Hugging Face 缓存根保存到 `OPENVTS_INHERITED_HF_ROOTS`，供只读发现和按需导入；旧环境变量不会把下载写回原系统盘。
 

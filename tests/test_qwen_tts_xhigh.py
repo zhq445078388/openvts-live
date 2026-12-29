@@ -1019,7 +1019,13 @@ def test_p1_7_voice_picker_non_headless_accepts_xhigh_engine(
         async def stop(self, fade_ms: int = 0) -> None:
             _ = fade_ms
 
-    monkeypatch.setattr("openvts_live.tts.factory.create_tts_engine", lambda _c: _FakeQwenEngine())
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _fake_create(_c: Any, **kw: Any) -> _FakeQwenEngine:
+        seen_kwargs.append(dict(kw))
+        return _FakeQwenEngine()
+
+    monkeypatch.setattr("openvts_live.tts.factory.create_tts_engine", _fake_create)
     monkeypatch.setattr("openvts_live.tts.playback.AudioPlayer", _FakePlayer)
 
     worker = vp_mod._VoicePreviewWorker(
@@ -1027,11 +1033,13 @@ def test_p1_7_voice_picker_non_headless_accepts_xhigh_engine(
         models_dir=str(tmp_path),
         audio_config=cfg.audio,
         headless=False,
+        features_dir=tmp_path / "voices" / "_features",
     )
     outcomes: list[tuple[bool, str]] = []
     worker.finished_preview.connect(lambda ok, msg: outcomes.append((ok, msg)))
     worker.run()
     assert outcomes and outcomes[0][0] is True
+    assert seen_kwargs and seen_kwargs[0].get("features_dir") == tmp_path / "voices" / "_features"
 
 
 @pytest.mark.asyncio
@@ -1635,11 +1643,27 @@ def test_round5_p2_1_cancel_during_delayed_client_construction(
 
 
 def test_round5_p2_2_cli_mcp_and_web_align_effective_tier() -> None:
+    import ast
+
     cli_text = (Path(__file__).resolve().parents[1] / "src" / "openvts_live" / "cli.py").read_text(
         encoding="utf-8"
     )
     assert cli_text.count("hw_report = probe_hardware()") >= 2
-    assert cli_text.count("create_tts_engine(audio_cfg, hardware_report=hw_report)") >= 2
+    tree = ast.parse(cli_text)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "create_tts_engine"
+    ]
+    assert len(calls) >= 2
+    for call in calls:
+        assert len(call.args) >= 1
+        assert ast.unparse(call.args[0]) == "audio_cfg"
+        kw = {k.arg: ast.unparse(k.value) for k in call.keywords if k.arg is not None}
+        assert kw.get("hardware_report") == "hw_report"
+        assert kw.get("features_dir") == "frozen_features_dir(data_dir)"
     assert cli_text.count("tts_tier=effective_tier") >= 3
 
 

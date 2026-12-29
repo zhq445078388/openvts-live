@@ -160,16 +160,21 @@ class AudioPlayer:
         headless: bool = False,
         chunk_ms: float = 20.0,
         lipsync_analyzer: LipSyncAnalyzer | None = None,
+        keep_stream_alive_ms: int = 0,
     ) -> None:
         if chunk_ms <= 0.0:
             raise ValueError("chunk_ms must be > 0")
         self._device: str | int | None = device
         self.headless = bool(headless)
         self.chunk_ms = float(chunk_ms)
+        self.keep_stream_alive_ms = max(0, int(keep_stream_alive_ms))
         self.lipsync_analyzer = (
             lipsync_analyzer if lipsync_analyzer is not None else LipSyncAnalyzer(frame_ms=chunk_ms)
         )
         self._active_token: _PlaybackToken | None = None
+        self._cached_stream: Any | None = None
+        self._cached_stream_key: tuple[str | int | None, int, int] | None = None
+        self._idle_close_handle: asyncio.TimerHandle | None = None
         self.last_error: str | None = None
 
     @property
@@ -182,12 +187,51 @@ class AudioPlayer:
         """Return ``True`` while a ``play()`` coroutine is active."""
         return self._active_token is not None
 
+    def _cancel_idle_close(self) -> None:
+        handle = self._idle_close_handle
+        self._idle_close_handle = None
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                handle.cancel()
+
+    def _release_cached_stream_sync(self, *, graceful: bool = True) -> None:
+        self._cancel_idle_close()
+        cached = self._cached_stream
+        self._cached_stream = None
+        self._cached_stream_key = None
+        if cached is not None:
+            if graceful:
+                self._close_stream_gracefully(cached)
+            else:
+                self._close_stream(cached)
+
+    def _on_idle_stream_timeout(self) -> None:
+        self._idle_close_handle = None
+        if self._active_token is not None or self._cached_stream is None:
+            return
+        cached = self._cached_stream
+        self._cached_stream = None
+        self._cached_stream_key = None
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(asyncio.to_thread(self._close_stream_gracefully, cached))
+        except RuntimeError:
+            self._close_stream_gracefully(cached)
+
     def set_device(self, device: str | int | None) -> None:
         """Change the target output device for subsequent playbacks."""
+        if device != self._device:
+            self._release_cached_stream_sync(graceful=True)
         self._device = device
 
     async def stop(self, fade_ms: int = 120) -> None:
         """Request interruption of the active playback with optional fade-out."""
+        self._cancel_idle_close()
+        cached = self._cached_stream
+        self._cached_stream = None
+        self._cached_stream_key = None
+        if cached is not None:
+            await asyncio.to_thread(self._close_stream, cached)
         token = self._active_token
         if token is None:
             return
@@ -200,6 +244,10 @@ class AudioPlayer:
             await asyncio.wait_for(token.done_event.wait(), timeout=wait_timeout)
         except TimeoutError:
             logger.warning("Timed out waiting for AudioPlayer playback to stop")
+
+    async def close(self) -> None:
+        """Stop playback and close any cached keep-alive output stream."""
+        await self.stop(fade_ms=0)
 
     def _open_stream(self, sample_rate: int, chunk_size: int) -> Any | None:
         if self.headless or _sd is None or _np is None:
@@ -321,14 +369,30 @@ class AudioPlayer:
             chunk_size = max(1, int(sample_rate * self.chunk_ms / 1000.0))
             chunk_duration = chunk_size / float(sample_rate)
 
+            stream_key = (self._device, sample_rate, chunk_size)
             if not self.headless and _sd is not None and _np is not None:
-                try:
-                    stream = await asyncio.to_thread(
-                        self._open_stream, sample_rate, chunk_size
-                    )
-                except Exception as exc:
-                    self.last_error = str(exc) or type(exc).__name__
-                    stream = None
+                self._cancel_idle_close()
+                if (
+                    self._cached_stream is not None
+                    and self._cached_stream_key == stream_key
+                    and bool(getattr(self._cached_stream, "active", True))
+                ):
+                    stream = self._cached_stream
+                    self._cached_stream = None
+                    self._cached_stream_key = None
+                else:
+                    if self._cached_stream is not None:
+                        old_stream = self._cached_stream
+                        self._cached_stream = None
+                        self._cached_stream_key = None
+                        await asyncio.to_thread(self._close_stream_gracefully, old_stream)
+                    try:
+                        stream = await asyncio.to_thread(
+                            self._open_stream, sample_rate, chunk_size
+                        )
+                    except Exception as exc:
+                        self.last_error = str(exc) or type(exc).__name__
+                        stream = None
                 if stream is None:
                     if not self.last_error:
                         self.last_error = "audio output stream unavailable"
@@ -396,7 +460,18 @@ class AudioPlayer:
             return completed
         finally:
             if stream is not None:
-                if natural_completion:
+                if natural_completion and self.keep_stream_alive_ms > 0:
+                    self._cached_stream = stream
+                    self._cached_stream_key = (self._device, sample_rate, chunk_size)
+                    try:
+                        loop = asyncio.get_running_loop()
+                        self._idle_close_handle = loop.call_later(
+                            self.keep_stream_alive_ms / 1000.0,
+                            self._on_idle_stream_timeout,
+                        )
+                    except RuntimeError:
+                        self._release_cached_stream_sync(graceful=True)
+                elif natural_completion:
                     await asyncio.to_thread(self._close_stream_gracefully, stream)
                 else:
                     await asyncio.to_thread(self._close_stream, stream)

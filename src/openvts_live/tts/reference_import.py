@@ -18,8 +18,10 @@ import numpy as np
 from openvts_live.models.assets import VoicePack, VoiceTrack, VoiceTrackSourceType
 
 TARGET_SAMPLE_RATE = 24000
-CACHE_FORMAT_VERSION = "v1"
+CACHE_FORMAT_VERSION = "v2"
+LEGACY_CACHE_FORMAT_VERSIONS: tuple[str, ...] = ("v1",)
 REFERENCE_CACHE_PARTS: tuple[str, ...] = ("cache", "reference_denoise")
+_STEREO_ALIGNED_CORR_THRESHOLD = 0.95
 
 ProgressCallback = Callable[[str, float | None, str], None]
 CancelCheck = Callable[[], bool]
@@ -121,14 +123,138 @@ def _notify(
         progress(stage, clamped, detail)
 
 
-def _resample_linear_mono(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+def stereo_to_mono_safe(
+    samples: np.ndarray,
+    sample_rate: int = TARGET_SAMPLE_RATE,
+) -> np.ndarray:
+    """Convert 1D mono or 2D ``(n_samples, channels)`` audio to mono without comb cancellation.
+
+    When a stereo recording is phase-aligned (``zero_lag_corr >= 0.95``, e.g.
+    dual-mono or coincident mics), averages both channels for +3 dB SNR.
+    When channels have an inter-mic delay or phase divergence (e.g. handheld
+    stereo phone recordings where ``(L+R)/2`` carves deep 1.5-6 kHz comb
+    notches), selects the stronger channel instead of destructively summing.
+    """
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 1:
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D mono or 2D audio array, got shape {arr.shape}")
+    if arr.shape[0] == 0:
+        return np.zeros(0, dtype=np.float32)
+    channels = int(arr.shape[1])
+    if channels == 1:
+        return np.ascontiguousarray(arr[:, 0], dtype=np.float32)
+
+    if channels == 2:
+        n_samples = int(arr.shape[0])
+        left = arr[:, 0].astype(np.float64, copy=False)
+        right = arr[:, 1].astype(np.float64, copy=False)
+        e_l_full = float(np.dot(left, left))
+        e_r_full = float(np.dot(right, right))
+        if e_l_full <= 1e-12 and e_r_full <= 1e-12:
+            return np.zeros(n_samples, dtype=np.float32)
+        if e_l_full <= 1e-12:
+            return np.ascontiguousarray(arr[:, 1], dtype=np.float32)
+        if e_r_full <= 1e-12:
+            return np.ascontiguousarray(arr[:, 0], dtype=np.float32)
+
+        sr = max(1, int(sample_rate))
+        frame_len = max(256, int(round(sr * 0.1)))
+        max_active_frames = 100  # Up to 10s of active frames across the full clip
+        if n_samples <= frame_len:
+            l_seg = left
+            r_seg = right
+        else:
+            n_full = n_samples // frame_len
+            full_end = n_full * frame_len
+            l_blocks = left[:full_end].reshape(n_full, frame_len)
+            r_blocks = right[:full_end].reshape(n_full, frame_len)
+            frame_e = np.einsum("ij,ij->i", l_blocks, l_blocks) + np.einsum(
+                "ij,ij->i", r_blocks, r_blocks
+            )
+            if full_end < n_samples:
+                l_tail = left[full_end:]
+                r_tail = right[full_end:]
+                tail_e = float(np.dot(l_tail, l_tail) + np.dot(r_tail, r_tail))
+                frame_e = np.append(frame_e, tail_e)
+            peak_e = float(np.max(frame_e))
+            active_idx = np.flatnonzero(frame_e >= max(1e-12, peak_e * 0.01))
+            if active_idx.size == 0:
+                active_idx = np.array([int(np.argmax(frame_e))], dtype=np.intp)
+            elif active_idx.size > max_active_frames:
+                top_order = np.argpartition(frame_e[active_idx], -max_active_frames)[
+                    -max_active_frames:
+                ]
+                active_idx = np.sort(active_idx[top_order])
+            l_seg = np.concatenate(
+                [
+                    left[int(i) * frame_len : min(n_samples, (int(i) + 1) * frame_len)]
+                    for i in active_idx
+                ]
+            )
+            r_seg = np.concatenate(
+                [
+                    right[int(i) * frame_len : min(n_samples, (int(i) + 1) * frame_len)]
+                    for i in active_idx
+                ]
+            )
+
+        e_l_seg = float(np.dot(l_seg, l_seg))
+        e_r_seg = float(np.dot(r_seg, r_seg))
+        if e_l_seg <= 1e-12 or e_r_seg <= 1e-12:
+            chosen = arr[:, 0] if e_l_full >= e_r_full else arr[:, 1]
+            return np.ascontiguousarray(chosen, dtype=np.float32)
+
+        l_zero = l_seg - float(np.mean(l_seg))
+        r_zero = r_seg - float(np.mean(r_seg))
+        denom = float(np.linalg.norm(l_zero) * np.linalg.norm(r_zero))
+        corr = float(np.dot(l_zero, r_zero) / denom) if denom > 1e-12 else 1.0
+        if corr >= _STEREO_ALIGNED_CORR_THRESHOLD:
+            return np.ascontiguousarray(0.5 * (left + right), dtype=np.float32)
+        chosen = arr[:, 0] if e_l_full >= e_r_full else arr[:, 1]
+        return np.ascontiguousarray(chosen, dtype=np.float32)
+
+    # Multi-channel (>2): pick highest-energy channel if channels diverge, else mean.
+    energies = np.sum(arr.astype(np.float64) ** 2, axis=0)
+    dom = int(np.argmax(energies))
+    return np.ascontiguousarray(arr[:, dom], dtype=np.float32)
+
+
+def _resample_antialiased_mono(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample 1D mono float32 audio with anti-aliasing low-pass when downsampling."""
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     if orig_sr == target_sr or arr.size == 0:
-        return arr.astype(np.float32, copy=False)
+        return np.ascontiguousarray(arr, dtype=np.float32)
     out_len = max(1, int(round(arr.size * float(target_sr) / float(orig_sr))))
-    x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
-    return np.interp(x_new, x_old, arr).astype(np.float32)
+    if arr.size < 8:
+        x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
+        return np.interp(x_new, x_old, arr).astype(np.float32)
+
+    sig = arr.astype(np.float64, copy=False)
+    if orig_sr > target_sr:
+        # Zero-phase cosine-tapered brick-wall low-pass below target Nyquist.
+        n_fft = 1 << int(np.ceil(np.log2(sig.size + 64)))
+        spec = np.fft.rfft(sig, n=n_fft)
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(orig_sr))
+        f_pass = 0.43 * float(target_sr)
+        f_stop = 0.49 * float(target_sr)
+        mask = np.ones_like(freqs)
+        trans = (freqs > f_pass) & (freqs < f_stop)
+        if np.any(trans):
+            t = (freqs[trans] - f_pass) / max(1.0, f_stop - f_pass)
+            mask[trans] = 0.5 * (1.0 + np.cos(np.pi * t))
+        mask[freqs >= f_stop] = 0.0
+        sig = np.fft.irfft(spec * mask, n=n_fft)[: sig.size]
+
+    from openvts_live.tts.pitch import _resample_cubic
+
+    return np.ascontiguousarray(_resample_cubic(sig, out_len), dtype=np.float32)
+
+
+def _resample_linear_mono(samples: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    return _resample_antialiased_mono(samples, orig_sr, target_sr)
 
 
 def _read_pcm_wav_samples(path: Path, target_sr: int) -> np.ndarray:
@@ -154,10 +280,10 @@ def _read_pcm_wav_samples(path: Path, target_sr: int) -> np.ndarray:
     else:
         raise ValueError(f"不支持的 WAV 位深：{width * 8} bit")
     if channels > 1:
-        data = data.reshape(-1, channels).mean(axis=1, dtype=np.float32)
+        data = stereo_to_mono_safe(data.reshape(-1, channels), int(rate))
     else:
         data = data.astype(np.float32, copy=False)
-    return _resample_linear_mono(data, int(rate), int(target_sr))
+    return _resample_antialiased_mono(data, int(rate), int(target_sr))
 
 
 def _decode_with_project_transcoder(
@@ -430,6 +556,7 @@ def resolve_voice_pack_paths(pack: VoicePack, cache_dir: str | Path) -> VoicePac
 
 __all__ = [
     "CACHE_FORMAT_VERSION",
+    "LEGACY_CACHE_FORMAT_VERSIONS",
     "TARGET_SAMPLE_RATE",
     "cache_dir_for_repository",
     "cache_output_path",
@@ -441,6 +568,7 @@ __all__ = [
     "process_reference_track",
     "reference_cache_dir",
     "resolve_voice_pack_paths",
+    "stereo_to_mono_safe",
     "track_source_paths",
     "write_pcm16_mono_wav",
 ]

@@ -573,10 +573,17 @@ async def _run_mcp_command(
                 effective_tier,
                 downgrade_reason,
             )
-        tts_engine = create_tts_engine(audio_cfg, hardware_report=hw_report)
+        from openvts_live.tts.voice_features import frozen_features_dir
+
+        tts_engine = create_tts_engine(
+            audio_cfg,
+            hardware_report=hw_report,
+            features_dir=frozen_features_dir(data_dir),
+        )
         player = AudioPlayer(
             device=audio_cfg.output_device or None,
             headless=headless_audio,
+            keep_stream_alive_ms=500,
         )
         subtitles_wanted = bool(audio_cfg.subtitle_enabled) and not no_subtitles
         if (
@@ -883,8 +890,18 @@ async def _run_web_command(
                 effective_tier,
                 downgrade_reason,
             )
-        tts_engine = create_tts_engine(audio_cfg, hardware_report=hw_report)
-        player = AudioPlayer(device=audio_cfg.output_device or None, headless=False)
+        from openvts_live.tts.voice_features import frozen_features_dir
+
+        tts_engine = create_tts_engine(
+            audio_cfg,
+            hardware_report=hw_report,
+            features_dir=frozen_features_dir(data_dir),
+        )
+        player = AudioPlayer(
+            device=audio_cfg.output_device or None,
+            headless=False,
+            keep_stream_alive_ms=500,
+        )
 
         sub_host = audio_cfg.subtitle_host
         subtitles_wanted = bool(audio_cfg.subtitle_enabled)

@@ -119,7 +119,15 @@ def test_voice_pack_crud_and_export_strips_raw_audio(tmp_path: Path) -> None:
     assert repo.get_voice_pack("sweet_mix") is not None
 
     exported = tmp_path / "sweet_mix.voicepack"
-    repo.export_voice_pack("sweet_mix", exported)
+    sentinel = b"EXISTING_EXPORT_TARGET_INTACT"
+    exported.write_bytes(sentinel)
+    # Missing referenced file -> default full export refuses and preserves existing target.
+    with pytest.raises(ValueError, match="缺少可导出的参考音频与固定特征"):
+        repo.export_voice_pack("sweet_mix", exported)
+    assert exported.read_bytes() == sentinel
+
+    # Explicit config-only export strips host paths and raw audio.
+    repo.export_voice_pack("sweet_mix", exported, include_assets=False)
     assert zipfile.is_zipfile(exported)
     with zipfile.ZipFile(exported, "r") as zf:
         raw_manifest = zf.read("manifest.json").decode("utf-8")

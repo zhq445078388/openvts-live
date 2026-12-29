@@ -441,7 +441,7 @@ def test_register_file_recording_transcodes_m4a_via_av(
 
     class _FakeResampler:
         def __init__(self, format: str, layout: str, rate: int) -> None:
-            assert format == "s16"
+            assert format == "fltp"
             assert layout == "mono"
             assert rate == 24000
 
@@ -452,10 +452,10 @@ def test_register_file_recording_transcodes_m4a_via_av(
 
     class _FakeContainer:
         def __init__(self) -> None:
-            self.streams = [types.SimpleNamespace(type="audio")]
+            self.streams = [types.SimpleNamespace(type="audio", channels=1)]
 
         def decode(self, _stream: Any) -> list[_FakeFrame]:
-            pcm = (np.sin(np.linspace(0, 10, 4800)) * 12000).astype("<i2")
+            pcm = (np.sin(np.linspace(0, 10, 4800)) * 0.4).astype(np.float32).reshape(1, -1)
             return [_FakeFrame(pcm)]
 
         def __enter__(self) -> _FakeContainer:

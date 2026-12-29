@@ -46,7 +46,14 @@ from openvts_live.models.assets import (
     VoiceTrack,
     VoiceTrackSourceType,
 )
+from openvts_live.storage import audio_decoder as audio_decoder_mod
 from openvts_live.storage.repository import AssetRepository, BuiltinAssetError
+from openvts_live.storage.voice_assets import (
+    has_declared_file_tracks,
+    is_valid_effective_wav,
+    verify_bundle_media,
+    verify_effective_denoised_media,
+)
 from openvts_live.storage.voicemixer_catalog import (
     DEFAULT_FEMALE_VOICE_ID,
     VoiceMixerGenderHint,
@@ -64,6 +71,15 @@ from openvts_live.tts.speech_style import (
     SpeechStyle,
     apply_speech_style,
     normalize_speech_style,
+)
+from openvts_live.tts.voice_features import (
+    QWEN_ENGINE_FAMILY,
+    FrozenFeatureError,
+    compute_model_fingerprint,
+    compute_recipe_digest,
+    frozen_feature_path,
+    frozen_features_dir,
+    load_and_verify_frozen_feature,
 )
 from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
@@ -205,7 +221,11 @@ def _build_preview_engine_cache_key(
     models_dir: str | Path,
     speed_multiplier: float,
     hardware_report: Any | None = None,
+    features_dir: str | Path | None = None,
 ) -> tuple[Any, ...]:
+    norm_features_dir = ""
+    if features_dir is not None and str(features_dir).strip():
+        norm_features_dir = os.path.normcase(os.path.abspath(str(features_dir)))
     if audio_config is not None:
         tier = normalize_tts_tier(str(getattr(audio_config, "tts_tier", "low") or "low"))
         runtime_dir = str(getattr(audio_config, "tts_runtime_dir", "") or models_dir or "")
@@ -235,6 +255,7 @@ def _build_preview_engine_cache_key(
             tier,
             runtime_dir,
             qwen_venv,
+            norm_features_dir,
             device_pref,
             speed_mul,
             language,
@@ -713,11 +734,15 @@ class _VoicePreviewWorker(QObject):
         use_engine_cache: bool = True,
         stage_timeouts: Mapping[str, float] | None = None,
         log_path: str | Path | None = None,
+        features_dir: str | Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._pack = pack
         self._models_dir = models_dir
+        self._features_dir = (
+            Path(features_dir).expanduser() if features_dir is not None else None
+        )
         self._output_device = output_device
         self._headless = headless
         self._speech_style = normalize_speech_style(speech_style)
@@ -1175,6 +1200,18 @@ class _VoicePreviewWorker(QObject):
     @staticmethod
     def _looks_like_missing_runtime_dep(detail: str) -> bool:
         low = str(detail or "").lower()
+        non_dep_markers = (
+            "参考音频原件缺失",
+            "已固化的声线特征",
+            "固定声线版本不兼容",
+            "固定声线元数据已损坏",
+            "原有固定声线特征不兼容",
+            "完整性校验失败",
+            "frozen_feature_",
+            "reference_files_missing",
+        )
+        if any(m in low for m in non_dep_markers):
+            return False
         markers = (
             "modulenotfounderror",
             "no module named",
@@ -1235,8 +1272,12 @@ class _VoicePreviewWorker(QObject):
                         return create_tts_engine(
                             self._audio_config,
                             hardware_report=self._hardware_report,
+                            features_dir=self._features_dir,
                         )
-                    return create_tts_engine(self._audio_config)
+                    return create_tts_engine(
+                        self._audio_config,
+                        features_dir=self._features_dir,
+                    )
                 return OpenVoiceMixerTTSEngine(
                     runtime_dir=self._models_dir,
                     speed_multiplier=self._speed_multiplier,
@@ -1251,6 +1292,7 @@ class _VoicePreviewWorker(QObject):
                     models_dir=self._models_dir,
                     speed_multiplier=self._speed_multiplier,
                     hardware_report=self._hardware_report,
+                    features_dir=self._features_dir,
                 )
                 cached_entry = _acquire_cached_preview_engine(
                     cache_key, _create_preview_engine
@@ -1889,9 +1931,7 @@ class TrackVoicePickerDialog(QDialog):
             return
         pack, preview_text = req
         if self._repo is not None:
-            pack = reference_import_mod.resolve_voice_pack_paths(
-                pack, reference_import_mod.cache_dir_for_repository(self._repo)
-            )
+            pack = self._repo.resolve_voice_pack_references(pack)
 
         audio_config = self._audio_config
         models_dir: str | Path = self._models_dir or ""
@@ -1937,6 +1977,9 @@ class TrackVoicePickerDialog(QDialog):
             hardware_report=self._hardware_report,
             preview_text=preview_text,
             log_path=log_path,
+            features_dir=(
+                self._repo.frozen_features_dir() if self._repo is not None else None
+            ),
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -2331,6 +2374,507 @@ class TrackVoicePickerDialog(QDialog):
 _TRACK_UID_COUNTER = count(1)
 
 
+_FREEZE_STAGE_LABELS_ZH: dict[str, str] = {
+    "queue": "正在等待前一次语音任务完成…",
+    "engine": "正在准备超高档语音引擎…",
+    "model_load": "正在加载超高档基础模型…",
+    "model_reuse": "正在复用已加载的超高档模型…",
+    "model_loaded": "超高档模型已就绪",
+    "reference": "正在提取参考音频音色特征…",
+    "blend": "正在融合多轨音色特征…",
+    "serialize": "正在保存并校验固定声线…",
+    "done": "固定声线已保存",
+}
+_ACTIVE_FREEZE_WORKERS: set[_VoiceFreezeWorker] = set()
+
+
+def _is_matching_qwen_freeze_engine(
+    engine: Any | None,
+    audio_config: Any,
+    *,
+    features_dir: str | Path | None = None,
+) -> bool:
+    if engine is None or not callable(getattr(engine, "freeze_voice_feature", None)):
+        return False
+    if bool(getattr(engine, "_closed", False)):
+        return False
+    expected_base = str(getattr(audio_config, "tts_qwen_base_model_id", "") or "").strip()
+    actual_base = str(getattr(engine, "base_model_id", "") or "").strip()
+    if expected_base and actual_base and expected_base != actual_base:
+        return False
+    expected_rt = str(getattr(audio_config, "tts_runtime_dir", "") or "").strip()
+    actual_rt = getattr(engine, "runtime_dir", None)
+    if expected_rt and actual_rt is not None:
+        with contextlib.suppress(OSError):
+            if os.path.normcase(os.path.abspath(expected_rt)) != os.path.normcase(
+                os.path.abspath(str(actual_rt))
+            ):
+                return False
+    expected_venv = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip()
+    actual_venv = getattr(engine, "venv_dir", None)
+    if expected_venv and actual_venv is not None:
+        with contextlib.suppress(OSError):
+            if os.path.normcase(os.path.abspath(expected_venv)) != os.path.normcase(
+                os.path.abspath(str(actual_venv))
+            ):
+                return False
+    if features_dir is not None and str(features_dir).strip():
+        actual_feat = getattr(engine, "features_dir", None)
+        if actual_feat is not None:
+            with contextlib.suppress(OSError):
+                if os.path.normcase(os.path.abspath(str(features_dir))) != os.path.normcase(
+                    os.path.abspath(str(actual_feat))
+                ):
+                    return False
+    return True
+
+
+def _acquire_qwen_freeze_engine(
+    audio_config: Any,
+    *,
+    shared_engine: Any | None = None,
+    hardware_report: Any | None = None,
+    features_dir: str | Path | None = None,
+) -> tuple[Any, _CachedPreviewEngineEntry | None, bool]:
+    """Return ``(engine, cached_entry, owns_engine)`` matching ``audio_config`` for xhigh freeze."""
+    if _is_matching_qwen_freeze_engine(
+        shared_engine, audio_config, features_dir=features_dir
+    ):
+        return shared_engine, None, False
+    from openvts_live.tts.factory import create_tts_engine
+
+    target_audio = audio_config.model_copy(update={"tts_tier": "xhigh"})
+    models_dir = str(getattr(target_audio, "tts_runtime_dir", "") or "")
+    speed_mul = float(getattr(target_audio, "tts_speed_multiplier", 1.0))
+    cache_key = _build_preview_engine_cache_key(
+        audio_config=target_audio,
+        models_dir=models_dir,
+        speed_multiplier=speed_mul,
+        hardware_report=hardware_report,
+        features_dir=features_dir,
+    )
+
+    def _create() -> Any:
+        if hardware_report is not None:
+            return create_tts_engine(
+                target_audio,
+                hardware_report=hardware_report,
+                features_dir=features_dir,
+            )
+        return create_tts_engine(target_audio, features_dir=features_dir)
+
+    entry = _acquire_cached_preview_engine(cache_key, _create)
+    if not _is_matching_qwen_freeze_engine(
+        entry.engine, target_audio, features_dir=features_dir
+    ):
+        _release_cached_preview_engine(entry, invalidate=False)
+        engine = _create()
+        return engine, None, True
+    return entry.engine, entry, False
+
+
+def _inspect_frozen_voice_state(
+    repo: AssetRepository,
+    audio_config: Any,
+    pack: VoicePack,
+    *,
+    shared_engine: Any | None = None,
+    preview_tier_override: str | None = None,
+) -> dict[str, Any]:
+    """Classify whether ``pack`` needs frozen voice feature extraction on xhigh."""
+    from openvts_live.storage import qwen_models
+    from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine, qwen_tts_runtime_status
+
+    base_tier = normalize_tts_tier(str(getattr(audio_config, "tts_tier", "low") or "low"))
+    eff_tier = (
+        normalize_tts_tier(preview_tier_override)
+        if preview_tier_override is not None and str(preview_tier_override).strip()
+        else base_tier
+    )
+    if eff_tier != "xhigh":
+        return {"status": "not_applicable", "reason": "non_xhigh"}
+    if str(getattr(audio_config, "tts_qwen_model_mode", "auto") or "auto") == "custom_voice":
+        return {"status": "not_applicable", "reason": "custom_voice"}
+
+    has_declared_files = has_declared_file_tracks(pack)
+    if not has_declared_files:
+        return {"status": "not_applicable", "reason": "no_file_tracks"}
+    frozen_ref, frozen_err = QwenTTSEngine._extract_frozen_ref(pack)
+
+    tracks = QwenTTSEngine._extract_file_tracks(pack)
+    live_recipe_digest = (
+        compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
+        if tracks
+        else ""
+    )
+    features_dir = frozen_features_dir(repo.base_dir)
+
+    matching_shared = (
+        shared_engine if _is_matching_qwen_freeze_engine(shared_engine, audio_config) else None
+    )
+    target_model_ref = ""
+    if (
+        matching_shared is not None
+        and getattr(matching_shared, "_injected_client", None) is not None
+    ):
+        target_model_ref = str(getattr(matching_shared, "base_model_id", "") or "")
+    else:
+        runtime_dir = str(getattr(audio_config, "tts_runtime_dir", "") or "")
+        venv_dir = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip() or None
+        base_model_id = (
+            str(getattr(audio_config, "tts_qwen_base_model_id", "") or "").strip()
+            or os.getenv("OPENVTS_QWEN_BASE_MODEL_ID")
+            or qwen_models.BASE
+        )
+        runtime_status = qwen_tts_runtime_status(runtime_dir, venv_dir, repos=())
+        folder = (
+            qwen_models.find_model(Path(runtime_dir), base_model_id)
+            if runtime_dir
+            else None
+        )
+        if not runtime_status.get("ready") or folder is None:
+            # If the frozen feature is already intact for this pack's recipe, keep using it.
+            if frozen_ref is not None and (
+                not live_recipe_digest
+                or not frozen_ref.recipe_digest
+                or frozen_ref.recipe_digest == live_recipe_digest
+            ):
+                try:
+                    load_and_verify_frozen_feature(
+                        frozen_feature_path(features_dir, frozen_ref.feature_id),
+                        expected_engine_family=QWEN_ENGINE_FAMILY,
+                    )
+                    return {
+                        "status": "already_frozen",
+                        "recipe_digest": live_recipe_digest,
+                        "feature_ref": frozen_ref,
+                        "features_dir": features_dir,
+                    }
+                except FrozenFeatureError:
+                    pass
+            return {
+                "status": "no_model",
+                "message": (
+                    "当前超高档基础克隆模型尚未安装或未就绪，已跳过固定声线提取；"
+                    "安装完成后再保存或试听即可自动提取。"
+                ),
+                "recipe_digest": live_recipe_digest,
+                "features_dir": features_dir,
+            }
+        target_model_ref = str(folder)
+
+    expected_model_fp = compute_model_fingerprint(target_model_ref) if target_model_ref else ""
+
+    if frozen_ref is not None:
+        recipe_matches = (
+            not live_recipe_digest
+            or not frozen_ref.recipe_digest
+            or frozen_ref.recipe_digest == live_recipe_digest
+        )
+        if recipe_matches:
+            try:
+                load_and_verify_frozen_feature(
+                    frozen_feature_path(features_dir, frozen_ref.feature_id),
+                    expected_model_fingerprint=expected_model_fp or None,
+                    expected_engine_family=QWEN_ENGINE_FAMILY,
+                )
+                return {
+                    "status": "already_frozen",
+                    "recipe_digest": live_recipe_digest,
+                    "model_fingerprint": expected_model_fp,
+                    "feature_ref": frozen_ref,
+                    "features_dir": features_dir,
+                }
+            except FrozenFeatureError as exc:
+                if not tracks:
+                    return {
+                        "status": "unrecoverable_missing_files",
+                        "code": exc.code,
+                        "message": exc.user_message,
+                        "features_dir": features_dir,
+                    }
+    elif frozen_err is not None and not tracks:
+        return {
+            "status": "unrecoverable_missing_files",
+            "code": frozen_err.code,
+            "message": frozen_err.user_message,
+            "features_dir": features_dir,
+        }
+
+    if not tracks:
+        return {
+            "status": "unrecoverable_missing_files",
+            "code": "reference_files_missing",
+            "message": "参考音频原件缺失且未保存可用的固定声线特征，请重新导入参考音频或更换声线。",
+            "features_dir": features_dir,
+        }
+
+    return {
+        "status": "needs_freeze",
+        "recipe_digest": live_recipe_digest,
+        "model_fingerprint": expected_model_fp,
+        "features_dir": features_dir,
+        "tracks": tracks,
+    }
+
+
+class _VoiceFreezeProgressDialog(QDialog):
+    """Window-modal progress dialog for extracting/saving a frozen voice feature."""
+
+    cancel_requested = Signal()
+    retry_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("固化固定声线")
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self._started = _monotonic()
+        self._elapsed_frozen: float | None = None
+        self._state = "running"
+        self._failure_mode = False
+        self._finished = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+
+        self.stage_label = QLabel("正在准备固化固定声线…", self)
+        self.stage_label.setWordWrap(True)
+        self.stage_label.setStyleSheet("font-size: 14px; font-weight: 600;")
+        root.addWidget(self.stage_label)
+
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(12)
+        root.addWidget(self.progress_bar)
+
+        self.elapsed_label = QLabel("已用时间：0.0 秒", self)
+        self.elapsed_label.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(self.elapsed_label)
+
+        self.hint_label = QLabel(
+            "会优先复用当前试听提取的音色特征；取消不会覆盖已保存的声音。",
+            self,
+        )
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet(MUTED_TEXT_STYLE)
+        root.addWidget(self.hint_label)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.retry_btn = PrimaryPushButton("重试", self)
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(self._on_retry_clicked)
+        buttons.addWidget(self.retry_btn)
+
+        self.cancel_btn = PushButton("取消", self)
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
+        buttons.addWidget(self.cancel_btn)
+        root.addLayout(buttons)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)
+        self._timer.timeout.connect(self._update_elapsed)
+        self._timer.start()
+
+    def _update_elapsed(self) -> None:
+        elapsed = (
+            self._elapsed_frozen
+            if self._elapsed_frozen is not None
+            else max(0.0, _monotonic() - self._started)
+        )
+        self.elapsed_label.setText(f"已用时间：{elapsed:.1f} 秒")
+
+    def reset_for_retry(self) -> None:
+        self._started = _monotonic()
+        self._elapsed_frozen = None
+        self._state = "running"
+        self._failure_mode = False
+        self._finished = False
+        self.setWindowTitle("固化固定声线")
+        self.stage_label.setText("正在重新提取并保存固定声线…")
+        self.hint_label.setText(
+            "会优先复用当前试听提取的音色特征；取消不会覆盖已保存的声音。"
+        )
+        self.progress_bar.setRange(0, 0)
+        self.retry_btn.setVisible(False)
+        self.cancel_btn.setText("取消")
+        self.cancel_btn.setEnabled(True)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def apply_event(self, event: TTSProgressEvent | Mapping[str, Any] | str) -> None:
+        if self._finished or self._failure_mode or self._state != "running":
+            return
+        ev = coerce_progress_event(event)
+        label = ev.message or _FREEZE_STAGE_LABELS_ZH.get(str(ev.stage or "").lower(), "")
+        if label:
+            self.stage_label.setText(label)
+        if ev.progress is not None and 0.0 <= ev.progress <= 1.0:
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(int(round(ev.progress * 100)))
+        else:
+            self.progress_bar.setRange(0, 0)
+
+    def set_ending(self, message: str = "正在取消固化，请稍候…") -> None:
+        if self._finished or self._failure_mode:
+            return
+        self._state = "ending"
+        self.stage_label.setText(message)
+        self.cancel_btn.setText("正在取消…")
+        self.cancel_btn.setEnabled(False)
+        self.progress_bar.setRange(0, 0)
+
+    def show_failure(self, message: str) -> None:
+        self._failure_mode = True
+        self._state = "failed"
+        self._elapsed_frozen = max(0.0, _monotonic() - self._started)
+        self._timer.stop()
+        self._update_elapsed()
+        self.setWindowTitle("固化固定声线失败")
+        self.stage_label.setText(str(message or "固化固定声线失败，请重试。"))
+        self.hint_label.setText("未修改原有声音配置；你可以点击「重试」或「取消」。")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.retry_btn.setVisible(True)
+        self.cancel_btn.setText("关闭")
+        self.cancel_btn.setEnabled(True)
+
+    def finish_success(self) -> None:
+        if self._failure_mode:
+            return
+        self._finished = True
+        self._state = "done"
+        self._elapsed_frozen = max(0.0, _monotonic() - self._started)
+        self._timer.stop()
+        self.accept()
+
+    def finish_cancel(self) -> None:
+        if self._failure_mode:
+            return
+        self._finished = True
+        self._state = "cancelled"
+        self._timer.stop()
+        self.reject()
+
+    def force_close(self) -> None:
+        self._finished = True
+        self._timer.stop()
+        super().reject()
+
+    def _on_cancel_clicked(self) -> None:
+        if self._failure_mode:
+            self.force_close()
+            return
+        self.set_ending()
+        self.cancel_requested.emit()
+
+    def _on_retry_clicked(self) -> None:
+        self.reset_for_retry()
+        self.retry_requested.emit()
+
+    def reject(self) -> None:  # noqa: N802
+        if self._finished or self._failure_mode:
+            self._timer.stop()
+            super().reject()
+            return
+        if self._state == "running":
+            self.set_ending()
+            self.cancel_requested.emit()
+
+
+class _VoiceFreezeWorker(QThread):
+    """Background worker extracting or reusing preview features into ``.ovts_voice.npz``."""
+
+    progress_changed = Signal(object)
+    freeze_finished = Signal(bool, bool, object, str)  # ok, cancelled, result_dict, error_message
+
+    def __init__(
+        self,
+        pack: VoicePack,
+        *,
+        audio_config: Any,
+        features_dir: str | Path,
+        shared_engine: Any | None = None,
+        hardware_report: Any | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._pack = pack
+        self._audio_config = audio_config
+        self._features_dir = Path(features_dir)
+        self._shared_engine = shared_engine
+        self._hardware_report = hardware_report
+        self._cancelled = threading.Event()
+        self._engine_lock = threading.Lock()
+        self._active_engine: Any | None = None
+
+    def request_cancel(self) -> None:
+        self._cancelled.set()
+        with self._engine_lock:
+            engine = self._active_engine
+        if engine is not None:
+            soft_cancel = getattr(engine, "soft_cancel_inflight", None)
+            if callable(soft_cancel):
+                with contextlib.suppress(Exception):
+                    soft_cancel()
+                    return
+            cancel_fn = getattr(engine, "cancel_inflight", None)
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
+
+    def run(self) -> None:
+        engine: Any | None = None
+        cached_entry: _CachedPreviewEngineEntry | None = None
+        owns_engine = False
+        try:
+            if self._cancelled.is_set():
+                self.freeze_finished.emit(False, True, None, "已取消固化")
+                return
+            self.progress_changed.emit(
+                TTSProgressEvent(stage="engine", message="正在准备超高档语音引擎…")
+            )
+            engine, cached_entry, owns_engine = _acquire_qwen_freeze_engine(
+                self._audio_config,
+                shared_engine=self._shared_engine,
+                hardware_report=self._hardware_report,
+                features_dir=self._features_dir,
+            )
+            with self._engine_lock:
+                self._active_engine = engine
+            if self._cancelled.is_set():
+                self.freeze_finished.emit(False, True, None, "已取消固化")
+                return
+            result = engine.freeze_voice_feature(
+                self._pack,
+                features_dir=self._features_dir,
+                cancel_check=self._cancelled.is_set,
+                progress_event_callback=self.progress_changed.emit,
+            )
+            if self._cancelled.is_set():
+                self.freeze_finished.emit(False, True, None, "已取消固化")
+                return
+            self.freeze_finished.emit(True, False, dict(result or {}), "")
+        except Exception as exc:
+            if self._cancelled.is_set() or "cancel" in type(exc).__name__.lower():
+                self.freeze_finished.emit(False, True, None, "已取消固化")
+            else:
+                logger.warning("Voice freeze failed: %s", exc)
+                self.freeze_finished.emit(False, False, None, friendly_error_zh(exc))
+        finally:
+            with self._engine_lock:
+                self._active_engine = None
+            if cached_entry is not None:
+                _release_cached_preview_engine(cached_entry, invalidate=False)
+            elif engine is not None and owns_engine:
+                _close_engine_safe(engine)
+
+
 @dataclass
 class _MixerTrackState:
     weight: int = 50
@@ -2340,12 +2884,25 @@ class _MixerTrackState:
     label: str = ""
     uid: str = field(default_factory=lambda: f"track_{next(_TRACK_UID_COUNTER)}")
     denoise: bool = True
+    reference_text: str = ""
+    managed_media: list[dict[str, Any]] = field(default_factory=list)
+    original_missing_legacy: bool = False
+    partial_original_missing: bool = False
+    missing_original_indices: list[int] = field(default_factory=list)
+    slot_original_paths: list[str] = field(default_factory=list)
+    slot_effective_paths: list[str] = field(default_factory=list)
     active_paths: list[str] = field(default_factory=list)
     import_state: str = "idle"
     import_stage: str = ""
     import_fraction: float | None = None
     import_detail: str = ""
     import_error: str = ""
+    import_error_kind: str = ""
+    import_error_detail: str = ""
+    decoder_repair_state: str = "idle"
+    decoder_repair_detail: str = ""
+    decoder_repair_error: str = ""
+    details_expanded: bool = False
     import_started_at: float | None = None
     import_elapsed: float = 0.0
     import_generation: int = 0
@@ -2354,13 +2911,17 @@ class _TrackImportWidgets:
     row_card: QFrame
     denoise_checkbox: QCheckBox
     status_label: QLabel
+    repair_btn: PushButton
     retry_btn: PushButton
     original_btn: PushButton
+    cancel_repair_btn: PushButton
+    details_btn: PushButton
+    details_label: QLabel
 
 
 class _ReferenceImportThread(QThread):
     progress_changed = Signal(str, int, str, object, str)
-    result_ready = Signal(str, int, str, object, str)
+    result_ready = Signal(str, int, str, object, str, str)
 
     def __init__(
         self,
@@ -2395,10 +2956,32 @@ class _ReferenceImportThread(QThread):
                 cancelled=self._cancelled.is_set,
             )
         except InterruptedError:
-            self.result_ready.emit(self.uid, self.generation, "cancelled", [], "已取消")
+            self.result_ready.emit(
+                self.uid, self.generation, "cancelled", [], "已取消", ""
+            )
+        except audio_decoder_mod.AudioDecoderUnavailableError as exc:
+            self.result_ready.emit(
+                self.uid,
+                self.generation,
+                "decoder_missing",
+                [],
+                exc.user_message,
+                exc.technical_detail,
+            )
+        except audio_decoder_mod.AudioFileDecodeError as exc:
+            self.result_ready.emit(
+                self.uid,
+                self.generation,
+                "file_error",
+                [],
+                exc.user_message,
+                exc.technical_detail,
+            )
         except Exception as exc:
             logger.warning("Reference denoise import failed for track %s: %s", self.uid, exc)
-            self.result_ready.emit(self.uid, self.generation, "failed", [], str(exc))
+            self.result_ready.emit(
+                self.uid, self.generation, "failed", [], str(exc), ""
+            )
         else:
             self.result_ready.emit(
                 self.uid,
@@ -2406,10 +2989,97 @@ class _ReferenceImportThread(QThread):
                 "ok",
                 [str(path) for path in paths],
                 "",
+                "",
             )
 
 
+class _AudioDecoderRepairThread(QThread):
+    progress_changed = Signal(str, int, str, object, str)
+    result_ready = Signal(str, int, str, str, str)
+
+    def __init__(
+        self,
+        uid: str,
+        generation: int,
+        data_root: Path,
+        source_paths: tuple[str, ...],
+    ) -> None:
+        super().__init__(None)
+        self.uid = uid
+        self.generation = int(generation)
+        self._data_root = Path(data_root)
+        self.source_paths = tuple(str(path) for path in source_paths)
+        self._cancelled = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancelled.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def _emit_progress(
+        self, stage: str, fraction: float | None, detail: str
+    ) -> None:
+        self.progress_changed.emit(
+            self.uid, self.generation, stage, fraction, detail
+        )
+
+    def run(self) -> None:
+        outcome = "failed"
+        message = "音频解码组件修复失败，请重试。"
+        detail = ""
+        lock_token: str | None = None
+        try:
+            from openvts_live.storage.storage_policy import (
+                StorageError,
+                acquire_operation_lock,
+                release_operation_lock,
+            )
+
+            try:
+                lock_token = acquire_operation_lock(
+                    self._data_root,
+                    "dependency_maintain",
+                    info="audio_decoder",
+                )
+            except StorageError as exc:
+                message = "当前有安装或维护任务正在进行，请完成后再试。"
+                detail = str(exc)
+            else:
+                status = audio_decoder_mod.repair_audio_decoder(
+                    self._data_root,
+                    progress=self._emit_progress,
+                    cancelled=self._cancelled.is_set,
+                )
+                if status.ready:
+                    outcome = "ok"
+                    message = f"PyAV {status.version}".strip()
+                    detail = status.source or ""
+                else:
+                    message = "音频解码组件仍未就绪"
+                    detail = status.error or ""
+        except audio_decoder_mod.AudioDecoderRepairCancelled:
+            outcome = "cancelled"
+            message = "已取消修复"
+        except audio_decoder_mod.AudioDecoderError as exc:
+            message = exc.user_message
+            detail = exc.technical_detail
+        except Exception as exc:
+            logger.warning(
+                "Audio decoder repair failed for track %s: %s", self.uid, exc
+            )
+            detail = f"{type(exc).__name__}: {exc}"
+        finally:
+            if lock_token is not None:
+                with contextlib.suppress(Exception):
+                    release_operation_lock(self._data_root, lock_token)
+        self.result_ready.emit(
+            self.uid, self.generation, outcome, message, detail
+        )
+
+
 _ACTIVE_IMPORT_THREADS: set[_ReferenceImportThread] = set()
+_ACTIVE_DECODER_REPAIR_THREADS: set[_AudioDecoderRepairThread] = set()
 
 
 def _retain_import_thread(worker: _ReferenceImportThread) -> None:
@@ -2417,9 +3087,19 @@ def _retain_import_thread(worker: _ReferenceImportThread) -> None:
     worker.finished.connect(lambda w=worker: _ACTIVE_IMPORT_THREADS.discard(w))
 
 
+def _retain_decoder_repair_thread(worker: _AudioDecoderRepairThread) -> None:
+    _ACTIVE_DECODER_REPAIR_THREADS.add(worker)
+    worker.finished.connect(
+        lambda w=worker: _ACTIVE_DECODER_REPAIR_THREADS.discard(w)
+    )
+
+
 def drain_active_import_threads(timeout_ms: int = 3000) -> int:
     deadline = _monotonic() + max(0, int(timeout_ms)) / 1000.0
-    workers = list(_ACTIVE_IMPORT_THREADS)
+    workers: list[Any] = [
+        *_ACTIVE_IMPORT_THREADS,
+        *_ACTIVE_DECODER_REPAIR_THREADS,
+    ]
     for worker in workers:
         with contextlib.suppress(RuntimeError):
             worker.request_cancel()
@@ -2433,6 +3113,7 @@ def drain_active_import_threads(timeout_ms: int = 3000) -> int:
                 remaining += 1
             else:
                 _ACTIVE_IMPORT_THREADS.discard(worker)
+                _ACTIVE_DECODER_REPAIR_THREADS.discard(worker)
     return remaining
 
 
@@ -2482,6 +3163,15 @@ class VoiceMixerDialog(QDialog):
         self._last_install_needed: tuple[str, str] | None = None
         self._pending_install_needed: tuple[str, str] | None = None
         self.saved_pack: VoicePack | None = None
+        self.freeze_status_message: str = ""
+        self._freeze_worker: _VoiceFreezeWorker | None = None
+        self._freeze_generation = 0
+        self._freeze_progress_dialog: _VoiceFreezeProgressDialog | None = None
+        self._pending_save_pack: VoicePack | None = None
+        self._pending_save_audio: Any | None = None
+        self._pending_save_provider: Callable[[], Any] | None = None
+        self._pending_save_features_dir: Path | None = None
+        self._initial_frozen_profiles: dict[str, dict[str, Any]] = {}
         self._editing_id: str | None = initial_pack.id if initial_pack is not None else None
         self._existing_gender: VoiceGender | None = (
             initial_pack.gender if initial_pack is not None else None
@@ -2494,6 +3184,11 @@ class VoiceMixerDialog(QDialog):
         self._track_widgets: list[tuple[QFrame, QLabel, QSlider, PushButton]] = []
         self._track_import_widgets: list[_TrackImportWidgets] = []
         self._import_threads: dict[str, _ReferenceImportThread] = {}
+        self._decoder_repair_thread: _AudioDecoderRepairThread | None = None
+        self._decoder_repair_busy: bool = False
+        self._decoder_repair_uid: str | None = None
+        self._decoder_repair_generation: int = -1
+        self._decoder_repair_paths: tuple[str, ...] = ()
         self._closing = False
         self._import_timer = QTimer(self)
         self._import_timer.setInterval(150)
@@ -2538,10 +3233,11 @@ class VoiceMixerDialog(QDialog):
 
     @staticmethod
     def _short_track_display_name(track: _MixerTrackState) -> str:
-        if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
-            if len(track.file_paths) == 1:
-                return Path(track.file_paths[0]).stem
-            return track.label or Path(track.file_paths[0]).stem
+        non_empty_files = [p for p in track.file_paths if p]
+        if track.source_type == VoiceTrackSourceType.FILES and non_empty_files:
+            if len(non_empty_files) == 1:
+                return Path(non_empty_files[0]).stem
+            return track.label or Path(non_empty_files[0]).stem
         raw = (track.label or "").strip()
         if raw.startswith("默认") and len(raw) > 2:
             raw = raw[2:].strip()
@@ -2583,14 +3279,18 @@ class VoiceMixerDialog(QDialog):
         if track.source_type == VoiceTrackSourceType.BUILTIN and track.voice_id:
             entry = get_voicemixer_preset(track.voice_id)
             return entry.name if entry else track.voice_id
-        if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
-            source_paths = reference_import_mod.track_source_paths(track)
-            first = Path(source_paths[0]).name if source_paths else Path(track.file_paths[0]).name
-            return (
-                first
-                if len(source_paths) <= 1
-                else f"{first} 等 {len(source_paths)} 个文件"
-            )
+        if track.source_type == VoiceTrackSourceType.FILES:
+            source_paths = [p for p in reference_import_mod.track_source_paths(track) if p]
+            eff_paths = [p for p in (track.file_paths or ()) if p]
+            display_paths = source_paths or eff_paths
+            if not display_paths:
+                return ""
+            first = Path(display_paths[0]).name
+            total_count = max(len(source_paths), len(eff_paths))
+            base = first if total_count <= 1 else f"{first} 等 {total_count} 个文件"
+            if getattr(track, "partial_original_missing", False):
+                return f"{base}（部分缺原件）"
+            return base
         return ""
 
     def set_pack(self, pack: VoicePack) -> None:
@@ -2602,18 +3302,109 @@ class VoiceMixerDialog(QDialog):
         for worker in old_workers:
             with contextlib.suppress(RuntimeError):
                 worker.request_cancel()
+        if self._decoder_repair_thread is not None:
+            with contextlib.suppress(RuntimeError):
+                self._decoder_repair_thread.request_cancel()
         self._import_timer.stop()
         self._editing_id = pack.id
         self._existing_gender = pack.gender
         self._existing_builtin = bool(pack.is_builtin)
+        self._initial_frozen_profiles = (
+            {
+                str(k): dict(v)
+                for k, v in (getattr(pack, "frozen_profiles", None) or {}).items()
+                if isinstance(v, Mapping)
+            }
+            if has_declared_file_tracks(pack)
+            else {}
+        )
         self._is_new_mix = False
         self._name_auto_managed = False
         self._tracks = []
         pending_auto_start: list[str] = []
         if pack.tracks:
+            bundle_dir = None
+            with contextlib.suppress(Exception):
+                bundle_dir = self.repo.voice_bundle_dir(pack.id)
+
             for track in pack.tracks:
-                sources = reference_import_mod.track_source_paths(track)
+                managed_entries = [
+                    dict(e)
+                    for e in (getattr(track, "managed_media", None) or ())
+                    if isinstance(e, dict)
+                ]
                 denoise = bool(track.denoise)
+                orig_by_slot: dict[int, Path] = {}
+                eff_by_slot: dict[int, Path] = {}
+                had_invalid_eff = False
+                if bundle_dir is not None and managed_entries:
+                    next_orig = 0
+                    next_eff = 0
+                    for entry in managed_entries:
+                        role = str(entry.get("role") or "effective").strip().lower()
+                        raw_slot = entry.get("slot_index")
+                        has_slot = (
+                            isinstance(raw_slot, int)
+                            and not isinstance(raw_slot, bool)
+                            and raw_slot >= 0
+                        )
+                        if role == "original":
+                            verified = verify_bundle_media(bundle_dir, entry)
+                            if verified is None:
+                                next_orig += 1
+                                continue
+                            slot = int(raw_slot) if has_slot else next_orig
+                            next_orig = max(next_orig + 1, slot + 1)
+                            entry["slot_index"] = slot
+                            orig_by_slot[slot] = verified
+                        else:
+                            verified = (
+                                verify_effective_denoised_media(bundle_dir, entry)
+                                if denoise
+                                else verify_bundle_media(bundle_dir, entry)
+                            )
+                            if verified is None:
+                                had_invalid_eff = True
+                                next_eff += 1
+                                continue
+                            slot = int(raw_slot) if has_slot else next_eff
+                            next_eff = max(next_eff + 1, slot + 1)
+                            entry["slot_index"] = slot
+                            eff_by_slot[slot] = verified
+                all_slots = sorted(set(orig_by_slot) | set(eff_by_slot))
+                missing_indices = [
+                    s for s in all_slots if s not in orig_by_slot and s in eff_by_slot
+                ]
+                partial_missing = bool(
+                    getattr(track, "partial_original_missing", False)
+                ) or bool(orig_by_slot and missing_indices)
+                legacy_missing = bool(getattr(track, "original_missing_legacy", False)) or (
+                    not orig_by_slot and bool(eff_by_slot)
+                )
+                if not missing_indices and getattr(track, "missing_original_indices", None):
+                    missing_indices = [
+                        int(i)
+                        for i in track.missing_original_indices
+                        if isinstance(i, int) and i >= 0
+                    ]
+                if orig_by_slot or eff_by_slot:
+                    slot_orig_paths = [
+                        str(orig_by_slot[s]) if s in orig_by_slot else ""
+                        for s in all_slots
+                    ]
+                    slot_eff_paths = [
+                        str(eff_by_slot[s]) if s in eff_by_slot else ""
+                        for s in all_slots
+                    ]
+                    sources = (
+                        slot_orig_paths
+                        if orig_by_slot
+                        else list(reference_import_mod.track_source_paths(track))
+                    )
+                else:
+                    slot_orig_paths = []
+                    slot_eff_paths = []
+                    sources = reference_import_mod.track_source_paths(track)
                 state = _MixerTrackState(
                     weight=max(0, min(100, int(round(track.weight * 100)))),
                     source_type=track.source_type,
@@ -2621,23 +3412,81 @@ class VoiceMixerDialog(QDialog):
                     file_paths=list(sources),
                     label=self._resolve_track_label(track),
                     denoise=denoise,
+                    reference_text=str(getattr(track, "reference_text", "") or ""),
+                    managed_media=managed_entries,
+                    original_missing_legacy=legacy_missing,
+                    partial_original_missing=partial_missing,
+                    missing_original_indices=list(missing_indices),
+                    slot_original_paths=slot_orig_paths,
+                    slot_effective_paths=slot_eff_paths,
                 )
                 if track.source_type == VoiceTrackSourceType.FILES:
-                    if denoise:
+                    eff_list = [str(eff_by_slot[s]) for s in sorted(eff_by_slot)]
+                    all_eff_ready = bool(eff_list) and (
+                        len(eff_list) == len(all_slots) if all_slots else True
+                    ) and all(is_valid_effective_wav(p) for p in eff_list)
+                    if denoise and all_eff_ready:
+                        state.active_paths = eff_list
+                        state.import_state = "ready"
+                        if legacy_missing:
+                            state.import_detail = "旧包仅含已处理音频，缺少原始录音"
+                        elif partial_missing:
+                            missing_disp = "、".join(
+                                str(i + 1) for i in state.missing_original_indices
+                            )
+                            state.import_detail = (
+                                f"部分原始录音缺失（第 {missing_disp} 个），"
+                                "已保留有效音频，无法对缺失项重新降噪"
+                            )
+                        else:
+                            state.import_detail = "已复用预设内参考音频"
+                    elif denoise and had_invalid_eff and not orig_by_slot:
+                        state.import_state = "failed"
+                        state.import_error_kind = "file"
+                        state.import_error = "预设内有效参考音频缺失或不是有效的 24kHz 单声道 WAV"
+                        state.import_detail = "有效参考音频无效"
+                    elif denoise:
                         cache_dir = reference_import_mod.cache_dir_for_repository(self.repo)
+                        non_empty_sources = [s for s in sources if s]
                         active = [
                             reference_import_mod.find_cached_output(source, cache_dir)
-                            for source in sources
+                            for source in non_empty_sources
                         ]
-                        if sources and all(item is not None for item in active):
+                        if (
+                            non_empty_sources
+                            and not had_invalid_eff
+                            and all(
+                                item is not None and is_valid_effective_wav(item)
+                                for item in active
+                            )
+                        ):
                             state.active_paths = [str(item) for item in active if item is not None]
                             state.import_state = "ready"
                             state.import_detail = "已复用降噪缓存"
-                        else:
+                        elif legacy_missing and not had_invalid_eff:
+                            state.import_state = "failed"
+                            state.import_error_kind = "file"
+                            state.import_error = "旧包仅含已处理音频且当前文件缺失或无效"
+                            state.import_detail = "有效参考音频缺失"
+                        elif non_empty_sources and not partial_missing:
+                            if had_invalid_eff:
+                                state.import_detail = "预设内有效参考音频无效或未降噪，请重新处理"
                             pending_auto_start.append(state.uid)
+                        else:
+                            state.import_state = "failed"
+                            state.import_error_kind = "file"
+                            state.import_error = "参考音频缺失或无效，无法重新降噪"
+                            state.import_detail = "有效参考音频缺失"
                     else:
                         state.import_state = "disabled"
-                        state.import_detail = "已改用原文件"
+                        if partial_missing:
+                            state.import_detail = (
+                                "部分原始录音缺失（已改用仍存在的原件，缺失项将被跳过）"
+                            )
+                        else:
+                            state.import_detail = (
+                                "已改用预设内原始录音" if orig_by_slot else "已改用原文件"
+                            )
                 self._tracks.append(state)
         if not self._tracks:
             self._tracks = [
@@ -2821,6 +3670,16 @@ class VoiceMixerDialog(QDialog):
             denoise_status.setWordWrap(True)
             denoise_row.addWidget(denoise_status, 1)
 
+            repair_btn = PushButton("修复解码组件", row_card)
+            repair_btn.setToolTip(
+                "仅在主程序环境安装 AAC/M4A 音频解码组件（不下载语音模型）；"
+                "修复成功后会自动重试当前导入。"
+            )
+            repair_btn.clicked.connect(
+                lambda checked=False, u=track.uid: self._on_track_repair_decoder_clicked(u)
+            )
+            denoise_row.addWidget(repair_btn)
+
             retry_btn = PushButton("重试", row_card)
             retry_btn.clicked.connect(
                 lambda checked=False, u=track.uid: self._on_track_retry_clicked(u)
@@ -2832,7 +3691,28 @@ class VoiceMixerDialog(QDialog):
                 lambda checked=False, u=track.uid: self._on_track_use_original_clicked(u)
             )
             denoise_row.addWidget(original_btn)
+
+            cancel_repair_btn = PushButton("取消修复", row_card)
+            cancel_repair_btn.clicked.connect(
+                lambda checked=False, u=track.uid: self._on_track_cancel_decoder_repair_clicked(u)
+            )
+            denoise_row.addWidget(cancel_repair_btn)
+
+            details_btn = PushButton("技术详情", row_card)
+            details_btn.clicked.connect(
+                lambda checked=False, u=track.uid: self._on_track_details_toggled(u)
+            )
+            denoise_row.addWidget(details_btn)
             row_v.addLayout(denoise_row)
+
+            details_label = QLabel("", row_card)
+            details_label.setWordWrap(True)
+            details_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            details_label.setStyleSheet(MUTED_TEXT_STYLE)
+            details_label.setVisible(False)
+            row_v.addWidget(details_label)
 
             bottom = QHBoxLayout()
             slider = QSlider(Qt.Orientation.Horizontal, row_card)
@@ -2855,8 +3735,12 @@ class VoiceMixerDialog(QDialog):
                     row_card=row_card,
                     denoise_checkbox=denoise_checkbox,
                     status_label=denoise_status,
+                    repair_btn=repair_btn,
                     retry_btn=retry_btn,
                     original_btn=original_btn,
+                    cancel_repair_btn=cancel_repair_btn,
+                    details_btn=details_btn,
+                    details_label=details_label,
                 )
             )
 
@@ -2909,15 +3793,41 @@ class VoiceMixerDialog(QDialog):
         return None
 
     def _effective_paths_for_track(self, track: _MixerTrackState) -> list[str]:
-        if (
-            track.source_type == VoiceTrackSourceType.FILES
-            and track.denoise
-            and track.active_paths
-            and len(track.active_paths) == len(track.file_paths)
-            and all(Path(path).is_file() for path in track.active_paths)
-        ):
-            return list(track.active_paths)
-        return list(track.file_paths)
+        if track.source_type == VoiceTrackSourceType.FILES and track.denoise:
+            active = [p for p in track.active_paths if p]
+            if not active:
+                return []
+            if not (track.original_missing_legacy or track.partial_original_missing):
+                expected = [p for p in track.file_paths if p]
+                if len(active) != len(expected):
+                    return []
+            if all(is_valid_effective_wav(path) for path in active):
+                return list(active)
+            return []
+        return [p for p in track.file_paths if p]
+
+    def _validate_denoise_ready_for_action(self, *, action_label: str) -> str | None:
+        skip_zero_weight = action_label in ("试听", "固化")
+        for idx, track in enumerate(self._tracks, start=1):
+            if track.source_type != VoiceTrackSourceType.FILES or not track.denoise:
+                continue
+            if skip_zero_weight and float(track.weight) <= 0.0:
+                continue
+            if track.import_state == "running":
+                return (
+                    f"素材声音 {idx} 正在降噪处理中，请等待完成后再{action_label}，"
+                    "或取消勾选「降噪」改用原始文件。"
+                )
+            if track.import_state == "failed":
+                return (
+                    f"素材声音 {idx} 降噪未成功，请点击「重试」或「使用原文件」后再{action_label}。"
+                )
+            if track.import_state != "ready" or not self._effective_paths_for_track(track):
+                return (
+                    f"素材声音 {idx} 已开启降噪但尚未生成有效的 24kHz 单声道 WAV，"
+                    f"请完成降噪或改用原始文件后再{action_label}。"
+                )
+        return None
 
     def _cancel_track_import(self, uid: str) -> None:
         found = self._find_track(uid)
@@ -2928,6 +3838,9 @@ class VoiceMixerDialog(QDialog):
         if worker is not None:
             with contextlib.suppress(RuntimeError):
                 worker.request_cancel()
+        if self._decoder_repair_uid == uid and self._decoder_repair_thread is not None:
+            with contextlib.suppress(RuntimeError):
+                self._decoder_repair_thread.request_cancel()
 
     def _update_import_timer(self) -> None:
         if self._closing:
@@ -2952,6 +3865,13 @@ class VoiceMixerDialog(QDialog):
             or not track.file_paths
         ):
             return
+        if self._decoder_repair_uid == uid and self._decoder_repair_thread is not None:
+            with contextlib.suppress(RuntimeError):
+                self._decoder_repair_thread.request_cancel()
+            self._decoder_repair_thread = None
+            self._decoder_repair_uid = None
+            self._decoder_repair_generation = -1
+            self._decoder_repair_paths = ()
         old_worker = self._import_threads.pop(uid, None)
         if old_worker is not None:
             with contextlib.suppress(RuntimeError):
@@ -2963,13 +3883,22 @@ class VoiceMixerDialog(QDialog):
         track.import_fraction = None
         track.import_detail = "正在准备参考音频降噪…"
         track.import_error = ""
+        track.import_error_kind = ""
+        track.import_error_detail = ""
+        track.decoder_repair_state = "idle"
+        track.decoder_repair_detail = ""
+        track.decoder_repair_error = ""
+        track.details_expanded = False
         track.import_started_at = _monotonic()
         track.import_elapsed = 0.0
         track.active_paths = []
+        source_paths = [p for p in track.file_paths if p]
+        if not source_paths:
+            return
         worker = _ReferenceImportThread(
             uid,
             generation,
-            list(track.file_paths),
+            source_paths,
             self._cache_dir(),
             parent=None,
         )
@@ -3040,6 +3969,7 @@ class VoiceMixerDialog(QDialog):
         outcome: str,
         paths: Any,
         message: str,
+        detail: str = "",
     ) -> None:
         if self._closing or not _qvariant_alive(self):
             return
@@ -3055,8 +3985,13 @@ class VoiceMixerDialog(QDialog):
         if track.import_started_at is not None:
             track.import_elapsed = max(0.0, _monotonic() - track.import_started_at)
         if outcome == "ok":
-            resolved = [str(path) for path in (paths or [])]
-            if track.denoise and track.source_type == VoiceTrackSourceType.FILES and resolved:
+            resolved = [str(path) for path in (paths or []) if path]
+            if (
+                track.denoise
+                and track.source_type == VoiceTrackSourceType.FILES
+                and resolved
+                and all(is_valid_effective_wav(path) for path in resolved)
+            ):
                 track.active_paths = resolved
                 track.import_state = "ready"
                 track.import_stage = "done"
@@ -3066,6 +4001,18 @@ class VoiceMixerDialog(QDialog):
                     ready_text = f"{ready_text} · 已用 {track.import_elapsed:.1f} 秒"
                 track.import_detail = ready_text
                 track.import_error = ""
+                track.import_error_kind = ""
+                track.import_error_detail = ""
+                track.decoder_repair_state = "idle"
+                track.decoder_repair_detail = ""
+                track.decoder_repair_error = ""
+                track.details_expanded = False
+            elif track.denoise and track.source_type == VoiceTrackSourceType.FILES:
+                track.active_paths = []
+                track.import_state = "failed"
+                track.import_error = "降噪输出不是有效的 24kHz 单声道 PCM16 WAV"
+                track.import_error_kind = "other"
+                track.import_detail = "降噪失败"
             else:
                 track.active_paths = []
                 track.import_state = "idle"
@@ -3073,6 +4020,12 @@ class VoiceMixerDialog(QDialog):
             track.active_paths = []
             track.import_fraction = None
             track.import_stage = ""
+            track.import_error_kind = ""
+            track.import_error_detail = ""
+            track.decoder_repair_state = "idle"
+            track.decoder_repair_detail = ""
+            track.decoder_repair_error = ""
+            track.details_expanded = False
             if track.denoise:
                 track.import_state = "idle"
                 track.import_detail = "降噪已取消"
@@ -3083,12 +4036,190 @@ class VoiceMixerDialog(QDialog):
             track.active_paths = []
             track.import_state = "failed"
             track.import_error = str(message or "处理失败")
+            track.import_error_detail = str(detail or "")
             track.import_fraction = None
             track.import_stage = ""
-            track.import_detail = "降噪失败"
+            track.decoder_repair_state = "idle"
+            track.decoder_repair_detail = ""
+            track.decoder_repair_error = ""
+            track.details_expanded = False
+            if outcome == "decoder_missing":
+                track.import_error_kind = "decoder"
+                track.import_detail = "缺少音频解码组件"
+            elif outcome == "file_error":
+                track.import_error_kind = "file"
+                track.import_detail = "无法读取音频文件"
+            else:
+                track.import_error_kind = "other"
+                track.import_detail = "降噪失败"
         track.import_started_at = None
         self._refresh_track_import_ui(uid)
         self._update_import_timer()
+
+    def _repair_is_active(self) -> bool:
+        return bool(self._decoder_repair_busy or self._decoder_repair_thread is not None)
+
+    def _refresh_all_track_import_uis(self) -> None:
+        for track in self._tracks:
+            self._refresh_track_import_ui(track.uid)
+
+    def _on_track_repair_decoder_clicked(self, uid: str) -> None:
+        if self._closing or not _qvariant_alive(self):
+            return
+        if self._repair_is_active():
+            return
+        found = self._find_track(uid)
+        if found is None:
+            return
+        _, track = found
+        if (
+            track.source_type != VoiceTrackSourceType.FILES
+            or not track.denoise
+            or not track.file_paths
+            or track.import_state == "running"
+            or track.decoder_repair_state == "running"
+            or track.import_error_kind != "decoder"
+        ):
+            return
+        generation = track.import_generation
+        paths = tuple(track.file_paths)
+        track.decoder_repair_state = "running"
+        track.decoder_repair_detail = "正在检查音频解码组件…"
+        track.decoder_repair_error = ""
+        track.details_expanded = False
+        self._decoder_repair_busy = True
+        worker = _AudioDecoderRepairThread(
+            uid,
+            generation,
+            self._data_dir,
+            paths,
+        )
+        worker.progress_changed.connect(self._on_decoder_repair_progress)
+        worker.result_ready.connect(self._on_decoder_repair_result)
+        self._decoder_repair_thread = worker
+        self._decoder_repair_uid = uid
+        self._decoder_repair_generation = generation
+        self._decoder_repair_paths = paths
+        _retain_decoder_repair_thread(worker)
+        worker.start()
+        self._refresh_all_track_import_uis()
+
+    def _on_track_cancel_decoder_repair_clicked(self, uid: str) -> None:
+        if self._closing or not _qvariant_alive(self):
+            return
+        if self._decoder_repair_uid != uid or self._decoder_repair_thread is None:
+            return
+        with contextlib.suppress(RuntimeError):
+            self._decoder_repair_thread.request_cancel()
+        found = self._find_track(uid)
+        if found is None:
+            return
+        _, track = found
+        if track.decoder_repair_state == "running":
+            track.decoder_repair_detail = "正在取消音频解码组件修复…"
+            self._refresh_track_import_ui(uid)
+
+    def _on_decoder_repair_progress(
+        self,
+        uid: str,
+        generation: int,
+        stage: str,
+        fraction: Any,
+        detail: str,
+    ) -> None:
+        del stage, fraction
+        if self._closing or not _qvariant_alive(self):
+            return
+        if (
+            uid != self._decoder_repair_uid
+            or generation != self._decoder_repair_generation
+        ):
+            return
+        found = self._find_track(uid)
+        if found is None:
+            return
+        _, track = found
+        if generation != track.import_generation or not track.denoise:
+            return
+        if track.decoder_repair_state != "running":
+            return
+        track.decoder_repair_detail = str(detail or "正在修复音频解码组件…")
+        self._refresh_track_import_ui(uid)
+
+    def _on_track_details_toggled(self, uid: str) -> None:
+        if self._closing or not _qvariant_alive(self):
+            return
+        found = self._find_track(uid)
+        if found is None:
+            return
+        _, track = found
+        if not track.import_error_detail:
+            return
+        track.details_expanded = not track.details_expanded
+        self._refresh_track_import_ui(uid)
+
+    def _on_decoder_repair_result(
+        self,
+        uid: str,
+        generation: int,
+        outcome: str,
+        message: str,
+        detail: str,
+    ) -> None:
+        is_current = (
+            self._decoder_repair_uid == uid
+            and self._decoder_repair_generation == generation
+        )
+        source_paths = self._decoder_repair_paths if is_current else ()
+        self._decoder_repair_busy = False
+        if is_current:
+            self._decoder_repair_thread = None
+            self._decoder_repair_uid = None
+            self._decoder_repair_generation = -1
+            self._decoder_repair_paths = ()
+        if self._closing or not _qvariant_alive(self):
+            return
+        found = self._find_track(uid)
+        if found is None:
+            self._refresh_all_track_import_uis()
+            return
+        _, track = found
+        if (
+            not is_current
+            or generation != track.import_generation
+            or not track.denoise
+            or track.source_type != VoiceTrackSourceType.FILES
+            or tuple(track.file_paths) != source_paths
+            or track.decoder_repair_state != "running"
+        ):
+            self._refresh_all_track_import_uis()
+            return
+        if outcome == "ok":
+            track.decoder_repair_state = "idle"
+            track.decoder_repair_detail = ""
+            track.decoder_repair_error = ""
+            track.import_error_kind = ""
+            track.import_error_detail = ""
+            track.details_expanded = False
+            with contextlib.suppress(Exception):
+                audio_decoder_mod.clear_decoder_import_cache()
+            self._refresh_all_track_import_uis()
+            self._start_track_import(uid)
+            return
+        track.decoder_repair_state = "idle"
+        track.decoder_repair_detail = ""
+        track.import_state = "failed"
+        track.import_error_kind = "decoder"
+        track.import_started_at = None
+        if outcome == "cancelled":
+            track.import_detail = "已取消修复音频解码组件"
+        else:
+            track.decoder_repair_error = str(message or "音频解码组件修复失败")
+            if detail:
+                track.import_error_detail = str(detail)
+            track.import_detail = "音频解码组件修复失败"
+        track.details_expanded = False
+        self._refresh_all_track_import_uis()
 
     def _on_track_denoise_toggled(self, uid: str, checked: bool) -> None:
         if self._closing or not _qvariant_alive(self):
@@ -3105,10 +4236,21 @@ class VoiceMixerDialog(QDialog):
             track.import_stage = ""
             track.import_fraction = None
             track.import_error = ""
+            track.import_error_kind = ""
+            track.import_error_detail = ""
+            track.decoder_repair_state = "idle"
+            track.decoder_repair_detail = ""
+            track.decoder_repair_error = ""
+            track.details_expanded = False
             track.import_started_at = None
             if track.source_type == VoiceTrackSourceType.FILES:
                 track.import_state = "disabled"
-                track.import_detail = "已改用原文件（不降噪）"
+                if track.partial_original_missing:
+                    track.import_detail = (
+                        "部分原始录音缺失（已改用仍存在的原件，缺失项将被跳过）"
+                    )
+                else:
+                    track.import_detail = "已改用原文件（不降噪）"
             else:
                 track.import_state = "idle"
                 track.import_detail = ""
@@ -3117,8 +4259,50 @@ class VoiceMixerDialog(QDialog):
             return
         track.denoise = True
         track.import_error = ""
-        if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
-            self._start_track_import(uid)
+        track.import_error_kind = ""
+        track.import_error_detail = ""
+        track.decoder_repair_error = ""
+        track.details_expanded = False
+        if track.source_type == VoiceTrackSourceType.FILES and (
+            track.file_paths or track.slot_effective_paths
+        ):
+            if track.original_missing_legacy:
+                valid_eff = [
+                    p for p in track.slot_effective_paths if p and is_valid_effective_wav(p)
+                ]
+                if valid_eff:
+                    track.active_paths = valid_eff
+                    track.import_state = "ready"
+                else:
+                    track.active_paths = []
+                    track.import_state = "failed"
+                    track.import_error_kind = "file"
+                    track.import_error = "旧包仅含已处理音频且当前文件缺失或无效"
+                track.import_detail = "旧包仅含已处理音频，缺少原始录音，未重复降噪"
+                self._refresh_track_import_ui(uid)
+            elif track.partial_original_missing:
+                valid_eff = [
+                    p for p in track.slot_effective_paths if p and is_valid_effective_wav(p)
+                ]
+                if valid_eff:
+                    track.active_paths = valid_eff
+                    track.import_state = "ready"
+                    missing_disp = "、".join(
+                        str(i + 1) for i in track.missing_original_indices
+                    )
+                    track.import_detail = (
+                        f"部分原始录音缺失（第 {missing_disp} 个），"
+                        "已保留现有有效音频；缺失项无法重新降噪"
+                    )
+                else:
+                    track.active_paths = []
+                    track.import_state = "failed"
+                    track.import_error_kind = "file"
+                    track.import_error = "部分原始录音缺失且无可用有效音频"
+                    track.import_detail = "有效参考音频缺失"
+                self._refresh_track_import_ui(uid)
+            else:
+                self._start_track_import(uid)
         else:
             track.import_state = "idle"
             self._refresh_track_import_ui(uid)
@@ -3140,6 +4324,8 @@ class VoiceMixerDialog(QDialog):
         if found is None:
             return
         _, track = found
+        if track.decoder_repair_state == "running":
+            return
         if not track.denoise:
             self._set_track_denoise(uid, True)
             return
@@ -3182,11 +4368,22 @@ class VoiceMixerDialog(QDialog):
         status_text = ""
         status_tooltip = ""
         status_style = MUTED_TEXT_STYLE
+        show_repair = False
         show_retry = False
         show_original = False
+        show_cancel_repair = False
+        show_details = False
+        details_text = ""
+        repairing = is_files and track.denoise and track.decoder_repair_state == "running"
         if is_files:
             if not track.denoise:
                 status_text = track.import_detail or "已改用原文件（不降噪）"
+            elif repairing:
+                status_text = track.decoder_repair_detail or "正在修复音频解码组件…"
+                status_tooltip = status_text
+                status_style = "color: #b45309;"
+                show_cancel_repair = True
+                show_original = True
             elif track.import_state == "running":
                 detail = track.import_detail or _IMPORT_STAGE_LABELS_ZH.get(
                     track.import_stage, "正在处理"
@@ -3202,30 +4399,81 @@ class VoiceMixerDialog(QDialog):
                 status_text = track.import_detail or "已降噪就绪（24kHz 单声道 WAV）"
                 status_style = "color: #166534;"
             elif track.import_state == "failed":
-                status_text = f"降噪失败：{track.import_error or '未知错误'}"
-                status_tooltip = status_text
                 status_style = "color: #b45309;"
                 show_retry = bool(track.denoise)
                 show_original = bool(track.denoise)
+                details_text = track.import_error_detail
+                kind = track.import_error_kind
+                if kind == "decoder":
+                    if track.decoder_repair_error:
+                        status_text = f"音频解码组件修复失败：{track.decoder_repair_error}"
+                    else:
+                        status_text = (
+                            "缺少音频解码组件，无法导入 AAC/M4A；"
+                            "点击「修复解码组件」后可自动重试。"
+                        )
+                    show_repair = bool(track.denoise)
+                    show_details = bool(details_text)
+                elif kind == "file":
+                    status_text = track.import_error or (
+                        "无法读取该音频文件，请确认文件完整或改用 WAV。"
+                    )
+                    show_details = bool(details_text)
+                else:
+                    status_text = f"降噪失败：{track.import_error or '未知错误'}"
+                    show_details = bool(details_text)
+                status_tooltip = details_text or status_text
             else:
                 status_text = track.import_detail or "待处理"
+                if track.import_detail == "降噪已取消":
+                    show_retry = bool(track.denoise)
+                    show_original = bool(track.denoise)
         widgets.status_label.setText(status_text)
         widgets.status_label.setToolTip(status_tooltip)
         widgets.status_label.setStyleSheet(status_style)
         widgets.status_label.setVisible(is_files and bool(status_text))
-        widgets.retry_btn.setVisible(is_files and show_retry)
+        repair_blocked = self._repair_is_active()
+        widgets.repair_btn.setVisible(is_files and show_repair and not repairing)
+        widgets.repair_btn.setEnabled(not repair_blocked)
+        widgets.repair_btn.setToolTip(
+            "正在修复另一条素材的音频解码组件，请稍候…"
+            if repair_blocked
+            else "仅在主程序环境安装 AAC/M4A 音频解码组件（不下载语音模型）；"
+            "修复成功后会自动重试当前导入。"
+        )
+        widgets.retry_btn.setVisible(is_files and show_retry and not repairing)
         widgets.original_btn.setVisible(is_files and show_original)
+        widgets.cancel_repair_btn.setVisible(is_files and show_cancel_repair)
+        widgets.cancel_repair_btn.setEnabled(show_cancel_repair)
+        widgets.details_btn.setVisible(is_files and show_details and not repairing)
+        widgets.details_btn.setText("收起详情" if track.details_expanded else "技术详情")
+        widgets.details_label.setText(details_text)
+        widgets.details_label.setVisible(
+            is_files and show_details and not repairing and track.details_expanded
+        )
 
     def _shutdown_import_tasks(self) -> None:
         self._closing = True
         self._import_timer.stop()
         workers = list(self._import_threads.values())
         self._import_threads.clear()
+        repair_worker = self._decoder_repair_thread
+        self._decoder_repair_busy = False
+        self._decoder_repair_thread = None
+        self._decoder_repair_uid = None
+        self._decoder_repair_generation = -1
+        self._decoder_repair_paths = ()
+        if repair_worker is not None:
+            with contextlib.suppress(RuntimeError):
+                repair_worker.request_cancel()
         for track in self._tracks:
             track.import_generation += 1
             track.import_started_at = None
             if track.import_state == "running":
                 track.import_state = "idle" if track.denoise else "disabled"
+            if track.decoder_repair_state == "running":
+                track.decoder_repair_state = "idle"
+                track.decoder_repair_detail = ""
         for worker in workers:
             with contextlib.suppress(RuntimeError):
                 worker.request_cancel()
@@ -3266,12 +4514,24 @@ class VoiceMixerDialog(QDialog):
         track.voice_id = chosen["voice_id"]
         track.file_paths = list(chosen["file_paths"])
         track.active_paths = []
+        track.managed_media = []
+        track.original_missing_legacy = False
+        track.partial_original_missing = False
+        track.missing_original_indices = []
+        track.slot_original_paths = []
+        track.slot_effective_paths = []
         track.denoise = True
         track.import_state = "idle"
         track.import_stage = ""
         track.import_fraction = None
         track.import_detail = ""
         track.import_error = ""
+        track.import_error_kind = ""
+        track.import_error_detail = ""
+        track.decoder_repair_state = "idle"
+        track.decoder_repair_detail = ""
+        track.decoder_repair_error = ""
+        track.details_expanded = False
         track.import_started_at = None
         track.import_elapsed = 0.0
         track.label = chosen["label"]
@@ -3309,13 +4569,29 @@ class VoiceMixerDialog(QDialog):
                 else (t.weight / 100.0)
             )
             if t.source_type == VoiceTrackSourceType.FILES:
-                original_paths = list(t.file_paths)
+                original_paths = list(t.slot_original_paths or t.file_paths)
                 effective_paths = self._effective_paths_for_track(t)
                 denoise_enabled = bool(t.denoise)
+                kept_media = [
+                    dict(e)
+                    for e in (t.managed_media or ())
+                    if isinstance(e, dict)
+                    and (
+                        denoise_enabled
+                        or str(e.get("role") or "effective").lower() == "original"
+                    )
+                ]
+                legacy_missing = bool(t.original_missing_legacy)
+                partial_missing = bool(t.partial_original_missing)
+                missing_indices = list(t.missing_original_indices)
             else:
                 original_paths = []
                 effective_paths = list(t.file_paths)
                 denoise_enabled = True
+                kept_media = []
+                legacy_missing = False
+                partial_missing = False
+                missing_indices = []
             model_tracks.append(
                 VoiceTrack(
                     index=idx,
@@ -3324,10 +4600,20 @@ class VoiceMixerDialog(QDialog):
                     file_paths=effective_paths,
                     original_file_paths=original_paths,
                     weight=round(max(0.0, min(2.0, norm_weight)), 4),
+                    reference_text=str(t.reference_text or ""),
                     denoise=denoise_enabled,
+                    managed_media=kept_media,
+                    original_missing_legacy=legacy_missing,
+                    partial_original_missing=partial_missing,
+                    missing_original_indices=missing_indices,
                 )
             )
 
+        frozen_profiles = (
+            {str(k): dict(v) for k, v in self._initial_frozen_profiles.items()}
+            if has_declared_file_tracks(model_tracks)
+            else {}
+        )
         return VoicePack(
             id=voice_id,
             name=name,
@@ -3338,6 +4624,7 @@ class VoiceMixerDialog(QDialog):
                 else self._infer_gender(model_tracks)
             ),
             tracks=model_tracks,
+            frozen_profiles=frozen_profiles,
         )
 
     def _is_headless_mode(self) -> bool:
@@ -3378,6 +4665,12 @@ class VoiceMixerDialog(QDialog):
                 return
             self._clear_inactive_preview_worker()
 
+        denoise_err = self._validate_denoise_ready_for_action(action_label="试听")
+        if denoise_err:
+            self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.preview_status_label.setText(denoise_err)
+            self.preview_status_label.setToolTip("")
+            return
         pack = self._build_pack_from_state(
             voice_id=self._editing_id or "preview_voice",
             name=self.name_edit.text().strip() or "试听声音",
@@ -3386,7 +4679,7 @@ class VoiceMixerDialog(QDialog):
             self.preview_status_label.setText("请先在至少一个素材声音里添加声音")
             self.preview_status_label.setToolTip("")
             return
-        pack = reference_import_mod.resolve_voice_pack_paths(pack, self._cache_dir())
+        pack = self.repo.resolve_voice_pack_references(pack)
 
         audio, provider = self._preview_audio()
         if not _ensure_preview_model(self, audio, pack, self.preview_status_label):
@@ -3426,6 +4719,7 @@ class VoiceMixerDialog(QDialog):
             shared_engine=shared_engine,
             hardware_report=self._hardware_report,
             log_path=log_path,
+            features_dir=frozen_features_dir(self._data_dir),
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -3542,7 +4836,7 @@ class VoiceMixerDialog(QDialog):
         pack = self._build_pack_from_state(voice_id="preview_voice", name="试听声音")
         if pack is None:
             return qwen_models.configured_repos(audio)
-        pack = reference_import_mod.resolve_voice_pack_paths(pack, self._cache_dir())
+        pack = self.repo.resolve_voice_pack_references(pack)
         return (QwenTTSEngine.preview_model_id(audio, pack),)
 
     def _engine_runtime_ready(self) -> bool:
@@ -3730,6 +5024,24 @@ class VoiceMixerDialog(QDialog):
                 dialog.set_ending("正在结束当前语音合成，请稍候…")
         _request_worker_stop(worker, reason=reason)
 
+    def _stop_freeze_worker(self) -> None:
+        self._freeze_generation += 1
+        worker = self._freeze_worker
+        self._freeze_worker = None
+        if worker is not None:
+            with contextlib.suppress(RuntimeError):
+                worker.request_cancel()
+        self._pending_save_pack = None
+        self._pending_save_audio = None
+        self._pending_save_provider = None
+        self._pending_save_features_dir = None
+        if _qvariant_alive(self.save_btn):
+            self.save_btn.setEnabled(True)
+        dialog = self._freeze_progress_dialog
+        self._freeze_progress_dialog = None
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.force_close()
+
     def reject(self) -> None:
         if self.has_unsaved_changes() and not ask_confirm(
             self,
@@ -3740,6 +5052,7 @@ class VoiceMixerDialog(QDialog):
         ):
             return
         self._shutdown_import_tasks()
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
@@ -3748,6 +5061,7 @@ class VoiceMixerDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._shutdown_import_tasks()
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
@@ -3756,6 +5070,7 @@ class VoiceMixerDialog(QDialog):
 
     def accept(self) -> None:  # noqa: N802
         self._shutdown_import_tasks()
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
@@ -3764,13 +5079,180 @@ class VoiceMixerDialog(QDialog):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._shutdown_import_tasks()
+        self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
         dialog = self._preview_progress_dialog
         if dialog is not None and _qvariant_alive(dialog):
             dialog.force_close()
         super().closeEvent(event)
 
+    def _finish_save_pack(self, pack: VoicePack, *, status_message: str = "") -> None:
+        self.repo.save_voice_pack(pack)
+        self.saved_pack = pack
+        self.freeze_status_message = status_message
+        self._initial_frozen_profiles = (
+            {str(k): dict(v) for k, v in (pack.frozen_profiles or {}).items()}
+            if has_declared_file_tracks(pack)
+            else {}
+        )
+        self._initial_snapshot = self._draft_snapshot()
+        self.save_btn.setEnabled(True)
+        self.accept()
+
+    def _launch_freeze_for_save(
+        self,
+        pack: VoicePack,
+        *,
+        audio: Any,
+        provider: Callable[[], Any] | None,
+        features_dir: Path,
+        reuse_dialog: _VoiceFreezeProgressDialog | None = None,
+    ) -> None:
+        self._pending_save_pack = pack
+        self._pending_save_audio = audio
+        self._pending_save_provider = provider
+        self._pending_save_features_dir = features_dir
+        self._freeze_generation += 1
+        generation = self._freeze_generation
+        self.save_btn.setEnabled(False)
+
+        dialog = reuse_dialog
+        if dialog is None or not _qvariant_alive(dialog):
+            dialog = _VoiceFreezeProgressDialog(self)
+            dialog.cancel_requested.connect(self._on_freeze_cancel_requested)
+            dialog.retry_requested.connect(self._on_freeze_retry_requested)
+            self._freeze_progress_dialog = dialog
+            dialog.show()
+        else:
+            dialog.reset_for_retry()
+
+        shared_engine = provider() if callable(provider) else None
+        worker = _VoiceFreezeWorker(
+            pack,
+            audio_config=audio,
+            features_dir=features_dir,
+            shared_engine=shared_engine,
+            hardware_report=self._hardware_report,
+            parent=None,
+        )
+        _ACTIVE_FREEZE_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_FREEZE_WORKERS.discard(w))
+        worker.progress_changed.connect(
+            lambda ev, w=worker, g=generation: self._on_freeze_progress(ev, w, g)
+        )
+        worker.freeze_finished.connect(
+            lambda ok, cancelled, res, err, w=worker, g=generation: self._on_freeze_finished(
+                ok, cancelled, res, err, w, g
+            )
+        )
+        self._freeze_worker = worker
+        worker.start()
+
+    def _on_freeze_cancel_requested(self) -> None:
+        worker = self._freeze_worker
+        if worker is not None and worker.isRunning():
+            with contextlib.suppress(RuntimeError):
+                worker.request_cancel()
+            return
+        self._stop_freeze_worker()
+
+    def _on_freeze_retry_requested(self) -> None:
+        if (
+            self._pending_save_pack is None
+            or self._pending_save_audio is None
+            or self._pending_save_features_dir is None
+        ):
+            self._stop_freeze_worker()
+            return
+        self._launch_freeze_for_save(
+            self._pending_save_pack,
+            audio=self._pending_save_audio,
+            provider=self._pending_save_provider,
+            features_dir=self._pending_save_features_dir,
+            reuse_dialog=self._freeze_progress_dialog,
+        )
+
+    def _on_freeze_progress(
+        self,
+        event: Any,
+        worker: _VoiceFreezeWorker,
+        generation: int,
+    ) -> None:
+        if not _qvariant_alive(self) or worker is not self._freeze_worker:
+            return
+        if generation != self._freeze_generation:
+            return
+        dialog = self._freeze_progress_dialog
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.apply_event(event)
+
+    def _on_freeze_finished(
+        self,
+        ok: bool,
+        cancelled: bool,
+        result: Any,
+        error_message: str,
+        worker: _VoiceFreezeWorker,
+        generation: int,
+    ) -> None:
+        if not _qvariant_alive(self) or worker is not self._freeze_worker:
+            return
+        if generation != self._freeze_generation:
+            return
+        self._freeze_worker = None
+        dialog = self._freeze_progress_dialog
+        if cancelled:
+            self._pending_save_pack = None
+            self._pending_save_audio = None
+            self._pending_save_provider = None
+            self._pending_save_features_dir = None
+            self.save_btn.setEnabled(True)
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.finish_cancel()
+            self._freeze_progress_dialog = None
+            self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setText("已取消固定声线固化，原有声音未改动。")
+            return
+        if not ok or not isinstance(result, Mapping):
+            self.save_btn.setEnabled(True)
+            msg = error_message or "固化固定声线失败，请重试。"
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.show_failure(msg)
+            self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.preview_status_label.setText(msg)
+            return
+
+        ref_dict = result.get("feature_ref_dict")
+        pack = self._pending_save_pack
+        if pack is None or not isinstance(ref_dict, Mapping):
+            self.save_btn.setEnabled(True)
+            if dialog is not None and _qvariant_alive(dialog):
+                dialog.show_failure("固定声线返回结果无效，请重试。")
+            return
+        reused = bool(result.get("reused_preview", False))
+        next_profiles = dict(pack.frozen_profiles or {})
+        next_profiles[QWEN_ENGINE_FAMILY] = dict(ref_dict)
+        frozen_pack = pack.model_copy(update={"frozen_profiles": next_profiles})
+        self._pending_save_pack = None
+        self._pending_save_audio = None
+        self._pending_save_provider = None
+        self._pending_save_features_dir = None
+        if dialog is not None and _qvariant_alive(dialog):
+            dialog.finish_success()
+        self._freeze_progress_dialog = None
+        msg = (
+            "已复用当前试听特征并固化固定声线。"
+            if reused
+            else "已提取并固化固定声线。"
+        )
+        self._finish_save_pack(frozen_pack, status_message=msg)
+
     def _on_save(self) -> None:
+        if self._freeze_worker is not None and self._freeze_worker.isRunning():
+            dialog = self._freeze_progress_dialog
+            if dialog is not None and _qvariant_alive(dialog) and dialog.isVisible():
+                dialog.raise_()
+            return
         name = self.name_edit.text().strip()
         if not name and self._is_new_mix:
             suggested = self._suggest_default_voice_name()
@@ -3790,6 +5272,15 @@ class VoiceMixerDialog(QDialog):
             )
             return
 
+        denoise_err = self._validate_denoise_ready_for_action(action_label="保存")
+        if denoise_err:
+            InfoBar.warning(
+                title="降噪尚未就绪",
+                content=denoise_err,
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
         pack = self._build_pack_from_state(
             voice_id=self._editing_id or self.repo.generate_id("voice"),
             name=name,
@@ -3803,11 +5294,51 @@ class VoiceMixerDialog(QDialog):
             )
             return
 
-        pack = reference_import_mod.resolve_voice_pack_paths(pack, self._cache_dir())
-        self.repo.save_voice_pack(pack)
-        self.saved_pack = pack
-        self._initial_snapshot = self._draft_snapshot()
-        self.accept()
+        pack = self.repo.resolve_voice_pack_references(pack)
+        global_audio = self.repo.load_config().audio
+        preview_tier = str(self.preview_tier_combo.currentData() or "").strip() or None
+        if normalize_tts_tier(str(getattr(global_audio, "tts_tier", "low") or "low")) == "xhigh":
+            audio = global_audio
+            provider = self._synthesizer_provider
+            preview_tier_override = None
+        else:
+            audio, provider = self._preview_audio()
+            preview_tier_override = "xhigh" if preview_tier == "xhigh" else None
+        shared_engine = provider() if callable(provider) else None
+        state = _inspect_frozen_voice_state(
+            self.repo,
+            audio,
+            pack,
+            shared_engine=shared_engine,
+            preview_tier_override=preview_tier_override,
+        )
+        status = state.get("status")
+        if status == "unrecoverable_missing_files":
+            InfoBar.error(
+                title="无法固化固定声线",
+                content=str(state.get("message") or "参考音频原件缺失，请重新导入参考音频。"),
+                position=InfoBarPosition.TOP,
+                parent=self,
+            )
+            return
+        if status == "needs_freeze":
+            self._launch_freeze_for_save(
+                pack,
+                audio=audio,
+                provider=provider,
+                features_dir=Path(state["features_dir"]),
+            )
+            return
+        if status == "already_frozen":
+            self._finish_save_pack(pack, status_message="固定声线已就绪，未重复提取。")
+            return
+        if status == "no_model":
+            self._finish_save_pack(
+                pack,
+                status_message=str(state.get("message") or ""),
+            )
+            return
+        self._finish_save_pack(pack)
 
 
 class VoicePickerWidget(QWidget):
@@ -4025,9 +5556,7 @@ class VoicePickerWidget(QWidget):
             self.preview_status_label.setText("请先选择一个声音")
             self.preview_status_label.setToolTip("")
             return
-        pack = reference_import_mod.resolve_voice_pack_paths(
-            pack, reference_import_mod.cache_dir_for_repository(self.repo)
-        )
+        pack = self.repo.resolve_voice_pack_references(pack)
         cfg = self.repo.load_config()
         if not _ensure_preview_model(self, cfg.audio, pack, self.preview_status_label):
             return
@@ -4061,6 +5590,7 @@ class VoicePickerWidget(QWidget):
             shared_engine=shared_engine,
             hardware_report=self._hardware_report,
             log_path=log_path,
+            features_dir=self.repo.frozen_features_dir(),
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -4480,9 +6010,14 @@ class VoicePickerWidget(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.saved_pack is not None:
             self.refresh()
             self.select_voice(dialog.saved_pack.id)
+            note = (
+                f" {dialog.freeze_status_message}"
+                if getattr(dialog, "freeze_status_message", "")
+                else ""
+            )
             InfoBar.success(
                 title="已保存",
-                content=f"声音「{dialog.saved_pack.name}」已保存。",
+                content=f"声音「{dialog.saved_pack.name}」已保存。{note}",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -4498,9 +6033,14 @@ class VoicePickerWidget(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.saved_pack is not None:
             self.refresh()
             self.select_voice(dialog.saved_pack.id)
+            note = (
+                f" {dialog.freeze_status_message}"
+                if getattr(dialog, "freeze_status_message", "")
+                else ""
+            )
             InfoBar.success(
                 title="已创建",
-                content=f"声音「{dialog.saved_pack.name}」已保存。",
+                content=f"声音「{dialog.saved_pack.name}」已保存。{note}",
                 position=InfoBarPosition.TOP,
                 parent=self,
             )
@@ -4526,9 +6066,17 @@ class VoicePickerWidget(QWidget):
             return
         self.refresh()
         self.select_voice(pack.id)
+        restored_assets = bool(pack.frozen_profiles) or any(
+            t.managed_media for t in pack.tracks
+        )
+        suffix = (
+            " 已同时恢复原始参考录音、有效参考音频与固定声线特征。"
+            if restored_assets
+            else ""
+        )
         InfoBar.success(
             title="已导入",
-            content=f"声音「{pack.name}」已加入列表。",
+            content=f"声音「{pack.name}」已加入列表。{suffix}",
             position=InfoBarPosition.TOP,
             parent=self,
         )
@@ -4539,6 +6087,20 @@ class VoicePickerWidget(QWidget):
         pack = self.repo.get_voice_pack(self._selected_voice_id)
         if pack is None:
             return
+        has_assets = self.repo.voice_pack_has_portable_assets(pack.id)
+        include_assets = True
+        if has_assets and self.isVisible():
+            include_assets = ask_confirm(
+                self,
+                "导出包含可复用原音与声线特征",
+                (
+                    "完整导出会包含原始参考录音、有效参考音频与已固化的 Qwen 特征，"
+                    "可在新设备上直接恢复和重新调整。请仅分享给信任对象。\n"
+                    "选择「仅导出配置」可只分享音色配比与参数。"
+                ),
+                confirm_text="完整导出（含原音）",
+                cancel_text="仅导出配置",
+            )
         file_path, _ = QFileDialog.getSaveFileName(
             self,
             "导出声音包",
@@ -4548,7 +6110,9 @@ class VoicePickerWidget(QWidget):
         if not file_path:
             return
         try:
-            self.repo.export_voice_pack(pack.id, file_path)
+            self.repo.export_voice_pack(
+                pack.id, file_path, include_assets=include_assets
+            )
         except Exception as exc:
             InfoBar.error(
                 title="导出失败",
@@ -4557,9 +6121,14 @@ class VoicePickerWidget(QWidget):
                 parent=self,
             )
             return
+        note = (
+            "（含可复用原音与声线特征，请仅分享给信任对象）"
+            if (has_assets and include_assets)
+            else ""
+        )
         InfoBar.success(
             title="已导出",
-            content=f"已导出「{pack.name}」。",
+            content=f"已导出「{pack.name}」{note}。",
             position=InfoBarPosition.TOP,
             parent=self,
         )

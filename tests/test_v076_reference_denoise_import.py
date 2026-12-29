@@ -294,11 +294,11 @@ def test_reference_import_decode_denoise_cache_reuse_and_invalidation(
         handle.write(b"broken")
     assert ref_mod.find_cached_output(src, cache_dir) == invalidated[0]
 
-    monkeypatch.setattr(ref_mod, "CACHE_FORMAT_VERSION", "v2")
+    monkeypatch.setattr(ref_mod, "CACHE_FORMAT_VERSION", "v3")
     upgraded = ref_mod.process_reference_track([src], cache_dir, denoiser=fake_denoise)
     assert len(calls) == 3
     assert upgraded[0] != invalidated[0]
-    assert upgraded[0].name.endswith("_v2.wav")
+    assert upgraded[0].name.endswith("_v3.wav")
 
 
 def test_reference_import_cancel_and_nonwav_uses_project_decoder(
@@ -380,23 +380,46 @@ def test_reference_pack_resolution_and_repository_cache_fallback(tmp_path: Path)
     assert resolved.tracks[0].original_file_paths == [str(src)]
 
     pack.tracks[0] = resolved.tracks[0]
+    cached_bytes = cached.read_bytes()
+    src_bytes = src.read_bytes()
     repo.save_voice_pack(pack)
+    bundle_dir = repo.voice_bundle_dir("voice_ref")
     loaded = repo.get_voice_pack("voice_ref")
     assert loaded is not None
-    assert loaded.tracks[0].file_paths == [str(cached)]
-    assert loaded.tracks[0].original_file_paths == [str(src)]
+    loaded_eff = Path(loaded.tracks[0].file_paths[0])
+    loaded_orig = Path(loaded.tracks[0].original_file_paths[0])
+    assert loaded_eff.parent == bundle_dir / "effective"
+    assert loaded_orig.parent == bundle_dir / "originals"
+    assert loaded_eff.read_bytes() == cached_bytes
+    assert loaded_orig.read_bytes() == src_bytes
 
+    # Deleting external cache does NOT break the self-contained preset bundle.
     cached.unlink()
-    fallback = repo.get_voice_pack("voice_ref")
-    assert fallback is not None
-    assert fallback.tracks[0].file_paths == [str(src)]
-    assert fallback.tracks[0].original_file_paths == [str(src)]
+    reloaded_no_cache = repo.get_voice_pack("voice_ref")
+    assert reloaded_no_cache is not None
+    assert Path(reloaded_no_cache.tracks[0].file_paths[0]) == loaded_eff
+    assert loaded_eff.read_bytes() == cached_bytes
+    assert Path(reloaded_no_cache.tracks[0].original_file_paths[0]) == loaded_orig
+    assert loaded_orig.read_bytes() == src_bytes
+
+    # Pure cache helper still falls back to original when cache WAV is deleted.
+    fallback_resolved = ref_mod.resolve_voice_pack_paths(resolved, cache_dir)
+    assert fallback_resolved.tracks[0].file_paths == [str(src)]
+    assert fallback_resolved.tracks[0].original_file_paths == [str(src)]
 
     computed = ref_mod.cache_output_path(src, cache_dir)
     ref_mod.write_pcm16_mono_wav(computed, np.zeros(600, dtype=np.float32), 24000)
+    # Repository keeps self-contained bundle effective WAV even if external cache changes.
     recomputed = repo.get_voice_pack("voice_ref")
     assert recomputed is not None
-    assert recomputed.tracks[0].file_paths == [str(computed)]
+    assert Path(recomputed.tracks[0].file_paths[0]) == loaded_eff
+    assert loaded_eff.read_bytes() == cached_bytes
+    assert Path(recomputed.tracks[0].original_file_paths[0]) == loaded_orig
+    assert loaded_orig.read_bytes() == src_bytes
+    # Pure cache helper resolves to the newly created external cache WAV.
+    assert ref_mod.resolve_voice_pack_paths(resolved, cache_dir).tracks[0].file_paths == [
+        str(computed)
+    ]
 
     disabled = pack.model_copy(
         update={
@@ -476,6 +499,7 @@ def test_voice_mixer_background_import_progress_persist_reopen_and_switch_origin
                 24000,
             )
 
+        cached_bytes = cached.read_bytes()
         mixer.name_edit.setText("中文降噪声线")
         mixer._on_save()
         saved = mixer.saved_pack
@@ -483,9 +507,15 @@ def test_voice_mixer_background_import_progress_persist_reopen_and_switch_origin
         assert saved.tracks[0].denoise is True
         assert saved.tracks[0].file_paths == [str(cached)]
         assert saved.tracks[0].original_file_paths == [str(src)]
+        bundle_dir = repo.voice_bundle_dir(saved.id)
         loaded = repo.get_voice_pack(saved.id)
         assert loaded is not None
-        assert loaded.tracks[0].file_paths == [str(cached)]
+        bundle_eff = Path(loaded.tracks[0].file_paths[0])
+        bundle_orig = Path(loaded.tracks[0].original_file_paths[0])
+        assert bundle_eff.parent == bundle_dir / "effective"
+        assert bundle_orig.parent == bundle_dir / "originals"
+        assert bundle_eff.read_bytes() == cached_bytes
+        assert bundle_orig.read_bytes() == original_bytes
 
         captured: list[_CapturePreviewWorker] = []
 
@@ -498,10 +528,10 @@ def test_voice_mixer_background_import_progress_persist_reopen_and_switch_origin
         reopened = vp_mod.VoiceMixerDialog(repo, initial_pack=loaded, data_dir=repo.base_dir)
         try:
             assert reopened._tracks[0].import_state == "ready"
-            assert reopened._tracks[0].active_paths == [str(cached)]
+            assert reopened._tracks[0].active_paths == [str(bundle_eff)]
             assert reopened._track_import_widgets[0].denoise_checkbox.isChecked() is True
             reopened._on_preview("normal")
-            assert captured and captured[-1].pack.tracks[0].file_paths == [str(cached)]
+            assert captured and captured[-1].pack.tracks[0].file_paths == [str(bundle_eff)]
             reopened._stop_preview_worker()
             app.processEvents()
 
@@ -515,17 +545,17 @@ def test_voice_mixer_background_import_progress_persist_reopen_and_switch_origin
             )
             assert fallback_pack is not None
             assert fallback_pack.tracks[0].denoise is False
-            assert fallback_pack.tracks[0].file_paths == [str(src)]
-            assert fallback_pack.tracks[0].original_file_paths == [str(src)]
+            assert fallback_pack.tracks[0].file_paths == [str(bundle_orig)]
+            assert fallback_pack.tracks[0].original_file_paths == [str(bundle_orig)]
             reopened._on_preview("normal")
-            assert captured[-1].pack.tracks[0].file_paths == [str(src)]
+            assert captured[-1].pack.tracks[0].file_paths == [str(bundle_orig)]
             reopened._stop_preview_worker()
             app.processEvents()
 
             reopened._track_import_widgets[0].denoise_checkbox.setChecked(True)
             assert _pump(app, lambda: reopened._tracks[0].import_state == "ready", 3.0)
             assert len(calls) == 1
-            assert reopened._tracks[0].active_paths == [str(cached)]
+            assert Path(reopened._tracks[0].active_paths[0]).read_bytes() == cached_bytes
             reopened._track_import_widgets[0].denoise_checkbox.setChecked(False)
             app.processEvents()
 
@@ -536,7 +566,8 @@ def test_voice_mixer_background_import_progress_persist_reopen_and_switch_origin
             disabled_loaded = repo.get_voice_pack(disabled_saved.id)
             assert disabled_loaded is not None
             assert disabled_loaded.tracks[0].denoise is False
-            assert disabled_loaded.tracks[0].file_paths == [str(src)]
+            assert Path(disabled_loaded.tracks[0].file_paths[0]).parent == bundle_dir / "originals"
+            assert Path(disabled_loaded.tracks[0].file_paths[0]).read_bytes() == original_bytes
         finally:
             reopened.close()
     finally:
@@ -579,7 +610,9 @@ def test_voice_mixer_import_failure_retry_and_use_original(
         assert widgets.original_btn.isHidden() is False
         failed_pack = mixer._build_pack_from_state(voice_id="v_fail", name="失败")
         assert failed_pack is not None
-        assert failed_pack.tracks[0].file_paths == [str(src)]
+        assert failed_pack.tracks[0].denoise is True
+        assert failed_pack.tracks[0].file_paths == []
+        assert failed_pack.tracks[0].original_file_paths == [str(src)]
 
         widgets.retry_btn.click()
         assert _pump(app, lambda: mixer._tracks[0].import_state == "ready", 3.0)
@@ -727,7 +760,13 @@ def test_wizard_preview_uses_persisted_denoised_reference(
             )
         ],
     )
+    cached_bytes = cached.read_bytes()
+    src_bytes = src.read_bytes()
     repo.save_voice_pack(pack)
+    bundle_dir = repo.voice_bundle_dir(pack.id)
+    # Remove external cache and original file to prove zero external dependency.
+    cached.unlink()
+    src.unlink()
     captured: list[_CapturePreviewWorker] = []
 
     def _factory(pack_arg: VoicePack, **kwargs: Any) -> _CapturePreviewWorker:
@@ -742,8 +781,12 @@ def test_wizard_preview_uses_persisted_denoised_reference(
         wizard.voice_picker.select_voice(pack.id)
         wizard._on_preview_voice()
         assert captured
-        assert captured[-1].pack.tracks[0].file_paths == [str(cached)]
-        assert captured[-1].pack.tracks[0].original_file_paths == [str(src)]
+        wiz_eff = Path(captured[-1].pack.tracks[0].file_paths[0])
+        wiz_orig = Path(captured[-1].pack.tracks[0].original_file_paths[0])
+        assert wiz_eff.parent == bundle_dir / "effective"
+        assert wiz_orig.parent == bundle_dir / "originals"
+        assert wiz_eff.read_bytes() == cached_bytes
+        assert wiz_orig.read_bytes() == src_bytes
         wizard._stop_preview_worker()
         app.processEvents()
     finally:
@@ -752,7 +795,9 @@ def test_wizard_preview_uses_persisted_denoised_reference(
     try:
         picker.select_voice(pack.id)
         picker._on_preview_clicked()
-        assert captured[-1].pack.tracks[0].file_paths == [str(cached)]
+        pick_eff = Path(captured[-1].pack.tracks[0].file_paths[0])
+        assert pick_eff.parent == bundle_dir / "effective"
+        assert pick_eff.read_bytes() == cached_bytes
         picker._stop_preview_worker()
         app.processEvents()
     finally:
