@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from openvts_live.storage.hardware import resolve_allowed_tts_tier
@@ -54,6 +55,7 @@ def create_tts_engine(
     audio_cfg: Any,
     *,
     hardware_report: Mapping[str, Any] | None = None,
+    features_dir: str | Path | None = None,
 ) -> OpenVoiceMixerTTSEngine | CosyVoiceTTSEngine | QwenTTSEngine:
     """Create the configured TTS synthesizer with hardware VRAM hard gating.
 
@@ -105,6 +107,7 @@ def create_tts_engine(
         return QwenTTSEngine(
             runtime_dir=runtime_dir,
             venv_dir=str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip() or None,
+            features_dir=features_dir,
             language=language,
             device=device,
             fallback_to_cpu=True,

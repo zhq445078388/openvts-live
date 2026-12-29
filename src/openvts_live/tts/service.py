@@ -85,6 +85,22 @@ class _UtteranceRequest:
     generation: int
     done_future: asyncio.Future[dict[str, Any]]
     enqueued_at: float
+    prebaked_audio: tuple[Any, int, float, str] | None = None
+
+
+@dataclass(slots=True)
+class _PreparedUtterance:
+    req: _UtteranceRequest
+    chunks: list[list[RichTextSegment]]
+    chunk_char_counts: list[int]
+    chunk_plain_texts: list[str]
+    display_text: str
+    is_rich: bool
+    chunk_queue: asyncio.Queue[Any]
+    voice_profile: Any = None
+    pitch_shift: float = 0.0
+    speaker_name: str = ""
+    prebaked: bool = False
 
 
 class TTSService:
@@ -111,6 +127,7 @@ class TTSService:
         speaker_name: str = "",
         tts_tier: TTSTier = "low",
         tts_capabilities: TTSCapabilities | None = None,
+        prefetch_maxsize: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._synthesizer = synthesizer
@@ -118,6 +135,9 @@ class TTSService:
         self._clock = clock
         self._tts_capabilities = (
             tts_capabilities if tts_capabilities is not None else get_tts_capabilities(tts_tier)
+        )
+        self._explicit_prefetch_maxsize: int | None = (
+            max(0, int(prefetch_maxsize)) if prefetch_maxsize is not None else None
         )
         self._player = player if player is not None else AudioPlayer()
         self._subtitle_broadcaster = subtitle_broadcaster
@@ -134,12 +154,17 @@ class TTSService:
         self._speaker_name = speaker_name
 
         self._queue: deque[_UtteranceRequest] = deque()
+        self._prepared_queue: deque[_PreparedUtterance] = deque()
         self._queue_event: asyncio.Event | None = None
+        self._prepared_available_event: asyncio.Event | None = None
+        self._prepared_space_event: asyncio.Event | None = None
         self._worker_task: asyncio.Task[None] | None = None
+        self._producer_task: asyncio.Task[None] | None = None
         self._synth_task: asyncio.Task[Any] | None = None
         self._active_chunk_queue: asyncio.Queue[Any] | None = None
         self._active_cue_tasks: set[asyncio.Task[None]] = set()
         self._active_done_event: asyncio.Event | None = None
+        self._consumer_busy: bool = False
 
         self._generation: int = 0
         self._closing: bool = False
@@ -163,6 +188,13 @@ class TTSService:
         self._dispose_lock = threading.Lock()
         self._dispose_threads: list[threading.Thread] = []
 
+    @property
+    def prefetch_maxsize(self) -> int:
+        """Effective cross-utterance lookahead bound (0 disables cross-utterance prefetch)."""
+        if self._explicit_prefetch_maxsize is not None:
+            return self._explicit_prefetch_maxsize
+        return 2 if self._tts_capabilities.supports_streaming else 0
+
     def set_lipsync_callback(self, cb: Callable[[float], None] | None) -> None:
         """Attach or clear the synchronous lip-sync callback (e.g. VTSController)."""
         self._lipsync_callback = cb
@@ -179,6 +211,8 @@ class TTSService:
         """Update active capability metadata when settings change at runtime."""
         caps = get_tts_capabilities(tier)
         self._tts_capabilities = caps
+        if self._prepared_space_event is not None:
+            self._prepared_space_event.set()
         return caps
 
     def join_pending_disposes(self, timeout: float = 5.0) -> None:
@@ -212,12 +246,15 @@ class TTSService:
         loop never blocks on the cross-engine lock.
         """
         self._generation += 1
+        self._drain_prepared_queue(reason="interrupted")
         synth_task = self._synth_task
         had_active_synth = synth_task is not None and not synth_task.done()
         if had_active_synth and synth_task is not None:
             synth_task.cancel()
         _wake_chunk_queue(self._active_chunk_queue)
         self._cancel_active_cue_tasks()
+        if self._prepared_space_event is not None:
+            self._prepared_space_event.set()
 
         old = self._synthesizer
         self._synthesizer = synthesizer
@@ -288,10 +325,37 @@ class TTSService:
         pitch_shift: float = 0.0,
         speaker_name: str = "",
     ) -> None:
-        """Update the active voice profile, pitch shift, and subtitle speaker label."""
+        """Update the active voice profile, pitch shift, and subtitle speaker label.
+
+        Invalidates any queued/prefetched audio and cancels in-flight synthesis
+        generated under the previous voice profile so stale audio cannot play or
+        mix across chunks of the same utterance.
+        """
         self._voice_profile = profile
         self._pitch_shift = float(pitch_shift)
         self._speaker_name = speaker_name
+        self._generation += 1
+        self._drain_queue(reason="interrupted")
+        self._drain_prepared_queue(reason="interrupted")
+
+        synth_task = self._synth_task
+        if synth_task is not None and not synth_task.done():
+            synth_task.cancel()
+            cancel_fn = (
+                getattr(self._synthesizer, "cancel_inflight", None)
+                if self._closing
+                else (
+                    getattr(self._synthesizer, "soft_cancel_inflight", None)
+                    or getattr(self._synthesizer, "cancel_inflight", None)
+                )
+            )
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
+        _wake_chunk_queue(self._active_chunk_queue)
+        self._cancel_active_cue_tasks()
+        if self._prepared_space_event is not None:
+            self._prepared_space_event.set()
 
     def _emit_lipsync(self, level: float) -> None:
         cb = self._lipsync_callback
@@ -338,6 +402,17 @@ class TTSService:
     def _ensure_worker_started(self) -> None:
         if self._queue_event is None:
             self._queue_event = asyncio.Event()
+        if self._prepared_available_event is None:
+            self._prepared_available_event = asyncio.Event()
+        if self._prepared_space_event is None:
+            self._prepared_space_event = asyncio.Event()
+            self._prepared_space_event.set()
+        if self._producer_task is None or self._producer_task.done():
+            self._closing = False
+            self._producer_task = asyncio.create_task(
+                self._synth_producer_loop(),
+                name="openvts-tts-synth-producer",
+            )
         if self._worker_task is None or self._worker_task.done():
             self._closing = False
             self._worker_task = asyncio.create_task(
@@ -346,13 +421,25 @@ class TTSService:
             )
 
     async def start(self) -> None:
-        """Start the background FIFO TTS worker loop."""
+        """Start the background FIFO TTS producer and playback worker loops."""
         self._ensure_worker_started()
 
     async def close(self) -> None:
-        """Stop active speech, drain pending utterances, and shut down the worker."""
+        """Stop active speech, drain pending utterances, and shut down workers."""
         self._closing = True
         await self.stop(fade_ms=0)
+
+        producer = self._producer_task
+        self._producer_task = None
+        if producer is not None:
+            if not producer.done():
+                producer.cancel()
+            try:
+                await producer
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("Error while shutting down TTSService synth producer")
 
         worker = self._worker_task
         self._worker_task = None
@@ -367,6 +454,7 @@ class TTSService:
                 logger.exception("Error while shutting down TTSService worker")
 
         self._drain_queue(reason="closed")
+        self._drain_prepared_queue(reason="closed")
         for utterance_id, fut in list(self._pending_futures.items()):
             self._resolve_future(
                 fut,
@@ -380,9 +468,16 @@ class TTSService:
                 },
             )
         self._current_utterance_id = None
+        self._consumer_busy = False
         self._emit_lipsync(0.0)
         self._set_speaking(False)
         self._set_voice_state("idle")
+        player_close = getattr(self._player, "close", None)
+        if callable(player_close):
+            with contextlib.suppress(Exception):
+                outcome = player_close()
+                if inspect.isawaitable(outcome):
+                    await outcome
         synth_close = getattr(self._synthesizer, "close", None)
         if callable(synth_close):
             try:
@@ -506,6 +601,113 @@ class TTSService:
             cleared += 1
         return cleared
 
+    def _drain_prepared_queue(self, reason: str = "interrupted") -> int:
+        cleared = 0
+        while self._prepared_queue:
+            prepared = self._prepared_queue.popleft()
+            _wake_chunk_queue(prepared.chunk_queue)
+            item = prepared.req
+            self._resolve_future(
+                item.done_future,
+                {
+                    "ok": True,
+                    "utterance_id": item.utterance_id,
+                    "text": item.text,
+                    "emotion": item.emotion,
+                    "emotion_intensity": item.emotion_intensity,
+                    "voice": item.voice,
+                    "speed": item.speed,
+                    "speech_style": item.speech_style,
+                    "completed": False,
+                    "interrupted": True,
+                    "status": reason,
+                    "played_text": "",
+                },
+            )
+            cleared += 1
+        if self._active_done_event is None:
+            self._consumer_busy = False
+        if self._prepared_space_event is not None:
+            self._prepared_space_event.set()
+        return cleared
+
+    async def speak_prebaked(
+        self,
+        samples: Any,
+        sample_rate: int,
+        *,
+        display_text: str = "",
+        emotion: str | None = None,
+        voice: str | None = None,
+        interrupt: bool = False,
+        wait_done: bool = False,
+        engine_name: str = "prebaked",
+    ) -> dict[str, Any]:
+        """Queue pre-synthesized PCM samples directly for 0ms-synthesis playback."""
+        sr = int(sample_rate)
+        if sr <= 0:
+            return {
+                "ok": False,
+                "error": "Invalid sample_rate",
+                "utterance_id": None,
+                "queued": False,
+                "queue_size": len(self._queue) + len(self._prepared_queue),
+            }
+        n_samples = int(getattr(samples, "size", len(samples)))
+        if n_samples <= 0:
+            return {
+                "ok": False,
+                "error": "Empty audio",
+                "utterance_id": None,
+                "queued": False,
+                "queue_size": len(self._queue) + len(self._prepared_queue),
+            }
+
+        self._ensure_worker_started()
+        if interrupt:
+            await self.stop(fade_ms=80)
+
+        loop = asyncio.get_running_loop()
+        utterance_id = f"utt_{uuid.uuid4().hex[:8]}"
+        duration_sec = float(n_samples) / float(sr)
+        cleaned_display = (display_text or "").strip()
+        req = _UtteranceRequest(
+            utterance_id=utterance_id,
+            text=cleaned_display,
+            emotion=emotion,
+            emotion_intensity=None,
+            voice=voice,
+            speed=1.0,
+            speech_style="normal",
+            interrupt=bool(interrupt),
+            generation=self._generation,
+            done_future=loop.create_future(),
+            enqueued_at=time.monotonic(),
+            prebaked_audio=(samples, sr, duration_sec, str(engine_name or "prebaked")),
+        )
+        self._pending_futures[utterance_id] = req.done_future
+        self._start_events[utterance_id] = asyncio.Event()
+        self._queue.append(req)
+        assert self._queue_event is not None
+        self._queue_event.set()
+
+        if wait_done:
+            return await req.done_future
+
+        return {
+            "ok": True,
+            "utterance_id": utterance_id,
+            "queued": True,
+            "prebaked": True,
+            "queue_size": len(self._queue) + len(self._prepared_queue),
+            "text": cleaned_display,
+            "emotion": emotion,
+            "voice": voice,
+            "duration_sec": duration_sec,
+            "interrupt": bool(interrupt),
+            "wait_done": False,
+        }
+
     async def speak(
         self,
         text: str,
@@ -567,7 +769,7 @@ class TTSService:
             "ok": True,
             "utterance_id": utterance_id,
             "queued": True,
-            "queue_size": len(self._queue),
+            "queue_size": len(self._queue) + len(self._prepared_queue),
             "text": cleaned,
             "emotion": emotion,
             "emotion_intensity": clamped_intensity,
@@ -579,21 +781,31 @@ class TTSService:
         }
 
     async def stop(self, fade_ms: int = 120) -> dict[str, Any]:
-        """Interrupt active playback, clear pending queue, and clear subtitles."""
+        """Interrupt active playback, clear pending & prefetched queues, and clear subtitles."""
         self._generation += 1
         self._stop_count += 1
         fade = max(0, int(fade_ms))
         cleared = self._drain_queue(reason="interrupted")
+        cleared += self._drain_prepared_queue(reason="interrupted")
 
         synth_task = self._synth_task
         if synth_task is not None and not synth_task.done():
             synth_task.cancel()
-            cancel_fn = getattr(self._synthesizer, "cancel_inflight", None)
+            cancel_fn = (
+                getattr(self._synthesizer, "cancel_inflight", None)
+                if self._closing
+                else (
+                    getattr(self._synthesizer, "soft_cancel_inflight", None)
+                    or getattr(self._synthesizer, "cancel_inflight", None)
+                )
+            )
             if callable(cancel_fn):
                 with contextlib.suppress(Exception):
                     cancel_fn()
         _wake_chunk_queue(self._active_chunk_queue)
         self._cancel_active_cue_tasks()
+        if self._prepared_space_event is not None:
+            self._prepared_space_event.set()
 
         await self._player.stop(fade_ms=fade)
 
@@ -625,7 +837,9 @@ class TTSService:
         status: dict[str, Any] = {
             "speaking": self._speaking,
             "voice_state": self._voice_state,
-            "queue_size": len(self._queue),
+            "queue_size": len(self._queue) + len(self._prepared_queue),
+            "prefetch_queue_size": len(self._prepared_queue),
+            "prefetch_maxsize": self.prefetch_maxsize,
             "current_utterance_id": self._current_utterance_id,
             "last_text": self._last_text,
             "last_emotion": self._last_emotion,
@@ -652,19 +866,186 @@ class TTSService:
                 status["engine_status"] = rt_fn()
         return status
 
-    async def _worker_loop(self) -> None:
+    def _build_prepared_utterance(self, req: _UtteranceRequest) -> _PreparedUtterance:
+        snapshot_profile = self._voice_profile
+        snapshot_pitch = self._pitch_shift
+        snapshot_speaker = self._speaker_name
+        if req.prebaked_audio is not None:
+            samples, sample_rate, duration_sec, engine_name = req.prebaked_audio
+            display_text = strip_rich_text(req.text) if req.text else ""
+            chunk_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=2)
+            payload = (
+                samples,
+                sample_rate,
+                duration_sec,
+                engine_name,
+                req.voice or "",
+                [],
+                len(display_text),
+            )
+            chunk_queue.put_nowait((0, payload, None))
+            return _PreparedUtterance(
+                req=req,
+                chunks=[[]],
+                chunk_char_counts=[max(1, len(display_text))],
+                chunk_plain_texts=[display_text],
+                display_text=display_text,
+                is_rich=False,
+                chunk_queue=chunk_queue,
+                voice_profile=snapshot_profile,
+                pitch_shift=snapshot_pitch,
+                speaker_name=snapshot_speaker,
+                prebaked=True,
+            )
+
+        is_rich = has_rich_text_markup(req.text)
+        parsed_segments = parse_rich_text(req.text)
+        if self._tts_capabilities.supports_streaming:
+            chunks = split_segments_into_chunks(parsed_segments)
+            if not chunks:
+                chunks = [parsed_segments]
+        else:
+            chunks = [parsed_segments]
+        chunk_char_counts = [
+            max(1, sum(len(s.text) for s in c if s.kind == "text")) for c in chunks
+        ]
+        chunk_plain_texts = ["".join(s.text for s in c if s.kind == "text") for c in chunks]
+        display_text = strip_rich_text(req.text)
+        # Buffer all chunks of a prefetched utterance without blocking producer on consumer.
+        chunk_queue = asyncio.Queue(maxsize=max(2, len(chunks) + 1))
+        return _PreparedUtterance(
+            req=req,
+            chunks=chunks,
+            chunk_char_counts=chunk_char_counts,
+            chunk_plain_texts=chunk_plain_texts,
+            display_text=display_text,
+            is_rich=is_rich,
+            chunk_queue=chunk_queue,
+            voice_profile=snapshot_profile,
+            pitch_shift=snapshot_pitch,
+            speaker_name=snapshot_speaker,
+            prebaked=False,
+        )
+
+    def _can_prefetch_next(self) -> bool:
+        limit = self.prefetch_maxsize
+        if limit <= 0:
+            return not self._consumer_busy and len(self._prepared_queue) == 0
+        return len(self._prepared_queue) < limit
+
+    async def _synth_producer_loop(self) -> None:
+        """Single-worker synthesis producer enforcing bounded lookahead and 1x concurrency."""
         assert self._queue_event is not None
+        assert self._prepared_available_event is not None
+        assert self._prepared_space_event is not None
         while not self._closing:
             if not self._queue:
                 self._queue_event.clear()
                 if not self._queue:
-                    self._set_speaking(False)
-                    self._set_voice_state("idle")
                     await self._queue_event.wait()
                     continue
 
+            if not self._can_prefetch_next():
+                self._prepared_space_event.clear()
+                if not self._can_prefetch_next():
+                    await self._prepared_space_event.wait()
+                    continue
+
+            if not self._queue:
+                continue
             req = self._queue.popleft()
-            await self._process_utterance(req)
+            if req.generation != self._generation or self._closing:
+                self._resolve_future(
+                    req.done_future,
+                    {
+                        "ok": True,
+                        "utterance_id": req.utterance_id,
+                        "text": req.text,
+                        "emotion": req.emotion,
+                        "emotion_intensity": req.emotion_intensity,
+                        "voice": req.voice,
+                        "speed": req.speed,
+                        "speech_style": req.speech_style,
+                        "completed": False,
+                        "interrupted": True,
+                        "status": "interrupted",
+                        "played_text": "",
+                    },
+                )
+                continue
+
+            prepared = self._build_prepared_utterance(req)
+            if self.prefetch_maxsize <= 0:
+                self._consumer_busy = True
+            self._prepared_queue.append(prepared)
+            self._prepared_available_event.set()
+
+            if prepared.prebaked:
+                # Already populated; yield once so consumer can start immediately.
+                await asyncio.sleep(0)
+                continue
+
+            utterance_synth = self._synthesizer
+            for idx, chunk_segs in enumerate(prepared.chunks):
+                if req.generation != self._generation or self._closing:
+                    _wake_chunk_queue(prepared.chunk_queue)
+                    break
+                synth_call = asyncio.create_task(
+                    self._synthesize_chunk(
+                        chunk_segs,
+                        req,
+                        is_rich=prepared.is_rich,
+                        synthesizer=utterance_synth,
+                        voice_profile=prepared.voice_profile,
+                        pitch_shift=prepared.pitch_shift,
+                    ),
+                    name=f"tts-synth-{req.utterance_id}-{idx}",
+                )
+                self._synth_task = synth_call
+                try:
+                    payload = await synth_call
+                except asyncio.CancelledError:
+                    _wake_chunk_queue(prepared.chunk_queue)
+                    if self._closing:
+                        raise
+                    break
+                except Exception as exc:
+                    if req.generation == self._generation and not self._closing:
+                        await prepared.chunk_queue.put((idx, None, exc))
+                    else:
+                        _wake_chunk_queue(prepared.chunk_queue)
+                    break
+                finally:
+                    if self._synth_task is synth_call:
+                        self._synth_task = None
+
+                if req.generation != self._generation or self._closing:
+                    _wake_chunk_queue(prepared.chunk_queue)
+                    break
+                await prepared.chunk_queue.put((idx, payload, None))
+
+    async def _worker_loop(self) -> None:
+        assert self._prepared_available_event is not None
+        assert self._prepared_space_event is not None
+        while not self._closing:
+            if not self._prepared_queue:
+                self._prepared_available_event.clear()
+                if not self._prepared_queue:
+                    if not self._queue:
+                        self._set_speaking(False)
+                        self._set_voice_state("idle")
+                    await self._prepared_available_event.wait()
+                    continue
+
+            prepared = self._prepared_queue.popleft()
+            self._consumer_busy = True
+            if self.prefetch_maxsize > 0:
+                self._prepared_space_event.set()
+            try:
+                await self._play_prepared_utterance(prepared)
+            finally:
+                self._consumer_busy = False
+                self._prepared_space_event.set()
 
     def _synthesizer_supports_kwarg(self, kwarg: str) -> bool:
         with contextlib.suppress(TypeError, ValueError):
@@ -686,17 +1067,23 @@ class TTSService:
         *,
         is_rich: bool,
         synthesizer: TTSSynthesizer | None = None,
+        voice_profile: Any = _CHUNK_CANCELLED,
+        pitch_shift: float | None = None,
     ) -> tuple[Any, int, float, str, str, list[TimedStageCue], int]:
         """Synthesize a single chunk (rich or plain) and return normalized audio metadata."""
         active_synth = synthesizer if synthesizer is not None else self._synthesizer
+        active_profile = (
+            self._voice_profile if voice_profile is _CHUNK_CANCELLED else voice_profile
+        )
+        active_pitch = self._pitch_shift if pitch_shift is None else float(pitch_shift)
         if is_rich:
             audio = await synthesize_rich_text_segments_async(
                 active_synth,
                 chunk_segs,
-                voice_profile=self._voice_profile,
+                voice_profile=active_profile,
                 voice_id=req.voice,
                 base_speed=req.speed,
-                base_pitch_shift=self._pitch_shift,
+                base_pitch_shift=active_pitch,
                 base_speech_style=req.speech_style,
                 base_emotion=req.emotion,
                 base_emotion_intensity=req.emotion_intensity,
@@ -713,10 +1100,10 @@ class TTSService:
         raw_chunk_text = "".join(seg.text for seg in chunk_segs if seg.kind == "text")
         spoken_plain = normalize_spoken_text(raw_chunk_text) or raw_chunk_text
         synth_kwargs: dict[str, Any] = {
-            "voice_profile": self._voice_profile,
+            "voice_profile": active_profile,
             "voice_id": req.voice,
             "speed": req.speed,
-            "pitch_shift": self._pitch_shift,
+            "pitch_shift": active_pitch,
         }
         if req.emotion and self._synthesizer_supports_kwarg("emotion"):
             synth_kwargs["emotion"] = req.emotion
@@ -732,7 +1119,8 @@ class TTSService:
         voice_id = str(getattr(audio, "voice_id", "") or req.voice or "")
         return samples, sample_rate, duration_sec, engine_name, voice_id, [], len(raw_chunk_text)
 
-    async def _process_utterance(self, req: _UtteranceRequest) -> None:
+    async def _play_prepared_utterance(self, prepared: _PreparedUtterance) -> None:
+        req = prepared.req
         if req.generation != self._generation:
             self._resolve_future(
                 req.done_future,
@@ -748,6 +1136,7 @@ class TTSService:
                     "completed": False,
                     "interrupted": True,
                     "status": "interrupted",
+                    "played_text": "",
                 },
             )
             return
@@ -769,21 +1158,12 @@ class TTSService:
         engine_name = ""
         voice_id = req.voice or ""
         interrupted = False
-        is_rich = has_rich_text_markup(req.text)
-        parsed_segments = parse_rich_text(req.text)
-        if self._tts_capabilities.supports_streaming:
-            chunks = split_segments_into_chunks(parsed_segments)
-            if not chunks:
-                chunks = [parsed_segments]
-        else:
-            chunks = [parsed_segments]
-        chunk_char_counts = [
-            max(1, sum(len(s.text) for s in c if s.kind == "text")) for c in chunks
-        ]
+        chunks = prepared.chunks
+        chunk_char_counts = prepared.chunk_char_counts
         total_chars = max(1, sum(chunk_char_counts))
-        display_text = strip_rich_text(req.text)
-        producer_task: asyncio.Task[None] | None = None
-        chunk_plain_texts = ["".join(s.text for s in c if s.kind == "text") for c in chunks]
+        display_text = prepared.display_text
+        chunk_plain_texts = prepared.chunk_plain_texts
+        chunk_queue = prepared.chunk_queue
         played_chunk_count = 0
         current_play_idx: int | None = None
         current_fraction = 0.0
@@ -807,40 +1187,10 @@ class TTSService:
             )
 
         try:
-            self._set_voice_state("synthesizing")
+            if chunk_queue.empty() and not self._speaking:
+                self._set_voice_state("synthesizing")
 
-            chunk_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=1)
             self._active_chunk_queue = chunk_queue
-            utterance_synth = self._synthesizer
-
-            async def _produce_chunks() -> None:
-                for idx, chunk_segs in enumerate(chunks):
-                    if req.generation != self._generation or self._closing:
-                        _wake_chunk_queue(chunk_queue)
-                        return
-                    try:
-                        payload = await self._synthesize_chunk(
-                            chunk_segs,
-                            req,
-                            is_rich=is_rich,
-                            synthesizer=utterance_synth,
-                        )
-                    except asyncio.CancelledError:
-                        _wake_chunk_queue(chunk_queue)
-                        raise
-                    except Exception as exc:
-                        await chunk_queue.put((idx, None, exc))
-                        return
-                    if req.generation != self._generation or self._closing:
-                        _wake_chunk_queue(chunk_queue)
-                        return
-                    await chunk_queue.put((idx, payload, None))
-
-            producer_task = asyncio.create_task(
-                _produce_chunks(),
-                name=f"tts-producer-{req.utterance_id}",
-            )
-            self._synth_task = producer_task
 
             broadcaster = self._subtitle_broadcaster
             loop = asyncio.get_running_loop()
@@ -849,6 +1199,8 @@ class TTSService:
             last_pub_fraction = 0.0
             playback_started_once = False
             subtitle_started = False
+            subtitle_cleared = False
+            utterance_speaker = prepared.speaker_name
             stable_est_total_dur = 0.0
             completed_all = True
 
@@ -903,7 +1255,8 @@ class TTSService:
                     return
 
                 if req.generation != self._generation or self._closing:
-                    if subtitle_started and broadcaster is not None:
+                    if subtitle_started and not subtitle_cleared and broadcaster is not None:
+                        subtitle_cleared = True
                         with contextlib.suppress(TimeoutError, Exception):
                             await asyncio.wait_for(
                                 broadcaster.publish("subtitle_clear"),
@@ -986,13 +1339,14 @@ class TTSService:
                             "subtitle_start",
                             text=display_text,
                             emotion=req.emotion,
-                            speaker=self._speaker_name,
+                            speaker=utterance_speaker,
                             progress=0.0,
                             duration_sec=stable_est_total_dur,
                         )
                         subtitle_started = True
                     if req.generation != self._generation or self._closing:
-                        if subtitle_started and broadcaster is not None:
+                        if subtitle_started and not subtitle_cleared and broadcaster is not None:
+                            subtitle_cleared = True
                             with contextlib.suppress(TimeoutError, Exception):
                                 await asyncio.wait_for(
                                     broadcaster.publish("subtitle_clear"),
@@ -1041,7 +1395,7 @@ class TTSService:
                                 "subtitle_progress",
                                 text=display_text,
                                 emotion=req.emotion,
-                                speaker=self._speaker_name,
+                                speaker=utterance_speaker,
                                 progress=overall,
                                 duration_sec=est_dur,
                             )
@@ -1120,7 +1474,7 @@ class TTSService:
                             "subtitle_end",
                             text=display_text,
                             emotion=req.emotion,
-                            speaker=self._speaker_name,
+                            speaker=utterance_speaker,
                             progress=1.0,
                             duration_sec=total_duration_sec,
                         )
@@ -1140,6 +1494,7 @@ class TTSService:
                             "engine": engine_name,
                             "stage_cues_count": total_cues_count,
                             "chunks_count": len(chunks),
+                            "prebaked": prepared.prebaked,
                             "completed": True,
                             "interrupted": False,
                             "status": "completed",
@@ -1171,6 +1526,18 @@ class TTSService:
                     )
             else:
                 interrupted = True
+                if (
+                    subtitle_started
+                    and not subtitle_cleared
+                    and broadcaster is not None
+                    and not self._closing
+                ):
+                    subtitle_cleared = True
+                    with contextlib.suppress(TimeoutError, Exception):
+                        await asyncio.wait_for(
+                            broadcaster.publish("subtitle_clear"),
+                            timeout=0.5,
+                        )
                 self._resolve_future(
                     req.done_future,
                     {
@@ -1194,11 +1561,6 @@ class TTSService:
                     },
                 )
         finally:
-            if producer_task is not None and not producer_task.done():
-                producer_task.cancel()
-            if producer_task is not None:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await producer_task
             if cue_tasks:
                 for task in list(cue_tasks):
                     if not task.done():
@@ -1208,11 +1570,11 @@ class TTSService:
                 for task in list(progress_tasks):
                     task.cancel()
                 await asyncio.gather(*list(progress_tasks), return_exceptions=True)
-            self._synth_task = None
-            self._active_chunk_queue = None
+            if self._active_chunk_queue is chunk_queue:
+                self._active_chunk_queue = None
             self._current_utterance_id = None
             self._emit_lipsync(0.0)
-            if interrupted or not self._queue or self._closing:
+            if interrupted or (not self._queue and not self._prepared_queue) or self._closing:
                 self._set_speaking(False)
                 self._set_voice_state("idle")
             if self._active_done_event is done_event:

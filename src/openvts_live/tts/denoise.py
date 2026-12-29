@@ -1,11 +1,15 @@
-"""Pure-NumPy conservative speech denoising for voice reference audio.
+"""Pure-NumPy SNR-adaptive conservative speech denoising for voice reference audio.
 
-The implementation applies classical Berouti-style spectral subtraction to
-mono audio, preserving the input length, sample rate, and phase. It uses a
-centered Hann STFT with 75% overlap-add, estimates the noise spectrum from the
-quietest frames after median smoothing across frequency, and applies smoothed
-gains with a bounded spectral floor. No external models, filters, or audio
-libraries are used.
+The implementation applies Berouti-style spectral subtraction to mono audio,
+preserving input length, sample rate, and phase. It uses a centered Hann STFT
+with 75% overlap-add and inspects the frame energy distribution before
+filtering so:
+- already-clean recordings with a quiet floor (SNR proxy >= 35 dB) bypass
+  subtraction cleanly with zero metallic/underwater artifacts;
+- continuous-speech recordings lacking a 20% silence tail (narrow p85-p20 gap
+  with rising p20-p5 floor) switch to a 5%-quantile noise estimate with gentle
+  over-subtraction and a higher spectral floor so speech formants are preserved;
+- genuinely noisy recordings retain full broadband noise reduction.
 """
 
 from __future__ import annotations
@@ -18,11 +22,21 @@ import numpy as np
 ProgressCallback = Callable[[float], None]
 CancelCallback = Callable[[], bool]
 
+DENOISE_ALGO_VERSION = "v2"
+
 _ANALYSIS_WINDOW_SECONDS = 1024.0 / 24000.0
 _NOISE_FRAME_FRACTION = 0.20
+_CONTINUOUS_SPEECH_NOISE_FRACTION = 0.05
 _NOISE_SMOOTH_HZ = 350.0
 _OVER_SUBTRACTION = 1.7
+_CONTINUOUS_SPEECH_OVER_SUBTRACTION = 1.0
 _SPECTRAL_FLOOR_DB = -20.0
+_CONTINUOUS_SPEECH_FLOOR_DB = -10.0
+_CLEAN_BYPASS_SNR_DB = 35.0
+_CLEAN_FLATNESS_BYPASS_MAX = 0.015
+_MILD_TAPER_START_SNR_DB = 24.0
+_CONTINUOUS_SPEECH_P85_P20_MAX_DB = 18.0
+_CONTINUOUS_SPEECH_P20_P5_MIN_DB = 3.0
 _GAIN_ATTACK = 0.95
 _GAIN_RELEASE = 0.45
 _CHUNK_FRAMES = 32
@@ -110,6 +124,73 @@ def _padded_frames(signal: np.ndarray, n_fft: int, hop: int) -> tuple[np.ndarray
     return frames, n_frames, pad
 
 
+def _select_denoise_regime(
+    energies: np.ndarray,
+    n_fft: int,
+    *,
+    frames: np.ndarray | None = None,
+    window: np.ndarray | None = None,
+    sample_rate: float = 24000.0,
+) -> tuple[bool, float, float, float]:
+    """Return ``(bypass, noise_fraction, over_subtraction, floor_db)`` from frame energy stats."""
+    energy_db = 10.0 * np.log10(np.maximum(energies / float(n_fft), _EPS))
+    p5 = float(np.percentile(energy_db, 5))
+    p20 = float(np.percentile(energy_db, 20))
+    p85 = float(np.percentile(energy_db, 85))
+    snr_p5 = p85 - p5
+    snr_p20 = p85 - p20
+    floor_rise = p20 - p5
+
+    if snr_p5 >= _CLEAN_BYPASS_SNR_DB:
+        return True, _NOISE_FRAME_FRACTION, 0.0, _SPECTRAL_FLOOR_DB
+
+    # Guard against completely noiseless continuous harmonic speech (no pauses
+    # and no broadband noise floor): bottom-20% frames show near-zero spectral flatness.
+    if frames is not None and window is not None and frames.shape[0] > 0:
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / max(float(sample_rate), 1.0))
+        hi_mask = freqs >= 300.0
+        if np.any(hi_mask):
+            q20_count = min(
+                frames.shape[0],
+                max(2, int(math.ceil(frames.shape[0] * _NOISE_FRAME_FRACTION))),
+            )
+            q20_idx = (
+                np.arange(frames.shape[0])
+                if q20_count == frames.shape[0]
+                else np.argpartition(energies, q20_count - 1)[:q20_count]
+            )
+            spec = np.fft.rfft(frames[q20_idx] * window, axis=1)
+            hi_power = (spec.real[:, hi_mask] ** 2 + spec.imag[:, hi_mask] ** 2) + _EPS
+            sfm = np.exp(np.mean(np.log(hi_power), axis=1)) / np.mean(hi_power, axis=1)
+            if float(np.median(sfm)) < _CLEAN_FLATNESS_BYPASS_MAX:
+                return True, _NOISE_FRAME_FRACTION, 0.0, _SPECTRAL_FLOOR_DB
+
+    # Continuous speech without a 20% silence tail: p20 already climbs into speech,
+    # while real broadband noise flattens the bottom 20% (floor_rise stays tiny).
+    if (
+        snr_p20 < _CONTINUOUS_SPEECH_P85_P20_MAX_DB
+        and floor_rise >= _CONTINUOUS_SPEECH_P20_P5_MIN_DB
+    ):
+        return (
+            False,
+            _CONTINUOUS_SPEECH_NOISE_FRACTION,
+            _CONTINUOUS_SPEECH_OVER_SUBTRACTION,
+            _CONTINUOUS_SPEECH_FLOOR_DB,
+        )
+
+    # Gently taper over-subtraction on already fairly clean clips (24..35 dB SNR).
+    if snr_p5 > _MILD_TAPER_START_SNR_DB:
+        t = (snr_p5 - _MILD_TAPER_START_SNR_DB) / (
+            _CLEAN_BYPASS_SNR_DB - _MILD_TAPER_START_SNR_DB
+        )
+        t = min(1.0, max(0.0, t))
+        alpha = _OVER_SUBTRACTION - 0.7 * t
+        floor_db = _SPECTRAL_FLOOR_DB + 6.0 * t
+        return False, 0.15, alpha, floor_db
+
+    return False, _NOISE_FRAME_FRACTION, _OVER_SUBTRACTION, _SPECTRAL_FLOOR_DB
+
+
 def denoise(
     samples: np.ndarray,
     sample_rate: int,
@@ -170,9 +251,21 @@ def denoise(
         reporter.update(_PROGRESS_ANALYSIS_END * end / n_frames)
         _raise_if_cancelled(cancelled)
 
+    bypass, noise_fraction, over_subtraction, floor_db = _select_denoise_regime(
+        energies,
+        n_fft,
+        frames=frames,
+        window=window,
+        sample_rate=rate,
+    )
+    if bypass:
+        _raise_if_cancelled(cancelled)
+        reporter.update(1.0)
+        return np.ascontiguousarray(audio, dtype=np.float32).copy()
+
     noise_count = min(
         n_frames,
-        max(2, int(math.ceil(n_frames * _NOISE_FRAME_FRACTION))),
+        max(2, int(math.ceil(n_frames * noise_fraction))),
     )
     if noise_count == n_frames:
         quiet_indices = np.arange(n_frames)
@@ -202,7 +295,7 @@ def denoise(
     output = np.zeros(total_length, dtype=np.float64)
     normalization = np.zeros(total_length, dtype=np.float64)
     window_sq = window * window
-    floor_power = 10.0 ** (_SPECTRAL_FLOOR_DB / 10.0)
+    floor_power = 10.0 ** (floor_db / 10.0)
     previous_gain: np.ndarray | None = None
 
     for start in range(0, n_frames, _CHUNK_FRAMES):
@@ -210,7 +303,7 @@ def denoise(
         end = min(start + _CHUNK_FRAMES, n_frames)
         chunk_spectrum = np.fft.rfft(frames[start:end] * window, axis=1)
         chunk_power = chunk_spectrum.real**2 + chunk_spectrum.imag**2
-        ratio = (_OVER_SUBTRACTION * noise_power[None, :]) / np.maximum(chunk_power, _EPS)
+        ratio = (over_subtraction * noise_power[None, :]) / np.maximum(chunk_power, _EPS)
         target_gain = np.sqrt(np.maximum(1.0 - ratio, floor_power))
         smoothed_gain = target_gain.copy()
         smoothed_gain[:, 1:-1] = (
@@ -251,3 +344,11 @@ def denoise(
     _raise_if_cancelled(cancelled)
     reporter.update(1.0)
     return result
+
+
+__all__ = [
+    "CancelCallback",
+    "DENOISE_ALGO_VERSION",
+    "ProgressCallback",
+    "denoise",
+]

@@ -60,14 +60,25 @@ def _count_stage_cues(text: str) -> int:
 class SentenceSegmenter:
     """Stateful delta -> sentence splitter (one instance per reply / turn)."""
 
-    def __init__(self, *, soft_cap_chars: int = 40) -> None:
+    def __init__(
+        self,
+        *,
+        soft_cap_chars: int = 40,
+        first_sentence_soft_cap_chars: int | None = None,
+    ) -> None:
         self.soft_cap_chars = max(1, int(soft_cap_chars))
+        self.first_sentence_soft_cap_chars: int | None = (
+            max(1, int(first_sentence_soft_cap_chars))
+            if first_sentence_soft_cap_chars is not None
+            else None
+        )
         self._buf = ""
         self._visible = 0
         self._tag_buf: str | None = None
         self._stack: list[str] = []
         self._carry = ""  # re-opened span prefix at the start of ``_buf`` (not new content)
         self._pending = False
+        self._emitted_in_round = 0
         self._out: list[str] = []
 
     @property
@@ -81,6 +92,7 @@ class SentenceSegmenter:
         self._stack = []
         self._carry = ""
         self._pending = False
+        self._emitted_in_round = 0
         self._out = []
 
     def feed(self, delta: str) -> list[str]:
@@ -102,6 +114,7 @@ class SentenceSegmenter:
         self._carry = ""
         self._buf = ""
         self._visible = 0
+        self._emitted_in_round = 0
         return self._drain()
 
     # ------------------------------------------------------------------
@@ -171,12 +184,17 @@ class SentenceSegmenter:
         self._buf += ch
         if not ch.isspace():
             self._visible += 1
+        active_soft_cap = (
+            self.first_sentence_soft_cap_chars
+            if self._emitted_in_round == 0 and self.first_sentence_soft_cap_chars is not None
+            else self.soft_cap_chars
+        )
         if ch in SENTENCE_END_CHARS:
             if is_speakable(self._buf):
                 self._pending = True
         elif (
             ch in SOFT_BREAK_CHARS
-            and self._visible >= self.soft_cap_chars
+            and self._visible >= active_soft_cap
             and is_speakable(self._buf)
         ):
             self._pending = True
@@ -199,6 +217,7 @@ class SentenceSegmenter:
             self._reset_after_emit()
             return
         self._out.append(sentence)
+        self._emitted_in_round += 1
         self._reset_after_emit()
 
     def _reset_after_emit(self) -> None:

@@ -365,16 +365,119 @@ def _ensure_vault_source_note_column(conn: sqlite3.Connection) -> None:
         )
 
 
-def _sanitize_voice_pack_for_transfer(pack: VoicePack, *, force_custom: bool = False) -> VoicePack:
-    """Return a copy of ``pack`` with raw local reference audio paths stripped."""
-    sanitized_tracks = [
-        track.model_copy(update={"file_paths": [], "original_file_paths": []})
-        for track in pack.tracks
-    ]
+def _sanitize_voice_pack_for_transfer(
+    pack: VoicePack,
+    *,
+    force_custom: bool = False,
+    include_assets: bool = False,
+) -> VoicePack:
+    """Return a copy of ``pack`` stripped of host absolute paths.
+
+    When ``include_assets=True`` (portable full export), preserves relative
+    ``managed_media`` metadata and sanitized ``frozen_profiles`` so originals,
+    effective WAVs, and confirmed features travel with the preset.
+    When ``include_assets=False`` (config-only), strips those references too.
+    """
+    from openvts_live.storage.voice_assets import (
+        sanitize_frozen_profile_meta,
+        sanitize_managed_media_entry,
+    )
+
+    sanitized_tracks = []
+    for track in pack.tracks:
+        track_updates: dict[str, Any] = {
+            "file_paths": [],
+            "original_file_paths": [],
+        }
+        if include_assets:
+            cleaned_media = []
+            for entry in track.managed_media or ():
+                if isinstance(entry, dict):
+                    with contextlib.suppress(ValueError):
+                        cleaned_media.append(sanitize_managed_media_entry(entry))
+            track_updates["managed_media"] = cleaned_media
+        else:
+            track_updates["managed_media"] = []
+        sanitized_tracks.append(track.model_copy(update=track_updates))
+
     updates: dict[str, Any] = {"tracks": sanitized_tracks}
+    if include_assets:
+        updates["frozen_profiles"] = {
+            str(k): sanitize_frozen_profile_meta(v)
+            for k, v in (pack.frozen_profiles or {}).items()
+            if isinstance(v, dict)
+        }
+    else:
+        updates["frozen_profiles"] = {}
     if force_custom:
         updates["is_builtin"] = False
     return pack.model_copy(update=updates)
+
+
+def _entry_slot_index(entry: dict[str, Any], fallback: int) -> int:
+    raw_slot = entry.get("slot_index")
+    if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) and raw_slot >= 0:
+        return int(raw_slot)
+    return int(fallback)
+
+
+def _index_bundle_media_entries(
+    bundle_dir: Path | None,
+    managed_media: Sequence[Any],
+    *,
+    strict_effective: bool,
+) -> tuple[dict[int, tuple[dict[str, Any], Path]], dict[int, tuple[dict[str, Any], Path]], bool]:
+    """Return ``(orig_by_slot, eff_by_slot, had_invalid_effective)``."""
+    from openvts_live.storage.voice_assets import (
+        verify_bundle_media,
+        verify_effective_denoised_media,
+    )
+
+    orig_by_slot: dict[int, tuple[dict[str, Any], Path]] = {}
+    eff_by_slot: dict[int, tuple[dict[str, Any], Path]] = {}
+    had_invalid_effective = False
+    if bundle_dir is None:
+        return orig_by_slot, eff_by_slot, had_invalid_effective
+    next_orig = 0
+    next_eff = 0
+    for raw_entry in managed_media or ():
+        if not isinstance(raw_entry, dict):
+            continue
+        entry = dict(raw_entry)
+        role = str(entry.get("role") or "effective").strip().lower()
+        if role == "original":
+            verified = verify_bundle_media(bundle_dir, entry)
+            if verified is None:
+                next_orig += 1
+                continue
+            slot = _entry_slot_index(entry, next_orig)
+            next_orig = max(next_orig + 1, slot + 1)
+            entry["slot_index"] = slot
+            orig_by_slot[slot] = (entry, verified)
+        else:
+            verified = (
+                verify_effective_denoised_media(bundle_dir, entry)
+                if strict_effective
+                else verify_bundle_media(bundle_dir, entry)
+            )
+            if verified is None:
+                had_invalid_effective = True
+                next_eff += 1
+                continue
+            slot = _entry_slot_index(entry, next_eff)
+            next_eff = max(next_eff + 1, slot + 1)
+            entry["slot_index"] = slot
+            eff_by_slot[slot] = (entry, verified)
+    return orig_by_slot, eff_by_slot, had_invalid_effective
+
+
+def _is_under_reference_cache(path: Path, data_dir: Path) -> bool:
+    try:
+        cache_root = (data_dir / "cache" / "reference_denoise").resolve()
+        resolved = path.resolve()
+        return resolved == cache_root or cache_root in resolved.parents
+    except OSError:
+        return False
 
 
 class AssetRepository:
@@ -400,18 +503,148 @@ class AssetRepository:
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
+    def voice_bundle_dir(self, voice_id: str) -> Path:
+        """Return the self-contained directory ``voices/<voice_id>/`` for one voice pack."""
+        from openvts_live.storage.voice_assets import voice_bundle_dir
+
+        safe_id = _validate_asset_id(voice_id, "voice")
+        return voice_bundle_dir(self.voices_dir, safe_id)
+
+    def _project_bundle_features_to_runtime(self, pack: VoicePack) -> None:
+        """Ensure confirmed features stored inside ``voices/<id>/features/`` are readable.
+
+        Restores any missing projection under ``voices/_features/`` so the S2
+        ``QwenTTSEngine`` finds the frozen feature even if the global directory
+        was cleared or does not exist on a fresh machine.
+        """
+        if not pack.frozen_profiles:
+            return
+        from openvts_live.storage.voice_assets import copy_or_hardlink_file
+        from openvts_live.tts.voice_features import (
+            FrozenFeatureError,
+            frozen_feature_path,
+            load_and_verify_frozen_feature,
+        )
+
+        try:
+            bundle_feat_dir = self.voice_bundle_dir(pack.id) / "features"
+        except ValueError:
+            return
+        if not bundle_feat_dir.is_dir():
+            return
+        runtime_feat_dir = self.frozen_features_dir()
+        for meta in pack.frozen_profiles.values():
+            if not isinstance(meta, dict):
+                continue
+            fid = str(meta.get("feature_id") or "").strip().lower()
+            if not fid:
+                continue
+            try:
+                src = frozen_feature_path(bundle_feat_dir, fid)
+                dst = frozen_feature_path(runtime_feat_dir, fid)
+            except FrozenFeatureError:
+                continue
+            if not src.is_file() or src.is_symlink():
+                continue
+            if dst.is_file() and not dst.is_symlink():
+                try:
+                    load_and_verify_frozen_feature(dst)
+                    continue
+                except FrozenFeatureError:
+                    pass
+            try:
+                load_and_verify_frozen_feature(src)
+                copy_or_hardlink_file(src, dst)
+            except (FrozenFeatureError, OSError):
+                continue
+
+    def resolve_voice_pack_references(self, pack: VoicePack) -> VoicePack:
+        """Resolve voice pack track paths, preferring self-contained bundle media."""
+        return self._resolve_voice_pack_references(pack)
+
     def _resolve_voice_pack_references(self, pack: VoicePack) -> VoicePack:
+        self._project_bundle_features_to_runtime(pack)
         if not any(track.source_type == VoiceTrackSourceType.FILES for track in pack.tracks):
             return pack
-        try:
-            from openvts_live.tts import reference_import
+        from openvts_live.tts import reference_import
 
-            return reference_import.resolve_voice_pack_paths(
-                pack, reference_import.reference_cache_dir(self.base_dir)
+        try:
+            bundle_dir = self.voice_bundle_dir(pack.id)
+        except ValueError:
+            bundle_dir = None
+        cache_dir = reference_import.reference_cache_dir(self.base_dir)
+        changed = False
+        resolved_tracks = []
+        for track in pack.tracks:
+            if track.source_type != VoiceTrackSourceType.FILES:
+                resolved_tracks.append(track)
+                continue
+            denoise_on = bool(getattr(track, "denoise", True))
+            orig_by_slot, eff_by_slot, had_invalid_eff = _index_bundle_media_entries(
+                bundle_dir,
+                track.managed_media or (),
+                strict_effective=denoise_on,
             )
-        except Exception:
-            logger.debug("Voice reference cache resolution skipped", exc_info=True)
-            return pack
+            if orig_by_slot or eff_by_slot:
+                all_slots = sorted(set(orig_by_slot) | set(eff_by_slot))
+                missing_indices = [
+                    s for s in all_slots if s not in orig_by_slot and s in eff_by_slot
+                ]
+                if denoise_on:
+                    eff_strs = [str(eff_by_slot[s][1]) for s in sorted(eff_by_slot)]
+                else:
+                    eff_strs = [str(orig_by_slot[s][1]) for s in sorted(orig_by_slot)]
+                if orig_by_slot and missing_indices:
+                    orig_list = [
+                        str(orig_by_slot[s][1]) if s in orig_by_slot else ""
+                        for s in all_slots
+                    ]
+                elif orig_by_slot:
+                    orig_list = [str(orig_by_slot[s][1]) for s in sorted(orig_by_slot)]
+                else:
+                    orig_list = list(track.original_file_paths or track.file_paths)
+                partial_missing = bool(orig_by_slot and missing_indices)
+                legacy_missing = bool(track.original_missing_legacy) or (
+                    not orig_by_slot and bool(eff_by_slot)
+                )
+                updates: dict[str, Any] = {}
+                if eff_strs != list(track.file_paths):
+                    updates["file_paths"] = eff_strs
+                if orig_list != list(track.original_file_paths):
+                    updates["original_file_paths"] = orig_list
+                if partial_missing != bool(getattr(track, "partial_original_missing", False)):
+                    updates["partial_original_missing"] = partial_missing
+                if missing_indices != list(getattr(track, "missing_original_indices", ())):
+                    updates["missing_original_indices"] = missing_indices
+                if legacy_missing != bool(getattr(track, "original_missing_legacy", False)):
+                    updates["original_missing_legacy"] = legacy_missing
+                if updates:
+                    changed = True
+                    resolved_tracks.append(track.model_copy(update=updates))
+                else:
+                    resolved_tracks.append(track)
+                continue
+            if track.managed_media and had_invalid_eff and denoise_on:
+                if list(track.file_paths):
+                    changed = True
+                    resolved_tracks.append(track.model_copy(update={"file_paths": []}))
+                else:
+                    resolved_tracks.append(track)
+                continue
+            # Fallback only for legacy/unsaved tracks without managed bundle media yet.
+            if not track.managed_media:
+                try:
+                    single = pack.model_copy(update={"tracks": [track]})
+                    resolved_single = reference_import.resolve_voice_pack_paths(single, cache_dir)
+                    new_track = resolved_single.tracks[0]
+                    if new_track != track:
+                        changed = True
+                    resolved_tracks.append(new_track)
+                    continue
+                except Exception:
+                    logger.debug("Voice reference cache resolution skipped", exc_info=True)
+            resolved_tracks.append(track)
+        return pack.model_copy(update={"tracks": resolved_tracks}) if changed else pack
 
     # ------------------------------------------------------------------
     # AppConfig
@@ -608,7 +841,447 @@ class AssetRepository:
                 return self._resolve_voice_pack_references(builtin.model_copy(deep=True))
         return None
 
-    def save_voice_pack(self, pack: VoicePack) -> Path:
+    def _materialize_voice_bundle(
+        self,
+        pack: VoicePack,
+        *,
+        strict_media: bool = False,
+        read_only: bool = False,
+        _rollback_out: list[Any] | None = None,
+    ) -> tuple[VoicePack, list[str]]:
+        """Persist raw originals, per-track effective WAVs, and features into ``voices/<id>/``."""
+        from openvts_live.storage.voice_assets import (
+            VOICE_BUNDLE_SUBDIRS,
+            copy_or_hardlink_file,
+            file_sha256,
+            gc_orphan_bundle_files,
+            is_valid_effective_wav,
+            safe_basename,
+            store_bundle_media_atomic,
+            verify_bundle_media,
+        )
+        from openvts_live.tts import reference_import
+        from openvts_live.tts.voice_features import (
+            FrozenFeatureError,
+            frozen_feature_path,
+            load_and_verify_frozen_feature,
+        )
+
+        has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
+        has_frozen = bool(pack.frozen_profiles)
+        if not has_files and not has_frozen:
+            return pack, []
+
+        bundle_dir = self.voice_bundle_dir(pack.id)
+        cache_dir = reference_import.reference_cache_dir(self.base_dir)
+        runtime_feat_dir = self.frozen_features_dir()
+        warnings: list[str] = []
+        fatal_errors: list[str] = []
+
+        def _norm_key(p: Path) -> str:
+            return os.path.normcase(os.path.abspath(str(p)))
+
+        preexisting_files: set[str] = set()
+        preexisting_dirs: set[str] = set()
+        if bundle_dir.exists() and not bundle_dir.is_symlink() and bundle_dir.is_dir():
+            preexisting_dirs.add(_norm_key(bundle_dir))
+            for root, dirs, files in os.walk(bundle_dir):
+                root_p = Path(root)
+                for dname in dirs:
+                    preexisting_dirs.add(_norm_key(root_p / dname))
+                for fname in files:
+                    preexisting_files.add(_norm_key(root_p / fname))
+        if (
+            runtime_feat_dir.exists()
+            and not runtime_feat_dir.is_symlink()
+            and runtime_feat_dir.is_dir()
+        ):
+            preexisting_dirs.add(_norm_key(runtime_feat_dir))
+            for fp in runtime_feat_dir.iterdir():
+                if fp.is_file() and not fp.is_symlink():
+                    preexisting_files.add(_norm_key(fp))
+
+        newly_written: list[Path] = []
+        newly_written_keys: set[str] = set()
+        ref_rels: set[str] = set()
+        ref_fids: set[str] = set()
+        new_tracks = []
+
+        def _record_created_file(path: Path) -> None:
+            key = _norm_key(path)
+            if key not in preexisting_files and key not in newly_written_keys:
+                newly_written_keys.add(key)
+                newly_written.append(path)
+
+        def _rollback_new_files() -> None:
+            for created in reversed(newly_written):
+                if _norm_key(created) in preexisting_files:
+                    continue
+                with contextlib.suppress(OSError):
+                    created.unlink(missing_ok=True)
+            if bundle_dir.is_dir() and not bundle_dir.is_symlink():
+                for sub in VOICE_BUNDLE_SUBDIRS:
+                    sub_dir = bundle_dir / sub
+                    if _norm_key(sub_dir) not in preexisting_dirs and sub_dir.is_dir():
+                        with contextlib.suppress(OSError):
+                            sub_dir.rmdir()
+                if _norm_key(bundle_dir) not in preexisting_dirs:
+                    with contextlib.suppress(OSError):
+                        bundle_dir.rmdir()
+
+        try:
+            for track in pack.tracks:
+                if track.source_type != VoiceTrackSourceType.FILES:
+                    new_tracks.append(track)
+                    continue
+
+                denoise_on = bool(getattr(track, "denoise", True))
+                # Index existing verified entries already stored inside this bundle by slot.
+                orig_by_slot, existing_eff_by_slot, _had_invalid_eff = _index_bundle_media_entries(
+                    bundle_dir,
+                    track.managed_media or (),
+                    strict_effective=True,
+                )
+
+                raw_orig_sources = list(track.original_file_paths or track.file_paths)
+                raw_eff_sources = list(track.file_paths or ())
+                slot_count = max(
+                    len(raw_orig_sources),
+                    len(raw_eff_sources) if denoise_on else 0,
+                    max(orig_by_slot.keys(), default=-1) + 1,
+                    max(existing_eff_by_slot.keys(), default=-1) + 1,
+                )
+
+                # Materialize any missing original source files per slot index
+                # (never shift indices and never disguise cache WAV as original).
+                for idx in range(len(raw_orig_sources)):
+                    if idx in orig_by_slot:
+                        continue
+                    raw_src = raw_orig_sources[idx]
+                    if not raw_src:
+                        continue
+                    src_path = Path(raw_src)
+                    if not src_path.is_file():
+                        warnings.append(
+                            f"原始参考文件缺失（槽位 {idx + 1}）：{safe_basename(raw_src)}"
+                        )
+                        continue
+                    if _is_under_reference_cache(src_path, self.base_dir):
+                        # Only processed cache WAV exists -> store as effective only!
+                        if not is_valid_effective_wav(src_path):
+                            warnings.append(
+                                f"缓存参考音频格式无效（槽位 {idx + 1}）：{safe_basename(raw_src)}"
+                            )
+                            continue
+                        try:
+                            eff_entry, eff_dest = store_bundle_media_atomic(
+                                bundle_dir,
+                                src_path,
+                                role="effective",
+                                source_name=src_path.name,
+                                denoise_applied=True,
+                                slot_index=idx,
+                            )
+                            _record_created_file(eff_dest)
+                            existing_eff_by_slot[idx] = (eff_entry, eff_dest)
+                        except (OSError, ValueError) as exc:
+                            msg = f"保留已处理参考音频失败（槽位 {idx + 1}）：{exc}"
+                            warnings.append(msg)
+                            fatal_errors.append(msg)
+                        continue
+                    try:
+                        orig_entry, orig_dest = store_bundle_media_atomic(
+                            bundle_dir,
+                            src_path,
+                            role="original",
+                            source_name=src_path.name,
+                            denoise_applied=False,
+                            slot_index=idx,
+                        )
+                        _record_created_file(orig_dest)
+                        orig_by_slot[idx] = (orig_entry, orig_dest)
+                    except (OSError, ValueError) as exc:
+                        msg = f"保存原始参考音频失败（槽位 {idx + 1}）：{exc}"
+                        warnings.append(msg)
+                        fatal_errors.append(msg)
+
+                # Materialize per-track effective reference WAVs aligned by slot index.
+                eff_by_slot: dict[int, tuple[dict[str, Any], Path]] = {}
+                if denoise_on:
+                    existing_eff_by_sha = {
+                        str(e.get("sha256") or ""): (e, p)
+                        for e, p in existing_eff_by_slot.values()
+                        if e.get("sha256")
+                    }
+                    for idx in range(slot_count):
+                        orig_pair = orig_by_slot.get(idx)
+                        src_sha = str(orig_pair[0]["sha256"]) if orig_pair is not None else ""
+                        raw_eff = raw_eff_sources[idx] if idx < len(raw_eff_sources) else ""
+                        raw_orig_str = raw_orig_sources[idx] if idx < len(raw_orig_sources) else ""
+
+                        # Prefer existing verified effective entry at the same slot first
+                        # when no replacement path was provided.
+                        if not raw_eff:
+                            if idx in existing_eff_by_slot:
+                                eff_by_slot[idx] = existing_eff_by_slot[idx]
+                            continue
+
+                        eff_path = Path(raw_eff)
+                        if not eff_path.is_file():
+                            if idx in existing_eff_by_slot:
+                                eff_by_slot[idx] = existing_eff_by_slot[idx]
+                            continue
+                        try:
+                            eff_sha = file_sha256(eff_path)
+                        except OSError as exc:
+                            msg = f"读取有效参考音频失败（槽位 {idx + 1}）：{exc}"
+                            warnings.append(msg)
+                            fatal_errors.append(msg)
+                            continue
+
+                        # Reuse an existing verified denoised effective entry when exact bytes match
+                        slot_existing = existing_eff_by_slot.get(idx)
+                        if slot_existing is not None and slot_existing[0].get("sha256") == eff_sha:
+                            reused_entry = dict(slot_existing[0])
+                            reused_entry["slot_index"] = idx
+                            if src_sha and not reused_entry.get("source_sha256"):
+                                reused_entry["source_sha256"] = src_sha
+                            eff_by_slot[idx] = (reused_entry, slot_existing[1])
+                            continue
+                        if eff_sha in existing_eff_by_sha:
+                            matched_entry, matched_path = existing_eff_by_sha[eff_sha]
+                            reused_entry = dict(matched_entry)
+                            reused_entry["slot_index"] = idx
+                            if src_sha and not reused_entry.get("source_sha256"):
+                                reused_entry["source_sha256"] = src_sha
+                            eff_by_slot[idx] = (reused_entry, matched_path)
+                            continue
+
+                        if not is_valid_effective_wav(eff_path):
+                            warnings.append(
+                                f"有效参考音频不是有效的 24kHz 单声道 PCM16 WAV（槽位 {idx + 1}）："
+                                f"{safe_basename(raw_eff)}"
+                            )
+                            continue
+                        distinct_from_missing_orig = (
+                            orig_pair is None
+                            and bool(raw_orig_str)
+                            and str(raw_orig_str) != str(raw_eff)
+                        )
+                        is_denoised = (
+                            _is_under_reference_cache(eff_path, self.base_dir)
+                            or (bool(src_sha) and eff_sha != src_sha)
+                            or distinct_from_missing_orig
+                        )
+                        if not is_denoised:
+                            warnings.append(
+                                f"有效参考音频尚未完成降噪处理（槽位 {idx + 1}）："
+                                f"{safe_basename(raw_eff)}"
+                            )
+                            continue
+                        try:
+                            stored_eff, stored_eff_path = store_bundle_media_atomic(
+                                bundle_dir,
+                                eff_path,
+                                role="effective",
+                                source_name=eff_path.name,
+                                denoise_applied=True,
+                                source_sha256=src_sha,
+                                slot_index=idx,
+                            )
+                            _record_created_file(stored_eff_path)
+                            eff_by_slot[idx] = (stored_eff, stored_eff_path)
+                        except (OSError, ValueError) as exc:
+                            msg = f"保存有效参考音频失败（槽位 {idx + 1}）：{exc}"
+                            warnings.append(msg)
+                            fatal_errors.append(msg)
+
+                    # Check cache for any original slot lacking a denoised effective entry.
+                    for idx in sorted(orig_by_slot):
+                        if idx in eff_by_slot:
+                            continue
+                        orig_entry, orig_p = orig_by_slot[idx]
+                        src_sha = str(orig_entry.get("sha256") or "")
+                        cached = reference_import.find_cached_output(
+                            orig_p, cache_dir, source_hash=src_sha
+                        )
+                        if cached is not None and is_valid_effective_wav(cached):
+                            with contextlib.suppress(OSError, ValueError):
+                                stored_eff, stored_eff_path = store_bundle_media_atomic(
+                                    bundle_dir,
+                                    cached,
+                                    role="effective",
+                                    source_name=str(orig_entry.get("source_name") or cached.name),
+                                    denoise_applied=True,
+                                    source_sha256=src_sha,
+                                    slot_index=idx,
+                                )
+                                _record_created_file(stored_eff_path)
+                                eff_by_slot[idx] = (stored_eff, stored_eff_path)
+
+                    # Keep verified existing effective entries at missing slots.
+                    for idx, pair in existing_eff_by_slot.items():
+                        if idx not in eff_by_slot and idx not in orig_by_slot:
+                            eff_by_slot[idx] = pair
+
+                orig_entries = [orig_by_slot[s][0] for s in sorted(orig_by_slot)]
+                eff_entries = [eff_by_slot[s][0] for s in sorted(eff_by_slot)]
+                combined_media = orig_entries + eff_entries
+                for entry in combined_media:
+                    rel = str(entry.get("rel_path") or "")
+                    if rel:
+                        ref_rels.add(rel)
+
+                all_slots = sorted(
+                    set(orig_by_slot)
+                    | set(eff_by_slot)
+                    | {
+                        idx
+                        for idx in range(len(raw_orig_sources))
+                        if raw_orig_sources[idx]
+                    }
+                )
+                missing_orig_indices = [
+                    idx
+                    for idx in all_slots
+                    if idx not in orig_by_slot
+                    and (
+                        idx in eff_by_slot
+                        or (idx < len(raw_orig_sources) and bool(raw_orig_sources[idx]))
+                    )
+                ]
+                # Only mark slots missing when there is actually a surviving effective
+                # entry or original path declaration that could not be materialized.
+                has_any_orig = bool(orig_by_slot)
+                has_any_eff = bool(eff_by_slot)
+                if not has_any_orig and not has_any_eff:
+                    # Nothing could be materialized from disk; preserve track unchanged
+                    # so migrate_voice_pack_bundle reports migrated=False + warnings.
+                    new_tracks.append(track)
+                    continue
+                legacy_missing = bool(track.original_missing_legacy) or (
+                    not has_any_orig and has_any_eff
+                )
+                partial_missing = bool(has_any_orig and missing_orig_indices)
+
+                if denoise_on:
+                    eff_file_strs = [
+                        str(p)
+                        for s in sorted(eff_by_slot)
+                        if (p := verify_bundle_media(bundle_dir, eff_by_slot[s][0])) is not None
+                    ]
+                else:
+                    eff_file_strs = [
+                        str(p)
+                        for s in sorted(orig_by_slot)
+                        if (p := verify_bundle_media(bundle_dir, orig_by_slot[s][0])) is not None
+                    ]
+                if has_any_orig and partial_missing:
+                    orig_file_strs = [
+                        str(orig_by_slot[s][1]) if s in orig_by_slot else ""
+                        for s in all_slots
+                    ]
+                elif has_any_orig:
+                    orig_file_strs = [str(orig_by_slot[s][1]) for s in sorted(orig_by_slot)]
+                else:
+                    orig_file_strs = list(track.original_file_paths)
+
+                new_tracks.append(
+                    track.model_copy(
+                        update={
+                            "managed_media": combined_media,
+                            "original_missing_legacy": legacy_missing,
+                            "partial_original_missing": partial_missing,
+                            "missing_original_indices": missing_orig_indices,
+                            "file_paths": eff_file_strs,
+                            "original_file_paths": orig_file_strs,
+                        }
+                    )
+                )
+
+            if strict_media and fatal_errors:
+                raise ValueError(
+                    "声线音频未能完整入包（原索引与已有资产未改动）：" + "；".join(fatal_errors)
+                )
+
+            # Sync confirmed frozen features into voices/<id>/features/ (authoritative durable copy)
+            bundle_feat_dir = bundle_dir / "features"
+            for meta in (pack.frozen_profiles or {}).values():
+                if not isinstance(meta, dict):
+                    continue
+                fid = str(meta.get("feature_id") or "").strip().lower()
+                if not fid:
+                    continue
+                ref_fids.add(fid)
+                try:
+                    bundle_fp = frozen_feature_path(bundle_feat_dir, fid)
+                    runtime_fp = frozen_feature_path(runtime_feat_dir, fid)
+                except FrozenFeatureError:
+                    continue
+                if bundle_fp.is_file() and not bundle_fp.is_symlink():
+                    with contextlib.suppress(FrozenFeatureError, OSError):
+                        load_and_verify_frozen_feature(bundle_fp)
+                        if not read_only and not runtime_fp.is_file():
+                            copy_or_hardlink_file(bundle_fp, runtime_fp)
+                            _record_created_file(runtime_fp)
+                        continue
+                if runtime_fp.is_file() and not runtime_fp.is_symlink():
+                    with contextlib.suppress(FrozenFeatureError, OSError):
+                        load_and_verify_frozen_feature(runtime_fp)
+                        copy_or_hardlink_file(runtime_fp, bundle_fp)
+                        _record_created_file(bundle_fp)
+                        continue
+                warnings.append(f"固定声线特征文件缺失：{fid}")
+
+            updated_pack = pack.model_copy(update={"tracks": new_tracks})
+            if not read_only:
+                if bundle_dir.is_dir():
+                    gc_orphan_bundle_files(bundle_dir, ref_rels, ref_fids)
+                sanitized_manifest = _sanitize_voice_pack_for_transfer(
+                    updated_pack, include_assets=True
+                )
+                manifest_payload = {
+                    "schema_version": 3,
+                    "kind": "openvts_voice_bundle",
+                    "voice_pack": sanitized_manifest.model_dump(mode="json"),
+                }
+                manifest_path = bundle_dir / _VOICEPACK_MANIFEST_NAME
+                _atomic_write_text(
+                    manifest_path,
+                    json.dumps(manifest_payload, ensure_ascii=False, indent=2),
+                )
+                _record_created_file(manifest_path)
+            if _rollback_out is not None:
+                _rollback_out.append(_rollback_new_files)
+            return updated_pack, warnings
+        except Exception:
+            _rollback_new_files()
+            raise
+
+    def migrate_voice_pack_bundle(
+        self, voice_id: str
+    ) -> tuple[VoicePack | None, bool, list[str]]:
+        """Losslessly migrate an older voice pack into ``voices/<voice_id>/`` on demand.
+
+        Never fakes success: missing legacy source files are returned in ``warnings``.
+        """
+        pack = self.get_voice_pack(voice_id)
+        if pack is None:
+            return None, False, [f"找不到声线：{voice_id}"]
+        has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
+        if not has_files and not pack.frozen_profiles:
+            return pack, False, []
+        migrated_pack, warnings = self._materialize_voice_bundle(pack, strict_media=False)
+        changed = migrated_pack != pack
+        if changed:
+            path = self._voice_path(migrated_pack.id)
+            _atomic_write_text(
+                path,
+                json.dumps(migrated_pack.model_dump(mode="json"), ensure_ascii=False, indent=2),
+            )
+        return migrated_pack, changed, warnings
+
+    def save_voice_pack(self, pack: VoicePack, *, materialize_bundle: bool = True) -> Path:
         if pack.id in BUILTIN_VOICE_IDS and not pack.is_builtin:
             raise BuiltinAssetError(
                 f"基础内置声线「{pack.name}」保存时必须保留内置标记。"
@@ -618,9 +1291,23 @@ class AssetRepository:
             raise BuiltinAssetError(
                 f"内置声线「{existing.name}」保存时必须保留内置标记。"
             )
-        path = self._voice_path(pack.id)
-        payload = json.dumps(pack.model_dump(mode="json"), ensure_ascii=False, indent=2)
-        return _atomic_write_text(path, payload)
+        target_pack = pack
+        has_bundle = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks) or bool(
+            pack.frozen_profiles
+        )
+        if materialize_bundle and has_bundle:
+            target_pack, _warnings = self._materialize_voice_bundle(pack, strict_media=True)
+        path = self._voice_path(target_pack.id)
+        payload = json.dumps(target_pack.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        saved_path = _atomic_write_text(path, payload)
+        if materialize_bundle and not has_bundle:
+            from openvts_live.storage.voice_assets import remove_voice_bundle_dir
+
+            safe_id = _validate_asset_id(target_pack.id, "voice")
+            remove_voice_bundle_dir(self.voices_dir / safe_id)
+            with contextlib.suppress(Exception):
+                self.gc_orphan_frozen_features()
+        return saved_path
 
     def remove_voice_pack_override(self, voice_id: str) -> bool:
         """Remove a saved user override for a base built-in voice pack."""
@@ -632,6 +1319,92 @@ class AssetRepository:
         path.unlink()
         return True
 
+    def frozen_features_dir(self) -> Path:
+        """Return the protected content-addressed frozen voice features directory."""
+        from openvts_live.tts.voice_features import frozen_features_dir
+
+        return frozen_features_dir(self.base_dir)
+
+    def _referenced_frozen_feature_ids(self) -> set[str]:
+        """Collect every ``feature_id`` still referenced by persisted voice packs."""
+        active_ids: set[str] = set()
+        for file_path in sorted(self.voices_dir.glob("*.json")):
+            try:
+                raw = json.loads(file_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            frozen_map = raw.get("frozen_profiles")
+            if not isinstance(frozen_map, dict):
+                continue
+            for meta in frozen_map.values():
+                if not isinstance(meta, dict):
+                    continue
+                fid = str(meta.get("feature_id") or "").strip().lower()
+                if fid:
+                    active_ids.add(fid)
+        return active_ids
+
+    def gc_orphan_frozen_features(self) -> list[Path]:
+        """Remove ``.ovts_voice.npz`` blobs no longer referenced by any voice pack."""
+        from openvts_live.tts.voice_features import gc_orphan_features
+
+        return gc_orphan_features(
+            self.frozen_features_dir(),
+            self._referenced_frozen_feature_ids(),
+        )
+
+    def update_voice_pack_frozen_profile(
+        self,
+        voice_id: str,
+        engine_family: str,
+        feature_ref_dict: dict[str, Any],
+        *,
+        expected_recipe_digest: str | None = None,
+    ) -> VoicePack | None:
+        """Atomically persist a frozen profile on an existing pack if still matching.
+
+        Returns the updated pack, or ``None`` if the pack was deleted or its
+        current file-track recipe no longer matches ``expected_recipe_digest``.
+        """
+        from openvts_live.storage.voice_assets import has_declared_file_tracks
+
+        pack = self.get_voice_pack(voice_id)
+        if pack is None:
+            return None
+        if not has_declared_file_tracks(pack):
+            logger.info(
+                "Skipping frozen profile write-back for builtin-only voice %s",
+                voice_id,
+            )
+            return None
+        if expected_recipe_digest:
+            from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+            from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+            from openvts_live.tts.voice_features import compute_recipe_digest
+
+            tracks = QwenTTSEngine._extract_file_tracks(pack)
+            live_digest = (
+                compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
+                if tracks
+                else ""
+            )
+            if live_digest != expected_recipe_digest:
+                logger.info(
+                    "Skipping stale frozen profile write-back for voice %s "
+                    "(expected=%s live=%s)",
+                    voice_id,
+                    expected_recipe_digest,
+                    live_digest,
+                )
+                return None
+        next_profiles = dict(pack.frozen_profiles or {})
+        next_profiles[str(engine_family)] = dict(feature_ref_dict)
+        updated = pack.model_copy(update={"frozen_profiles": next_profiles})
+        self.save_voice_pack(updated)
+        return updated
+
     def delete_voice_pack(self, voice_id: str) -> bool:
         if voice_id in BUILTIN_VOICE_IDS:
             raise BuiltinAssetError("内置声线为只读，无法删除。")
@@ -640,31 +1413,539 @@ class AssetRepository:
             raise BuiltinAssetError(f"内置声线「{existing.name}」为只读，无法删除。")
         safe_id = _validate_asset_id(voice_id, "voice")
         path = self.voices_dir / f"{safe_id}.json"
-        if not path.exists():
+        bundle_dir = self.voices_dir / safe_id
+        existed = path.exists() or bundle_dir.exists()
+        if not existed:
             return False
-        path.unlink()
+        path.unlink(missing_ok=True)
+        from openvts_live.storage.voice_assets import remove_voice_bundle_dir
+
+        remove_voice_bundle_dir(bundle_dir)
         sidecar = self.base_dir / "voicepacks" / f"{safe_id}.voicepack.json"
         sidecar.unlink(missing_ok=True)
+        try:
+            self.gc_orphan_frozen_features()
+        except Exception:
+            logger.debug("Orphan frozen feature GC skipped", exc_info=True)
         return True
 
-    def export_voice_pack(self, voice_id: str, dest_path: str | Path) -> Path:
-        """Export a VoicePack as ``.voicepack`` zip (or JSON) without raw reference audio."""
+    def _collect_portable_voice_assets(
+        self, pack: VoicePack
+    ) -> tuple[VoicePack, dict[str, list[dict[str, Any]]], bool]:
+        """Materialize and collect verified raw originals, effective WAVs, and features."""
+        from openvts_live.storage.voice_assets import (
+            MAX_PORTABLE_BUNDLE_BYTES,
+            file_sha256,
+            has_declared_file_tracks,
+            verify_bundle_media,
+        )
+        from openvts_live.tts.voice_features import (
+            FrozenFeatureError,
+            frozen_feature_path,
+            load_and_verify_frozen_feature,
+        )
+
+        has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
+        if not has_files and not pack.frozen_profiles:
+            return pack, {"media": [], "features": []}, False
+
+        rollback_cbs: list[Any] = []
+        materialized, _warnings = self._materialize_voice_bundle(
+            pack,
+            strict_media=True,
+            read_only=True,
+            _rollback_out=rollback_cbs,
+        )
+        try:
+            bundle_dir = self.voice_bundle_dir(materialized.id)
+            media_items: list[dict[str, Any]] = []
+            seen_rels: set[str] = set()
+            total_bytes = 0
+            for track in materialized.tracks:
+                if track.source_type != VoiceTrackSourceType.FILES:
+                    continue
+                for entry in track.managed_media or ():
+                    if not isinstance(entry, dict):
+                        continue
+                    rel = str(entry.get("rel_path") or "")
+                    if not rel or rel in seen_rels:
+                        continue
+                    verified = verify_bundle_media(bundle_dir, entry)
+                    if verified is None:
+                        raise ValueError(f"完整导出失败：托管音频文件缺失或已损坏（{rel}）。")
+                    try:
+                        raw = verified.read_bytes()
+                    except OSError as exc:
+                        raise ValueError(
+                            f"完整导出失败：无法读取托管音频文件（{rel}）：{exc}"
+                        ) from exc
+                    total_bytes += len(raw)
+                    if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                        raise ValueError(
+                            f"声线导出包总大小超过上限（{MAX_PORTABLE_BUNDLE_BYTES} 字节）。"
+                        )
+                    seen_rels.add(rel)
+                    media_item: dict[str, Any] = {
+                        "rel_path": rel,
+                        "role": str(entry.get("role") or "effective"),
+                        "blob_id": str(entry.get("blob_id") or entry.get("sha256") or ""),
+                        "ext": str(entry.get("ext") or ""),
+                        "sha256": str(entry.get("sha256") or ""),
+                        "size_bytes": len(raw),
+                        "source_name": str(entry.get("source_name") or ""),
+                        "denoise_applied": bool(entry.get("denoise_applied", False)),
+                        "source_sha256": str(entry.get("source_sha256") or ""),
+                        "bytes": raw,
+                    }
+                    raw_slot = entry.get("slot_index")
+                    if (
+                        isinstance(raw_slot, int)
+                        and not isinstance(raw_slot, bool)
+                        and raw_slot >= 0
+                    ):
+                        media_item["slot_index"] = int(raw_slot)
+                    media_items.append(media_item)
+
+            feature_items: list[dict[str, Any]] = []
+            seen_fids: set[str] = set()
+            bundle_feat_dir = bundle_dir / "features"
+            for meta in (materialized.frozen_profiles or {}).values():
+                if not isinstance(meta, dict):
+                    continue
+                fid = str(meta.get("feature_id") or "").strip().lower()
+                if not fid or fid in seen_fids:
+                    continue
+                try:
+                    fp = frozen_feature_path(bundle_feat_dir, fid)
+                    load_and_verify_frozen_feature(fp)
+                except FrozenFeatureError as exc:
+                    raise ValueError(
+                        f"完整导出失败：固定声线特征缺失或已损坏（{fid}）。"
+                    ) from exc
+                try:
+                    raw = fp.read_bytes()
+                except OSError as exc:
+                    raise ValueError(
+                        f"完整导出失败：无法读取固定声线特征文件（{fid}）：{exc}"
+                    ) from exc
+                total_bytes += len(raw)
+                if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                    raise ValueError(
+                        f"声线导出包总大小超过上限（{MAX_PORTABLE_BUNDLE_BYTES} 字节）。"
+                    )
+                seen_fids.add(fid)
+                feature_items.append(
+                    {
+                        "rel_path": f"features/{fp.name}",
+                        "feature_id": fid,
+                        "sha256": file_sha256(fp),
+                        "size_bytes": len(raw),
+                        "bytes": raw,
+                    }
+                )
+            has_any = bool(media_items or feature_items)
+            if not has_any and (
+                has_declared_file_tracks(materialized) or materialized.frozen_profiles
+            ):
+                raise ValueError(
+                    "完整导出失败：当前声线缺少可导出的参考音频与固定特征；"
+                    "请补齐素材或显式选择「仅导出配置」。"
+                )
+            return materialized, {"media": media_items, "features": feature_items}, has_any
+        finally:
+            for cb in rollback_cbs:
+                cb()
+
+    def voice_pack_has_portable_assets(self, voice_id: str) -> bool:
+        """Return True when ``voice_id`` contains reusable file audio or frozen features."""
+        pack = self.get_voice_pack(voice_id)
+        if pack is None:
+            return False
+        return bool(pack.frozen_profiles) or any(
+            t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks
+        )
+
+    def _serialize_portable_assets_b64(
+        self, assets: dict[str, list[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        from openvts_live.storage.voice_assets import encode_b64
+
+        return {
+            "schema_version": 1,
+            "media": [
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k != "bytes"
+                }
+                | {"data_b64": encode_b64(item["bytes"])}
+                for item in assets.get("media", [])
+            ],
+            "features": [
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k != "bytes"
+                }
+                | {"data_b64": encode_b64(item["bytes"])}
+                for item in assets.get("features", [])
+            ],
+        }
+
+    def _validate_portable_assets_b64(
+        self, raw_assets: Any
+    ) -> dict[str, list[dict[str, Any]]]:
+        from openvts_live.storage.voice_assets import (
+            MAX_BUNDLE_ENTRIES,
+            MAX_PORTABLE_BUNDLE_BYTES,
+            decode_b64_checked,
+            validate_archive_member_path,
+        )
+
+        if raw_assets is None:
+            return {"media": [], "features": []}
+        if not isinstance(raw_assets, dict):
+            raise ValueError("内嵌声线资源格式无效。")
+        media_raw = raw_assets.get("media") or []
+        feat_raw = raw_assets.get("features") or []
+        if not isinstance(media_raw, list) or not isinstance(feat_raw, list):
+            raise ValueError("内嵌声线资源列表格式无效。")
+        if len(media_raw) + len(feat_raw) > MAX_BUNDLE_ENTRIES:
+            raise ValueError("内嵌声线资源数量超过上限。")
+
+        total_bytes = 0
+        media_out: list[dict[str, Any]] = []
+        for item in media_raw:
+            if not isinstance(item, dict):
+                raise ValueError("内嵌音频条目无效。")
+            rel = validate_archive_member_path(str(item.get("rel_path") or ""))
+            payload = decode_b64_checked(item.get("data_b64"))
+            total_bytes += len(payload)
+            if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                raise ValueError("内嵌声线资源总大小超过上限。")
+            media_out.append(
+                {
+                    **{k: v for k, v in item.items() if k != "data_b64"},
+                    "rel_path": rel,
+                    "bytes": payload,
+                }
+            )
+
+        feat_out: list[dict[str, Any]] = []
+        for item in feat_raw:
+            if not isinstance(item, dict):
+                raise ValueError("内嵌特征条目无效。")
+            rel = validate_archive_member_path(
+                str(item.get("rel_path") or ""), expected_prefix="features"
+            )
+            payload = decode_b64_checked(item.get("data_b64"))
+            total_bytes += len(payload)
+            if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                raise ValueError("内嵌声线资源总大小超过上限。")
+            feat_out.append(
+                {
+                    **{k: v for k, v in item.items() if k != "data_b64"},
+                    "rel_path": rel,
+                    "bytes": payload,
+                }
+            )
+
+        self._verify_portable_asset_blobs({"media": media_out, "features": feat_out})
+        return {"media": media_out, "features": feat_out}
+
+    @staticmethod
+    def _verify_portable_asset_blobs(assets: dict[str, list[dict[str, Any]]]) -> None:
+        """Verify SHA-256 on every media blob and ``allow_pickle=False`` integrity on features."""
+        import hashlib
+
+        from openvts_live.storage.voice_assets import validate_archive_member_path
+        from openvts_live.tts.voice_features import load_and_verify_frozen_feature
+
+        for item in assets.get("media", []):
+            rel = validate_archive_member_path(str(item.get("rel_path") or ""))
+            data = item.get("bytes")
+            if not isinstance(data, (bytes, bytearray)) or not data:
+                raise ValueError(f"导出包音频文件为空：{rel}")
+            actual_sha = hashlib.sha256(data).hexdigest()
+            expected_sha = str(item.get("sha256") or item.get("blob_id") or "").strip().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValueError(f"导出包音频完整性校验失败：{rel}")
+            expected_size = item.get("size_bytes")
+            if expected_size is not None and int(expected_size) != len(data):
+                raise ValueError(f"导出包音频大小不匹配：{rel}")
+
+        for item in assets.get("features", []):
+            rel = validate_archive_member_path(
+                str(item.get("rel_path") or ""), expected_prefix="features"
+            )
+            data = item.get("bytes")
+            if not isinstance(data, (bytes, bytearray)) or not data:
+                raise ValueError(f"导出包特征文件为空：{rel}")
+            actual_sha = hashlib.sha256(data).hexdigest()
+            expected_sha = str(item.get("sha256") or "").strip().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValueError(f"导出包特征完整性校验失败：{rel}")
+            fd, tmp_name = tempfile.mkstemp(prefix=".ovts_verify_", suffix=".npz")
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                load_and_verify_frozen_feature(tmp_path)
+            finally:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+
+    def install_portable_voice_assets(
+        self,
+        pack: VoicePack,
+        assets: dict[str, list[dict[str, Any]]] | None,
+    ) -> VoicePack:
+        """Install verified portable media and features into ``voices/<pack.id>/``."""
+        if not assets or (not assets.get("media") and not assets.get("features")):
+            return pack
+        from openvts_live.storage.voice_assets import (
+            VOICE_BUNDLE_SUBDIRS,
+            copy_or_hardlink_file,
+            store_bundle_media_bytes_atomic,
+            validate_archive_member_path,
+        )
+        from openvts_live.tts.voice_features import frozen_feature_path
+
+        self._verify_portable_asset_blobs(assets)
+        bundle_dir = self.voice_bundle_dir(pack.id)
+        runtime_feat_dir = self.frozen_features_dir()
+
+        def _norm_key(p: Path) -> str:
+            return os.path.normcase(os.path.abspath(str(p)))
+
+        preexisting_files: set[str] = set()
+        preexisting_dirs: set[str] = set()
+        if bundle_dir.exists() and not bundle_dir.is_symlink() and bundle_dir.is_dir():
+            preexisting_dirs.add(_norm_key(bundle_dir))
+            for root, dirs, files in os.walk(bundle_dir):
+                root_p = Path(root)
+                for dname in dirs:
+                    preexisting_dirs.add(_norm_key(root_p / dname))
+                for fname in files:
+                    preexisting_files.add(_norm_key(root_p / fname))
+        if (
+            runtime_feat_dir.exists()
+            and not runtime_feat_dir.is_symlink()
+            and runtime_feat_dir.is_dir()
+        ):
+            preexisting_dirs.add(_norm_key(runtime_feat_dir))
+            for fp in runtime_feat_dir.iterdir():
+                if fp.is_file() and not fp.is_symlink():
+                    preexisting_files.add(_norm_key(fp))
+
+        newly_written: list[Path] = []
+        newly_written_keys: set[str] = set()
+
+        def _record_created(path: Path) -> None:
+            key = _norm_key(path)
+            if key not in preexisting_files and key not in newly_written_keys:
+                newly_written_keys.add(key)
+                newly_written.append(path)
+
+        def _rollback_install() -> None:
+            for created in reversed(newly_written):
+                if _norm_key(created) in preexisting_files:
+                    continue
+                with contextlib.suppress(OSError):
+                    created.unlink(missing_ok=True)
+            if bundle_dir.is_dir() and not bundle_dir.is_symlink():
+                for sub in VOICE_BUNDLE_SUBDIRS:
+                    sub_dir = bundle_dir / sub
+                    if _norm_key(sub_dir) not in preexisting_dirs and sub_dir.is_dir():
+                        with contextlib.suppress(OSError):
+                            sub_dir.rmdir()
+                if _norm_key(bundle_dir) not in preexisting_dirs:
+                    with contextlib.suppress(OSError):
+                        bundle_dir.rmdir()
+
+        stored_by_rel: dict[str, tuple[dict[str, Any], Path]] = {}
+        try:
+            for item in assets.get("media", []):
+                rel = validate_archive_member_path(str(item["rel_path"]))
+                role = "effective" if rel.startswith("effective/") else "original"
+                ext = str(item.get("ext") or Path(rel).suffix)
+                raw_slot = item.get("slot_index")
+                slot_val = (
+                    int(raw_slot)
+                    if isinstance(raw_slot, int)
+                    and not isinstance(raw_slot, bool)
+                    and raw_slot >= 0
+                    else None
+                )
+                entry, dest = store_bundle_media_bytes_atomic(
+                    bundle_dir,
+                    bytes(item["bytes"]),
+                    role=role,
+                    ext=ext,
+                    expected_sha256=str(item.get("sha256") or item.get("blob_id") or "") or None,
+                    source_name=str(item.get("source_name") or ""),
+                    denoise_applied=bool(item.get("denoise_applied", False)),
+                    source_sha256=str(item.get("source_sha256") or ""),
+                    slot_index=slot_val,
+                )
+                _record_created(dest)
+                stored_by_rel[rel] = (entry, dest)
+
+            feat_dir = bundle_dir / "features"
+            if assets.get("features"):
+                feat_dir.mkdir(parents=True, exist_ok=True)
+            for item in assets.get("features", []):
+                rel = validate_archive_member_path(
+                    str(item["rel_path"]), expected_prefix="features"
+                )
+                fname = rel.split("/", 1)[1]
+                fid = fname[: -len(".ovts_voice.npz")].lower()
+                dest = frozen_feature_path(feat_dir, fid)
+                _atomic_write_bytes(dest, bytes(item["bytes"]))
+                _record_created(dest)
+                runtime_dest = frozen_feature_path(runtime_feat_dir, fid)
+                copy_or_hardlink_file(dest, runtime_dest)
+                _record_created(runtime_dest)
+        except Exception:
+            _rollback_install()
+            raise
+
+        # Bind pack tracks to the newly installed local bundle paths preserving slot alignment.
+        from openvts_live.storage.voice_assets import is_valid_effective_wav
+
+        new_tracks = []
+        for track in pack.tracks:
+            if track.source_type != VoiceTrackSourceType.FILES:
+                new_tracks.append(track)
+                continue
+            denoise_on = bool(getattr(track, "denoise", True))
+            rebuilt_media: list[dict[str, Any]] = []
+            orig_by_slot: dict[int, Path] = {}
+            eff_by_slot: dict[int, Path] = {}
+            next_orig = 0
+            next_eff = 0
+            for entry in track.managed_media or ():
+                if not isinstance(entry, dict):
+                    continue
+                rel = str(entry.get("rel_path") or "")
+                hit = stored_by_rel.get(rel)
+                if hit is None:
+                    continue
+                stored_entry, stored_path = hit
+                stored_entry = dict(stored_entry)
+                if stored_entry["role"] == "original":
+                    slot = _entry_slot_index(entry, next_orig)
+                    next_orig = max(next_orig + 1, slot + 1)
+                    stored_entry["slot_index"] = slot
+                    orig_by_slot[slot] = stored_path
+                    rebuilt_media.append(stored_entry)
+                else:
+                    slot = _entry_slot_index(entry, next_eff)
+                    next_eff = max(next_eff + 1, slot + 1)
+                    stored_entry["slot_index"] = slot
+                    if (
+                        not denoise_on
+                        or (
+                            bool(stored_entry.get("denoise_applied", False))
+                            and is_valid_effective_wav(stored_path)
+                        )
+                    ):
+                        eff_by_slot[slot] = stored_path
+                    rebuilt_media.append(stored_entry)
+            all_slots = sorted(set(orig_by_slot) | set(eff_by_slot))
+            missing_indices = [
+                s for s in all_slots if s not in orig_by_slot and s in eff_by_slot
+            ]
+            partial_missing = bool(orig_by_slot and missing_indices)
+            if orig_by_slot and partial_missing:
+                orig_paths = [
+                    str(orig_by_slot[s]) if s in orig_by_slot else ""
+                    for s in all_slots
+                ]
+            else:
+                orig_paths = [str(orig_by_slot[s]) for s in sorted(orig_by_slot)]
+            active_paths = (
+                [str(eff_by_slot[s]) for s in sorted(eff_by_slot)]
+                if denoise_on
+                else [str(orig_by_slot[s]) for s in sorted(orig_by_slot)]
+            )
+            new_tracks.append(
+                track.model_copy(
+                    update={
+                        "managed_media": rebuilt_media,
+                        "file_paths": active_paths,
+                        "original_file_paths": orig_paths,
+                        "original_missing_legacy": (
+                            bool(track.original_missing_legacy)
+                            or (not orig_by_slot and bool(eff_by_slot))
+                        ),
+                        "partial_original_missing": partial_missing,
+                        "missing_original_indices": missing_indices,
+                    }
+                )
+            )
+        return pack.model_copy(update={"tracks": new_tracks})
+
+    def export_voice_pack(
+        self,
+        voice_id: str,
+        dest_path: str | Path,
+        *,
+        include_assets: bool = True,
+    ) -> Path:
+        """Export a VoicePack as a self-contained ``.voicepack`` zip (or JSON).
+
+        Default ``include_assets=True`` bundles raw originals (incl. pseudo-WAV),
+        per-track effective WAVs, and confirmed frozen features with relative
+        bundle paths only (zero host paths, unrelated files, or secrets).
+        Pass ``include_assets=False`` for config-only compatibility.
+        """
         pack = self.get_voice_pack(voice_id)
         if pack is None:
             raise FileNotFoundError(f"找不到声线包：{voice_id}")
-        sanitized = _sanitize_voice_pack_for_transfer(pack)
-        manifest_text = json.dumps(sanitized.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        has_assets = False
+        if include_assets:
+            pack, assets, has_assets = self._collect_portable_voice_assets(pack)
+        sanitized = _sanitize_voice_pack_for_transfer(
+            pack, include_assets=bool(include_assets and has_assets)
+        )
+        manifest_obj = sanitized.model_dump(mode="json")
+        if include_assets and has_assets:
+            manifest_obj["portable_format"] = 3
+            manifest_obj["includes_voice_assets"] = True
+            manifest_obj["assets_manifest"] = [
+                {k: v for k, v in item.items() if k != "bytes"}
+                for item in (assets["media"] + assets["features"])
+            ]
 
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.suffix.lower() == ".json":
+            from openvts_live.storage.voice_assets import MAX_PORTABLE_TEXT_FILE_BYTES
+
+            if include_assets and has_assets:
+                manifest_obj["portable_assets"] = self._serialize_portable_assets_b64(assets)
+            manifest_text = json.dumps(manifest_obj, ensure_ascii=False, indent=2)
+            encoded_len = len(manifest_text.encode("utf-8"))
+            if encoded_len > MAX_PORTABLE_TEXT_FILE_BYTES:
+                raise ValueError(
+                    f"导出文件过大（{encoded_len} 字节，超过上限 "
+                    f"{MAX_PORTABLE_TEXT_FILE_BYTES} 字节）。"
+                )
             return _atomic_write_text(target, manifest_text)
 
+        manifest_text = json.dumps(manifest_obj, ensure_ascii=False, indent=2)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
         os.close(fd)
         try:
             with zipfile.ZipFile(tmp_name, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr(_VOICEPACK_MANIFEST_NAME, manifest_text)
+                if include_assets and has_assets:
+                    for item in assets["media"]:
+                        zf.writestr(item["rel_path"], item["bytes"])
+                    for item in assets["features"]:
+                        zf.writestr(item["rel_path"], item["bytes"])
             os.replace(tmp_name, target)
         except Exception:
             with contextlib.suppress(OSError):
@@ -672,38 +1953,130 @@ class AssetRepository:
             raise
         return target
 
-    def parse_voice_pack_file(self, src_path: str | Path) -> VoicePack:
-        """Read a .voicepack zip or .voice.json file without persisting it."""
+    def parse_voice_pack_bundle(self, src_path: str | Path) -> dict[str, Any]:
+        """Read and verify a ``.voicepack`` zip or JSON file without modifying the repo."""
+        from openvts_live.storage.voice_assets import (
+            MAX_BUNDLE_ENTRIES,
+            MAX_PORTABLE_BUNDLE_BYTES,
+            MAX_PORTABLE_FILE_BYTES,
+            MAX_PORTABLE_TEXT_FILE_BYTES,
+            validate_archive_member_path,
+        )
+
         source = Path(src_path)
-        _ensure_import_file_size(source)
+        try:
+            size = source.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"无法读取导入文件：{exc}") from exc
+        if size > MAX_PORTABLE_TEXT_FILE_BYTES:
+            raise ValueError(
+                f"导入文件过大（{size} 字节，超过上限 {MAX_PORTABLE_TEXT_FILE_BYTES} 字节）。"
+            )
+        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
         try:
             if zipfile.is_zipfile(source):
                 with zipfile.ZipFile(source, "r") as zf:
-                    names = set(zf.namelist())
+                    infos = zf.infolist()
+                    if len(infos) > MAX_BUNDLE_ENTRIES:
+                        raise ValueError("声线包内文件数量超过安全上限。")
+                    names = {info.filename for info in infos if not info.is_dir()}
                     if _VOICEPACK_MANIFEST_NAME in names:
-                        raw_text = _read_zip_member_text(zf, _VOICEPACK_MANIFEST_NAME)
+                        manifest_name = _VOICEPACK_MANIFEST_NAME
                     else:
                         json_candidates = [
                             n for n in sorted(names) if n.lower().endswith(".json")
                         ]
                         if not json_candidates:
                             raise ValueError("声线包缺少 manifest.json")
-                        raw_text = _read_zip_member_text(zf, json_candidates[0])
+                        manifest_name = json_candidates[0]
+                    total_uncompressed = 0
+                    for info in infos:
+                        if info.is_dir():
+                            continue
+                        # Reject symlinks inside zip (Unix mode bits 0120000).
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            raise ValueError("声线包内不允许包含符号链接。")
+                        if info.filename == manifest_name:
+                            continue
+                        total_uncompressed += int(info.file_size)
+                        if (
+                            info.file_size > MAX_PORTABLE_FILE_BYTES
+                            or total_uncompressed > MAX_PORTABLE_BUNDLE_BYTES
+                        ):
+                            raise ValueError("声线包解压后大小超过安全上限。")
+                    raw_text = _read_zip_member_text(zf, manifest_name)
+                    raw = json.loads(raw_text)
+                    if not isinstance(raw, dict):
+                        raise ValueError("声线 manifest 必须是对象。")
+                    manifest_by_rel = {
+                        str(entry.get("rel_path") or ""): entry
+                        for entry in (raw.get("assets_manifest") or [])
+                        if isinstance(entry, dict)
+                    }
+                    expected_rels = set(manifest_by_rel.keys())
+                    for name in sorted(names):
+                        if name == manifest_name:
+                            continue
+                        safe_rel = validate_archive_member_path(name)
+                        meta = manifest_by_rel.get(safe_rel, {})
+                        data = zf.read(name)
+                        if safe_rel.startswith("features/"):
+                            assets["features"].append({**meta, "rel_path": safe_rel, "bytes": data})
+                        else:
+                            assets["media"].append({**meta, "rel_path": safe_rel, "bytes": data})
+                    present_rels = {
+                        i["rel_path"] for i in (assets["media"] + assets["features"])
+                    }
+                    missing = expected_rels - present_rels
+                    if missing:
+                        raise ValueError(f"声线包缺少声明的资源文件：{', '.join(sorted(missing))}")
+                    self._verify_portable_asset_blobs(assets)
             else:
                 raw_text = source.read_text(encoding="utf-8")
-            raw = json.loads(raw_text)
+                raw = json.loads(raw_text)
+                if not isinstance(raw, dict):
+                    raise ValueError("声线文件顶层必须是对象。")
+                if "portable_assets" in raw:
+                    assets = self._validate_portable_assets_b64(raw.get("portable_assets"))
+                elif size > MAX_IMPORT_FILE_BYTES:
+                    raise ValueError(
+                        f"导入文件过大（{size} 字节，超过上限 {MAX_IMPORT_FILE_BYTES} 字节）。"
+                    )
+            has_assets = bool(assets["media"] or assets["features"])
+            pack_raw = {
+                k: v
+                for k, v in raw.items()
+                if k
+                not in (
+                    "portable_format",
+                    "includes_voice_assets",
+                    "assets_manifest",
+                    "portable_assets",
+                )
+            }
             pack = _sanitize_voice_pack_for_transfer(
-                VoicePack.model_validate(raw),
+                VoicePack.model_validate(pack_raw),
                 force_custom=True,
+                include_assets=has_assets,
             )
             _validate_asset_id(pack.id, "voice")
-            return pack
+            return {
+                "pack": pack,
+                "assets": assets,
+                "includes_voice_assets": has_assets,
+            }
         except Exception as exc:
             raise ValueError(f"声线文件格式无效：{exc}") from exc
 
+    def parse_voice_pack_file(self, src_path: str | Path) -> VoicePack:
+        """Read a .voicepack zip or .voice.json file without persisting it."""
+        return self.parse_voice_pack_bundle(src_path)["pack"]
+
     def import_voice_pack(self, src_path: str | Path, *, overwrite: bool = False) -> VoicePack:
-        """Import a ``.voicepack`` zip or JSON file with raw audio paths stripped."""
-        pack = self.parse_voice_pack_file(src_path)
+        """Import a ``.voicepack`` zip or JSON file, restoring bundled originals & features."""
+        bundle = self.parse_voice_pack_bundle(src_path)
+        pack: VoicePack = bundle["pack"]
+        assets: dict[str, list[dict[str, Any]]] = bundle["assets"]
         all_packs = self.list_voice_packs()
         existing_ids = {item.id for item in all_packs}
         builtin_ids = {item.id for item in all_packs if item.is_builtin}
@@ -713,8 +2086,20 @@ class AssetRepository:
             base_id = f"custom_{pack.id}" if pack.id in builtin_ids else pack.id
             candidate = _next_available_id(base_id, blocked)
             pack = pack.model_copy(update={"id": candidate, "is_builtin": False})
-        self.save_voice_pack(pack)
-        return pack
+        if assets.get("media") or assets.get("features"):
+            try:
+                pack = self.install_portable_voice_assets(pack, assets)
+                self.save_voice_pack(pack, materialize_bundle=True)
+            except Exception:
+                from openvts_live.storage.voice_assets import remove_voice_bundle_dir
+
+                if pack.id not in existing_ids:
+                    remove_voice_bundle_dir(self.voices_dir / pack.id)
+                self.gc_orphan_frozen_features()
+                raise
+        else:
+            self.save_voice_pack(pack, materialize_bundle=False)
+        return self._resolve_voice_pack_references(pack)
 
     def copy_voice_pack(self, voice_id: str, new_name: str) -> VoicePack:
         original = self.get_voice_pack(voice_id)
@@ -726,16 +2111,23 @@ class AssetRepository:
         existing_names = [item.name for item in self.list_voice_packs()]
         if any(name.strip().lower() == cleaned.lower() for name in existing_names):
             raise ValueError(f"已存在同名声音「{cleaned}」，请换一个名字避免混淆。")
+        new_id = self.generate_id("voice")
+        src_bundle = self.voice_bundle_dir(voice_id)
+        dst_bundle = self.voice_bundle_dir(new_id)
+        if src_bundle.is_dir():
+            from openvts_live.storage.voice_assets import copy_voice_bundle_dir
+
+            copy_voice_bundle_dir(src_bundle, dst_bundle)
         copied = VoicePack.model_validate(
             {
                 **original.model_dump(mode="json"),
-                "id": self.generate_id("voice"),
+                "id": new_id,
                 "name": cleaned,
                 "is_builtin": False,
             }
         )
         self.save_voice_pack(copied)
-        return copied
+        return self.get_voice_pack(new_id) or copied
 
     # ------------------------------------------------------------------
     # Long-term SQLite Vaults (atomic duplicate protection)
@@ -1503,18 +2895,26 @@ class AssetRepository:
         *,
         include_components: bool = True,
         include_memory: bool = True,
+        include_voice_assets: bool = True,
     ) -> str:
         """Render a self-contained .preset.yaml bundle without writing to disk.
 
         ``include_memory=False`` keeps the embedded memory library's name and
         description but drops its fan memories (facts) and viewer profiles, so a
         shared preset never leaks the audience's personal notes.
+        ``include_voice_assets=True`` (default) embeds raw originals, per-track
+        effective WAVs, and confirmed frozen features so the preset restores
+        completely on a fresh machine without external files or global caches.
         """
         preset = self.get_preset(preset_id)
         if preset is None:
             raise FileNotFoundError(f"找不到预设：{preset_id}")
         persona = self.get_persona(preset.persona_id) if include_components else None
         voice = self.get_voice_pack(preset.voice_pack_id) if include_components else None
+        voice_assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        has_voice_assets = False
+        if voice is not None and include_voice_assets:
+            voice, voice_assets, has_voice_assets = self._collect_portable_voice_assets(voice)
         vault_bundle = (
             self._build_vault_bundle(preset.long_term_vault_id)
             if include_components
@@ -1541,9 +2941,11 @@ class AssetRepository:
                 else None
             ),
             "voice_pack": (
-                _sanitize_voice_pack_for_transfer(voice, force_custom=True).model_dump(
-                    mode="json"
-                )
+                _sanitize_voice_pack_for_transfer(
+                    voice,
+                    force_custom=True,
+                    include_assets=bool(include_voice_assets and has_voice_assets),
+                ).model_dump(mode="json")
                 if voice is not None
                 else None
             ),
@@ -1558,7 +2960,18 @@ class AssetRepository:
                 else None
             ),
         }
-        return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+        if include_voice_assets and has_voice_assets:
+            payload["portable_voice_assets"] = self._serialize_portable_assets_b64(voice_assets)
+        rendered = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+        from openvts_live.storage.voice_assets import MAX_PORTABLE_TEXT_FILE_BYTES
+
+        encoded_len = len(rendered.encode("utf-8"))
+        if encoded_len > MAX_PORTABLE_TEXT_FILE_BYTES:
+            raise ValueError(
+                f"导出文件过大（{encoded_len} 字节，超过上限 "
+                f"{MAX_PORTABLE_TEXT_FILE_BYTES} 字节）。"
+            )
+        return rendered
 
     def export_preset_yaml(
         self,
@@ -1567,22 +2980,34 @@ class AssetRepository:
         *,
         include_components: bool = True,
         include_memory: bool = True,
+        include_voice_assets: bool = True,
     ) -> Path:
         """Export a self-contained .preset.yaml bundle with optional embedded components.
 
         Pass ``include_memory=False`` to omit fan memories and viewer profiles.
+        Pass ``include_voice_assets=False`` for config-only voice export.
         """
         rendered = self.render_preset_yaml(
             preset_id,
             include_components=include_components,
             include_memory=include_memory,
+            include_voice_assets=include_voice_assets,
         )
         return _atomic_write_text(Path(dest_path), rendered)
 
     def parse_preset_bundle(self, src_path: str | Path) -> dict[str, Any]:
         """Parse and validate a self-contained .preset.yaml bundle without persisting it."""
+        from openvts_live.storage.voice_assets import MAX_PORTABLE_TEXT_FILE_BYTES
+
         source = Path(src_path)
-        _ensure_import_file_size(source)
+        try:
+            size = source.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"无法读取导入文件：{exc}") from exc
+        if size > MAX_PORTABLE_TEXT_FILE_BYTES:
+            raise ValueError(
+                f"导入文件过大（{size} 字节，超过上限 {MAX_PORTABLE_TEXT_FILE_BYTES} 字节）。"
+            )
         try:
             raw = yaml.safe_load(source.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -1594,6 +3019,15 @@ class AssetRepository:
         raw_preset = raw.get("preset")
         if not isinstance(raw_preset, dict):
             raise ValueError("预设文件缺少 preset 字段。")
+        portable_voice_assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        if raw.get("portable_voice_assets") is not None:
+            portable_voice_assets = self._validate_portable_assets_b64(
+                raw.get("portable_voice_assets")
+            )
+        elif size > MAX_IMPORT_FILE_BYTES:
+            raise ValueError(
+                f"导入文件过大（{size} 字节，超过上限 {MAX_IMPORT_FILE_BYTES} 字节）。"
+            )
 
         name = raw_preset.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -1640,10 +3074,14 @@ class AssetRepository:
 
         voice_payload: dict[str, Any] | None = None
         if raw.get("voice_pack") is not None:
+            has_voice_assets = bool(
+                portable_voice_assets.get("media") or portable_voice_assets.get("features")
+            )
             try:
                 voice_pack = _sanitize_voice_pack_for_transfer(
                     VoicePack.model_validate(raw["voice_pack"]),
                     force_custom=True,
+                    include_assets=has_voice_assets,
                 )
                 _validate_asset_id(voice_pack.id, "voice")
             except Exception as exc:
@@ -1696,6 +3134,7 @@ class AssetRepository:
             },
             "persona": persona_payload,
             "voice_pack": voice_payload,
+            "portable_voice_assets": portable_voice_assets,
             "vault": vault_payload,
         }
 

@@ -1161,6 +1161,73 @@ class OpenVoiceMixerTTSEngine:
         x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
         return np.interp(x_new, x_old, samples).astype(np.float32)
 
+    @staticmethod
+    def _normalize_pyav_audio_frame(out_frame: Any, *, is_stereo: bool) -> np.ndarray:
+        """Normalize a PyAV resampled audio frame (planar or packed, any length) to float32."""
+        raw = np.asarray(out_frame.to_ndarray())
+        if raw.size == 0:
+            return np.zeros((0, 2) if is_stereo else (0,), dtype=np.float32)
+        if np.issubdtype(raw.dtype, np.signedinteger):
+            scale = float(abs(np.iinfo(raw.dtype).min))
+            arr = raw.astype(np.float32) / scale
+        elif np.issubdtype(raw.dtype, np.unsignedinteger):
+            half = float(np.iinfo(raw.dtype).max + 1) / 2.0
+            arr = (raw.astype(np.float32) - half) / half
+        else:
+            arr = raw.astype(np.float32, copy=False)
+
+        if not is_stereo:
+            return arr.reshape(-1)
+
+        fmt = getattr(out_frame, "format", None)
+        is_planar = bool(getattr(fmt, "is_planar", False)) if fmt is not None else None
+        if arr.ndim == 2:
+            if is_planar is True:
+                if arr.shape[0] >= 2:
+                    return np.ascontiguousarray(arr[:2, :].T, dtype=np.float32)
+                ch = arr[0]
+                return np.stack([ch, ch], axis=1).astype(np.float32, copy=False)
+            if is_planar is False:
+                if arr.shape[0] == 1:
+                    flat = arr.reshape(-1)
+                    n_pairs = flat.size // 2
+                    return flat[: n_pairs * 2].reshape(n_pairs, 2)
+                if arr.shape[1] == 2:
+                    return np.ascontiguousarray(arr, dtype=np.float32)
+            if arr.shape[0] == 1:
+                flat = arr.reshape(-1)
+                n_pairs = flat.size // 2
+                return flat[: n_pairs * 2].reshape(n_pairs, 2)
+            if arr.shape[0] == 2 and arr.shape[1] != 2:
+                return np.ascontiguousarray(arr.T, dtype=np.float32)
+            if arr.shape[1] == 2:
+                return np.ascontiguousarray(arr, dtype=np.float32)
+            if arr.shape[0] > 2:
+                return np.ascontiguousarray(arr[:2, :].T, dtype=np.float32)
+        flat = arr.reshape(-1)
+        n_pairs = flat.size // 2
+        if n_pairs == 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        return flat[: n_pairs * 2].reshape(n_pairs, 2)
+
+    @staticmethod
+    def _is_uncompressed_mono_pcm_wav(path: Path) -> bool:
+        """Return True only for a real mono uncompressed PCM RIFF/WAVE file."""
+        try:
+            with path.open("rb") as fh:
+                hdr = fh.read(12)
+            if len(hdr) < 12 or hdr[:4] not in (b"RIFF", b"RF64") or hdr[8:12] != b"WAVE":
+                return False
+            with wave.open(str(path), "rb") as wf:
+                return (
+                    wf.getnchannels() == 1
+                    and wf.getsampwidth() in (1, 2, 3, 4)
+                    and wf.getframerate() > 0
+                    and wf.getnframes() > 0
+                )
+        except Exception:
+            return False
+
     @classmethod
     def _transcode_audio_to_wav(
         cls,
@@ -1168,53 +1235,66 @@ class OpenVoiceMixerTTSEngine:
         dest_wav: Path,
         target_sr: int = 24000,
     ) -> Path:
-        """Decode non-WAV reference audio (e.g. .m4a/.mp3/.ogg) to mono 24 kHz PCM .wav."""
+        """Decode non-WAV / pseudo-WAV / stereo reference audio to mono 24 kHz PCM .wav."""
         errors: list[str] = []
 
-        # 1. PyAV (handles .m4a/AAC/MP3/OGG/FLAC/WebM without system ffmpeg.exe)
+        # 1. PyAV (handles .m4a/AAC/MP3/OGG/FLAC/WebM and AAC-in-.wav without ffmpeg.exe)
         try:
             import av  # noqa: PLC0415
+
+            from openvts_live.tts.reference_import import stereo_to_mono_safe
 
             with av.open(str(source_path)) as container:
                 audio_streams = [s for s in container.streams if s.type == "audio"]
                 if not audio_streams:
                     raise ValueError("No audio stream found")
                 stream = audio_streams[0]
-                resampler = av.audio.resampler.AudioResampler(
-                    format="s16",
-                    layout="mono",
-                    rate=target_sr,
+                stream_channels = int(
+                    getattr(stream, "channels", 0)
+                    or getattr(getattr(stream, "codec_context", None), "channels", 0)
+                    or 0
                 )
-                chunks: list[bytes] = []
+                resampler: Any = None
+                use_stereo = False
+                chunks: list[np.ndarray] = []
+
+                def _collect_pyav(frames_out: Any, stereo_flag: bool) -> None:
+                    if frames_out is None:
+                        return
+                    if not isinstance(frames_out, (list, tuple)):
+                        frames_out = [frames_out]
+                    for out_frame in frames_out:
+                        norm = cls._normalize_pyav_audio_frame(
+                            out_frame, is_stereo=stereo_flag
+                        )
+                        if norm.size:
+                            chunks.append(norm)
+
                 for frame in container.decode(stream):
-                    out_frames = resampler.resample(frame)
-                    if out_frames is None:
-                        continue
-                    if not isinstance(out_frames, list):
-                        out_frames = [out_frames]
-                    for out_frame in out_frames:
-                        arr = out_frame.to_ndarray()
-                        chunks.append(np.asarray(arr, dtype="<i2").tobytes())
-                tail = resampler.resample(None)
-                if tail is not None:
-                    if not isinstance(tail, list):
-                        tail = [tail]
-                    for out_frame in tail:
-                        arr = out_frame.to_ndarray()
-                        chunks.append(np.asarray(arr, dtype="<i2").tobytes())
-                pcm_bytes = b"".join(chunks)
-                if not pcm_bytes:
+                    if resampler is None:
+                        frame_channels = int(
+                            getattr(getattr(frame, "layout", None), "nb_channels", 0)
+                            or stream_channels
+                            or 1
+                        )
+                        use_stereo = frame_channels >= 2
+                        resampler = av.audio.resampler.AudioResampler(
+                            format="fltp",
+                            layout="stereo" if use_stereo else "mono",
+                            rate=target_sr,
+                        )
+                    _collect_pyav(resampler.resample(frame), use_stereo)
+                if resampler is not None:
+                    _collect_pyav(resampler.resample(None), use_stereo)
+                if not chunks:
                     raise ValueError("PyAV decoded zero audio frames")
-                pcm_samples = np.frombuffer(pcm_bytes, dtype="<i2")
-                if pcm_samples.size == 0:
+                combined = np.concatenate(chunks, axis=0)
+                mono = stereo_to_mono_safe(combined, target_sr)
+                if mono.size == 0:
                     raise ValueError("PyAV decoded zero audio frames")
-                if not np.any(pcm_samples):
+                if float(np.max(np.abs(mono))) < 1e-7:
                     raise ValueError("PyAV decoded silent audio")
-                with wave.open(str(dest_wav), "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(target_sr)
-                    wf.writeframes(pcm_bytes)
+                cls._write_pcm16_mono_wav(dest_wav, mono, target_sr)
                 return dest_wav
         except Exception as exc:
             errors.append(f"av: {describe_exception(exc)}")
@@ -1223,11 +1303,16 @@ class OpenVoiceMixerTTSEngine:
         try:
             import soundfile as sf  # noqa: PLC0415
 
+            from openvts_live.tts.reference_import import (
+                _resample_antialiased_mono,
+                stereo_to_mono_safe,
+            )
+
             data, sr = sf.read(str(source_path), dtype="float32", always_2d=False)
             arr = np.asarray(data, dtype=np.float32)
             if arr.ndim == 2:
-                arr = arr.mean(axis=1, dtype=np.float32)
-            arr = cls._resample_linear_mono(arr, int(sr), target_sr)
+                arr = stereo_to_mono_safe(arr, int(sr))
+            arr = _resample_antialiased_mono(arr, int(sr), target_sr)
             cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
             return dest_wav
         except Exception as exc:
@@ -1237,12 +1322,16 @@ class OpenVoiceMixerTTSEngine:
         try:
             import torchaudio  # noqa: PLC0415
 
+            from openvts_live.tts.reference_import import stereo_to_mono_safe
+
             wav_tensor, sr = torchaudio.load(str(source_path))
-            if wav_tensor.ndim == 2 and wav_tensor.shape[0] > 1:
-                wav_tensor = wav_tensor.mean(dim=0, keepdim=True)
             if int(sr) != target_sr:
                 wav_tensor = torchaudio.functional.resample(wav_tensor, int(sr), target_sr)
-            arr = wav_tensor.detach().cpu().numpy().reshape(-1).astype(np.float32)
+            arr_np = wav_tensor.detach().cpu().numpy().astype(np.float32)
+            if arr_np.ndim == 2:
+                arr = stereo_to_mono_safe(arr_np.T, target_sr)
+            else:
+                arr = arr_np.reshape(-1)
             cls._write_pcm16_mono_wav(dest_wav, arr, target_sr)
             return dest_wav
         except Exception as exc:
@@ -1260,12 +1349,25 @@ class OpenVoiceMixerTTSEngine:
 
         with contextlib.suppress(OSError):
             dest_wav.unlink(missing_ok=True)
-        suffix = source_path.suffix or "未知格式"
         detail = "; ".join(errors)
-        raise RuntimeError(
-            f"无法解码参考音频文件（{suffix}）：{source_path.name}。"
-            "请将该音频转换为 .wav 格式后重试，或到「设置 → 声音与弹幕」点击「重新检查 / 修复」。"
-            f"（解码详情：{detail}）"
+        from openvts_live.storage import audio_decoder as audio_decoder_mod
+
+        decoder_status = audio_decoder_mod.probe_audio_decoder()
+        if not decoder_status.ready:
+            probe_detail = (
+                f"decoder: {decoder_status.error}" if decoder_status.error else ""
+            )
+            technical = "; ".join(part for part in (detail, probe_detail) if part)
+            raise audio_decoder_mod.AudioDecoderUnavailableError(
+                suffix=source_path.suffix,
+                source_name=source_path.name,
+                technical_detail=technical,
+                decoder_error=decoder_status.error,
+            )
+        raise audio_decoder_mod.AudioFileDecodeError(
+            suffix=source_path.suffix,
+            source_name=source_path.name,
+            technical_detail=detail,
         )
 
     @staticmethod
@@ -1326,7 +1428,7 @@ class OpenVoiceMixerTTSEngine:
             recordings = list(storage_mod.list_recordings(speaker_id) or ())
             if not self._cached_recordings_valid(
                 recordings,
-                transcoded_required=file_path.suffix.lower() != ".wav",
+                transcoded_required=not self._is_uncompressed_mono_pcm_wav(file_path),
             ):
                 return False
             cfg = self._voicelab_config
@@ -1347,7 +1449,7 @@ class OpenVoiceMixerTTSEngine:
         if not file_path.is_file():
             raise FileNotFoundError(f"Reference audio file not found: {file_path}")
         checksum = _sha256_file(file_path)
-        transcoded_required = file_path.suffix.lower() != ".wav"
+        transcoded_required = not self._is_uncompressed_mono_pcm_wav(file_path)
         cached = self._file_sha_to_speaker.get(checksum)
         if cached:
             cached_recordings = list(storage_mod.list_recordings(cached) or ())
@@ -1753,15 +1855,18 @@ class OpenVoiceMixerTTSEngine:
                         if attempt == 0 and self._maybe_fallback_hf_endpoint(exc):
                             continue
                         detail = describe_exception(exc)
+                        technical = str(getattr(exc, "technical_detail", "") or "").strip()
+                        log_detail = f"{detail} | {technical}" if technical else detail
                         logger.warning(
                             "In-process OpenVoice+Melo synthesis failed error_type=%s detail=%s",
                             type(exc).__name__,
-                            detail,
+                            log_detail,
                         )
+                        display_detail = str(getattr(exc, "user_message", "") or detail)
                         return self._fallback_result(
                             text,
                             resolved_voice_id,
-                            f"语音引擎合成失败：{detail}",
+                            f"语音引擎合成失败：{display_detail}",
                         )
             except _SynthesisCancelled:
                 return self._cancelled_result(text or "", resolved_voice_id)

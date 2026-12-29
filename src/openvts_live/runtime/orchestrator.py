@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
 import random
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -351,6 +353,11 @@ class _ReplyTracker:
     done: bool = False
 
 
+_FIRST_SENTENCE_SOFT_CAP_CHARS = 12
+_ACK_CACHE_MAX_ITEMS = 8
+_ACK_CACHE_MAX_BYTES = 2 * 1024 * 1024
+
+
 class _StreamingReplySpeaker:
     """Feeds streamed LLM text deltas through a sentence segmenter into the TTS queue."""
 
@@ -365,7 +372,10 @@ class _StreamingReplySpeaker:
         self._orch = orchestrator
         self._cancel_event = cancel_event
         self._state = state
-        self._segmenter = SentenceSegmenter(soft_cap_chars=soft_cap_chars)
+        self._segmenter = SentenceSegmenter(
+            soft_cap_chars=soft_cap_chars,
+            first_sentence_soft_cap_chars=min(_FIRST_SENTENCE_SOFT_CAP_CHARS, soft_cap_chars),
+        )
         self._suppressed = False
         self._style: SpeechStyle | None = None
 
@@ -527,6 +537,11 @@ class LiveSessionOrchestrator:
         self._liveness_rng = rng if rng is not None else random.Random()
         self._stream_started_at: datetime = self._wall_clock()
         self._last_ack_filler: str | None = None
+        self._ack_cache: OrderedDict[tuple[Any, ...], tuple[Any, int]] = OrderedDict()
+        self._ack_cache_bytes: int = 0
+        self._ack_cache_generation: int = 0
+        self._ack_warmup_task: asyncio.Task[None] | None = None
+        self._voice_upgrade_task: asyncio.Task[None] | None = None
         self._last_error_fallback_at: float | None = None
         self._reply_trackers: list[_ReplyTracker] = []
         self._reply_watch_tasks: set[asyncio.Task[Any]] = set()
@@ -902,7 +917,14 @@ class LiveSessionOrchestrator:
         if audio_cfg is not None:
             with contextlib.suppress(Exception):
                 audio_cfg.tts_tier = normalized
-            new_engine = create_tts_engine(audio_cfg)
+            from openvts_live.tts.voice_features import frozen_features_dir
+
+            features_dir = (
+                self.repo.frozen_features_dir()
+                if self.repo is not None
+                else frozen_features_dir(self.config.data_dir)
+            )
+            new_engine = create_tts_engine(audio_cfg, features_dir=features_dir)
             if self.tts_service is not None:
                 if hasattr(self.tts_service, "replace_synthesizer"):
                     self.tts_service.replace_synthesizer(new_engine)
@@ -1357,10 +1379,13 @@ class LiveSessionOrchestrator:
             await asyncio.gather(*pending, return_exceptions=True)
 
     def cancel_current_turn(self) -> None:
-        """Signal cancellation to the currently running agent turn, if any."""
+        """Signal cancellation to the currently running agent turn and stale ack tasks."""
         event = self._active_cancel_event
         if event is not None and not event.is_set():
             event.set()
+        for task in list(self._ack_tasks):
+            if not task.done():
+                task.cancel()
 
     async def handle_user_text(
         self,
@@ -1919,13 +1944,368 @@ class LiveSessionOrchestrator:
             return False
         if bool(getattr(tts, "_speaking", False)):
             return True
+        if bool(getattr(tts, "_consumer_busy", False)):
+            return True
         if getattr(tts, "_voice_state", "idle") != "idle":
             return True
-        queue = getattr(tts, "_queue", None)
-        try:
-            return bool(queue) and len(queue) > 0
-        except TypeError:
+        synth_task = getattr(tts, "_synth_task", None)
+        if synth_task is not None and hasattr(synth_task, "done") and not synth_task.done():
+            return True
+        for attr in ("_queue", "_prepared_queue"):
+            queue = getattr(tts, attr, None)
+            try:
+                if bool(queue) and len(queue) > 0:
+                    return True
+            except TypeError:
+                continue
+        return False
+
+    def _active_voice_profile_for_ack(self) -> Any | None:
+        tts = self.tts_service
+        profile = getattr(tts, "_voice_profile", None) if tts is not None else None
+        if profile is None and self.repo is not None:
+            with contextlib.suppress(Exception):
+                profile = self.repo.get_voice_pack(self.preset.voice_pack_id)
+        return profile
+
+    def _ack_filler_pool(self) -> list[str]:
+        persona_fillers = [
+            f.strip() for f in (getattr(self.persona, "ack_fillers", None) or []) if f.strip()
+        ]
+        return persona_fillers or list(DEFAULT_ACK_FILLERS)
+
+    @staticmethod
+    def _voice_profile_recipe_fingerprint(profile: Any | None) -> str:
+        """Compute a deterministic fingerprint covering builtin + file track recipes."""
+        if profile is None:
+            return ""
+        tracks_sig: list[dict[str, Any]] = []
+        for track in list(getattr(profile, "tracks", None) or ()):
+            try:
+                weight_val = round(float(getattr(track, "weight", 0.0) or 0.0), 6)
+            except (TypeError, ValueError):
+                weight_val = 0.0
+            media_sig = [
+                {
+                    "role": str(e.get("role") or ""),
+                    "sha256": str(e.get("sha256") or e.get("blob_id") or ""),
+                    "rel_path": str(e.get("rel_path") or ""),
+                    "slot_index": e.get("slot_index"),
+                }
+                for e in (getattr(track, "managed_media", None) or ())
+                if isinstance(e, dict)
+            ]
+            tracks_sig.append(
+                {
+                    "index": int(getattr(track, "index", 0) or 0),
+                    "source_type": str(getattr(track, "source_type", "") or "").strip().lower(),
+                    "voice_id": str(getattr(track, "voice_id", "") or ""),
+                    "weight": weight_val,
+                    "denoise": bool(getattr(track, "denoise", True)),
+                    "reference_text": str(getattr(track, "reference_text", "") or ""),
+                    "file_paths": [str(p) for p in (getattr(track, "file_paths", None) or ())],
+                    "original_file_paths": [
+                        str(p) for p in (getattr(track, "original_file_paths", None) or ())
+                    ],
+                    "managed_media": media_sig,
+                }
+            )
+        frozen_sig: dict[str, dict[str, str]] = {}
+        frozen_map = getattr(profile, "frozen_profiles", None)
+        if isinstance(frozen_map, dict):
+            for fam in sorted(frozen_map):
+                meta = frozen_map[fam]
+                if isinstance(meta, dict):
+                    frozen_sig[str(fam)] = {
+                        "feature_id": str(meta.get("feature_id") or ""),
+                        "recipe_digest": str(meta.get("recipe_digest") or ""),
+                        "model_fingerprint": str(meta.get("model_fingerprint") or ""),
+                    }
+        payload = {
+            "id": str(getattr(profile, "id", "") or ""),
+            "gender": str(getattr(profile, "gender", "") or ""),
+            "tracks": tracks_sig,
+            "frozen_profiles": frozen_sig,
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def _ack_cache_prefix(self) -> tuple[Any, ...] | None:
+        tts = self.tts_service
+        if tts is None:
+            return None
+        synth = getattr(tts, "_synthesizer", None)
+        if synth is None:
+            return None
+        profile = self._active_voice_profile_for_ack()
+        voice_id = str(
+            getattr(profile, "id", "") or getattr(self.preset, "voice_pack_id", "") or ""
+        )
+        frozen_id = ""
+        recipe_digest = ""
+        if profile is not None:
+            frozen_map = getattr(profile, "frozen_profiles", None)
+            if isinstance(frozen_map, dict):
+                qwen_ref = frozen_map.get("qwen3_tts")
+                if isinstance(qwen_ref, dict):
+                    frozen_id = str(qwen_ref.get("feature_id") or "")
+                    recipe_digest = str(qwen_ref.get("recipe_digest") or "")
+            if not recipe_digest:
+                with contextlib.suppress(Exception):
+                    from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+                    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+                    from openvts_live.tts.voice_features import compute_recipe_digest
+
+                    tracks = QwenTTSEngine._extract_file_tracks(profile)
+                    if tracks:
+                        recipe_digest = compute_recipe_digest(
+                            tracks, denoise_version=DENOISE_ALGO_VERSION
+                        )
+        profile_fp = self._voice_profile_recipe_fingerprint(profile)
+        raw_pitch = getattr(tts, "_pitch_shift", None)
+        pitch = float(self.preset.pitch_shift if raw_pitch is None else raw_pitch)
+        speed = float(getattr(self.config.audio, "tts_speed_multiplier", 1.0) or 1.0) * float(
+            getattr(self.preset, "speed", 1.0) or 1.0
+        )
+        tier = str(getattr(self.config.audio, "tts_tier", "low") or "low").strip().lower()
+        model_mode = str(getattr(self.config.audio, "tts_qwen_model_mode", "auto") or "auto")
+        speaker = str(getattr(tts, "_speaker_name", "") or "")
+        return (
+            id(synth),
+            self._ack_cache_generation,
+            tier,
+            voice_id,
+            frozen_id,
+            recipe_digest,
+            profile_fp,
+            round(pitch, 3),
+            round(speed, 3),
+            model_mode,
+            speaker,
+        )
+
+    def _store_ack_cache(self, key: tuple[Any, ...], samples: Any, sample_rate: int) -> None:
+        nbytes = int(getattr(samples, "nbytes", len(samples) * 4))
+        if nbytes <= 0 or nbytes > _ACK_CACHE_MAX_BYTES:
+            return
+        if key in self._ack_cache:
+            old_samples, _ = self._ack_cache.pop(key)
+            self._ack_cache_bytes = max(
+                0, self._ack_cache_bytes - int(getattr(old_samples, "nbytes", len(old_samples) * 4))
+            )
+        self._ack_cache[key] = (samples, int(sample_rate))
+        self._ack_cache_bytes += nbytes
+        while (
+            len(self._ack_cache) > _ACK_CACHE_MAX_ITEMS
+            or self._ack_cache_bytes > _ACK_CACHE_MAX_BYTES
+        ):
+            _, (evicted, _) = self._ack_cache.popitem(last=False)
+            self._ack_cache_bytes = max(
+                0, self._ack_cache_bytes - int(getattr(evicted, "nbytes", len(evicted) * 4))
+            )
+
+    def clear_ack_cache(self) -> None:
+        """Drop all pre-baked acknowledgement filler PCM buffers."""
+        self._ack_cache.clear()
+        self._ack_cache_bytes = 0
+
+    def invalidate_ack_cache(self, *, cancel_warmup: bool = True) -> None:
+        """Bump cache generation, clear cached acks, and cancel in-flight pre-bake."""
+        self._ack_cache_generation += 1
+        self.clear_ack_cache()
+        if cancel_warmup and self._ack_warmup_task is not None and not self._ack_warmup_task.done():
+            self._ack_warmup_task.cancel()
+
+    def _can_fallback_live_ack(self, tts: Any) -> bool:
+        """Return False when live-synthesizing an uncached ack could steal GPU/cold-start."""
+        tier = str(getattr(self.config.audio, "tts_tier", "low") or "low").strip().lower()
+        if tier in ("high", "xhigh"):
             return False
+        synth = getattr(tts, "_synthesizer", None)
+        if synth is not None:
+            if callable(getattr(synth, "freeze_voice_feature", None)):
+                return False
+            ready_fn = getattr(synth, "is_real_model_ready", None)
+            if callable(ready_fn):
+                try:
+                    if not ready_fn():
+                        return False
+                except Exception:
+                    return False
+        return True
+
+    async def warm_ack_fillers(self) -> int:
+        """Idle pre-bake up to 4 short ack fillers for 0ms non-blocking mic acks."""
+        tts = self.tts_service
+        if (
+            self._closed
+            or not self.auto_speak
+            or tts is None
+            or not callable(getattr(tts, "speak_prebaked", None))
+            or int(getattr(self.config.audio, "ack_filler_delay_ms", 0) or 0) <= 0
+        ):
+            return 0
+        synth = getattr(tts, "_synthesizer", None)
+        if synth is None or not callable(getattr(synth, "synthesize_async", None)):
+            return 0
+        if self._turn_lock.locked() or self._tts_is_busy():
+            return 0
+        prefix = self._ack_cache_prefix()
+        if prefix is None:
+            return 0
+        profile = self._active_voice_profile_for_ack()
+        ready_fn = getattr(synth, "is_real_model_ready", None)
+        if callable(ready_fn):
+            try:
+                ready_sig = inspect.signature(ready_fn)
+                if "voice_profile" in ready_sig.parameters:
+                    is_ready = bool(ready_fn(voice_profile=profile))
+                else:
+                    is_ready = bool(ready_fn())
+            except Exception:
+                is_ready = False
+            if not is_ready:
+                return 0
+
+        from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
+
+        raw_pitch = getattr(tts, "_pitch_shift", None)
+        pitch = float(self.preset.pitch_shift if raw_pitch is None else raw_pitch)
+        speed = float(getattr(self.preset, "speed", 1.0) or 1.0)
+        warmed = 0
+        for filler in self._ack_filler_pool()[:4]:
+            if self._closed or self._turn_lock.locked() or self._tts_is_busy():
+                break
+            if self._ack_cache_prefix() != prefix:
+                break
+            key = (prefix, filler)
+            if key in self._ack_cache:
+                self._ack_cache.move_to_end(key)
+                continue
+            try:
+                audio = await synth.synthesize_async(
+                    filler,
+                    voice_profile=profile,
+                    speed=speed,
+                    pitch_shift=pitch,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Ack filler pre-bake skipped for %r", filler, exc_info=True)
+                continue
+            if self._closed or self._ack_cache_prefix() != prefix:
+                break
+            samples = getattr(audio, "samples", None)
+            sr = int(getattr(audio, "sample_rate", 0) or 0)
+            engine_name = str(getattr(audio, "engine_name", "") or "")
+            if (
+                samples is None
+                or sr <= 0
+                or int(getattr(samples, "size", 0)) <= 0
+                or engine_name == ENGINE_NAME_FALLBACK
+            ):
+                continue
+            self._store_ack_cache(key, samples, sr)
+            warmed += 1
+        return warmed
+
+    async def upgrade_active_voice_pack_if_needed(self) -> bool:
+        """On-demand background upgrade for legacy file voice packs lacking frozen profiles."""
+        if self._closed or self.repo is None or self.tts_service is None:
+            return False
+        synth = getattr(self.tts_service, "_synthesizer", None)
+        freeze_fn = getattr(synth, "freeze_voice_feature", None)
+        if synth is None or not callable(freeze_fn):
+            return False
+        if self._turn_lock.locked() or self._tts_is_busy():
+            return False
+        pack = self.repo.get_voice_pack(self.preset.voice_pack_id)
+        if pack is None:
+            return False
+        from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+        from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+        from openvts_live.tts.voice_features import (
+            QWEN_ENGINE_FAMILY,
+            FrozenFeatureError,
+            compute_model_fingerprint,
+            compute_recipe_digest,
+            frozen_feature_path,
+            frozen_features_dir,
+            load_and_verify_frozen_feature,
+        )
+
+        tracks = QwenTTSEngine._extract_file_tracks(pack)
+        if not tracks:
+            return False
+        ready_fn = getattr(synth, "is_real_model_ready", None)
+        if callable(ready_fn):
+            try:
+                if not bool(ready_fn(voice_profile=pack)):
+                    return False
+            except Exception:
+                return False
+        recipe_digest = compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
+        frozen_ref, _err = QwenTTSEngine._extract_frozen_ref(pack)
+        features_dir = frozen_features_dir(self.repo.base_dir)
+        model_ref = str(getattr(synth, "base_model_id", "") or "")
+        expected_fp = compute_model_fingerprint(model_ref) if model_ref else ""
+        if frozen_ref is not None and (
+            not frozen_ref.recipe_digest or frozen_ref.recipe_digest == recipe_digest
+        ):
+            try:
+                load_and_verify_frozen_feature(
+                    frozen_feature_path(features_dir, frozen_ref.feature_id),
+                    expected_model_fingerprint=expected_fp or None,
+                    expected_engine_family=QWEN_ENGINE_FAMILY,
+                )
+                return False
+            except FrozenFeatureError:
+                pass
+        try:
+            res = await asyncio.to_thread(
+                freeze_fn,
+                pack,
+                features_dir=features_dir,
+            )
+        except Exception:
+            logger.debug("On-demand voice pack freeze upgrade skipped", exc_info=True)
+            return False
+        ref_dict = res.get("feature_ref_dict") if isinstance(res, dict) else None
+        if self._closed or not isinstance(ref_dict, dict):
+            return False
+        updated = self.repo.update_voice_pack_frozen_profile(
+            pack.id,
+            QWEN_ENGINE_FAMILY,
+            ref_dict,
+            expected_recipe_digest=recipe_digest,
+        )
+        if updated is not None and getattr(self.tts_service, "_voice_profile", None) is not None:
+            cur_vp = self.tts_service._voice_profile
+            if getattr(cur_vp, "id", None) == updated.id:
+                self.tts_service._voice_profile = updated
+        return updated is not None
+
+    async def _run_idle_voice_tasks(self) -> None:
+        if self._closed:
+            return
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await self.upgrade_active_voice_pack_if_needed()
+        if self._closed:
+            return
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await self.warm_ack_fillers()
+
+    def _schedule_idle_voice_tasks(self) -> None:
+        if self._closed:
+            return
+        if self._ack_warmup_task is None or self._ack_warmup_task.done():
+            self._ack_warmup_task = asyncio.create_task(
+                self._run_idle_voice_tasks(),
+                name="orch-idle-voice-tasks",
+            )
+            self._bg_tasks.add(self._ack_warmup_task)
+            self._ack_warmup_task.add_done_callback(self._bg_tasks.discard)
 
     def _start_ack_filler(
         self,
@@ -1951,10 +2331,7 @@ class LiveSessionOrchestrator:
         return task
 
     def _pick_ack_filler(self) -> str:
-        persona_fillers = [
-            f.strip() for f in (getattr(self.persona, "ack_fillers", None) or []) if f.strip()
-        ]
-        pool = persona_fillers or list(DEFAULT_ACK_FILLERS)
+        pool = self._ack_filler_pool()
         choices = [f for f in pool if f != self._last_ack_filler] or pool
         filler = self._liveness_rng.choice(choices)
         self._last_ack_filler = filler
@@ -1972,11 +2349,32 @@ class LiveSessionOrchestrator:
             or self._closed
             or self.tts_service is None
             or (cancel_event is not None and cancel_event.is_set())
+            or (
+                self._active_cancel_event is not None
+                and cancel_event is not None
+                and self._active_cancel_event is not cancel_event
+            )
             or self._tts_is_busy()
         ):
             return
         filler = self._pick_ack_filler()
+        prefix = self._ack_cache_prefix()
+        cached = self._ack_cache.get((prefix, filler)) if prefix is not None else None
+        speak_prebaked = getattr(self.tts_service, "speak_prebaked", None)
         try:
+            if cached is not None and callable(speak_prebaked):
+                samples, sr = cached
+                self._ack_cache.move_to_end((prefix, filler))
+                await speak_prebaked(
+                    samples,
+                    sr,
+                    display_text=filler,
+                    engine_name="prebaked_ack",
+                )
+                return
+            if not self._can_fallback_live_ack(self.tts_service):
+                logger.debug("Skipping uncached ack filler %r to avoid blocking body TTS", filler)
+                return
             # Plain speech: never recorded in memory and not a ``tts_speak`` tool event.
             await self.tts_service.speak(filler, wait_done=False)
         except Exception:
@@ -2119,6 +2517,7 @@ class LiveSessionOrchestrator:
             return False
 
         self._mic_active = True
+        self._schedule_idle_voice_tasks()
         await _invoke_maybe_async(self._on_status_change, "麦克风已开启")
         return True
 
@@ -2214,6 +2613,7 @@ class LiveSessionOrchestrator:
         self._reply_watch_tasks.difference_update(pending_tasks)
         self._ack_tasks.difference_update(pending_tasks)
         self._reply_trackers.clear()
+        self.clear_ack_cache()
 
         if self._owns_memory:
             with contextlib.suppress(Exception):

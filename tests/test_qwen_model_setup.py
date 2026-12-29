@@ -122,12 +122,32 @@ def test_preview_tier_change_and_cancel_preserve_draft(runtime, monkeypatch):
     report = {"allowed_tiers": ["low", "medium", "high", "xhigh"], "tier_restrictions": {}}
     dlg = vp.VoiceMixerDialog(repo, hardware_report=report, synthesizer_provider=lambda: object())
     monkeypatch.setattr(dlg, "_is_headless_mode", lambda: False)
+    import wave
+
     for idx, track in enumerate(dlg._tracks):
-        path = runtime / f"参考{idx}.m4a"
-        path.touch()
-        track.source_type = VoiceTrackSourceType.FILES
-        track.file_paths = [str(path)]
-        track.weight = 100 if idx == 0 else 0
+        if idx == 0:
+            path = runtime / f"参考{idx}.wav"
+            with wave.open(str(path), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(24000)
+                handle.writeframes(b"\x00\x00" * 2400)
+            track.source_type = VoiceTrackSourceType.FILES
+            track.file_paths = [str(path)]
+            track.active_paths = [str(path)]
+            track.import_state = "ready"
+            track.denoise = True
+            track.weight = 100
+        else:
+            # Zero-weight unready track must NOT block auditioning valid active tracks.
+            path = runtime / f"参考{idx}.m4a"
+            path.touch()
+            track.source_type = VoiceTrackSourceType.FILES
+            track.file_paths = [str(path)]
+            track.active_paths = []
+            track.import_state = "idle"
+            track.denoise = True
+            track.weight = 0
     before = dlg._draft_snapshot()
     calls = []
 

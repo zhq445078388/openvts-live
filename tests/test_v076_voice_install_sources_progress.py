@@ -761,9 +761,20 @@ def test_creation_preview_prompts_install_keeps_tracks_and_retries_once(
     mixer = vp_mod.VoiceMixerDialog(repo, hardware_report=report)
     mixer.preview_tier_combo.setCurrentIndex(mixer.preview_tier_combo.findData("high"))
     mixer._is_headless_mode = lambda: False  # type: ignore[method-assign]
+    import wave
+
+    ref_wav = tmp_path / "参考.wav"
+    with wave.open(str(ref_wav), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(24000)
+        handle.writeframes(b"\x00\x00" * 2400)
     track = mixer._tracks[0]
     track.source_type = VoiceTrackSourceType.FILES
-    track.file_paths = [str(tmp_path / "参考.wav")]
+    track.file_paths = [str(ref_wav)]
+    track.active_paths = [str(ref_wav)]
+    track.import_state = "ready"
+    track.denoise = True
     track.label = "参考.wav"
     mixer._rebuild_track_rows()
     before = mixer._draft_snapshot()
