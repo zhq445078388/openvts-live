@@ -155,15 +155,19 @@ def test_b4_ui_tier_descriptions_and_changelog_consistency() -> None:
     assert "GPT-SoVITS v2ProPlus" in _TIER_DESCRIPTIONS_ZH["low"]
     assert "校验" in _TIER_DESCRIPTIONS_ZH["low"]
     assert "许可" in _TIER_DESCRIPTIONS_ZH["low"]
+    assert "部分上游预训练权重许可尚未完全明确" in _TIER_DESCRIPTIONS_ZH["low"]
+    assert "不随安装包分发权重" in _TIER_DESCRIPTIONS_ZH["low"]
     assert "GPT-SoVITS v2ProPlus" in _TIER_DESCRIPTIONS_ZH["medium"]
     assert "显卡" in _TIER_DESCRIPTIONS_ZH["medium"]
     assert "许可" in _TIER_DESCRIPTIONS_ZH["medium"]
+    assert "部分上游预训练权重许可尚未完全明确" in _TIER_DESCRIPTIONS_ZH["medium"]
+    assert "不随安装包分发权重" in _TIER_DESCRIPTIONS_ZH["medium"]
     assert "校验" in _TIER_DESCRIPTIONS_ZH["medium"]
     assert "3.5 GB" in _TIER_DESCRIPTIONS_ZH["xhigh"]
     assert "Apache-2.0" in _TIER_DESCRIPTIONS_ZH["xhigh"]
     assert "1 亿元人民币" in _TIER_DESCRIPTIONS_ZH["xhigh"]
 
     changelog = Path("packaging/windows/CHANGELOG.txt").read_text(encoding="utf-8")
-    assert changelog.splitlines()[3].startswith("v0.7.10")
+    assert changelog.splitlines()[3].startswith("v0.7.11")
     assert "v0.7.7" in changelog
     assert "不再自动生成 16 kHz 派生副本" in changelog

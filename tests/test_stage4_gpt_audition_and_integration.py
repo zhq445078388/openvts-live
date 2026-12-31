@@ -689,7 +689,8 @@ def test_voice_install_worker_low_medium_uses_gpt_sovits_and_stops_on_bad_sha256
     assert True in gsv_calls  # _install_gpt_sovits enforced verify_sha256=True!
     assert len(results_miss) == 1
     assert results_miss[0]["success"] is False
-    assert "许可" in results_miss[0]["message_zh"]
+    assert "可切换下载源或在设置中配置本地目录后重试" in results_miss[0]["message_zh"]
+    assert "weights 许可尚未完全厘清" not in results_miss[0]["message_zh"]
     assert not (
         rt_dir / "gpt_sovits_v2proplus" / ".gpt_sovits_ready.json"
     ).exists()

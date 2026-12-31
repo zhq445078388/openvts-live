@@ -1638,8 +1638,8 @@ class VoiceEngineInstallWorker(QThread):
                     status.get("reason_zh") or "GPT-SoVITS v2ProPlus 本地权重校验失败（sha256_mismatch）。"
                 )
                 msg = (
-                    f"{reason}（weights 许可尚未完全厘清，检测到损坏或被篡改的权重文件已中止安装；"
-                    "请清理损坏文件或检查离线目录后重试。）"
+                    f"{reason}（检测到损坏或校验不通过的模型文件，已中止安装；"
+                    "请清理损坏文件或检查本地目录后重试。）"
                 )
                 self.completed.emit(
                     {
@@ -1750,10 +1750,7 @@ class VoiceEngineInstallWorker(QThread):
                     self._lock_data_root(), tier=self._tier, message=msg
                 )
                 if "许可" not in msg:
-                    msg = (
-                        f"{msg}（weights 许可尚未完全厘清，发布包不随包打包或再分发权重；"
-                        "可切换镜像源或在设置中配置离线目录后重试。）"
-                    )
+                    msg = f"{msg}（可切换下载源或在设置中配置本地目录后重试。）"
                 msg = _append_log_path_hint(msg, log_path)
                 self.completed.emit(
                     {

@@ -1824,7 +1824,8 @@ def test_gpt_sovits_install_redacts_install_error_and_general_exception(
     assert log1_path.is_file() and log1_path == data_root / "logs" / "launch.log"
     assert "launch.log" in msg1
     assert "HTTP 502" in msg1 and "HTTP 502" in raw1
-    assert "许可" in msg1
+    assert "可切换下载源或在设置中配置本地目录后重试" in msg1
+    assert "weights 许可尚未完全厘清" not in msg1
     log1_text = log1_path.read_text(encoding="utf-8")
     for sec in secrets_1:
         assert sec not in msg1

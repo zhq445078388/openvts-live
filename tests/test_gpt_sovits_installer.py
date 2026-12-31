@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -42,11 +43,21 @@ from openvts_live.storage.gpt_sovits_installer import (
     DEFAULT_TORCH_CPU_INDEX,
     DEFAULT_TORCH_CUDA_INDEX,
     DEFAULT_TORCH_ROCM_INDEX,
+    GET_PIP_BOOTSTRAP_URL,
+    GET_PIP_CN_URL,
+    GET_PIP_GITHUB_RAW_URL,
     PINNED_ROCM10_GFX1201_WHEELS,
     GptSovitsInstallCancelled,
     GptSovitsInstallError,
     GptSovitsLockError,
     GptSovitsWheelSpec,
+    _build_isolated_python_env,
+    _ensure_private_python_pip,
+    _find_private_uv,
+    _pip_subprocess_kwargs,
+    _probe_private_python_pip,
+    _resolve_get_pip_candidate_urls,
+    _validate_get_pip_script,
     acquire_gpt_sovits_install_lock,
     download_file_resumable,
     download_rocm_gfx1201_wheels,
@@ -61,6 +72,41 @@ from openvts_live.storage.gpt_sovits_installer import (
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _make_junction(link: Path, target: Path) -> bool:
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return result.returncode == 0 and link.exists()
+    return False
+
+
+def _make_file_symlink(link: Path, target: Path) -> bool:
+    try:
+        os.symlink(str(target), str(link))
+        return True
+    except (OSError, NotImplementedError):
+        return False
+
+
+def _remove_reparse_link(link: Path) -> None:
+    try:
+        if link.is_symlink() and link.is_file():
+            link.unlink()
+        elif link.exists() or link.is_symlink():
+            os.rmdir(link)
+    except OSError:
+        pass
 
 
 def _build_lean_code_zip(
@@ -1208,6 +1254,7 @@ def test_upgrade_reinstall_preserves_legacy_engines_unknown_files_and_reuses_wei
     assert _snapshot_hashes(list(preserved_files.keys())) == before_preserved
     assert _snapshot_hashes(weight_paths) == before_weights
 
+
     # Case B: Source code dir missing (e.g. code upgrade) -> downloads ONLY code zip,
     # reuses all 6 valid weights with ZERO weight HTTP requests!
     shutil.rmtree(root / "repo")
@@ -1314,3 +1361,1124 @@ def test_upgrade_reinstall_preserves_legacy_engines_unknown_files_and_reuses_wei
     assert len(res_c["weights_meta"]["reused"]) == len(DEFAULT_GPT_SOVITS_FILES) - 2
     assert _snapshot_hashes(list(preserved_files.keys())) == before_preserved
     assert _snapshot_hashes(weight_paths) == before_weights
+
+
+def test_isolated_python_env_strips_pollution_and_forces_utf8() -> None:
+    polluted = {
+        "PATH": "C:/Python311",
+        "PYTHONHOME": "C:/host-python",
+        "PYTHONPATH": "C:/polluted-site",
+        "PYTHONUSERBASE": "C:/polluted-userbase",
+        "PIP_TARGET": "C:/polluted-target",
+        "PIP_PREFIX": "C:/polluted-prefix",
+        "PIP_ROOT": "C:/polluted-root",
+        "PIP_BUILD_TRACKER": "C:/polluted-tracker",
+        "PIP_NO_INDEX": "1",
+        "PIP_FIND_LINKS": "C:/polluted-links",
+        "PIP_INDEX_URL": "https://public.example/simple",
+        "PIP_EXTRA_INDEX_URL": "https://extra.example/simple",
+        "PIP_CONFIG_FILE": "C:/polluted/pip.ini",
+        "UV_INDEX": "https://uv-index.example/simple",
+        "UV_INDEX_URL": "https://uv.example/simple",
+        "UV_EXTRA_INDEX_URL": "https://uv-extra.example/simple",
+        "UV_DEFAULT_INDEX": "https://uv-default.example/simple",
+        "UV_FIND_LINKS": "C:/polluted-uv-links",
+        "UV_INDEX_STRATEGY": "unsafe-best-match",
+        "UV_NO_INDEX": "1",
+        "UV_TORCH_BACKEND": "cpu",
+        "UV_CONFIG_FILE": "C:/polluted/uv.toml",
+        "UV_NO_CONFIG": "0",
+        "UV_PROJECT": "C:/polluted-project",
+        "UV_CACHE_DIR": "C:/confined/uv-cache",
+        "uv_find_links": "C:/lowercase-polluted-uv-links",
+        "pythonpath": "C:/lowercase-polluted-site",
+        "OPENVTS_MIRROR_MODE": "cn",
+    }
+    cleaned = _build_isolated_python_env(polluted)
+    for key in (
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PIP_TARGET",
+        "PIP_PREFIX",
+        "PIP_ROOT",
+        "PIP_BUILD_TRACKER",
+        "PIP_NO_INDEX",
+        "PIP_FIND_LINKS",
+        "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL",
+        "UV_INDEX",
+        "UV_INDEX_URL",
+        "UV_EXTRA_INDEX_URL",
+        "UV_DEFAULT_INDEX",
+        "UV_FIND_LINKS",
+        "UV_INDEX_STRATEGY",
+        "UV_NO_INDEX",
+        "UV_TORCH_BACKEND",
+        "UV_CONFIG_FILE",
+        "UV_PROJECT",
+        "uv_find_links",
+        "pythonpath",
+    ):
+        assert key not in cleaned
+    assert cleaned["PIP_CONFIG_FILE"] == os.devnull
+    assert cleaned["UV_NO_CONFIG"] == "1"
+    assert cleaned["UV_CACHE_DIR"] == "C:/confined/uv-cache"
+    assert cleaned["PYTHONNOUSERSITE"] == "1"
+    assert cleaned["PIP_DISABLE_PIP_VERSION_CHECK"] == "1"
+    assert cleaned["PYTHONUTF8"] == "1"
+    assert cleaned["PYTHONIOENCODING"] == "utf-8"
+    assert cleaned["PATH"] == "C:/Python311"
+    assert cleaned["OPENVTS_MIRROR_MODE"] == "cn"
+
+
+def test_find_private_uv_prefers_private_layout_then_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe = tmp_path / "runtime" / "python" / "python.exe"
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"fake-python")
+    scripts_uv = py_exe.parent / "Scripts" / "uv.exe"
+    scripts_uv.parent.mkdir()
+    scripts_uv.write_bytes(b"private-uv")
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.shutil.which",
+        lambda _name: "C:/global/uv.exe",
+    )
+    assert _find_private_uv(py_exe) == str(scripts_uv)
+
+    parent_uv = py_exe.parent / "uv.exe"
+    parent_uv.write_bytes(b"parent-uv")
+    assert _find_private_uv(py_exe) == str(parent_uv)
+
+    parent_uv.unlink()
+    scripts_uv.unlink()
+    assert _find_private_uv(py_exe) == "C:/global/uv.exe"
+
+
+def test_private_scripts_uv_is_used_without_probing_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root = gpt_sovits_root_dir(rt)
+    py_exe = tmp_path / "runtime" / "python" / "python.exe"
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"fake-python")
+    uv_exe = py_exe.parent / "Scripts" / "uv.exe"
+    uv_exe.parent.mkdir()
+    uv_exe.write_bytes(b"private-uv")
+    cfg = GptSovitsSourceConfig(python_exe=str(py_exe))
+
+    probe_calls = {"count": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        probe_calls["count"] += 1
+        if probe_calls["count"] == 1:
+            return {
+                "python_ready": False,
+                "missing_python_deps": ["packaging"],
+                "python_error": "",
+            }
+        return {"python_ready": True, "missing_python_deps": [], "python_error": ""}
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        _fake_probe,
+    )
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_worker_entry",
+        lambda *_args, **_kwargs: {"ok": True},
+    )
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.subprocess.run",
+        _fake_run,
+    )
+    result = ensure_gpt_sovits_python_deps(
+        rt,
+        source_config=cfg,
+        tier="low",
+    )
+    assert result["ok"] is True
+    assert result["installed_packages"] == ["packaging"]
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd[0] == str(uv_exe)
+    assert cmd[1:3] == ["pip", "install"]
+    assert cmd[cmd.index("--python") + 1] == str(py_exe)
+    assert cmd[cmd.index("--target") + 1] == str(root / "pydeps")
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    if sys.platform == "win32":
+        assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_private_uv_install_blocks_host_uv_index_and_config_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root = gpt_sovits_root_dir(rt)
+    py_exe = tmp_path / "runtime" / "python" / "python.exe"
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"fake-python")
+    uv_exe = py_exe.parent / "Scripts" / "uv.exe"
+    uv_exe.parent.mkdir()
+    uv_exe.write_bytes(b"private-uv")
+    polluted_uv_toml = tmp_path / "polluted-uv.toml"
+    polluted_uv_toml.write_text(
+        '[[index]]\nurl = "https://host-extra.example/simple"\n',
+        encoding="utf-8",
+    )
+    confined_uv_cache = tmp_path / "confined-uv-cache"
+    for key, value in {
+        "UV_INDEX": "https://host-extra.example/simple",
+        "UV_INDEX_URL": "https://host-legacy.example/simple",
+        "UV_EXTRA_INDEX_URL": "https://host-extra-legacy.example/simple",
+        "UV_DEFAULT_INDEX": "https://host-default.example/simple",
+        "UV_FIND_LINKS": str(tmp_path / "host-find-links"),
+        "UV_INDEX_STRATEGY": "unsafe-best-match",
+        "UV_NO_INDEX": "1",
+        "UV_TORCH_BACKEND": "cpu",
+        "UV_CONFIG_FILE": str(polluted_uv_toml),
+        "UV_NO_CONFIG": "0",
+        "UV_CACHE_DIR": str(confined_uv_cache),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    custom_index = "https://pypi.intranet.example/simple"
+    cfg = GptSovitsSourceConfig(
+        python_exe=str(py_exe),
+        pip_index_url=custom_index,
+    )
+    probe_calls = {"count": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        probe_calls["count"] += 1
+        if probe_calls["count"] == 1:
+            return {
+                "python_ready": False,
+                "missing_python_deps": ["packaging"],
+                "python_error": "",
+            }
+        return {"python_ready": True, "missing_python_deps": [], "python_error": ""}
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        _fake_probe,
+    )
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_worker_entry",
+        lambda *_args, **_kwargs: {"ok": True},
+    )
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_run(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.subprocess.run",
+        _fake_run,
+    )
+    result = ensure_gpt_sovits_python_deps(rt, source_config=cfg, tier="low")
+
+    assert result["ok"] is True
+    assert result["installed_packages"] == ["packaging"]
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd[0] == str(uv_exe)
+    assert cmd[1:3] == ["pip", "install"]
+    assert cmd[cmd.index("--python") + 1] == str(py_exe)
+    assert cmd[cmd.index("--target") + 1] == str(root / "pydeps")
+    assert cmd[cmd.index("--index-url") + 1] == custom_index
+
+    child_env = kwargs["env"]
+    child_env_upper = {str(key).upper() for key in child_env}
+    for key in (
+        "UV_INDEX",
+        "UV_INDEX_URL",
+        "UV_EXTRA_INDEX_URL",
+        "UV_DEFAULT_INDEX",
+        "UV_FIND_LINKS",
+        "UV_INDEX_STRATEGY",
+        "UV_NO_INDEX",
+        "UV_TORCH_BACKEND",
+        "UV_CONFIG_FILE",
+    ):
+        assert key not in child_env_upper
+    assert child_env["UV_NO_CONFIG"] == "1"
+    assert child_env["PIP_CONFIG_FILE"] == os.devnull
+    assert child_env["UV_CACHE_DIR"] == str(confined_uv_cache)
+
+
+def test_pip_probe_failure_and_timeout_details_are_reported_and_redacted() -> None:
+    fake_py = Path("python.exe")
+    captured: dict[str, Any] = {}
+
+    def _failing_runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="stdout tail",
+            stderr=(
+                "Traceback (most recent call last):\n"
+                "ERROR: token=supersecret123\n"
+                "ModuleNotFoundError: No module named 'pip'"
+            ),
+        )
+
+    ok, detail = _probe_private_python_pip(
+        fake_py,
+        env={"PATH": "C:/Python311"},
+        runner=_failing_runner,
+    )
+    assert ok is False
+    assert captured["timeout"] == 60.0
+    assert captured["encoding"] == "utf-8"
+    assert captured["errors"] == "replace"
+    assert captured["stdin"] is subprocess.DEVNULL
+    assert "creationflags" not in captured
+    assert "退出码 1" in detail
+    assert "No module named 'pip'" in detail
+    assert "supersecret123" not in detail
+    assert "token=***" in detail
+
+    def _timeout_runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(
+            cmd,
+            float(kwargs.get("timeout", 60)),
+            output="partial stdout",
+            stderr="partial stderr",
+        )
+
+    ok_timeout, timeout_detail = _probe_private_python_pip(
+        fake_py,
+        env={},
+        runner=_timeout_runner,
+    )
+    assert ok_timeout is False
+    assert "超时" in timeout_detail
+    assert "TimeoutExpired" in timeout_detail
+    assert "partial stderr" in timeout_detail
+
+    def _boom_runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError("spawn failed sk-secret123456")
+
+    ok_boom, boom_detail = _probe_private_python_pip(
+        fake_py,
+        env={},
+        runner=_boom_runner,
+    )
+    assert ok_boom is False
+    assert "OSError" in boom_detail
+    assert "spawn failed" in boom_detail
+    assert "sk-secret123456" not in boom_detail
+
+
+def test_missing_pip_failure_message_contains_real_probe_and_repair_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    _root, cfg, _fake_py = _populate_valid_local_gsv(rt)
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        lambda *_args, **_kwargs: {
+            "python_ready": False,
+            "missing_python_deps": ["packaging"],
+            "python_error": "",
+        },
+    )
+    monkeypatch.setenv("OPENVTS_GET_PIP_URL", "https://mock.invalid/get-pip.py")
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="No module named pip token=topsecret999",
+            )
+        if cmd[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="No module named ensurepip",
+            )
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(503, request=req))) as client,
+        pytest.raises(GptSovitsInstallError) as excinfo,
+    ):
+        ensure_gpt_sovits_python_deps(
+            rt,
+            source_config=cfg,
+            tier="low",
+            client=client,
+            subprocess_runner=_runner,
+        )
+    message = str(excinfo.value)
+    assert "pip --version 探测失败" in message
+    assert "退出码 1" in message
+    assert "No module named ensurepip" in message
+    assert "topsecret999" not in message
+    assert "token=***" in message
+
+
+def test_missing_pip_ensurepip_success_and_cleaned_subprocess_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    _root, cfg, fake_py = _populate_valid_local_gsv(rt)
+    monkeypatch.setenv("PYTHONPATH", "C:/polluted-site")
+    monkeypatch.setenv("PIP_TARGET", "C:/polluted-target")
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+
+    probe_calls = {"count": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        probe_calls["count"] += 1
+        if probe_calls["count"] == 1:
+            return {
+                "python_ready": False,
+                "missing_python_deps": ["packaging"],
+                "python_error": "",
+            }
+        return {"python_ready": True, "missing_python_deps": [], "python_error": ""}
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        _fake_probe,
+    )
+
+    commands: list[list[str]] = []
+    calls: list[dict[str, Any]] = []
+    pip_probe_count = {"count": 0}
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        calls.append(dict(kwargs))
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            pip_probe_count["count"] += 1
+            if pip_probe_count["count"] == 1:
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    1,
+                    stdout="",
+                    stderr="ModuleNotFoundError: No module named pip",
+                )
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="pip 25.0", stderr="")
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="Successfully installed pip", stderr="")
+        if "-m" in cmd_list and "pip" in cmd_list and "install" in cmd_list:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {cmd_list}")
+
+    result = ensure_gpt_sovits_python_deps(
+        rt,
+        source_config=cfg,
+        tier="low",
+        subprocess_runner=_runner,
+    )
+    assert result["ok"] is True
+    assert result["installed_packages"] == ["packaging"]
+    assert any(cmd[1:4] == ["-m", "ensurepip", "--upgrade"] for cmd in commands)
+    assert any("-m" in cmd and "pip" in cmd and "install" in cmd for cmd in commands)
+    for kwargs in calls:
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        assert "creationflags" not in kwargs
+        child_env = kwargs["env"]
+        assert "PYTHONPATH" not in child_env
+        assert "PIP_TARGET" not in child_env
+        assert child_env["PYTHONNOUSERSITE"] == "1"
+        assert child_env["PIP_DISABLE_PIP_VERSION_CHECK"] == "1"
+        assert child_env["PYTHONUTF8"] == "1"
+        assert child_env["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_missing_pip_downloads_validates_get_pip_and_installs_with_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root, cfg, fake_py = _populate_valid_local_gsv(rt)
+    script = b"# pip bootstrap script\n" + (b"pip = 'pip'\n" * 5000)
+    assert len(script) >= 50_000
+    monkeypatch.setenv("OPENVTS_GET_PIP_URL", "https://mock.invalid/get-pip.py")
+
+    probe_calls = {"count": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        probe_calls["count"] += 1
+        if probe_calls["count"] == 1:
+            return {
+                "python_ready": False,
+                "missing_python_deps": ["packaging"],
+                "python_error": "",
+            }
+        return {"python_ready": True, "missing_python_deps": [], "python_error": ""}
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        _fake_probe,
+    )
+
+    pip_probe_count = {"count": 0}
+    commands: list[list[str]] = []
+    progress_events: list[dict[str, Any]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            pip_probe_count["count"] += 1
+            if pip_probe_count["count"] == 1:
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    1,
+                    stdout="",
+                    stderr="ModuleNotFoundError: No module named pip",
+                )
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="pip 25.0", stderr="")
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                1,
+                stdout="",
+                stderr="No module named ensurepip",
+            )
+        if len(cmd_list) > 2 and str(cmd_list[1]).endswith("get-pip.py"):
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="Successfully installed pip", stderr="")
+        if "-m" in cmd_list and "pip" in cmd_list and "install" in cmd_list:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {cmd_list}")
+
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            content=script,
+            headers={"Content-Length": str(len(script))},
+            request=request,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        result = ensure_gpt_sovits_python_deps(
+            rt,
+            source_config=cfg,
+            tier="low",
+            client=client,
+            progress_cb=progress_events.append,
+            subprocess_runner=_runner,
+        )
+
+    get_pip_path = root / "downloads" / "get-pip.py"
+    assert result["ok"] is True
+    assert get_pip_path.read_bytes() == script
+    assert seen_urls and all("https://mock.invalid/get-pip.py" in url for url in seen_urls)
+    get_pip_commands = [
+        cmd for cmd in commands if len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py")
+    ]
+    assert len(get_pip_commands) == 1
+    assert get_pip_commands[0] == [
+        str(fake_py),
+        str(get_pip_path),
+        "--no-warn-script-location",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--progress-bar",
+        "off",
+        "--index-url",
+        "https://pypi.org/simple",
+    ]
+    assert any(
+        "pip" in str(event.get("message_zh") or "")
+        and ("get-pip" in str(event.get("message_zh") or "") or "ensurepip" in str(event.get("message_zh") or ""))
+        for event in progress_events
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_fragment"),
+    [
+        (b"<html>blocked</html>", "文件过小"),
+        (b"x" * 60_000, "缺少 pip 关键字"),
+    ],
+)
+def test_missing_pip_rejects_invalid_get_pip_script_without_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    expected_fragment: str,
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root, cfg, _fake_py = _populate_valid_local_gsv(rt)
+    monkeypatch.setenv("OPENVTS_GET_PIP_URL", "https://mock.invalid/get-pip.py")
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        lambda *_args, **_kwargs: {
+            "python_ready": False,
+            "missing_python_deps": ["packaging"],
+            "python_error": "",
+        },
+    )
+    commands: list[list[str]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                1,
+                stdout="",
+                stderr="ModuleNotFoundError: No module named pip",
+            )
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list,
+                1,
+                stdout="",
+                stderr="No module named ensurepip",
+            )
+        pytest.fail(f"invalid get-pip.py must not execute: {cmd_list}")
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"Content-Length": str(len(payload))},
+            request=request,
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_handler)) as client,
+        pytest.raises(GptSovitsInstallError) as excinfo,
+    ):
+        ensure_gpt_sovits_python_deps(
+            rt,
+            source_config=cfg,
+            tier="low",
+            client=client,
+            subprocess_runner=_runner,
+        )
+    message = str(excinfo.value)
+    assert expected_fragment in message
+    assert "get-pip.py" in message
+    assert "已拒绝执行" in message
+    assert not any(
+        len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py") for cmd in commands
+    )
+    assert not (root / "downloads" / "get-pip.py").exists()
+
+
+def test_get_pip_candidate_urls_mirror_modes_and_explicit_override() -> None:
+    cn_urls = _resolve_get_pip_candidate_urls(GptSovitsSourceConfig(mirror_mode="cn"), env={})
+    assert cn_urls[0] == GET_PIP_CN_URL
+    assert GET_PIP_BOOTSTRAP_URL in cn_urls
+    assert GET_PIP_GITHUB_RAW_URL in cn_urls
+    assert any("gh-proxy.com/" in url for url in cn_urls)
+
+    global_urls = _resolve_get_pip_candidate_urls(
+        GptSovitsSourceConfig(mirror_mode="global"), env={}
+    )
+    assert global_urls[0] == GET_PIP_BOOTSTRAP_URL
+    assert GET_PIP_GITHUB_RAW_URL in global_urls
+
+    override = "http://127.0.0.1:8765/get-pip.py"
+    assert _resolve_get_pip_candidate_urls(
+        GptSovitsSourceConfig(allow_insecure_http=True),
+        env={"OPENVTS_GET_PIP_URL": override},
+    ) == (override,)
+    with pytest.raises(GptSovitsInstallError):
+        _resolve_get_pip_candidate_urls(
+            GptSovitsSourceConfig(allow_insecure_http=False),
+            env={"OPENVTS_GET_PIP_URL": override},
+        )
+
+    mirror_urls = _resolve_get_pip_candidate_urls(
+        GptSovitsSourceConfig(mirror_mode="cn", github_mirror="https://mirror.example"),
+        env={},
+    )
+    assert mirror_urls[0] == f"https://mirror.example/{GET_PIP_GITHUB_RAW_URL}"
+
+
+def test_ensure_private_python_pip_honors_cancellation_before_repair(tmp_path: Path) -> None:
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(GptSovitsInstallCancelled):
+        _ensure_private_python_pip(
+            tmp_path / "python.exe",
+            root=tmp_path,
+            source_config=GptSovitsSourceConfig(),
+            env={},
+            cancel_event=cancel_event,
+            runner=lambda *_args, **_kwargs: pytest.fail("cancelled repair must not run"),
+        )
+
+
+def test_pip_subprocess_kwargs_creationflags_only_for_real_windows_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openvts_live.storage.gpt_sovits_installer.os.name", "nt")
+    real = _pip_subprocess_kwargs(
+        env={"PYTHONPATH": "C:/polluted"},
+        timeout=60,
+        runner_is_injected=False,
+    )
+    assert real["encoding"] == "utf-8"
+    assert real["errors"] == "replace"
+    assert real["stdin"] is subprocess.DEVNULL
+    assert real["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    injected = _pip_subprocess_kwargs(env={}, timeout=60, runner_is_injected=True)
+    assert "creationflags" not in injected
+
+
+def test_voice_install_dialog_error_copy_has_no_audit_license_phrase() -> None:
+    dialog_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "openvts_live"
+        / "ui"
+        / "widgets"
+        / "voice_install_dialog.py"
+    )
+    text = dialog_path.read_text(encoding="utf-8")
+    assert "weights 许可尚未完全厘清" not in text
+    assert "许可尚未完全厘清" not in text
+    assert "检测到损坏或校验不通过的模型文件，已中止安装" in text
+    assert "可切换下载源或在设置中配置本地目录后重试" in text
+    assert "许可声明：部分上游预训练权重许可尚未完全明确" in text
+    assert "上游预训练权重按其原项目许可提供" not in text
+
+
+def test_validate_get_pip_script_checks_size_and_pip_keyword(tmp_path: Path) -> None:
+    tiny = tmp_path / "tiny.py"
+    tiny.write_bytes(b"pip")
+    assert "文件过小" in _validate_get_pip_script(tiny)
+
+    no_keyword = tmp_path / "no_keyword.py"
+    no_keyword.write_bytes(b"x" * 60_000)
+    assert "缺少 pip 关键字" in _validate_get_pip_script(no_keyword)
+
+    valid = tmp_path / "valid.py"
+    valid.write_bytes(b"# pip bootstrap\n" + b"x" * 60_000)
+    assert _validate_get_pip_script(valid) == ""
+
+
+def test_get_pip_candidate_urls_refuse_public_defaults_for_custom_index_or_offline() -> None:
+    custom = GptSovitsSourceConfig(pip_index_url="https://pypi.intranet.example/simple")
+    with pytest.raises(GptSovitsInstallError) as excinfo:
+        _resolve_get_pip_candidate_urls(custom, env={})
+    message = str(excinfo.value)
+    assert "OPENVTS_GET_PIP_URL" in message
+    assert "预装 pip" in message
+    assert "公网默认 get-pip.py" in message
+
+    with pytest.raises(GptSovitsInstallError):
+        _resolve_get_pip_candidate_urls(
+            GptSovitsSourceConfig(),
+            env={"OPENVTS_PIP_INDEX": "https://pypi.intranet.example/simple"},
+        )
+
+    offline = GptSovitsSourceConfig(offline_dir="D:/offline/gsv")
+    with pytest.raises(GptSovitsInstallError) as offline_exc:
+        _resolve_get_pip_candidate_urls(offline, env={})
+    assert "离线目录模式" in str(offline_exc.value)
+    assert "OPENVTS_GET_PIP_URL" in str(offline_exc.value)
+    assert "预装 pip" in str(offline_exc.value)
+
+    override = "https://mock.invalid/get-pip.py"
+    assert _resolve_get_pip_candidate_urls(
+        custom, env={"OPENVTS_GET_PIP_URL": override}
+    ) == (override,)
+    assert _resolve_get_pip_candidate_urls(
+        offline, env={"OPENVTS_GET_PIP_URL": override}
+    ) == (override,)
+
+
+def test_custom_pip_index_missing_pip_never_requests_public_get_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root, cfg, _fake_py = _populate_valid_local_gsv(rt)
+    cfg.pip_index_url = "https://pypi.intranet.example/simple"
+    monkeypatch.delenv("OPENVTS_GET_PIP_URL", raising=False)
+    monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://extra.public.example/simple")
+    polluted_cfg = tmp_path / "polluted-pip.ini"
+    polluted_cfg.write_text(
+        "[global]\nextra-index-url = https://extra.public.example/simple\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(polluted_cfg))
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        lambda *_args, **_kwargs: {
+            "python_ready": False,
+            "missing_python_deps": ["packaging"],
+            "python_error": "",
+        },
+    )
+    commands: list[list[str]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named pip"
+            )
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named ensurepip"
+            )
+        pytest.fail(f"get-pip.py must not run without explicit bootstrap URL: {cmd_list}")
+
+    requested: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(500, request=request)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_handler)) as client,
+        pytest.raises(GptSovitsInstallError) as excinfo,
+    ):
+        ensure_gpt_sovits_python_deps(
+            rt,
+            source_config=cfg,
+            tier="low",
+            client=client,
+            subprocess_runner=_runner,
+        )
+    message = str(excinfo.value)
+    assert requested == []
+    assert not any(
+        len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py") for cmd in commands
+    )
+    assert "OPENVTS_GET_PIP_URL" in message
+    assert "预装 pip" in message
+    assert "公网默认 get-pip.py" in message
+    assert not (root / "downloads" / "get-pip.py").exists()
+
+
+def test_custom_pip_index_with_explicit_get_pip_url_keeps_outbound_paths_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root, cfg, fake_py = _populate_valid_local_gsv(rt)
+    custom_index = "https://pypi.intranet.example/simple"
+    explicit_url = "https://mock.invalid/intranet/get-pip.py"
+    cfg.pip_index_url = custom_index
+    script = b"# pip bootstrap script\n" + (b"pip = 'pip'\n" * 5000)
+    assert len(script) >= 50_000
+    monkeypatch.setenv("OPENVTS_GET_PIP_URL", explicit_url)
+    monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://extra.public.example/simple")
+    polluted_cfg = tmp_path / "polluted-pip.ini"
+    polluted_cfg.write_text(
+        "[global]\nextra-index-url = https://extra.public.example/simple\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(polluted_cfg))
+
+    probe_calls = {"count": 0}
+
+    def _fake_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        probe_calls["count"] += 1
+        if probe_calls["count"] == 1:
+            return {
+                "python_ready": False,
+                "missing_python_deps": ["packaging"],
+                "python_error": "",
+            }
+        return {"python_ready": True, "missing_python_deps": [], "python_error": ""}
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        _fake_probe,
+    )
+
+    pip_probe_count = {"count": 0}
+    commands: list[list[str]] = []
+    child_envs: list[dict[str, str]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        child_envs.append(dict(kwargs.get("env") or {}))
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            pip_probe_count["count"] += 1
+            if pip_probe_count["count"] == 1:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, stdout="", stderr="ModuleNotFoundError: No module named pip"
+                )
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="pip 25.0", stderr="")
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named ensurepip"
+            )
+        if len(cmd_list) > 2 and str(cmd_list[1]).endswith("get-pip.py"):
+            return subprocess.CompletedProcess(
+                cmd_list, 0, stdout="Successfully installed pip", stderr=""
+            )
+        if "-m" in cmd_list and "pip" in cmd_list and "install" in cmd_list:
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {cmd_list}")
+
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            content=script,
+            headers={"Content-Length": str(len(script))},
+            request=request,
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        result = ensure_gpt_sovits_python_deps(
+            rt,
+            source_config=cfg,
+            tier="low",
+            client=client,
+            subprocess_runner=_runner,
+        )
+
+    get_pip_path = root / "downloads" / "get-pip.py"
+    assert result["ok"] is True
+    assert get_pip_path.read_bytes() == script
+    assert seen_urls and all(url == explicit_url for url in seen_urls)
+    get_pip_commands = [
+        cmd for cmd in commands if len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py")
+    ]
+    assert len(get_pip_commands) == 1
+    assert get_pip_commands[0][-2:] == ["--index-url", custom_index]
+    install_commands = [
+        cmd for cmd in commands if "-m" in cmd and "pip" in cmd and "install" in cmd
+    ]
+    assert install_commands
+    for cmd in install_commands:
+        assert "--index-url" in cmd
+        assert cmd[cmd.index("--index-url") + 1] == custom_index
+    assert child_envs
+    for child_env in child_envs:
+        assert "PIP_INDEX_URL" not in child_env
+        assert "PIP_EXTRA_INDEX_URL" not in child_env
+        assert child_env["PIP_CONFIG_FILE"] == os.devnull
+    assert str(fake_py) in {str(cmd[0]) for cmd in commands}
+
+
+@pytest.mark.parametrize("mode", ["downloads-dir", "dest", "part"])
+def test_download_file_resumable_rejects_reparse_paths_before_network(
+    tmp_path: Path, mode: str
+) -> None:
+    case = tmp_path / mode
+    outside = case / "outside"
+    outside.mkdir(parents=True)
+    downloads = case / "root" / "downloads"
+    downloads.parent.mkdir(parents=True)
+    if mode == "downloads-dir":
+        if not _make_junction(downloads, outside):
+            pytest.skip("cannot create directory junction/symlink on this host")
+    else:
+        downloads.mkdir()
+        target = downloads / ("get-pip.py" if mode == "dest" else "get-pip.py.part")
+        if not _make_junction(target, outside):
+            pytest.skip("cannot create directory junction/symlink on this host")
+
+    requested: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=b"not used", request=request)
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(_handler)) as client,
+            pytest.raises(GptSovitsInstallError) as excinfo,
+        ):
+            download_file_resumable(
+                ["https://mock.invalid/get-pip.py"],
+                downloads / "get-pip.py",
+                expected_size=0,
+                expected_sha256="",
+                label="get-pip.py",
+                client=client,
+            )
+        assert "符号链接或重解析点" in str(excinfo.value)
+        assert "get-pip.py" in str(excinfo.value)
+        assert requested == []
+        assert list(outside.iterdir()) == []
+    finally:
+        _remove_reparse_link(downloads / "get-pip.py.part")
+        _remove_reparse_link(downloads / "get-pip.py")
+        _remove_reparse_link(downloads)
+
+
+@pytest.mark.parametrize("mode", ["downloads-dir", "dest", "part"])
+def test_get_pip_bootstrap_reparse_paths_rejected_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    rt = tmp_path / "tts_runtime"
+    root, cfg, _fake_py = _populate_valid_local_gsv(rt)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    downloads = root / "downloads"
+    if mode == "downloads-dir":
+        root.mkdir(parents=True, exist_ok=True)
+        if not _make_junction(downloads, outside):
+            pytest.skip("cannot create directory junction/symlink on this host")
+    else:
+        downloads.mkdir(parents=True, exist_ok=True)
+        target = downloads / ("get-pip.py" if mode == "dest" else "get-pip.py.part")
+        if not _make_junction(target, outside):
+            pytest.skip("cannot create directory junction/symlink on this host")
+
+    monkeypatch.setenv("OPENVTS_GET_PIP_URL", "https://mock.invalid/get-pip.py")
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer.probe_gpt_sovits_python_runtime",
+        lambda *_args, **_kwargs: {
+            "python_ready": False,
+            "missing_python_deps": ["packaging"],
+            "python_error": "",
+        },
+    )
+    commands: list[list[str]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named pip"
+            )
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named ensurepip"
+            )
+        pytest.fail(f"reparse-point get-pip.py must not execute: {cmd_list}")
+
+    requested: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, content=b"not used", request=request)
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(_handler)) as client,
+            pytest.raises(GptSovitsInstallError) as excinfo,
+        ):
+            ensure_gpt_sovits_python_deps(
+                rt,
+                source_config=cfg,
+                tier="low",
+                client=client,
+                subprocess_runner=_runner,
+            )
+        message = str(excinfo.value)
+        assert "符号链接或重解析点" in message
+        assert "get-pip.py" in message
+        assert requested == []
+        assert not any(
+            len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py") for cmd in commands
+        )
+        assert list(outside.iterdir()) == []
+    finally:
+        _remove_reparse_link(downloads / "get-pip.py.part")
+        _remove_reparse_link(downloads / "get-pip.py")
+        _remove_reparse_link(downloads)
+
+
+def test_get_pip_execution_rechecks_reparse_target_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    downloads = tmp_path / "root" / "downloads"
+    downloads.mkdir(parents=True)
+    linked_script = downloads / "get-pip.py"
+    if not _make_junction(linked_script, outside):
+        pytest.skip("cannot create directory junction/symlink on this host")
+
+    commands: list[list[str]] = []
+
+    def _runner(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd_list = list(cmd)
+        commands.append(cmd_list)
+        if cmd_list[1:4] == ["-m", "pip", "--version"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named pip"
+            )
+        if cmd_list[1:4] == ["-m", "ensurepip", "--upgrade"]:
+            return subprocess.CompletedProcess(
+                cmd_list, 1, stdout="", stderr="No module named ensurepip"
+            )
+        pytest.fail(f"reparse-point get-pip.py must not execute: {cmd_list}")
+
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_installer._download_get_pip_script",
+        lambda **_kwargs: (linked_script, ""),
+    )
+    try:
+        ok, detail = _ensure_private_python_pip(
+            tmp_path / "python.exe",
+            root=tmp_path / "root",
+            source_config=GptSovitsSourceConfig(),
+            env={"OPENVTS_GET_PIP_URL": "https://mock.invalid/get-pip.py"},
+            pypi_indexes=["https://pypi.org/simple"],
+            runner=_runner,
+        )
+    finally:
+        _remove_reparse_link(linked_script)
+    assert ok is False
+    assert "符号链接或重解析点" in detail
+    assert "get-pip.py" in detail
+    assert not any(
+        len(cmd) > 2 and str(cmd[1]).endswith("get-pip.py") for cmd in commands
+    )
+
+
+def test_validate_get_pip_script_rejects_file_symlink_and_reparse_parent(tmp_path: Path) -> None:
+    payload = b"# pip bootstrap\n" + (b"pip = 'pip'\n" * 5000)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_script = outside / "get-pip.py"
+    real_script.write_bytes(payload)
+
+    parent_link = tmp_path / "linked_downloads"
+    if not _make_junction(parent_link, outside):
+        pytest.skip("cannot create directory junction/symlink on this host")
+    try:
+        problem = _validate_get_pip_script(parent_link / "get-pip.py")
+        assert "符号链接或重解析点" in problem
+        assert "已拒绝执行" in problem
+    finally:
+        _remove_reparse_link(parent_link)
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    file_link = downloads / "get-pip.py"
+    if not _make_file_symlink(file_link, real_script):
+        pytest.skip("cannot create file symlink on this host")
+    try:
+        problem = _validate_get_pip_script(file_link)
+        assert "符号链接或重解析点" in problem
+        assert "已拒绝执行" in problem
+    finally:
+        file_link.unlink(missing_ok=True)

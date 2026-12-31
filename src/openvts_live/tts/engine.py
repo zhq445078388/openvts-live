@@ -183,7 +183,7 @@ SUPPORTED_TTS_LANGUAGES: tuple[str, ...] = ("ZH", "EN")
 LEGACY_UNSUPPORTED_TTS_LANGUAGES: tuple[str, ...] = ("JP",)
 _LEGACY_JP_LANGUAGE_ALIASES: frozenset[str] = frozenset({"JP", "JA", "JA-JP", "JA_JP"})
 UNSUPPORTED_JP_TTS_MESSAGE = (
-    "当前版本（0.7.10）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
+    "当前版本（0.7.11）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
     "请将输出语言切换为中文（ZH）或英语（EN）。"
 )
 

@@ -40,6 +40,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -55,6 +56,7 @@ from openvts_live.storage.download_sources import (
     select_pypi_indexes,
 )
 from openvts_live.storage.gpt_sovits_assets import (
+    DEFAULT_GITHUB_MIRROR_PREFIX,
     DEFAULT_GPT_SOVITS_FILES,
     GPT_SOVITS_CODE_SUBDIR,
     GPT_SOVITS_CODE_UPSTREAM_COMMIT,
@@ -98,12 +100,63 @@ from openvts_live.storage.source_speedtest import (
     race_and_rank_sources,
     record_source_failure,
 )
+from openvts_live.storage.storage_policy import find_reparse_ancestor
 
 GPT_SOVITS_INSTALL_LOCK_NAME = ".gpt_sovits_install.lock"
 GPT_SOVITS_DOWNLOADS_DIR_NAME = ".downloads"
 GPT_SOVITS_LOCK_STALE_SECONDS = 3600.0
 MAX_CODE_ZIP_MEMBERS = 10_000
 MAX_CODE_ZIP_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
+
+PIP_PROBE_TIMEOUT_SECONDS = 60.0
+ENSUREPIP_TIMEOUT_SECONDS = 180.0
+GET_PIP_INSTALL_TIMEOUT_SECONDS = 600.0
+GET_PIP_MIN_BYTES = 50_000
+GET_PIP_CN_URL = "https://mirrors.aliyun.com/pypi/get-pip.py"
+GET_PIP_BOOTSTRAP_URL = "https://bootstrap.pypa.io/get-pip.py"
+GET_PIP_GITHUB_RAW_URL = (
+    "https://raw.githubusercontent.com/pypa/get-pip/main/public/get-pip.py"
+)
+
+_ISOLATED_PYTHON_ENV_DROP: tuple[str, ...] = (
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONUSERBASE",
+    "PIP_TARGET",
+    "PIP_PREFIX",
+    "PIP_ROOT",
+    "PIP_BUILD_TRACKER",
+    "PIP_NO_INDEX",
+    "PIP_FIND_LINKS",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "PIP_CONFIG_FILE",
+    "UV_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "UV_FIND_LINKS",
+    "UV_INDEX_STRATEGY",
+    "UV_NO_INDEX",
+    "UV_TORCH_BACKEND",
+    "UV_CONFIG_FILE",
+)
+_ISOLATED_UV_ENV_KEEP: frozenset[str] = frozenset(
+    {
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_TOOL_DIR",
+        "UV_TOOL_BIN_DIR",
+    }
+)
+_ISOLATED_PYTHON_ENV_FORCE: dict[str, str] = {
+    "PYTHONNOUSERSITE": "1",
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "PIP_CONFIG_FILE": os.devnull,
+    "UV_NO_CONFIG": "1",
+    "PYTHONUTF8": "1",
+    "PYTHONIOENCODING": "utf-8",
+}
 
 DEFAULT_TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 # Official Windows CUDA PEP 503 Simple indexes (index metadata includes #sha256=).
@@ -296,6 +349,31 @@ class GptSovitsHardwareProbeResult:
 def _check_cancelled(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise GptSovitsInstallCancelled("用户已取消 GPT-SoVITS 安装（已保留断点续传缓存）。")
+
+
+def _build_isolated_python_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a subprocess env isolated from host Python/pip redirection variables."""
+    source = os.environ if base_env is None else base_env
+    blocked = {key.upper() for key in (*_ISOLATED_PYTHON_ENV_DROP, *_ISOLATED_PYTHON_ENV_FORCE)}
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper = str(key).upper()
+        if upper in blocked:
+            continue
+        if upper.startswith("UV_") and upper not in _ISOLATED_UV_ENV_KEEP:
+            continue
+        cleaned[str(key)] = str(value)
+    cleaned.update(_ISOLATED_PYTHON_ENV_FORCE)
+    return cleaned
+
+
+def _assert_no_reparse_components(path: Path, *, action: str) -> None:
+    """Reject symlinks, junctions and other reparse points on target or ancestors."""
+    bad = find_reparse_ancestor(path)
+    if bad is not None:
+        raise GptSovitsInstallError(
+            f"路径包含符号链接或重解析点，已拒绝{action}：{bad}（目标：{path}）"
+        )
 
 
 def _emit_progress(
@@ -610,9 +688,16 @@ def download_file_resumable(
     if not url_list:
         raise GptSovitsInstallError(f"没有可用的下载地址：{label or dest_path.name}")
 
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(dest_path.name + ".part")
     state_path = dest_path.with_name(dest_path.name + ".part.state.json")
+    for guarded_path, action in (
+        (dest_path, "写入下载目标"),
+        (part_path, "写入临时下载文件"),
+        (state_path, "写入下载状态文件"),
+    ):
+        _assert_no_reparse_components(guarded_path, action=action)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_reparse_components(dest_path.parent, action="创建下载目录")
     pinned_total = int(expected_size) if int(expected_size or 0) > 0 else None
     pinned_sha = str(expected_sha256 or "").strip().lower()
     display_label = label or dest_path.name
@@ -826,6 +911,8 @@ def download_file_resumable(
                         )
 
                     _check_cancelled(cancel_event)
+                    _assert_no_reparse_components(dest_path, action="提交下载目标")
+                    _assert_no_reparse_components(part_path, action="提交临时下载文件")
                     os.replace(part_path, dest_path)
                     with contextlib.suppress(OSError):
                         state_path.unlink(missing_ok=True)
@@ -1433,8 +1520,7 @@ def probe_gpt_sovits_hardware_for_install(
             "print(json.dumps(out))",
         ]
     )
-    env = dict(os.environ)
-    env["PYTHONNOUSERSITE"] = "1"
+    env = _build_isolated_python_env()
     runner = subprocess_runner or subprocess.run
     try:
         proc = runner(
@@ -1698,8 +1784,7 @@ def probe_gpt_sovits_worker_entry(
         "'worker_main': callable(getattr(w, 'main', None)), "
         "'bert_classes_ok': bool(AutoModelForMaskedLM and AutoTokenizer)}))"
     )
-    env = dict(os.environ)
-    env["PYTHONNOUSERSITE"] = "1"
+    env = _build_isolated_python_env()
     runner = subprocess_runner or subprocess.run
     try:
         proc = runner(
@@ -1723,6 +1808,492 @@ def probe_gpt_sovits_worker_entry(
         return {"ok": bool(payload.get("ok")), **payload}
     except Exception as exc:
         return {"ok": False, "error": f"worker 入口探测输出无效：{exc}"}
+
+
+def _coerce_process_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _redact_diagnostic_text(text: Any, *, max_chars: int = 400) -> str:
+    raw = _coerce_process_text(text).strip()
+    if not raw:
+        return ""
+    try:
+        from openvts_live.storage.updater import redact_sensitive_text
+    except Exception:
+        redacted = redact_source_url(raw)
+    else:
+        redacted = redact_sensitive_text(raw)
+    return " ".join(redacted.split())[-max_chars:]
+
+
+def _redacted_process_tail(*, stdout: Any = "", stderr: Any = "", max_chars: int = 400) -> str:
+    """Return redacted trailing stderr/stdout lines for install diagnostics."""
+    parts: list[str] = []
+    for raw_text in (_coerce_process_text(stderr), _coerce_process_text(stdout)):
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        if lines:
+            parts.append(" | ".join(lines[-3:]))
+    if not parts:
+        return ""
+    return _redact_diagnostic_text("；".join(parts), max_chars=max_chars)
+
+
+def _pip_subprocess_kwargs(
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    runner_is_injected: bool,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "stdin": subprocess.DEVNULL,
+        "env": _build_isolated_python_env(env),
+        "timeout": timeout,
+        "check": False,
+    }
+    if not runner_is_injected and os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kwargs
+
+
+def _find_private_uv(py_exe: str | Path) -> str | None:
+    """Find a private uv binary next to the interpreter before falling back to PATH."""
+    base = Path(str(py_exe)).parent
+    for candidate in (
+        base / "uv.exe",
+        base / "Scripts" / "uv.exe",
+        base / "uv",
+        base / "bin" / "uv",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("uv")
+    return str(found) if found else None
+
+
+def _validate_get_pip_url(url: str, *, allow_insecure_http: bool, label: str) -> str:
+    raw = str(url or "").strip()
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    allowed = ("https", "http") if allow_insecure_http else ("https",)
+    if not raw or scheme not in allowed or not parsed.netloc:
+        raise GptSovitsInstallError(
+            f"{label} 地址无效（需 https://，或显式开启 allow_insecure_http 后使用 http://）："
+            f"{redact_source_url(raw)}"
+        )
+    return raw
+
+
+def _normalize_github_mirror_prefix(prefix: str, *, allow_insecure_http: bool) -> str:
+    raw = str(prefix or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = f"https://{raw}"
+    if not raw.endswith("/"):
+        raw = f"{raw}/"
+    return _validate_get_pip_url(
+        raw,
+        allow_insecure_http=allow_insecure_http,
+        label="GitHub 镜像前缀",
+    )
+
+
+def _resolve_get_pip_candidate_urls(
+    source_config: GptSovitsSourceConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return ordered get-pip.py candidates honoring source overrides and mirror mode."""
+    src_env = os.environ if env is None else env
+    allow_http = bool(source_config.allow_insecure_http)
+    explicit = str(src_env.get("OPENVTS_GET_PIP_URL") or "").strip()
+    if explicit:
+        return (
+            _validate_get_pip_url(
+                explicit,
+                allow_insecure_http=allow_http,
+                label="OPENVTS_GET_PIP_URL",
+            ),
+        )
+
+    offline_mode = bool(str(source_config.offline_dir or "").strip())
+    custom_pip_index = (
+        str(source_config.pip_index_url or "").strip()
+        or str(src_env.get("OPENVTS_PIP_INDEX") or "").strip()
+    )
+    if offline_mode or custom_pip_index:
+        reason = "当前离线目录模式" if offline_mode else "已配置自定义 PyPI 源"
+        raise GptSovitsInstallError(
+            f"{reason}且未指定 OPENVTS_GET_PIP_URL，已停止自动下载公网默认 get-pip.py；"
+            "请通过 OPENVTS_GET_PIP_URL 指定自建或内网的 get-pip.py 地址，"
+            "或先在对应私有 Python 中预装 pip。"
+        )
+
+    explicit_mirror = str(
+        source_config.github_mirror or src_env.get("OPENVTS_GITHUB_MIRROR") or ""
+    ).strip()
+    mirror_prefix = (
+        _normalize_github_mirror_prefix(explicit_mirror, allow_insecure_http=allow_http)
+        if explicit_mirror
+        else DEFAULT_GITHUB_MIRROR_PREFIX
+    )
+    mirrored_github = f"{mirror_prefix}{GET_PIP_GITHUB_RAW_URL}" if mirror_prefix else ""
+
+    official = [GET_PIP_BOOTSTRAP_URL, GET_PIP_GITHUB_RAW_URL]
+    china = [GET_PIP_CN_URL]
+    if mirrored_github:
+        china.append(mirrored_github)
+
+    mode = normalize_gpt_sovits_mirror_mode(source_config.mirror_mode)
+    if explicit_mirror and mirrored_github:
+        tail = china + official if mode == "cn" else official + china
+        ordered = [mirrored_github, *tail]
+    elif mode == "cn":
+        ordered = china + official
+    elif mode == "global":
+        ordered = official + china
+    else:
+        ordered = official + china
+
+    deduped: list[str] = []
+    for url in ordered:
+        if url not in deduped:
+            deduped.append(url)
+    return tuple(deduped)
+
+
+def _validate_get_pip_script(path: Path) -> str:
+    bad = find_reparse_ancestor(path)
+    if bad is not None:
+        return f"get-pip.py 路径包含符号链接或重解析点（{bad}），已拒绝执行。"
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return (
+            "无法读取 get-pip.py 文件信息"
+            f"（{type(exc).__name__}）：{_redact_diagnostic_text(str(exc))}"
+        )
+    if size < GET_PIP_MIN_BYTES:
+        return f"get-pip.py 文件过小（{size} B < {GET_PIP_MIN_BYTES} B），已拒绝执行。"
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        return (
+            "无法读取 get-pip.py 内容"
+            f"（{type(exc).__name__}）：{_redact_diagnostic_text(str(exc))}"
+        )
+    if b"pip" not in content.lower():
+        return "get-pip.py 内容校验失败（缺少 pip 关键字），已拒绝执行。"
+    return ""
+
+
+def _download_get_pip_script(
+    *,
+    root: Path,
+    source_config: GptSovitsSourceConfig,
+    env: Mapping[str, str],
+    client: httpx.Client | None,
+    cancel_event: threading.Event | None,
+    progress_cb: ProgressEventCallback | None,
+) -> tuple[Path | None, str]:
+    try:
+        candidate_urls = _resolve_get_pip_candidate_urls(source_config, env=env)
+    except GptSovitsInstallError as exc:
+        return None, _redact_diagnostic_text(str(exc))
+    if not candidate_urls:
+        return None, "没有可用的 get-pip.py 下载地址。"
+
+    dest_path = root / "downloads" / "get-pip.py"
+    try:
+        _assert_no_reparse_components(dest_path, action="写入 get-pip.py 下载路径")
+        _assert_no_reparse_components(
+            dest_path.with_name(dest_path.name + ".part"),
+            action="写入 get-pip.py 临时下载文件",
+        )
+        _assert_no_reparse_components(
+            dest_path.with_name(dest_path.name + ".part.state.json"),
+            action="写入 get-pip.py 下载状态文件",
+        )
+    except GptSovitsInstallError as exc:
+        return None, _redact_diagnostic_text(str(exc))
+    errors: list[str] = []
+
+    def _download_one(urls: Sequence[str]) -> tuple[dict[str, Any] | None, str]:
+        _emit_progress(
+            progress_cb,
+            stage="installing",
+            source=urls[0],
+            message_zh=(
+                "私有 Python 缺少 pip，正在下载 get-pip.py"
+                f"（源：{redact_source_url(urls[0])}）…"
+            ),
+        )
+        try:
+            info = download_file_resumable(
+                list(urls),
+                dest_path,
+                allow_insecure_http=source_config.allow_insecure_http,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                label="get-pip.py",
+                client=client,
+                retries_per_source=1,
+            )
+        except GptSovitsInstallCancelled:
+            raise
+        except GptSovitsInstallError as exc:
+            return None, _redact_diagnostic_text(str(exc))
+        return info, ""
+
+    info, download_error = _download_one(candidate_urls)
+    if info is None:
+        return None, download_error or "下载 get-pip.py 失败。"
+    problem = _validate_get_pip_script(dest_path)
+    if not problem:
+        return dest_path, ""
+
+    selected_redacted = str(info.get("source_url") or "")
+    errors.append(f"{selected_redacted or redact_source_url(candidate_urls[0])}: {problem}")
+    with contextlib.suppress(OSError):
+        dest_path.unlink(missing_ok=True)
+
+    for url in candidate_urls:
+        if redact_source_url(url) == selected_redacted:
+            continue
+        _check_cancelled(cancel_event)
+        info_one, error_one = _download_one([url])
+        if info_one is None:
+            errors.append(error_one)
+            continue
+        problem_one = _validate_get_pip_script(dest_path)
+        if not problem_one:
+            return dest_path, ""
+        errors.append(f"{redact_source_url(url)}: {problem_one}")
+        with contextlib.suppress(OSError):
+            dest_path.unlink(missing_ok=True)
+    return None, "；".join(errors[-4:]) if errors else "下载 get-pip.py 失败。"
+
+
+def _probe_private_python_pip(
+    py_exe: str | Path,
+    *,
+    env: Mapping[str, str],
+    runner: SubprocessRunner,
+    runner_is_injected: bool | None = None,
+    timeout_sec: float = PIP_PROBE_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    if runner_is_injected is None:
+        runner_is_injected = runner is not subprocess.run
+    cmd = [str(py_exe), "-m", "pip", "--version"]
+    try:
+        proc = runner(
+            cmd,
+            **_pip_subprocess_kwargs(
+                env=env,
+                timeout=timeout_sec,
+                runner_is_injected=runner_is_injected,
+            ),
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _redacted_process_tail(
+            stdout=getattr(exc, "stdout", ""),
+            stderr=getattr(exc, "stderr", ""),
+        )
+        message = f"pip --version 探测超时（{timeout_sec:g}s，{type(exc).__name__}）"
+        return False, f"{message}：{tail}" if tail else message
+    except Exception as exc:
+        detail = _redact_diagnostic_text(str(exc))
+        return False, f"pip --version 探测异常（{type(exc).__name__}）：{detail}"
+    if proc.returncode == 0:
+        return True, ""
+    tail = _redacted_process_tail(stdout=proc.stdout, stderr=proc.stderr)
+    return False, f"pip --version 探测失败（退出码 {proc.returncode}）：{tail or '无输出'}"
+
+
+def _ensure_private_python_pip(
+    py_exe: str | Path,
+    *,
+    root: str | Path,
+    source_config: GptSovitsSourceConfig,
+    env: Mapping[str, str],
+    pypi_indexes: Sequence[str] | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressEventCallback | None = None,
+    client: httpx.Client | None = None,
+    subprocess_runner: SubprocessRunner | None = None,
+    runner: SubprocessRunner | None = None,
+    pip_probe_timeout: float = PIP_PROBE_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Ensure private Python can run pip, auto-repairing via ensurepip or get-pip.py."""
+    exe = Path(str(py_exe))
+    active_runner: SubprocessRunner = runner or subprocess_runner or subprocess.run
+    runner_is_injected = runner is not None or subprocess_runner is not None
+    details: list[str] = []
+
+    def _run(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        return active_runner(
+            list(args),
+            **_pip_subprocess_kwargs(
+                env=env,
+                timeout=timeout,
+                runner_is_injected=runner_is_injected,
+            ),
+        )
+
+    def _probe() -> tuple[bool, str]:
+        return _probe_private_python_pip(
+            exe,
+            env=env,
+            runner=active_runner,
+            runner_is_injected=runner_is_injected,
+            timeout_sec=pip_probe_timeout,
+        )
+
+    _check_cancelled(cancel_event)
+    pip_ok, pip_detail = _probe()
+    if pip_ok:
+        return True, ""
+    details.append(pip_detail)
+
+    _check_cancelled(cancel_event)
+    _emit_progress(
+        progress_cb,
+        stage="installing",
+        message_zh="私有 Python 缺少 pip，正在尝试内置 ensurepip 补装…",
+    )
+    try:
+        ensure_proc = _run(
+            [str(exe), "-m", "ensurepip", "--upgrade"],
+            timeout=ENSUREPIP_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _redacted_process_tail(
+            stdout=getattr(exc, "stdout", ""),
+            stderr=getattr(exc, "stderr", ""),
+        )
+        message = f"ensurepip 补装超时（{ENSUREPIP_TIMEOUT_SECONDS:g}s，{type(exc).__name__}）"
+        details.append(f"{message}：{tail}" if tail else message)
+    except Exception as exc:
+        details.append(
+            "ensurepip 补装异常"
+            f"（{type(exc).__name__}）：{_redact_diagnostic_text(str(exc))}"
+        )
+    else:
+        if ensure_proc.returncode == 0:
+            pip_ok, pip_detail = _probe()
+            if pip_ok:
+                return True, ""
+            details.append(f"ensurepip 完成但 pip --version 复探失败：{pip_detail}")
+        else:
+            tail = _redacted_process_tail(stdout=ensure_proc.stdout, stderr=ensure_proc.stderr)
+            details.append(
+                f"ensurepip 补装失败（退出码 {ensure_proc.returncode}）：{tail or '无输出'}"
+            )
+
+    _check_cancelled(cancel_event)
+    if str(source_config.offline_dir or "").strip() and not str(
+        env.get("OPENVTS_GET_PIP_URL") or ""
+    ).strip():
+        details.append(
+            "当前离线目录模式且未指定 OPENVTS_GET_PIP_URL，已跳过在线下载 get-pip.py；"
+            "请先在对应私有 Python 中预装 pip，或通过 OPENVTS_GET_PIP_URL 指定自建或内网的 get-pip.py 地址。"
+        )
+        return False, "；".join(details[-6:])
+
+    get_pip_path, download_detail = _download_get_pip_script(
+        root=Path(str(root)),
+        source_config=source_config,
+        env=env,
+        client=client,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    )
+    if get_pip_path is None:
+        details.append(download_detail)
+        return False, "；".join(details[-6:])
+
+    _check_cancelled(cancel_event)
+    if not pypi_indexes:
+        sel = DownloadSourceSelection(
+            mode=normalize_gpt_sovits_mirror_mode(source_config.mirror_mode),
+            custom_kind="pypi" if source_config.pip_index_url else "",
+            custom_url=source_config.pip_index_url,
+        )
+        pip_env = dict(env)
+        if source_config.pip_index_url:
+            pip_env["OPENVTS_PIP_INDEX"] = source_config.pip_index_url
+        resolved_indexes = list(select_pypi_indexes(sel, env=pip_env))
+    else:
+        resolved_indexes = [str(item) for item in pypi_indexes if str(item).strip()]
+
+    get_pip_errors: list[str] = []
+    for idx_url in resolved_indexes:
+        _check_cancelled(cancel_event)
+        script_problem = _validate_get_pip_script(get_pip_path)
+        if script_problem:
+            details.append(script_problem)
+            return False, "；".join(details[-6:])
+        _emit_progress(
+            progress_cb,
+            stage="installing",
+            source=idx_url,
+            message_zh=(
+                "私有 Python 缺少 pip，正在安装 pip"
+                f"（源：{redact_source_url(idx_url)}）…"
+            ),
+        )
+        cmd = [
+            str(exe),
+            str(get_pip_path),
+            "--no-warn-script-location",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--progress-bar",
+            "off",
+            "--index-url",
+            idx_url,
+        ]
+        try:
+            proc = _run(cmd, timeout=GET_PIP_INSTALL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            tail = _redacted_process_tail(
+                stdout=getattr(exc, "stdout", ""),
+                stderr=getattr(exc, "stderr", ""),
+            )
+            message = (
+                f"get-pip.py 执行超时（{GET_PIP_INSTALL_TIMEOUT_SECONDS:g}s，"
+                f"{type(exc).__name__}）"
+            )
+            get_pip_errors.append(f"{message}：{tail}" if tail else message)
+            continue
+        except Exception as exc:
+            get_pip_errors.append(
+                "get-pip.py 执行异常"
+                f"（{type(exc).__name__}）：{_redact_diagnostic_text(str(exc))}"
+            )
+            continue
+        if proc.returncode != 0:
+            tail = _redacted_process_tail(stdout=proc.stdout, stderr=proc.stderr)
+            get_pip_errors.append(
+                f"get-pip.py 执行失败（退出码 {proc.returncode}）：{tail or '无输出'}"
+            )
+            continue
+        pip_ok, pip_detail = _probe()
+        if pip_ok:
+            return True, ""
+        get_pip_errors.append(f"get-pip.py 完成但 pip --version 复探失败：{pip_detail}")
+
+    details.extend(get_pip_errors or ["get-pip.py 未执行（无可用 PyPI 镜像）。"])
+    return False, "；".join(details[-6:])
 
 
 def ensure_gpt_sovits_python_deps(
@@ -1818,30 +2389,83 @@ def ensure_gpt_sovits_python_deps(
     target_pydeps.mkdir(parents=True, exist_ok=True)
     missing = list(probe_before["missing_python_deps"])
     runner = subprocess_runner or subprocess.run
-    env = dict(os.environ)
-    env["PYTHONNOUSERSITE"] = "1"
-    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env = _build_isolated_python_env()
 
     detect_fn = vendor_detector or _detect_system_gpu_vendor_no_torch
     gpu_vendor, _gpu_name = detect_fn()
 
     installed_packages: list[str] = []
-    uv_exe = shutil.which("uv") if subprocess_runner is None else None
-    pip_available = False
-    if subprocess_runner is not None:
-        pip_available = True
-    else:
-        with contextlib.suppress(Exception):
-            pip_chk = subprocess.run(
-                [str(py_exe), "-m", "pip", "--version"],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=15,
-                check=False,
+    pkg_map = {
+        "numpy": "numpy>=1.26,<2.0",
+        "transformers": "transformers>=4.51,<5",
+        "soundfile": "soundfile",
+        "einops": "einops",
+        "pypinyin": "pypinyin",
+        "jieba": "jieba",
+        "x_transformers": "x-transformers",
+        "cn2an": "cn2an",
+        "torchmetrics": "torchmetrics<=1.5",
+        "tqdm": "tqdm",
+        "librosa": "librosa==0.10.2",
+        "packaging": "packaging",
+    }
+
+    need_torch = [m for m in ("torch", "torchaudio") if m in missing]
+    remaining_missing = [m for m in missing if m not in ("torch", "torchaudio")]
+    remaining_specs = [pkg_map.get(m, m) for m in remaining_missing]
+    torch_fallback_used = False
+    amd_rocm_unverified_fallback = False
+    backend_kind = ""
+    torch_index = ""
+    if need_torch:
+        backend_kind, torch_index = select_torch_install_index(
+            tier=eff_tier,
+            requested_backend=req_be,
+            detected_gpu_vendor=gpu_vendor,
+            detected_gpu_name=_gpu_name,
+            source_config=source_config,
+        )
+        if backend_kind == "rocm" and not torch_index:
+            raise GptSovitsInstallError(
+                f"中档指定了 AMD ROCm，但当前显卡（{_gpu_name or '未识别'}）不在已验证的 Windows "
+                "R9700 (gfx1201) ROCm 10.0.0 校验清单范围内；已拒绝静默回退 CPU。"
+                "请配置 OPENVTS_ROCM_INDEX / OPENVTS_GPT_SOVITS_TORCH_INDEX，或切换为自动探测 / 标准档 CPU。"
             )
-            pip_available = pip_chk.returncode == 0
-    use_uv = bool(uv_exe) and (subprocess_runner is None)
+        if eff_tier == "medium" and req_be == "auto" and gpu_vendor == "amd" and backend_kind == "cpu":
+            amd_rocm_unverified_fallback = True
+            torch_fallback_used = True
+
+    sel = DownloadSourceSelection(
+        mode=normalize_gpt_sovits_mirror_mode(source_config.mirror_mode),
+        custom_kind="pypi" if source_config.pip_index_url else "",
+        custom_url=source_config.pip_index_url,
+    )
+    pip_env = dict(env)
+    if source_config.pip_index_url:
+        pip_env["OPENVTS_PIP_INDEX"] = source_config.pip_index_url
+    pypi_indexes = select_pypi_indexes(sel, env=pip_env)
+
+    uv_exe = _find_private_uv(py_exe) if subprocess_runner is None else None
+    use_uv = bool(uv_exe) and subprocess_runner is None
+    pip_available = False
+    pip_diagnostic = ""
+    if not use_uv:
+        pip_available, pip_diagnostic = _ensure_private_python_pip(
+            py_exe,
+            root=root,
+            source_config=source_config,
+            env=env,
+            pypi_indexes=pypi_indexes,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+            client=client,
+            subprocess_runner=subprocess_runner,
+        )
+        if not pip_available:
+            raise GptSovitsInstallError(
+                f"私有 Python（{py_exe}）缺少 pip 且系统未找到 uv，无法安装依赖。"
+                f"自动补装未成功：{pip_diagnostic or '未知原因'}"
+            )
 
     def _run_pkg_install(
         pkgs: Sequence[str],
@@ -1854,6 +2478,7 @@ def ensure_gpt_sovits_python_deps(
         if not use_uv and not pip_available:
             raise GptSovitsInstallError(
                 f"私有 Python（{py_exe}）缺少 pip 且系统未找到 uv，无法安装依赖。"
+                f"自动补装未成功：{pip_diagnostic or '未知原因'}"
             )
         last_err = ""
         for idx_url in index_urls:
@@ -1906,13 +2531,11 @@ def ensure_gpt_sovits_python_deps(
                 cmd.extend(pkgs)
             proc = runner(
                 cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=1200,
-                check=False,
+                **_pip_subprocess_kwargs(
+                    env=env,
+                    timeout=1200,
+                    runner_is_injected=subprocess_runner is not None,
+                ),
             )
             if proc.returncode == 0:
                 installed_packages.extend(pkgs)
@@ -1920,55 +2543,7 @@ def ensure_gpt_sovits_python_deps(
             last_err = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()[-400:]
         raise GptSovitsInstallError(f"{stage_label}失败：{last_err}")
 
-    pkg_map = {
-        "numpy": "numpy>=1.26,<2.0",
-        "transformers": "transformers>=4.51,<5",
-        "soundfile": "soundfile",
-        "einops": "einops",
-        "pypinyin": "pypinyin",
-        "jieba": "jieba",
-        "x_transformers": "x-transformers",
-        "cn2an": "cn2an",
-        "torchmetrics": "torchmetrics<=1.5",
-        "tqdm": "tqdm",
-        "librosa": "librosa==0.10.2",
-        "packaging": "packaging",
-    }
-
-    need_torch = [m for m in ("torch", "torchaudio") if m in missing]
-    remaining_missing = [m for m in missing if m not in ("torch", "torchaudio")]
-    remaining_specs = [pkg_map.get(m, m) for m in remaining_missing]
-    torch_fallback_used = False
-    amd_rocm_unverified_fallback = False
-
-    sel = DownloadSourceSelection(
-        mode=normalize_gpt_sovits_mirror_mode(source_config.mirror_mode),
-        custom_kind="pypi" if source_config.pip_index_url else "",
-        custom_url=source_config.pip_index_url,
-    )
-    pip_env = dict(env)
-    if source_config.pip_index_url:
-        pip_env["OPENVTS_PIP_INDEX"] = source_config.pip_index_url
-    pypi_indexes = select_pypi_indexes(sel, env=pip_env)
-
     if need_torch:
-        backend_kind, torch_index = select_torch_install_index(
-            tier=eff_tier,
-            requested_backend=req_be,
-            detected_gpu_vendor=gpu_vendor,
-            detected_gpu_name=_gpu_name,
-            source_config=source_config,
-        )
-        if backend_kind == "rocm" and not torch_index:
-            raise GptSovitsInstallError(
-                f"中档指定了 AMD ROCm，但当前显卡（{_gpu_name or '未识别'}）不在已验证的 Windows "
-                "R9700 (gfx1201) ROCm 10.0.0 校验清单范围内；已拒绝静默回退 CPU。"
-                "请配置 OPENVTS_ROCM_INDEX / OPENVTS_GPT_SOVITS_TORCH_INDEX，或切换为自动探测 / 标准档 CPU。"
-            )
-        if eff_tier == "medium" and req_be == "auto" and gpu_vendor == "amd" and backend_kind == "cpu":
-            amd_rocm_unverified_fallback = True
-            torch_fallback_used = True
-
         use_pinned_rocm_gfx1201 = (
             backend_kind == "rocm"
             and is_supported_rocm_gfx1201_gpu(_gpu_name)
