@@ -435,6 +435,7 @@ def _index_bundle_media_entries(
     managed_media: Sequence[Any],
     *,
     strict_effective: bool,
+    use_stat_cache: bool = False,
 ) -> tuple[dict[int, tuple[dict[str, Any], Path]], dict[int, tuple[dict[str, Any], Path]], bool]:
     """Return ``(orig_by_slot, eff_by_slot, had_invalid_effective)``."""
     from openvts_live.storage.voice_assets import (
@@ -455,7 +456,7 @@ def _index_bundle_media_entries(
         entry = dict(raw_entry)
         role = str(entry.get("role") or "effective").strip().lower()
         if role == "original":
-            verified = verify_bundle_media(bundle_dir, entry)
+            verified = verify_bundle_media(bundle_dir, entry, use_stat_cache=use_stat_cache)
             if verified is None:
                 next_orig += 1
                 continue
@@ -465,9 +466,9 @@ def _index_bundle_media_entries(
             orig_by_slot[slot] = (entry, verified)
         else:
             verified = (
-                verify_effective_denoised_media(bundle_dir, entry)
+                verify_effective_denoised_media(bundle_dir, entry, use_stat_cache=use_stat_cache)
                 if strict_effective
-                else verify_bundle_media(bundle_dir, entry)
+                else verify_bundle_media(bundle_dir, entry, use_stat_cache=use_stat_cache)
             )
             if verified is None:
                 had_invalid_effective = True
@@ -556,7 +557,9 @@ class AssetRepository:
         safe_id = _validate_asset_id(voice_id, "voice")
         return voice_bundle_dir(self.voices_dir, safe_id)
 
-    def _project_bundle_features_to_runtime(self, pack: VoicePack) -> None:
+    def _project_bundle_features_to_runtime(
+        self, pack: VoicePack, *, use_stat_cache: bool = False
+    ) -> None:
         """Ensure confirmed features stored inside ``voices/<id>/features/`` are readable.
 
         Restores any missing projection under ``voices/_features/`` so the TTS
@@ -579,6 +582,10 @@ class AssetRepository:
         if not bundle_feat_dir.is_dir():
             return
         runtime_feat_dir = self.frozen_features_dir()
+        feat_cache = getattr(self, "_verified_feature_stat_cache", None)
+        if feat_cache is None:
+            feat_cache = {}
+            self._verified_feature_stat_cache = feat_cache
         for meta in pack.frozen_profiles.values():
             if not isinstance(meta, dict):
                 continue
@@ -593,8 +600,34 @@ class AssetRepository:
             if not src.is_file() or src.is_symlink():
                 continue
             if dst.is_file() and not dst.is_symlink():
+                if use_stat_cache:
+                    try:
+                        dst_st = dst.stat()
+                        dst_key = (
+                            fid,
+                            int(dst_st.st_size),
+                            int(dst_st.st_mtime_ns),
+                            int(getattr(dst_st, "st_dev", 0)),
+                            int(getattr(dst_st, "st_ino", 0)),
+                        )
+                        if feat_cache.get(dst_key) is True:
+                            continue
+                    except OSError:
+                        pass
                 try:
                     load_and_verify_frozen_feature(dst)
+                    if use_stat_cache:
+                        with contextlib.suppress(OSError):
+                            dst_st = dst.stat()
+                            feat_cache[
+                                (
+                                    fid,
+                                    int(dst_st.st_size),
+                                    int(dst_st.st_mtime_ns),
+                                    int(getattr(dst_st, "st_dev", 0)),
+                                    int(getattr(dst_st, "st_ino", 0)),
+                                )
+                            ] = True
                     continue
                 except FrozenFeatureError:
                     pass
@@ -604,12 +637,16 @@ class AssetRepository:
             except (FrozenFeatureError, OSError):
                 continue
 
-    def resolve_voice_pack_references(self, pack: VoicePack) -> VoicePack:
+    def resolve_voice_pack_references(
+        self, pack: VoicePack, *, strict_verify: bool = True
+    ) -> VoicePack:
         """Resolve voice pack track paths, preferring self-contained bundle media."""
-        return self._resolve_voice_pack_references(pack)
+        return self._resolve_voice_pack_references(pack, use_stat_cache=not strict_verify)
 
-    def _resolve_voice_pack_references(self, pack: VoicePack) -> VoicePack:
-        self._project_bundle_features_to_runtime(pack)
+    def _resolve_voice_pack_references(
+        self, pack: VoicePack, *, use_stat_cache: bool = False
+    ) -> VoicePack:
+        self._project_bundle_features_to_runtime(pack, use_stat_cache=use_stat_cache)
         if not any(track.source_type == VoiceTrackSourceType.FILES for track in pack.tracks):
             return pack
         from openvts_live.tts import reference_import
@@ -630,6 +667,7 @@ class AssetRepository:
                 bundle_dir,
                 track.managed_media or (),
                 strict_effective=denoise_on,
+                use_stat_cache=use_stat_cache,
             )
             if orig_by_slot or eff_by_slot:
                 all_slots = sorted(set(orig_by_slot) | set(eff_by_slot))
@@ -826,7 +864,8 @@ class AssetRepository:
         safe_id = _validate_asset_id(voice_id, "voice")
         return self.voices_dir / f"{safe_id}.json"
 
-    def list_voice_packs(self) -> list[VoicePack]:
+    def list_voice_pack_summaries(self) -> list[VoicePack]:
+        """Load voice pack metadata from JSON only (zero media SHA-256 or NPZ loading)."""
         self._ensure_layout()
         builtin_overrides: dict[str, VoicePack] = {}
         persisted_builtins: list[VoicePack] = []
@@ -861,9 +900,13 @@ class AssetRepository:
             builtin_overrides.get(pack.id, pack).model_copy(deep=True)
             for pack in BUILTIN_VOICE_PACKS
         ]
+        return builtins + persisted_builtins + custom
+
+    def list_voice_packs(self, *, strict_verify: bool = False) -> list[VoicePack]:
+        packs = self.list_voice_pack_summaries()
         return [
-            self._resolve_voice_pack_references(pack)
-            for pack in (builtins + persisted_builtins + custom)
+            self._resolve_voice_pack_references(pack, use_stat_cache=not strict_verify)
+            for pack in packs
         ]
 
     def get_voice_pack(self, voice_id: str) -> VoicePack | None:
@@ -3750,7 +3793,8 @@ class AssetRepository:
 
     def save_preset(self, preset: CharacterPreset) -> Path:
         _validate_asset_id(preset.id, "preset")
-        existing_target = self.get_preset(preset.id)
+        existing = {item.id: item for item in self.list_presets()}
+        existing_target = existing.get(preset.id)
         if (
             existing_target is not None
             and existing_target.is_builtin
@@ -3759,7 +3803,7 @@ class AssetRepository:
             raise BuiltinAssetError(
                 f"内置预设「{existing_target.name}」保存时必须保留内置标记。"
             )
-        presets = self.list_presets()
+        presets = list(existing.values())
         replaced = False
         for idx, existing in enumerate(presets):
             if existing.id == preset.id:
@@ -3795,7 +3839,8 @@ class AssetRepository:
         copy_vault: bool = True,
     ) -> CharacterPreset:
         """Deep-copy a preset, optionally duplicating its persona, voice pack, and vault."""
-        original = self.get_preset(preset_id)
+        all_presets = self.list_presets()
+        original = next((item for item in all_presets if item.id == preset_id), None)
         if original is None:
             raise FileNotFoundError(f"找不到预设：{preset_id}")
         cleaned = new_name.strip()
@@ -3803,7 +3848,7 @@ class AssetRepository:
             raise ValueError("预设名称不能为空。")
         if any(
             item.name.strip().lower() == cleaned.lower()
-            for item in self.list_presets()
+            for item in all_presets
         ):
             raise ValueError(f"已存在同名预设「{cleaned}」，请换一个名字避免混淆。")
 

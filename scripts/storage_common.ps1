@@ -29,6 +29,7 @@ param(
     [switch]$UninstallLegacyVerifyIdentityOnly,
     [switch]$UninstallLegacyVerifyTargetUninstallerOnly,
     [switch]$UninstallLegacyVerifyShortcutsOnly,
+    [switch]$InstallPreflight,
     [switch]$UninstallRemoveOwnedShortcutsForInstall,
     [switch]$UninstallRemoveOwnedShortcuts,
     [switch]$UninstallLegacyRecoverOnly,
@@ -47,24 +48,32 @@ function Format-OpenVtsBytes {
     return ('{0} B' -f [int64]$value)
 }
 
+$script:OpenVtsReparseFlag = [int][System.IO.FileAttributes]::ReparsePoint
+
 function Test-OpenVtsReparsePoint {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     try {
-        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-        $attrs = [int]$item.Attributes
-        $flag = [int][System.IO.FileAttributes]::ReparsePoint
-        return (($attrs -band $flag) -ne 0)
+        $attrs = [int][System.IO.File]::GetAttributes($Path)
+        return (($attrs -band $script:OpenVtsReparseFlag) -ne 0)
     } catch {
         return $false
     }
 }
 
+$script:OpenVtsCleanAncestorCache = @{}
+
+function Reset-OpenVtsCleanAncestorCache {
+    $script:OpenVtsCleanAncestorCache = @{}
+}
+
 function Assert-OpenVtsNoReparseAncestors {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [string]$Purpose = '写入'
+        [string]$Purpose = '写入',
+        [hashtable]$CleanCache = $null
     )
+    $cache = if ($null -ne $CleanCache) { $CleanCache } else { $script:OpenVtsCleanAncestorCache }
     $full = [System.IO.Path]::GetFullPath($Path)
     $root = [System.IO.Path]::GetPathRoot($full)
     if ([string]::IsNullOrEmpty($root)) { return }
@@ -73,9 +82,14 @@ function Assert-OpenVtsNoReparseAncestors {
     foreach ($segment in ($remainder -split '[\\/]')) {
         if ([string]::IsNullOrEmpty($segment)) { continue }
         $current = Join-Path $current $segment
+        $key = $current.ToLowerInvariant()
+        if ($null -ne $cache -and $cache.ContainsKey($key)) { continue }
         if (Test-OpenVtsReparsePoint -Path $current) {
             $avail = Format-OpenVtsBytes -Bytes (Get-OpenVtsAvailableBytes -Path $full)
             throw ("目标位置不可写，无法{0}。目标路径包含符号链接或目录联接点：{1}（目标：{2}）；可用：{3}。为防止写入其他磁盘已停止。" -f $Purpose, $current, $full, $avail)
+        }
+        if ($null -ne $cache) {
+            $cache[$key] = $true
         }
     }
 }
@@ -1760,8 +1774,18 @@ function Invoke-OpenVtsRemoveProgramFiles {
         foreach ($top in @((Join-Path $installFull 'runtime'), (Join-Path $installFull 'skills'))) {
             [void](Remove-OpenVtsEmptyDirectoriesSafe -Root $top -AllowedRoot $installFull)
             if ((Test-Path -LiteralPath $top -PathType Container) -and -not (Test-OpenVtsReparsePoint -Path $top)) {
-                $remaining = @(Get-ChildItem -LiteralPath $top -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { -not (Test-OpenVtsReparsePoint -Path $_.FullName) })
-                if ($remaining.Count -gt 0) { $kept += 1 }
+                $foundNonReparse = $false
+                try {
+                    foreach ($fPath in [System.IO.Directory]::EnumerateFiles($top, '*', [System.IO.SearchOption]::AllDirectories)) {
+                        if (-not (Test-OpenVtsReparsePoint -Path $fPath)) {
+                            $foundNonReparse = $true
+                            break
+                        }
+                    }
+                } catch {
+                    $foundNonReparse = $true
+                }
+                if ($foundNonReparse) { $kept += 1 }
             }
         }
         if ($kept -gt 0) { return 3 }
@@ -2256,20 +2280,27 @@ function Get-NakaLiveProtectedAssetFiles {
                 }
                 $rel = $e.FullName.Substring($dirFull.Length).TrimStart('\', '/').Replace('\', '/')
                 $relKey = $rel.ToLowerInvariant()
+                $computedSha = $null
                 if ($null -ne $officialMap) {
                     if ($relKey -eq 'runtime/app/release_files.json') { continue }
                     if ($officialMap.ContainsKey($relKey)) {
                         $oe = $officialMap[$relKey]
-                        if ([int64]$e.Length -eq [int64]$oe.size -and (Get-OpenVtsFileSha256 -Path $e.FullName) -eq $oe.sha) {
-                            continue
+                        if ([int64]$e.Length -eq [int64]$oe.size) {
+                            $computedSha = Get-OpenVtsFileSha256 -Path $e.FullName
+                            if ($computedSha -eq $oe.sha) {
+                                continue
+                            }
                         }
                     }
+                }
+                if ($null -eq $computedSha) {
+                    $computedSha = Get-OpenVtsFileSha256 -Path $e.FullName
                 }
                 $items.Add([pscustomobject]@{
                     rel = $rel
                     group = $groupName
                     size = [int64]$e.Length
-                    sha256 = (Get-OpenVtsFileSha256 -Path $e.FullName)
+                    sha256 = $computedSha
                 })
             }
         }
@@ -4936,6 +4967,48 @@ function Invoke-NakaLiveLegacyUninstall {
         Write-Output ('LEGACY_UNINSTALL_ABORT: ' + $errMsg + ' ' + $rbMsg)
         return 17
     }
+}
+
+if ($InstallPreflight) {
+    $tDir = if (-not [string]::IsNullOrWhiteSpace($UninstallLegacyTargetInstallDir)) { $UninstallLegacyTargetInstallDir } else { [string]$env:OPENVTS_LEGACY_TARGET_DIR }
+    $eDir = [string]$env:OPENVTS_EXISTING_DIR
+    $lDir = if (-not [string]::IsNullOrWhiteSpace($UninstallLegacyOpenVtsDir)) { $UninstallLegacyOpenVtsDir } else { [string]$env:OPENVTS_LEGACY_DIR }
+    $legKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenVTS-Live'
+    if (-not [string]::IsNullOrWhiteSpace($UninstallLegacyRegKey)) { $legKey = $UninstallLegacyRegKey }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_LEGACY_UNINST_KEY)) { $legKey = [string]$env:OPENVTS_LEGACY_UNINST_KEY }
+    $legIdx = if (-not [string]::IsNullOrWhiteSpace($UninstallLegacyTxnIndexPath)) { $UninstallLegacyTxnIndexPath } else { [string]$env:OPENVTS_TXN_INDEX_PATH }
+    $legRecDir = if (-not [string]::IsNullOrWhiteSpace($UninstallLegacyRecoverDir)) { $UninstallLegacyRecoverDir } else { [string]$env:OPENVTS_RECOVER_LEGACY_DIR }
+    # Step 1: Pending transaction recovery (must run first).
+    $recOut = @(Invoke-NakaLiveLegacyUninstall `
+        -LegacyDir $lDir `
+        -LegacyUninstRegKey $legKey `
+        -TargetInstallDir $tDir `
+        -TxnIndexPath $legIdx `
+        -RecoverLegacyDir $legRecDir `
+        -SkipRegistryCheck:$UninstallLegacySkipRegistryCheck `
+        -RecoverOnly)
+    $recCode = if ($recOut.Count -gt 0) { [int]$recOut[$recOut.Count - 1] } else { 1 }
+    if ($recCode -ne 0) {
+        Write-Output ('PREFLIGHT_STAGE:RECOVER:' + $recCode)
+        foreach ($line in $recOut) { if ($line -is [string]) { Write-Output $line } }
+        exit $recCode
+    }
+    # Step 2: Target uninstaller ownership verification.
+    $tuRes = Test-NakaLiveTargetUninstallerSafe -TargetDir $tDir -LegacyDir $lDir
+    if (-not $tuRes.ok) {
+        Write-Output ('PREFLIGHT_STAGE:UNINSTALLER:11')
+        Write-Output ('TARGET_UNINST_ABORT: ' + $tuRes.reason)
+        exit 11
+    }
+    # Step 3: Shortcut ownership verification.
+    $scRes = Test-NakaLiveShortcutsSafe -TargetDir $tDir -ExistingDir $eDir -LegacyDir $lDir -IncludeLegacy
+    if (-not $scRes.ok) {
+        Write-Output ('PREFLIGHT_STAGE:SHORTCUT:11')
+        Write-Output ('SHORTCUT_PREFLIGHT_ABORT: ' + $scRes.reason)
+        exit 11
+    }
+    Write-Output ('INSTALL_PREFLIGHT_OK: ' + [string]$tuRes.kind)
+    exit 0
 }
 
 if ($UninstallLegacyVerifyShortcutsOnly) {

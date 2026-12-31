@@ -128,13 +128,12 @@ def _utc_now_iso() -> str:
 
 
 def _is_reparse_or_symlink(path: str | Path) -> bool:
-    candidate = Path(path)
     try:
-        if candidate.is_symlink():
-            return True
-        st = os.lstat(candidate)
+        st = os.lstat(path)
     except OSError:
         return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
     attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return bool(attrs & reparse_flag)
@@ -2070,22 +2069,43 @@ def _file_identity_digest(path: Path, file_size: int) -> str:
 
 
 def _pyvenv_cfg_identity(candidate: Path, private_root: Path) -> tuple[Any, ...]:
-    """Capture adjacent ``pyvenv.cfg`` identity so edits invalidate cached probes."""
+    """Capture adjacent ``pyvenv.cfg`` and embedded ``python*._pth`` identity."""
     entries: list[tuple[str, bool, int, int, str]] = []
+    seen_paths: set[str] = set()
     for cfg_dir in (candidate.parent, candidate.parent.parent):
         if not _is_within(cfg_dir, private_root):
             continue
         cfg_path = cfg_dir / "pyvenv.cfg"
         key = os.path.normcase(os.path.abspath(str(cfg_path)))
-        try:
-            if cfg_path.is_file() and _find_reparse_ancestor(cfg_path) is None:
-                st = cfg_path.stat()
-                digest = _file_identity_digest(cfg_path, st.st_size)
-                entries.append((key, True, int(st.st_size), int(st.st_mtime_ns), digest))
-            else:
+        if key not in seen_paths:
+            seen_paths.add(key)
+            try:
+                if cfg_path.is_file() and _find_reparse_ancestor(cfg_path) is None:
+                    st = cfg_path.stat()
+                    digest = _file_identity_digest(cfg_path, st.st_size)
+                    entries.append((key, True, int(st.st_size), int(st.st_mtime_ns), digest))
+                else:
+                    entries.append((key, False, 0, 0, ""))
+            except OSError:
                 entries.append((key, False, 0, 0, ""))
+        try:
+            pth_files = sorted(cfg_dir.glob("python*._pth"))
         except OSError:
-            entries.append((key, False, 0, 0, ""))
+            pth_files = []
+        for pth_path in pth_files:
+            pkey = os.path.normcase(os.path.abspath(str(pth_path)))
+            if pkey in seen_paths:
+                continue
+            seen_paths.add(pkey)
+            try:
+                if pth_path.is_file() and _find_reparse_ancestor(pth_path) is None:
+                    pst = pth_path.stat()
+                    pdigest = _file_identity_digest(pth_path, pst.st_size)
+                    entries.append((pkey, True, int(pst.st_size), int(pst.st_mtime_ns), pdigest))
+                else:
+                    entries.append((pkey, False, 0, 0, ""))
+            except OSError:
+                entries.append((pkey, False, 0, 0, ""))
     return tuple(entries)
 
 
@@ -2694,6 +2714,7 @@ def check_tier_readiness(
     candidate_dirs: Mapping[str, str | Path] | None = None,
     install_root: str | Path | None = None,
     runtime_dir: str | Path | None = None,
+    _cached_gsv_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate readiness of one voice tier independently of other tiers."""
     del candidate_dirs  # Candidates never block integrated tiers.
@@ -2724,7 +2745,11 @@ def check_tier_readiness(
     jp_action_zh = "请将语音输出语言切换为中文（ZH）或英语（EN）。"
 
     if norm in ("low", "medium"):
-        gsv_st = _safe_call_gpt_sovits_status(runtime_dir, audio_config=audio_config)
+        gsv_st = (
+            dict(_cached_gsv_status)
+            if _cached_gsv_status is not None
+            else _safe_call_gpt_sovits_status(runtime_dir, audio_config=audio_config)
+        )
         gsv_ready = bool(gsv_st.get("ready"))
         req_be = (
             str(getattr(audio_config, "tts_gpt_sovits_gpu_backend", "auto") or "auto")
@@ -2799,7 +2824,11 @@ def check_tier_readiness(
 
     if norm == "high":
         c3_st = _safe_call_cosyvoice3_status(runtime_dir)
-        gsv_st = _safe_call_gpt_sovits_status(runtime_dir, audio_config=audio_config)
+        gsv_st = (
+            dict(_cached_gsv_status)
+            if _cached_gsv_status is not None
+            else _safe_call_gpt_sovits_status(runtime_dir, audio_config=audio_config)
+        )
         c3_ready = bool(c3_st.get("ready"))
         gpt_anchor_ready = bool(gsv_st.get("ready"))
 
@@ -2950,7 +2979,13 @@ def check_tier_readiness(
     with contextlib.suppress(Exception):
         from openvts_live.storage.indextts25_assets import diagnose_indextts25_private_deps
 
-        dep_diag = dict(diagnose_indextts25_private_deps(runtime_dir, backend=req_backend))
+        dep_diag = dict(
+            diagnose_indextts25_private_deps(
+                runtime_dir,
+                backend=req_backend,
+                status=ist if isinstance(ist, Mapping) and "model_ready" in ist else None,
+            )
+        )
 
     if i_ready and not root_confined:
         comp_status = STATUS_UNVERIFIED
@@ -3166,6 +3201,22 @@ def _inspect_manifest_state(
                 "path": rel_display,
                 "schema_version": parsed.get("schema_version"),
                 "error": f"unsafe_path:{key}",
+            }
+    stored_hw_fp = str(parsed.get("hardware_fingerprint") or "").strip()
+    if stored_hw_fp:
+        from openvts_live.storage.hardware import compute_hardware_fingerprint
+
+        current_hw_fp = compute_hardware_fingerprint()
+        if stored_hw_fp != current_hw_fp:
+            return {
+                "exists": True,
+                "valid": False,
+                "status": STATUS_UNVERIFIED,
+                "path": rel_display,
+                "schema_version": parsed.get("schema_version"),
+                "error": f"hardware_fingerprint_mismatch:{stored_hw_fp}!={current_hw_fp}",
+                "hardware_fingerprint": stored_hw_fp,
+                "current_hardware_fingerprint": current_hw_fp,
             }
     return {
         "exists": True,
@@ -3392,7 +3443,12 @@ def check_voice_environment(
                 },
             }
     else:
+        shared_gsv_status: dict[str, Any] | None = None
         for t in _VALID_TIERS:
+            if t in ("low", "medium", "high") and shared_gsv_status is None:
+                shared_gsv_status = _safe_call_gpt_sovits_status(
+                    rt_root, audio_config=audio_config
+                )
             tier_res = check_tier_readiness(
                 t,
                 data_path,
@@ -3401,6 +3457,7 @@ def check_voice_environment(
                 candidate_dirs=candidate_dirs,
                 install_root=resolved_install,
                 runtime_dir=rt_root,
+                _cached_gsv_status=shared_gsv_status if t in ("low", "medium", "high") else None,
             )
             # Never claim release readiness by borrowing dev/global Python.
             if (
@@ -3425,39 +3482,47 @@ def check_voice_environment(
     # Deep probes execute real imports in the private interpreter/venv (not just
     # file presence or exit codes) and can only downgrade a previously green tier.
     if deep and private_py_ok and not rt_blocked:
-        private_py = Path(str(private_python.get("path") or ""))
-        gsv_probe = probe_python_runtime(
-            private_py,
-            ("torch", "numpy", "soundfile", "transformers"),
-            data_dir=data_path,
-            timeout=45.0,
-        )
-        for tier_name in ("low", "medium"):
-            if tiers[tier_name]["status"] == STATUS_PASS:
-                tiers[tier_name] = _record_deep_probe(
-                    tiers[tier_name],
-                    probe_name="gpt_sovits_python_deps",
-                    probe=gsv_probe,
-                    failure_status=STATUS_MISSING,
-                    reason="应用私有 Python 无法导入 GPT-SoVITS v2ProPlus 运行依赖",
-                    action=(
-                        "请在应用私有语音运行时中修复 torch/numpy/soundfile/transformers，"
-                        "不要借用开发机 Python。"
-                    ),
-                )
+        if any(tiers[tier_name]["status"] == STATUS_PASS for tier_name in ("low", "medium")):
+            private_py = Path(str(private_python.get("path") or ""))
+            gsv_probe = probe_python_runtime(
+                private_py,
+                ("torch", "numpy", "soundfile", "transformers"),
+                data_dir=data_path,
+                timeout=45.0,
+            )
+            for tier_name in ("low", "medium"):
+                if tiers[tier_name]["status"] == STATUS_PASS:
+                    tiers[tier_name] = _record_deep_probe(
+                        tiers[tier_name],
+                        probe_name="gpt_sovits_python_deps",
+                        probe=gsv_probe,
+                        failure_status=STATUS_MISSING,
+                        reason="应用私有 Python 无法导入 GPT-SoVITS v2ProPlus 运行依赖",
+                        action=(
+                            "请在应用私有语音运行时中修复 torch/numpy/soundfile/transformers，"
+                            "不要借用开发机 Python。"
+                        ),
+                    )
 
         # OpenVoice V2 / MeloTTS has been removed; high tier CosyVoice3 uses native C++ GGUF.
 
         xhigh = tiers["xhigh"]
         idx_detail = (xhigh.get("detail") or {}).get("indextts25")
-        if isinstance(idx_detail, Mapping) and idx_detail.get("runtime_dir"):
-            idx_rt_dir = Path(str(idx_detail["runtime_dir"])).expanduser().absolute()
-            if idx_rt_dir.is_dir() and _find_reparse_ancestor(idx_rt_dir) is None:
-                resampler_probe = probe_audio_cpp_resampler(
-                    idx_rt_dir,
-                    reference_rate_hz=24000,
-                    encoder_rate_hz=16000,
-                )
+        if isinstance(idx_detail, Mapping):
+            existing_resampler = idx_detail.get("resampler")
+            idx_cpu_raw = idx_detail.get("runtime_cpu_dir") or idx_detail.get("runtime_dir")
+            resampler_probe: dict[str, Any] | None = None
+            if isinstance(existing_resampler, Mapping) and existing_resampler.get("status"):
+                resampler_probe = dict(existing_resampler)
+            elif idx_cpu_raw:
+                idx_rt_dir = Path(str(idx_cpu_raw)).expanduser().absolute()
+                if idx_rt_dir.is_dir() and _find_reparse_ancestor(idx_rt_dir) is None:
+                    resampler_probe = probe_audio_cpp_resampler(
+                        idx_rt_dir,
+                        reference_rate_hz=24000,
+                        encoder_rate_hz=16000,
+                    )
+            if resampler_probe is not None:
                 updated_xh = dict(xhigh)
                 detail_xh = dict(updated_xh.get("detail") or {})
                 detail_xh["resampler_probe"] = resampler_probe
@@ -3685,13 +3750,18 @@ def _build_default_manifest_payload(
     install_root: str | Path | None = None,
     audio_config: Any = None,
     runtime_dir: str | Path | None = None,
+    env_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    env_report = check_voice_environment(
-        data_dir,
-        audio_config=audio_config,
-        install_root=install_root,
-        runtime_dir=runtime_dir,
-    )
+    if env_report is None:
+        env_report = check_voice_environment(
+            data_dir,
+            audio_config=audio_config,
+            install_root=install_root,
+            runtime_dir=runtime_dir,
+        )
+    from openvts_live.storage.hardware import compute_hardware_fingerprint
+
+    hw_fp = compute_hardware_fingerprint()
     rt_prefix = str(env_report.get("runtime_root_relative") or VOICE_RUNTIME_DIR_NAME)
     rt_rel_base = str(env_report.get("relative_base") or "data_dir")
     cache_prefix = (
@@ -3709,6 +3779,7 @@ def _build_default_manifest_payload(
         "schema_version": VOICE_ENV_SCHEMA_VERSION,
         "updated_at": _utc_now_iso(),
         "relative_base": rt_rel_base,
+        "hardware_fingerprint": hw_fp,
         "runtime_root": rt_prefix,
         "deps_root": _join_rel_prefix(rt_prefix, VOICE_DEPS_DIR_NAME),
         "caches": {
@@ -3735,7 +3806,7 @@ def _build_default_manifest_payload(
         },
         "candidates": {
             name: {
-                "integrated": False,
+                "integrated": bool(info.get("integrated", False)),
                 "status": info["status"],
             }
             for name, info in env_report["candidates"].items()
@@ -3751,6 +3822,7 @@ def write_voice_dependency_manifest(
     install_root: str | Path | None = None,
     audio_config: Any = None,
     runtime_dir: str | Path | None = None,
+    env_report: Mapping[str, Any] | None = None,
 ) -> Path:
     """Atomically write ``voice-dependencies.json`` with relative paths and rollback on error."""
     data_path = Path(data_dir).expanduser().absolute()
@@ -3775,6 +3847,7 @@ def write_voice_dependency_manifest(
             install_root=resolved_install,
             audio_config=audio_config,
             runtime_dir=rt_root,
+            env_report=env_report,
         )
     )
     _validate_manifest_payload(manifest_payload)
@@ -3874,8 +3947,11 @@ def _is_stale_script_shim(file_path: Path, install_root: Path) -> bool:
         raw = file_path.read_bytes()
     except OSError:
         return False
-    if b"python_embeded" in raw.lower():
+    raw_low = raw.lower()
+    if b"python_embeded" in raw_low:
         return True
+    if suffix == ".exe" and b"python" not in raw_low:
+        return False
     for pattern in (_SHIM_SHEBANG_PATH_RE, _SHIM_PYTHON_PATH_RE):
         for match in pattern.finditer(raw):
             cand = match.group(1).decode("utf-8", errors="ignore").strip().strip('"\' ')
@@ -4085,11 +4161,18 @@ def repair_voice_environment(
             audio_config=audio_config,
         )
         actions.extend(stamp_actions)
+        env_report = check_voice_environment(
+            data_path,
+            audio_config=audio_config,
+            install_root=resolved_install,
+            runtime_dir=rt_root,
+        )
         write_voice_dependency_manifest(
             data_path,
             install_root=resolved_install,
             audio_config=audio_config,
             runtime_dir=rt_root,
+            env_report=env_report,
         )
         if not prior_state["exists"]:
             actions.append("created_manifest")
@@ -4111,11 +4194,10 @@ def repair_voice_environment(
             "environment": None,
         }
 
-    env_report = check_voice_environment(
-        data_path,
-        audio_config=audio_config,
-        install_root=resolved_install,
-        runtime_dir=rt_root,
+    # Refresh manifest status metadata on the already-computed report without re-probing.
+    env_report = dict(env_report)
+    env_report["manifest"] = _inspect_manifest_state(
+        data_path, runtime_dir=rt_root, install_root=resolved_install
     )
     manifest_repaired = True
     environment_repaired = bool(

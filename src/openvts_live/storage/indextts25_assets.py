@@ -24,7 +24,6 @@ Design rules:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -43,6 +42,36 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from openvts_live.storage._io_utils import (
+    DEFAULT_COPY_BUFFER_BYTES as _COPY_BUFFER_BYTES,
+)
+from openvts_live.storage._io_utils import (
+    MAX_GGUF_KEY_BYTES as _MAX_GGUF_KEY_BYTES,
+)
+from openvts_live.storage._io_utils import (
+    atomic_write_json as _io_atomic_write_json,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_string as _io_read_gguf_string,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_u32 as _io_read_gguf_u32,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_u64 as _io_read_gguf_u64,
+)
+from openvts_live.storage._io_utils import (
+    replace_with_retry as _replace_with_retry,
+)
+from openvts_live.storage._io_utils import (
+    resolve_relative_under_root as _resolve_relative_under_root,
+)
+from openvts_live.storage._io_utils import (
+    sha256_file as _io_sha256_file,
+)
+from openvts_live.storage._io_utils import (
+    skip_or_read_gguf_value as _io_skip_or_read_gguf_value,
+)
 from openvts_live.storage.download_sources import (
     normalize_mirror_mode,
     redact_source_url,
@@ -470,10 +499,7 @@ def indextts25_ready_stamp_path(runtime_dir: str | Path) -> Path:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _io_atomic_write_json(path, payload)
 
 
 def read_indextts25_ready_stamp(runtime_dir: str | Path | None) -> dict[str, Any] | None:
@@ -507,10 +533,7 @@ def resolve_indextts25_asset_paths(runtime_dir: str | Path | None) -> dict[str, 
     stamp = read_indextts25_ready_stamp(runtime_dir) or {}
 
     def _from_rel(key: str, default_rel: str) -> Path:
-        raw = str(stamp.get(key) or default_rel).replace("\\", "/").strip()
-        if not raw or raw.startswith("/") or ":" in raw or ".." in raw.split("/"):
-            raw = default_rel
-        return (root / raw).resolve()
+        return _resolve_relative_under_root(root, stamp.get(key), default_rel)
 
     default_model_rel = "/".join((*INDEXTTS25_MODELS_SUBDIR_PARTS, INDEXTTS25_MODEL_FILENAME))
     model_path = _from_rel("model_rel_path", default_model_rel)
@@ -629,13 +652,13 @@ def rewrite_indextts25_source_urls(
 
 
 def _sha256_file(path: Path, cancel_event: threading.Event | None = None) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_CHUNK_BYTES), b""):
-            if cancel_event is not None and cancel_event.is_set():
-                raise Indextts25CancelledError("已取消文件校验。")
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _io_sha256_file(
+        path,
+        chunk_bytes=_CHUNK_BYTES,
+        cancel_event=cancel_event,
+        cancel_error_cls=Indextts25CancelledError,
+        cancel_message="已取消文件校验。",
+    )
 
 
 def _verify_size_and_sha256(
@@ -707,63 +730,23 @@ def _is_valid_pe_x64(path: Path) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-_MAX_GGUF_STRING_BYTES = 64 * 1024 * 1024
-_MAX_GGUF_KEY_BYTES = 64 * 1024
-_MAX_GGUF_SCALAR_ARRAY_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB cap for embedded binary blobs
-_MAX_GGUF_NON_SCALAR_ARRAY_COUNT = 5_000_000
-_MAX_GGUF_CAPTURED_STR_ARRAY_COUNT = 256
-_MAX_GGUF_CAPTURED_STR_ITEM_BYTES = 4096
-_MAX_GGUF_NESTING_DEPTH = 8
-_MAX_SAFE_SEEK_OFFSET = (1 << 63) - 1
-
-
 def _read_u32(fh: Any) -> int:
-    buf = fh.read(4)
-    if len(buf) != 4:
-        raise Indextts25ValidationError("GGUF 头部被截断。")
-    return int(struct.unpack("<I", buf)[0])
+    return _io_read_gguf_u32(fh, error_cls=Indextts25ValidationError)
 
 
 def _read_u64(fh: Any) -> int:
-    buf = fh.read(8)
-    if len(buf) != 8:
-        raise Indextts25ValidationError("GGUF 头部被截断。")
-    return int(struct.unpack("<Q", buf)[0])
-
-
-def _safe_seek_forward(
-    fh: Any,
-    byte_len: int,
-    *,
-    file_size: int | None = None,
-    max_bytes: int,
-    label: str,
-) -> None:
-    if byte_len < 0 or byte_len > max_bytes or byte_len > _MAX_SAFE_SEEK_OFFSET:
-        raise Indextts25ValidationError(f"GGUF {label}长度越界。")
-    cur_pos = fh.tell()
-    if cur_pos < 0 or cur_pos + byte_len > _MAX_SAFE_SEEK_OFFSET:
-        raise Indextts25ValidationError(f"GGUF {label}偏移越界。")
-    if file_size is not None and cur_pos + byte_len > file_size:
-        raise Indextts25ValidationError(f"GGUF {label}超出文件剩余大小。")
-    fh.seek(byte_len, os.SEEK_CUR)
+    return _io_read_gguf_u64(fh, error_cls=Indextts25ValidationError)
 
 
 def _read_gguf_string(
     fh: Any,
     *,
-    max_len: int = _MAX_GGUF_STRING_BYTES,
+    max_len: int = 64 * 1024 * 1024,
     file_size: int | None = None,
 ) -> str:
-    length = _read_u64(fh)
-    if length > max_len or length > _MAX_SAFE_SEEK_OFFSET:
-        raise Indextts25ValidationError("GGUF 字符串长度越界。")
-    if file_size is not None and fh.tell() + length > file_size:
-        raise Indextts25ValidationError("GGUF 字符串内容超出文件大小。")
-    raw = fh.read(length)
-    if len(raw) != length:
-        raise Indextts25ValidationError("GGUF 字符串内容被截断。")
-    return raw.decode("utf-8", errors="replace")
+    return _io_read_gguf_string(
+        fh, max_len=max_len, file_size=file_size, error_cls=Indextts25ValidationError
+    )
 
 
 def _skip_or_read_gguf_value(
@@ -774,81 +757,14 @@ def _skip_or_read_gguf_value(
     file_size: int | None = None,
     _depth: int = 0,
 ) -> Any:
-    if _depth > _MAX_GGUF_NESTING_DEPTH:
-        raise Indextts25ValidationError("GGUF 嵌套数组深度超限。")
-    if vtype == 8:  # STRING
-        if capture_str:
-            return _read_gguf_string(fh, file_size=file_size)
-        length = _read_u64(fh)
-        _safe_seek_forward(
-            fh,
-            length,
-            file_size=file_size,
-            max_bytes=_MAX_GGUF_STRING_BYTES,
-            label="字符串",
-        )
-        return None
-    if vtype in _GGUF_SCALAR_SIZES:
-        size = _GGUF_SCALAR_SIZES[vtype]
-        raw = fh.read(size)
-        if len(raw) != size:
-            raise Indextts25ValidationError("GGUF 标量值被截断。")
-        if vtype == 4:
-            return int(struct.unpack("<I", raw)[0])
-        if vtype == 5:
-            return int(struct.unpack("<i", raw)[0])
-        if vtype == 6:
-            return float(struct.unpack("<f", raw)[0])
-        if vtype == 7:
-            return bool(raw[0])
-        return None
-    if vtype == 9:  # ARRAY
-        elem_type = _read_u32(fh)
-        count = _read_u64(fh)
-        if elem_type in _GGUF_SCALAR_SIZES:
-            elem_size = _GGUF_SCALAR_SIZES[elem_type]
-            total_bytes = elem_size * count
-            _safe_seek_forward(
-                fh,
-                total_bytes,
-                file_size=file_size,
-                max_bytes=_MAX_GGUF_SCALAR_ARRAY_BYTES,
-                label="标量数组",
-            )
-            return count
-        if count > _MAX_GGUF_NON_SCALAR_ARRAY_COUNT:
-            raise Indextts25ValidationError("GGUF 数组元素数量异常。")
-        if elem_type == 8:
-            capture_items = capture_str and count <= _MAX_GGUF_CAPTURED_STR_ARRAY_COUNT
-            captured: list[str] = []
-            for _ in range(count):
-                length = _read_u64(fh)
-                if capture_items and length <= _MAX_GGUF_CAPTURED_STR_ITEM_BYTES:
-                    if file_size is not None and fh.tell() + length > file_size:
-                        raise Indextts25ValidationError("GGUF 字符串数组元素超出文件大小。")
-                    raw = fh.read(length)
-                    if len(raw) != length:
-                        raise Indextts25ValidationError("GGUF 字符串数组元素被截断。")
-                    captured.append(raw.decode("utf-8", errors="replace"))
-                else:
-                    _safe_seek_forward(
-                        fh,
-                        length,
-                        file_size=file_size,
-                        max_bytes=_MAX_GGUF_STRING_BYTES,
-                        label="字符串数组元素",
-                    )
-            return captured if capture_items else count
-        for _ in range(count):
-            _skip_or_read_gguf_value(
-                fh,
-                elem_type,
-                capture_str=False,
-                file_size=file_size,
-                _depth=_depth + 1,
-            )
-        return count
-    raise Indextts25ValidationError(f"不支持的 GGUF 元数据类型：{vtype}")
+    return _io_skip_or_read_gguf_value(
+        fh,
+        vtype,
+        capture_str=capture_str,
+        file_size=file_size,
+        error_cls=Indextts25ValidationError,
+        _depth=_depth,
+    )
 
 
 def inspect_indextts25_gguf(
@@ -930,9 +846,16 @@ def inspect_indextts25_gguf(
                             (".yaml", ".yml", ".json", ".model", ".txt")
                         ):
                             embedded_files.append(item)
-                        if "2.5" in item or "2_5" in item or "indextts2_5" in low_item or "index_tts2" in low_item:
-                            if key not in version_evidence:
-                                version_evidence.append(key)
+                        if (
+                            (
+                                "2.5" in item
+                                or "2_5" in item
+                                or "indextts2_5" in low_item
+                                or "index_tts2" in low_item
+                            )
+                            and key not in version_evidence
+                        ):
+                            version_evidence.append(key)
                 elif val is not None:
                     meta[key] = val
         header_end = fh.tell()
@@ -1408,13 +1331,18 @@ def diagnose_indextts25_private_deps(
     backend: str = "cpu",
     hardware_report: Mapping[str, Any] | None = None,
     log_text: str | None = None,
+    status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute app-private dependency diagnostics & repair actions (no global PATH reliance)."""
-    st = indextts25_runtime_status(
-        runtime_dir,
-        backend=backend,
-        hardware_report=hardware_report,
-        log_text=log_text,
+    st = (
+        dict(status)
+        if status is not None
+        else indextts25_runtime_status(
+            runtime_dir,
+            backend=backend,
+            hardware_report=hardware_report,
+            log_text=log_text,
+        )
     )
     items: list[dict[str, Any]] = []
     items.append(
@@ -1625,9 +1553,12 @@ def _extract_soxr_from_zip(
                 continue
             norm = info.filename.replace("\\", "/").lstrip("/")
             low = norm.lower()
-            if low.endswith("/bin/x64/soxr.dll") or low == "bin/x64/soxr.dll":
-                dll_entry = info
-            elif low.endswith("/soxr.dll") and "x86" not in low and "win32" not in low and dll_entry is None:
+            if low.endswith("/bin/x64/soxr.dll") or low == "bin/x64/soxr.dll" or (
+                low.endswith("/soxr.dll")
+                and "x86" not in low
+                and "win32" not in low
+                and dll_entry is None
+            ):
                 dll_entry = info
             elif low.endswith("licenses/soxr.txt") or low == "soxr.txt" or low.endswith("/copying.lgpl"):
                 lic_entry = info
@@ -1639,7 +1570,7 @@ def _extract_soxr_from_zip(
         tmp_dll = dest_dll_dir / f".soxr_{uuid.uuid4().hex[:8]}.dll.tmp"
         try:
             with zf.open(dll_entry, "r") as src_f, tmp_dll.open("wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
+                shutil.copyfileobj(src_f, dst_f, _COPY_BUFFER_BYTES)
             pe_ok, pe_reason = _is_valid_pe_x64(tmp_dll)
             if not pe_ok:
                 raise Indextts25ValidationError(f"解压的 soxr.dll 非有效 x64 PE（{pe_reason}）")
@@ -1862,21 +1793,36 @@ def ensure_indextts25_private_soxr(
 
 
 def _swap_dir_atomic(src_dir: Path, dst_dir: Path, backup_dir: Path) -> bool:
-    """Replace ``dst_dir`` with ``src_dir``, keeping old dir in ``backup_dir`` for rollback."""
+    """Replace ``dst_dir`` with ``src_dir`` atomically, restoring backup if step 2 fails."""
     had_old = dst_dir.exists()
-    if had_old:
-        shutil.move(str(dst_dir), str(backup_dir))
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(src_dir), str(dst_dir))
+    if had_old:
+        backup_dir.parent.mkdir(parents=True, exist_ok=True)
+        _replace_with_retry(dst_dir, backup_dir)
+    try:
+        _replace_with_retry(src_dir, dst_dir)
+    except Exception:
+        if had_old and backup_dir.exists() and not dst_dir.exists():
+            with contextlib.suppress(OSError):
+                _replace_with_retry(backup_dir, dst_dir)
+        raise
     return had_old
 
 
 def _swap_file_atomic(src_file: Path, dst_file: Path, backup_file: Path) -> bool:
+    """Replace ``dst_file`` with ``src_file`` atomically, restoring backup if step 2 fails."""
     had_old = dst_file.is_file()
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     if had_old:
-        shutil.move(str(dst_file), str(backup_file))
-    shutil.move(str(src_file), str(dst_file))
+        backup_file.parent.mkdir(parents=True, exist_ok=True)
+        _replace_with_retry(dst_file, backup_file)
+    try:
+        _replace_with_retry(src_file, dst_file)
+    except Exception:
+        if had_old and backup_file.exists() and not dst_file.exists():
+            with contextlib.suppress(OSError):
+                _replace_with_retry(backup_file, dst_file)
+        raise
     return had_old
 
 
@@ -1966,15 +1912,16 @@ def install_indextts25_assets(
                 raise Indextts25ValidationError(
                     f"离线目录中未找到模型文件 {model_fname}：{offline_root}"
                 )
-            shutil.copy2(src_model, staged_model)
             model_size, model_sha = _verify_size_and_sha256(
-                staged_model,
+                src_model,
                 expected_size=cfg.model_size_bytes,
                 expected_sha256=cfg.model_sha256,
                 verify_hashes=cfg.verify_hashes,
                 require_sha256=custom_model_url,
                 cancel_event=cancel_event,
             )
+            inspect_indextts25_gguf(src_model, expected_size=model_size)
+            shutil.copy2(src_model, staged_model)
             model_source_used = f"offline:{src_model.name}"
         else:
             if (
@@ -2311,7 +2258,7 @@ def install_indextts25_assets(
                 elif dst_path.is_file():
                     dst_path.unlink(missing_ok=True)
                 if had_old and bak_path.exists():
-                    shutil.move(str(bak_path), str(dst_path))
+                    _replace_with_retry(bak_path, dst_path)
         raise
     finally:
         with contextlib.suppress(OSError):

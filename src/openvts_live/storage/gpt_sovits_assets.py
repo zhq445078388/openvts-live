@@ -24,6 +24,7 @@ Design rules:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -377,9 +378,7 @@ class GptSovitsSourceConfig:
         mirrored = [f"{mirror_prefix}{official_archive}"] if mirror_prefix else []
         official = [official_archive, official_codeload]
         mode = normalize_gpt_sovits_mirror_mode(self.mirror_mode)
-        if self.github_mirror:
-            ordered = mirrored + official
-        elif mode == "cn":
+        if self.github_mirror or mode == "cn":
             ordered = mirrored + official
         elif mode == "global":
             ordered = official + mirrored
@@ -545,10 +544,10 @@ def is_strict_private_python_env(
         if str(os.environ.get(env_key) or "").strip().lower() in ("1", "true", "yes"):
             return True
     install_root = _infer_app_install_root(runtime_dir)
-    if install_root is not None:
-        if (install_root / "runtime" / "app" / "launch_app.py").is_file():
-            return True
-    return False
+    return bool(
+        install_root is not None
+        and (install_root / "runtime" / "app" / "launch_app.py").is_file()
+    )
 
 
 def resolve_gpt_sovits_python_exe(
@@ -743,8 +742,10 @@ def verify_gpt_sovits_weights(
                     }
                 )
                 continue
-        elif spec.is_weight:
+        elif do_sha and spec.is_weight:
             actual_sha = expected_sha or sha256_file(target)
+        elif spec.is_weight and expected_sha:
+            actual_sha = expected_sha
 
         if actual_sha:
             digests[spec.rel_path] = actual_sha
@@ -1006,10 +1007,8 @@ def write_gpt_sovits_ready_stamp(
             os.fsync(handle.fileno())
         os.replace(tmp_path, stamp_path)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
     return stamp_path
 

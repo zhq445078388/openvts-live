@@ -1673,9 +1673,7 @@ def is_env_maintenance_needed(
     checker = module_checker or missing_required_modules
     if checker(required_modules):
         return True
-    if module_checker is None and incompatible_runtime_dependencies(required_modules):
-        return True
-    return False
+    return module_checker is None and bool(incompatible_runtime_dependencies(required_modules))
 
 
 _MODULE_TO_DIST_MAP: dict[str, str] = {
@@ -1787,9 +1785,9 @@ def _version_satisfies_spec(installed_version: str, specifier: str) -> bool:
             return False
         if op == "<" and not (a < b):
             return False
-        if op in {"==", "==="} and not (a == b):
+        if op in {"==", "==="} and a != b:
             return False
-        if op == "!=" and not (a != b):
+        if op == "!=" and a == b:
             return False
         if op == "~=":
             if not (a >= b):
@@ -3438,21 +3436,28 @@ def _import_voice_tier_status_module(module_name: str) -> Any:
         return _load_storage_module(module_name)
 
 
-def build_voice_tier_status(data_dir: str | Path, tier: str | None = None) -> dict[str, Any]:
+def build_voice_tier_status(
+    data_dir: str | Path,
+    tier: str | None = None,
+    *,
+    tts_runtime_dir: Path | None = None,
+    audio_cfg: Any = None,
+    _audio_cfg_loaded: bool = False,
+) -> dict[str, Any]:
     """Build read-only status for the active supported 0.7.8 voice tier (ZH/EN only)."""
-    tts_runtime_dir, _ = resolve_model_dirs(data_dir)
-    tts_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
-    meta = _VOICE_TIER_META[tts_tier]
+    if tts_runtime_dir is None:
+        tts_runtime_dir, _ = resolve_model_dirs(data_dir)
     if IS_PACKAGED:
         _prefer_bundled_openvts_wheel()
     else:
         ensure_src_on_path()
-    audio_cfg: Any = None
-    if (Path(data_dir) / "config.yaml").is_file():
+    if not _audio_cfg_loaded and (Path(data_dir) / "config.yaml").is_file():
         with contextlib.suppress(Exception):
             from openvts_live.storage.repository import AssetRepository
 
             audio_cfg = AssetRepository(Path(data_dir)).load_config().audio
+    tts_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
+    meta = _VOICE_TIER_META[tts_tier]
     lang_info = _evaluate_voice_tier_language(data_dir, audio_cfg=audio_cfg)
     tts_language = str(lang_info["tts_language"])
     language_supported = bool(lang_info["language_supported"])
@@ -3461,15 +3466,18 @@ def build_voice_tier_status(data_dir: str | Path, tier: str | None = None) -> di
     try:
         if tts_tier in ("low", "medium"):
             gsv_mod = _import_voice_tier_status_module("gpt_sovits_assets")
-            opt = lambda name: getattr(audio_cfg, name, None) if audio_cfg is not None else None
+
+            def _opt(name: str) -> Any:
+                return getattr(audio_cfg, name, None) if audio_cfg is not None else None
+
             raw_status = dict(
                 gsv_mod.gpt_sovits_runtime_status(
                     tts_runtime_dir,
-                    model_dir=opt("tts_gpt_sovits_model_dir"),
-                    offline_dir=opt("tts_gpt_sovits_offline_dir"),
-                    code_dir=opt("tts_gpt_sovits_code_dir"),
-                    python_exe=opt("tts_gpt_sovits_python_exe"),
-                    pydeps_dir=opt("tts_gpt_sovits_pydeps_dir"),
+                    model_dir=_opt("tts_gpt_sovits_model_dir"),
+                    offline_dir=_opt("tts_gpt_sovits_offline_dir"),
+                    code_dir=_opt("tts_gpt_sovits_code_dir"),
+                    python_exe=_opt("tts_gpt_sovits_python_exe"),
+                    pydeps_dir=_opt("tts_gpt_sovits_pydeps_dir"),
                     verify_sha256=False,
                 )
             )
@@ -3620,7 +3628,12 @@ def _mirror_mode_label(mode: str | None) -> str:
     )
 
 
-def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) -> dict[str, Any]:
+def build_model_status(
+    data_dir: str | Path,
+    *,
+    mirror_mode: str | None = None,
+    include_sizes: bool = True,
+) -> dict[str, Any]:
     """Build the read-only voice model status report using active tier and language readiness."""
     downloader = _load_storage_module("model_downloader")
     tts_dir, stt_dir = resolve_model_dirs(data_dir)
@@ -3628,7 +3641,7 @@ def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) 
         readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
     except TypeError:
         readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir)
-    tier_status = build_voice_tier_status(data_dir)
+    tier_status = build_voice_tier_status(data_dir, tts_runtime_dir=tts_dir)
     tts_ready = bool(tier_status.get("ready"))
     tts_assets_ready = bool(tier_status.get("assets_ready", tts_ready))
     language_supported = bool(tier_status.get("language_supported", True))
@@ -3666,8 +3679,8 @@ def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) 
                 "download_bytes": size,
             }
         )
-    tts_bytes = _dir_size_bytes(tts_dir)
-    stt_bytes = _dir_size_bytes(stt_dir)
+    tts_bytes = _dir_size_bytes(tts_dir) if include_sizes else 0
+    stt_bytes = _dir_size_bytes(stt_dir) if include_sizes else 0
     if mirror_mode is not None and str(mirror_mode).strip():
         resolved_mode = _normalize_mirror_mode(mirror_mode)
     else:
@@ -4595,13 +4608,16 @@ def _run_check_mode(data_dir: Path) -> int:
     config_path = data_dir / "config.yaml"
     gate = _packaged_interpreter_gate()
     try:
+        # Compute missing modules once and feed into is_env_maintenance_needed so
+        # we avoid repeating 19 find_spec checks while keeping live monkeypatch/dep accuracy.
+        missing = missing_required_modules(REQUIRED_RUNTIME_MODULES)
         needed = is_env_maintenance_needed(
             ENV_STAMP_PATH,
             PYPROJECT_PATH,
             REQUIRED_RUNTIME_MODULES,
             RUNTIME_EXTRAS,
+            module_checker=lambda _mods: missing,
         )
-        missing = missing_required_modules(REQUIRED_RUNTIME_MODULES)
         incompatible = (
             incompatible_runtime_dependencies(REQUIRED_RUNTIME_MODULES)
             if needed
@@ -4735,6 +4751,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--model-status",
         action="store_true",
         help="Print a read-only JSON report of installed voice models",
+    )
+    parser.add_argument(
+        "--no-sizes",
+        action="store_true",
+        help="Skip recursive directory size scans in --model-status (fast launcher path)",
     )
     parser.add_argument(
         "--hardware-probe",
@@ -5131,7 +5152,11 @@ def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -
 
     if args.model_status:
         try:
-            report = build_model_status(data_dir, mirror_mode=mirror_mode)
+            report = build_model_status(
+                data_dir,
+                mirror_mode=mirror_mode,
+                include_sizes=not bool(getattr(args, "no_sizes", False)),
+            )
         except Exception as exc:
             _print_json_line(
                 {
