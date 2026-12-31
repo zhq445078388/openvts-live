@@ -2462,6 +2462,107 @@ function Get-NakaLiveManualRecoverHint {
     return ('若独立事务索引丢失且旧版位于其他磁盘非默认目录，请勿删除 .nakalive-preserve-* 目录或扫描整盘；可指定已知旧目录执行：powershell -NoProfile -ExecutionPolicy Bypass -File storage_common.ps1 -UninstallLegacyRecoverOnly -UninstallLegacyRecoverDir "' + $dirHint + '"')
 }
 
+$script:OpenVtsShellLinkInteropReady = $false
+
+function Initialize-OpenVtsShellLinkInterop {
+    if ($script:OpenVtsShellLinkInteropReady) { return }
+    if ('OpenVtsLive.Storage.ShellLinkInterop' -as [type]) {
+        $script:OpenVtsShellLinkInteropReady = $true
+        return
+    }
+    $source = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace OpenVtsLive.Storage
+{
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    [ClassInterface(ClassInterfaceType.None)]
+    public class ShellLink
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    public interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+        void Resolve(IntPtr hwnd, int fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("0000010b-0000-0000-C000-000000000046")]
+    public interface IPersistFile
+    {
+        void GetClassID(out Guid pClassID);
+        [PreserveSig]
+        int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+    }
+
+    public static class ShellLinkInterop
+    {
+        public static string[] Read(string path)
+        {
+            object comObject = null;
+            try
+            {
+                comObject = new ShellLink();
+                IPersistFile persistFile = (IPersistFile)comObject;
+                persistFile.Load(path, 0);
+                IShellLinkW shellLink = (IShellLinkW)comObject;
+                StringBuilder target = new StringBuilder(32768);
+                shellLink.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                if (target.Length == 0)
+                {
+                    shellLink.GetPath(target, target.Capacity, IntPtr.Zero, 4);
+                }
+                StringBuilder arguments = new StringBuilder(32768);
+                shellLink.GetArguments(arguments, arguments.Capacity);
+                return new string[] { target.ToString(), arguments.ToString() };
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            finally
+            {
+                if (comObject != null)
+                {
+                    try { Marshal.FinalReleaseComObject(comObject); } catch (Exception) { }
+                }
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $source -Language CSharp
+    $script:OpenVtsShellLinkInteropReady = $true
+}
+
 function Get-NakaLiveShortcutInfo {
     param([Parameter(Mandatory = $true)][string]$Path)
     $info = @{ exists = $false; sha256 = ''; target = ''; args = '' }
@@ -2471,10 +2572,13 @@ function Get-NakaLiveShortcutInfo {
     $info.exists = $true
     $info.sha256 = Get-OpenVtsFileSha256 -Path $Path
     try {
-        $ws = New-Object -ComObject WScript.Shell
-        $sc = $ws.CreateShortcut($Path)
-        $info.target = [string]$sc.TargetPath
-        $info.args = [string]$sc.Arguments
+        $fullPath = [System.IO.Path]::GetFullPath($Path)
+        Initialize-OpenVtsShellLinkInterop
+        $pair = [OpenVtsLive.Storage.ShellLinkInterop]::Read($fullPath)
+        if ($null -ne $pair -and $pair.Length -ge 2) {
+            $info.target = [string]$pair[0]
+            $info.args = [string]$pair[1]
+        }
     } catch { }
     return $info
 }
