@@ -745,10 +745,17 @@ def test_r3_item1_valid_a_to_valid_b_succeeds_first_pass_and_updates_stamp(
     rt.mkdir(parents=True)
     # Build a real app-private Python positive case inside install_root/runtime/python
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
 
     wdir, cdir = _create_fake_gpt_layout(tmp_path / "iso")
 

@@ -738,6 +738,7 @@ class GptSovitsV2ProPlusEngine:
                 raise RuntimeError("GPT-SoVITS worker 在提取声线特征时意外退出。")
             hdr, payload = frame
             if hdr.get("type") == "error":
+                self._handle_worker_error_frame(hdr)
                 raise RuntimeError(f"提取 GPT-SoVITS 声线特征失败：{hdr.get('error')}")
             if hdr.get("type") != "ge_result" or not payload:
                 raise RuntimeError(f"GPT-SoVITS worker 返回异常帧：{hdr}")
@@ -799,6 +800,32 @@ class GptSovitsV2ProPlusEngine:
         if worker is not None:
             with contextlib.suppress(Exception):
                 worker.kill()
+
+    def _handle_worker_error_frame(self, hdr: Mapping[str, Any]) -> None:
+        """Synchronize engine device state with a worker error frame and discard corrupted workers."""
+        fallback_failed = bool(hdr.get("fallback_failed", False))
+        worker_corrupted = bool(
+            hdr.get("worker_corrupted", False)
+            or hdr.get("corrupted", False)
+            or (hdr.get("loaded") is False)
+        )
+        err_prec = str(hdr.get("precision") or "").strip().lower()
+        if hdr.get("fp16_fallback_reason"):
+            self._runtime_device_info["fp16_fallback_reason"] = str(
+                hdr["fp16_fallback_reason"]
+            )
+        if fallback_failed or worker_corrupted:
+            # Never falsely mark a failed-downgrade/corrupted worker as recovered FP32.
+            if err_prec == "fp16":
+                self._runtime_device_info["precision"] = "fp16"
+                self.precision = "fp16"
+            self._runtime_device_info["fallback_failed"] = fallback_failed
+            self._runtime_device_info["worker_corrupted"] = worker_corrupted
+            self._reset_broken_worker()
+            return
+        if err_prec in ("fp16", "fp32"):
+            self._runtime_device_info["precision"] = err_prec
+            self.precision = err_prec
 
     # ------------------------------------------------------------------
     # True streaming synthesis (TTSService compatible)
@@ -1000,14 +1027,7 @@ class GptSovitsV2ProPlusEngine:
                             continue
                         ftype = str(hdr.get("type") or "")
                         if ftype == "error":
-                            err_prec = str(hdr.get("precision") or "").strip().lower()
-                            if err_prec in ("fp16", "fp32"):
-                                self._runtime_device_info["precision"] = err_prec
-                                self.precision = err_prec
-                            if hdr.get("fp16_fallback_reason"):
-                                self._runtime_device_info["fp16_fallback_reason"] = str(
-                                    hdr["fp16_fallback_reason"]
-                                )
+                            self._handle_worker_error_frame(hdr)
                             raise RuntimeError(f"GPT-SoVITS 流式合成失败：{hdr.get('error')}")
                         if ftype == "chunk":
                             if _cancelled():
@@ -1260,14 +1280,7 @@ class GptSovitsV2ProPlusEngine:
                 raise RuntimeError("GPT-SoVITS worker 在生成定稿参考音时意外退出。")
             hdr, payload = frame
             if hdr.get("type") == "error":
-                err_prec = str(hdr.get("precision") or "").strip().lower()
-                if err_prec in ("fp16", "fp32"):
-                    self._runtime_device_info["precision"] = err_prec
-                    self.precision = err_prec
-                if hdr.get("fp16_fallback_reason"):
-                    self._runtime_device_info["fp16_fallback_reason"] = str(
-                        hdr["fp16_fallback_reason"]
-                    )
+                self._handle_worker_error_frame(hdr)
                 raise RuntimeError(f"生成定稿参考音失败：{hdr.get('error')}")
             if hdr.get("type") != "anchor_result":
                 raise RuntimeError(f"GPT-SoVITS worker 返回异常定稿帧：{hdr}")

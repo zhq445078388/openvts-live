@@ -126,11 +126,18 @@ def _app() -> QApplication:
 
 def _make_repo(tmp_path: Path, *, tts_tier: str = "low") -> AssetRepository:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     repo = AssetRepository(base_dir=tmp_path / "data")
     ensure_builtin_assets(repo)
     cfg = repo.load_config()
@@ -404,11 +411,18 @@ def test_preflight_llm_handoff_opens_settings_without_mutating_config(
 
 def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"
     rt_dir.mkdir(parents=True, exist_ok=True)
     cfg = SimpleNamespace(

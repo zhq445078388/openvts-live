@@ -360,6 +360,29 @@ def test_tier_independence_and_fallback_rules(
     data_dir = tmp_path / "app" / "data"
 
     # Low/medium GPT-SoVITS v2ProPlus ready + high missing => low/medium pass, high missing.
+    # Provide a valid GPU torch wheel stub + matching AMD hardware report so medium GPU check
+    # passes deterministically regardless of host GPU.
+    torch_ver_py = (
+        tmp_path
+        / "app"
+        / "runtime"
+        / "python"
+        / "Lib"
+        / "site-packages"
+        / "torch"
+        / "version.py"
+    )
+    torch_ver_py.parent.mkdir(parents=True, exist_ok=True)
+    torch_ver_py.write_text(
+        "__version__ = '2.11.0+rocm10.0.0'\ncuda = None\nhip = '10.0.0'\n",
+        encoding="utf-8",
+    )
+    amd_hw = {
+        "gpu_supported": True,
+        "gpu_support_reason": "",
+        "best_gpu": {"vendor": "AMD", "is_discrete": True, "is_virtual_filtered": False},
+        "adapters": [{"vendor": "AMD", "is_discrete": True, "is_virtual_filtered": False}],
+    }
     _patch_all_tier_statuses(
         monkeypatch,
         gpt_sovits={
@@ -370,12 +393,13 @@ def test_tier_independence_and_fallback_rules(
         },
     )
     low = veg.check_tier_readiness("low", data_dir)
-    medium = veg.check_tier_readiness("medium", data_dir)
+    medium = veg.check_tier_readiness("medium", data_dir, hardware_report=amd_hw)
     high = veg.check_tier_readiness("high", data_dir)
     assert low["status"] == veg.STATUS_PASS
     assert low["engine"] == "gpt_sovits_v2proplus"
     assert medium["status"] == veg.STATUS_PASS
     assert medium["engine"] == "gpt_sovits_v2proplus"
+    assert medium["backend"] == "rocm"
     assert high["status"] == veg.STATUS_MISSING
 
     # GPT-SoVITS missing + legacy MOSS/OpenVoice ready => low/medium stay missing (no silent fallback).

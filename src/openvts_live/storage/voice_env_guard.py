@@ -7,6 +7,7 @@ and keep early bootstrap / UI status checks lightweight.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import json
@@ -2794,6 +2795,440 @@ def _record_deep_probe(
     return updated
 
 
+_TORCH_DIST_INFO_RE = re.compile(r"^torch-(.+)\.dist-info$", re.IGNORECASE)
+_TORCH_DIRECTML_DIST_RE = re.compile(r"^torch[-_]directml-.+\.dist-info$", re.IGNORECASE)
+_TORCH_STATIC_READ_LIMIT = 64 * 1024
+_TORCH_RECORD_READ_LIMIT = 512 * 1024
+
+
+def _extract_static_python_str_assignments(text: str) -> dict[str, tuple[bool, str | None]]:
+    """Safely parse top-level string/None constant assignments via ``ast.parse`` (zero exec)."""
+    found: dict[str, tuple[bool, str | None]] = {}
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return found
+
+    def _const_val(node: ast.AST | None) -> tuple[bool, str | None]:
+        if isinstance(node, ast.Constant):
+            if node.value is None:
+                return True, None
+            if isinstance(node.value, str):
+                return True, node.value
+        return False, None
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            ok, val = _const_val(stmt.value)
+            if not ok:
+                continue
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id in ("__version__", "cuda", "hip"):
+                    found[tgt.id] = (True, val)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in ("__version__", "cuda", "hip")
+        ):
+            ok, val = _const_val(stmt.value)
+            if ok:
+                found[stmt.target.id] = (True, val)
+    return found
+
+
+def _collect_private_torch_search_dirs(
+    install_root: Path,
+    runtime_dir: Path,
+    *,
+    python_exe: str | Path | None = None,
+    pydeps_dir: str | Path | None = None,
+) -> list[Path]:
+    """Return existing, confined private package directories in worker import order."""
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path, *, require_confined: bool = True) -> None:
+        try:
+            cand = path.expanduser().absolute()
+        except OSError:
+            return
+        if not cand.is_dir() or _find_reparse_ancestor(cand) is not None:
+            return
+        if require_confined and not (
+            _is_within_lexical_and_real(cand, install_root)
+            or _is_within_lexical_and_real(cand, runtime_dir)
+        ):
+            return
+        key = os.path.normcase(os.path.abspath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+
+    # 1. Isolated GPT-SoVITS pydeps_dir has top sys.path precedence in the worker.
+    if pydeps_dir is not None and str(pydeps_dir).strip():
+        _add(Path(str(pydeps_dir).strip()))
+    _add(runtime_dir / "gpt_sovits_v2proplus" / "pydeps")
+
+    # 2. Private Python interpreter site-packages & embeddable ._pth entries.
+    py_roots: list[Path] = []
+    if python_exe is not None and str(python_exe).strip():
+        py_p = Path(str(python_exe).strip()).expanduser()
+        if py_p.is_absolute() and py_p.is_file() and _find_reparse_ancestor(py_p) is None:
+            py_roots.append(py_p.parent)
+            if (py_p.parent.parent / "pyvenv.cfg").is_file() or _is_within_lexical_and_real(
+                py_p.parent.parent, install_root
+            ):
+                py_roots.append(py_p.parent.parent)
+    py_roots.append(install_root / "runtime" / "python")
+
+    for root in py_roots:
+        if not root.is_dir() or _find_reparse_ancestor(root) is not None:
+            continue
+        _add(root / "Lib" / "site-packages")
+        posix_lib = root / "lib"
+        if posix_lib.is_dir() and _find_reparse_ancestor(posix_lib) is None:
+            with contextlib.suppress(OSError):
+                for sub in sorted(posix_lib.glob("python*/site-packages")):
+                    _add(sub)
+        # Honor Windows embeddable python3*._pth relative entries confined to install/runtime.
+        with contextlib.suppress(OSError):
+            for pth in sorted(root.glob("python*._pth")):
+                if not pth.is_file() or _is_reparse_or_symlink(pth):
+                    continue
+                for raw_line in pth.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or line.startswith("import "):
+                        continue
+                    _add((root / line).resolve())
+
+    return candidates
+
+
+def _inspect_torch_native_libs(search_dir: Path, dist_info: Path | None) -> str:
+    """Inspect ``torch/lib`` filenames or wheel ``RECORD`` for CUDA/ROCm native libraries."""
+    names: list[str] = []
+    lib_dir = search_dir / "torch" / "lib"
+    if lib_dir.is_dir() and _find_reparse_ancestor(lib_dir) is None:
+        with contextlib.suppress(OSError):
+            for item in lib_dir.iterdir():
+                names.append(item.name.lower())
+    if not names and dist_info is not None:
+        rec = dist_info / "RECORD"
+        if rec.is_file() and _find_reparse_ancestor(rec) is None:
+            with contextlib.suppress(OSError):
+                raw = rec.read_bytes()[:_TORCH_RECORD_READ_LIMIT].decode(
+                    "utf-8", errors="ignore"
+                )
+                for line in raw.splitlines():
+                    first = line.split(",", 1)[0].strip().lower()
+                    if first:
+                        names.append(first)
+    joined = "\n".join(names)
+    if any(tok in joined for tok in ("amdhip", "hipblas", "torch_hip", "rocblas", "miopen")):
+        return "rocm"
+    if any(tok in joined for tok in ("cudart", "cublas", "torch_cuda", "cudnn", "nvrtc")):
+        return "cuda"
+    return ""
+
+
+def _inspect_private_torch_wheel(
+    install_root: Path,
+    runtime_dir: Path,
+    *,
+    python_exe: str | Path | None = None,
+    pydeps_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Pure-file inspection of private PyTorch wheel metadata (zero ``import torch``)."""
+    search_dirs = _collect_private_torch_search_dirs(
+        install_root,
+        runtime_dir,
+        python_exe=python_exe,
+        pydeps_dir=pydeps_dir,
+    )
+    has_directml = False
+    for sdir in search_dirs:
+        if (sdir / "torch_directml").is_dir():
+            has_directml = True
+            break
+        with contextlib.suppress(OSError):
+            for entry in sdir.iterdir():
+                if entry.is_dir() and _TORCH_DIRECTML_DIST_RE.match(entry.name):
+                    has_directml = True
+                    break
+        if has_directml:
+            break
+
+    for sdir in search_dirs:
+        torch_dir = sdir / "torch"
+        version_py = torch_dir / "version.py"
+        init_py = torch_dir / "__init__.py"
+        has_version_py = version_py.is_file() and _find_reparse_ancestor(version_py) is None
+        has_init_py = init_py.is_file() and _find_reparse_ancestor(init_py) is None
+
+        torch_dist_info: Path | None = None
+        dist_info_ver = ""
+        metadata_ver = ""
+        with contextlib.suppress(OSError):
+            for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+                if not entry.is_dir() or _is_reparse_or_symlink(entry):
+                    continue
+                m = _TORCH_DIST_INFO_RE.match(entry.name)
+                if not m:
+                    continue
+                meta_file = entry / "METADATA"
+                if meta_file.is_file() and _find_reparse_ancestor(meta_file) is None:
+                    raw_meta = meta_file.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                        "utf-8", errors="ignore"
+                    )
+                    pkg_name = ""
+                    pkg_ver = ""
+                    for line in raw_meta.splitlines():
+                        if not line.strip():
+                            break
+                        low = line.lower()
+                        if low.startswith("name:"):
+                            pkg_name = line.split(":", 1)[1].strip().lower()
+                        elif low.startswith("version:"):
+                            pkg_ver = line.split(":", 1)[1].strip()
+                    if pkg_name and pkg_name != "torch":
+                        continue
+                    torch_dist_info = entry
+                    dist_info_ver = m.group(1).strip()
+                    metadata_ver = pkg_ver
+                    break
+                torch_dist_info = entry
+                dist_info_ver = m.group(1).strip()
+                break
+
+        if not (has_version_py or has_init_py or torch_dist_info is not None):
+            continue
+
+        version_py_ver = ""
+        cuda_declared = False
+        hip_declared = False
+        cuda_val = ""
+        hip_val = ""
+        if has_version_py:
+            with contextlib.suppress(OSError):
+                vtext = version_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                    "utf-8", errors="ignore"
+                )
+                assigns = _extract_static_python_str_assignments(vtext)
+                if "__version__" in assigns and assigns["__version__"][1]:
+                    version_py_ver = str(assigns["__version__"][1]).strip()
+                if "cuda" in assigns:
+                    cuda_declared = True
+                    raw_c = assigns["cuda"][1]
+                    cuda_val = str(raw_c).strip() if raw_c else ""
+                    if cuda_val.lower() == "none":
+                        cuda_val = ""
+                if "hip" in assigns:
+                    hip_declared = True
+                    raw_h = assigns["hip"][1]
+                    hip_val = str(raw_h).strip() if raw_h else ""
+                    if hip_val.lower() == "none":
+                        hip_val = ""
+
+        init_ver = ""
+        if has_init_py and not (version_py_ver or cuda_val or hip_val):
+            with contextlib.suppress(OSError):
+                itext = init_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                    "utf-8", errors="ignore"
+                )
+                iassigns = _extract_static_python_str_assignments(itext)
+                if "__version__" in iassigns and iassigns["__version__"][1]:
+                    init_ver = str(iassigns["__version__"][1]).strip()
+                if not cuda_declared and "cuda" in iassigns:
+                    cuda_declared = True
+                    raw_c = iassigns["cuda"][1]
+                    cuda_val = str(raw_c).strip() if raw_c else ""
+                    if cuda_val.lower() == "none":
+                        cuda_val = ""
+                if not hip_declared and "hip" in iassigns:
+                    hip_declared = True
+                    raw_h = iassigns["hip"][1]
+                    hip_val = str(raw_h).strip() if raw_h else ""
+                    if hip_val.lower() == "none":
+                        hip_val = ""
+
+        version_str = version_py_ver or metadata_ver or init_ver or dist_info_ver
+        ver_low = version_str.lower()
+
+        if hip_val or "+rocm" in ver_low or "+hip" in ver_low:
+            detected_be = "rocm"
+            evidence = "rocm_wheel"
+        elif cuda_val or "+cu" in ver_low:
+            detected_be = "cuda"
+            evidence = "cuda_wheel"
+        elif "+cpu" in ver_low:
+            detected_be = "cpu"
+            evidence = "cpu_only_wheel"
+        elif has_version_py and cuda_declared and hip_declared and not cuda_val and not hip_val:
+            detected_be = "cpu"
+            evidence = "cpu_only_version_py"
+        else:
+            lib_be = _inspect_torch_native_libs(sdir, torch_dist_info)
+            if lib_be in ("rocm", "cuda"):
+                detected_be = lib_be
+                evidence = f"{lib_be}_native_libs"
+            elif torch_dist_info is not None and version_str:
+                detected_be = "cpu"
+                evidence = "cpu_only_metadata"
+            else:
+                detected_be = "unknown"
+                evidence = "unverified_torch_metadata"
+
+        return {
+            "found": True,
+            "backend": detected_be,
+            "version": version_str,
+            "cuda_version": cuda_val,
+            "hip_version": hip_val,
+            "has_directml": has_directml,
+            "evidence": evidence,
+            "source": str(sdir),
+        }
+
+    return {
+        "found": False,
+        "backend": "missing",
+        "version": "",
+        "cuda_version": "",
+        "hip_version": "",
+        "has_directml": has_directml,
+        "evidence": "torch_not_found",
+        "source": "",
+    }
+
+
+def _evaluate_static_medium_torch_wheel(
+    wheel_info: Mapping[str, Any],
+    *,
+    req_be: str,
+    resolved_be: str,
+    hw_info: Mapping[str, Any],
+) -> tuple[str, str, str, str, str]:
+    """Match pure-file private PyTorch wheel metadata against requested/host GPU backend."""
+    w_found = bool(wheel_info.get("found", False))
+    w_be = str(wheel_info.get("backend") or "missing").strip().lower()
+    w_ver = str(wheel_info.get("version") or "").strip() or "unknown"
+    w_dml = bool(wheel_info.get("has_directml", False))
+    action_zh = (
+        "请在应用私有语音运行时中安装适配当前显卡的 GPU 版 PyTorch，或切回标准档（CPU）。"
+    )
+
+    if resolved_be == "directml":
+        if w_found and w_dml:
+            return STATUS_PASS, "directml", "verified_static", "", ""
+        if w_found:
+            return (
+                STATUS_DEGRADED,
+                "cpu",
+                "gpu_backend_mismatch",
+                "当前应用私有 Python 环境缺少 torch-directml，不可按 DirectML GPU 就绪报告。",
+                action_zh,
+            )
+        return (
+            STATUS_UNVERIFIED,
+            "cpu",
+            "unverified",
+            "未在应用私有 Python 环境中检测到 PyTorch / DirectML 安装元数据，不可按 DirectML 就绪报告。",
+            action_zh,
+        )
+
+    if resolved_be == "rocm":
+        if w_be == "rocm":
+            return STATUS_PASS, "rocm", "verified_static", "", ""
+        if w_be == "cpu":
+            return (
+                STATUS_DEGRADED,
+                "cpu",
+                "cpu_only",
+                f"当前应用私有 Python 安装的是纯 CPU 版 PyTorch（{w_ver}），"
+                "不支持 AMD ROCm GPU，不可按 ROCm 就绪报告。",
+                action_zh,
+            )
+        if w_be == "cuda":
+            return (
+                STATUS_DEGRADED,
+                "cpu",
+                "gpu_backend_mismatch",
+                f"当前应用私有 Python 安装的是 NVIDIA CUDA 版 PyTorch（{w_ver}），"
+                "与当前 AMD ROCm 显卡不匹配，不可按 ROCm 就绪报告。",
+                action_zh,
+            )
+        return (
+            STATUS_UNVERIFIED,
+            "cpu",
+            "unverified",
+            "未在应用私有 Python 环境中检测到有效的 AMD ROCm PyTorch wheel 元数据，"
+            "不可仅凭文件存在按 GPU 就绪报告。",
+            action_zh,
+        )
+
+    if resolved_be == "cuda":
+        if w_be == "cuda":
+            return STATUS_PASS, "cuda", "verified_static", "", ""
+        if w_be == "cpu":
+            return (
+                STATUS_DEGRADED,
+                "cpu",
+                "cpu_only",
+                f"当前应用私有 Python 安装的是纯 CPU 版 PyTorch（{w_ver}），"
+                "不支持 NVIDIA CUDA GPU，不可按 CUDA 就绪报告。",
+                action_zh,
+            )
+        if w_be == "rocm":
+            return (
+                STATUS_DEGRADED,
+                "cpu",
+                "gpu_backend_mismatch",
+                f"当前应用私有 Python 安装的是 AMD ROCm 版 PyTorch（{w_ver}），"
+                "与当前 NVIDIA CUDA 显卡不匹配，不可按 CUDA 就绪报告。",
+                action_zh,
+            )
+        return (
+            STATUS_UNVERIFIED,
+            "cpu",
+            "unverified",
+            "未在应用私有 Python 环境中检测到有效的 NVIDIA CUDA PyTorch wheel 元数据，"
+            "不可仅凭文件存在按 GPU 就绪报告。",
+            action_zh,
+        )
+
+    # resolved_be == "auto" (e.g., dual-vendor host with both AMD & NVIDIA)
+    if w_be == "rocm" and hw_info.get("has_amd"):
+        return STATUS_PASS, "rocm", "verified_static", "", ""
+    if w_be == "cuda" and hw_info.get("has_nvidia"):
+        return STATUS_PASS, "cuda", "verified_static", "", ""
+    if w_be == "cpu":
+        return (
+            STATUS_DEGRADED,
+            "cpu",
+            "cpu_only",
+            f"当前应用私有 Python 安装的是纯 CPU 版 PyTorch（{w_ver}），"
+            "中档 GPU 加速不可用，不可按 GPU 就绪报告。",
+            action_zh,
+        )
+    if w_be in ("rocm", "cuda"):
+        return (
+            STATUS_DEGRADED,
+            "cpu",
+            "gpu_backend_mismatch",
+            f"当前应用私有 Python 中的 PyTorch 后端（{w_be}/{w_ver}）与本机显卡不匹配，"
+            "不可按 GPU 就绪报告。",
+            action_zh,
+        )
+    return (
+        STATUS_UNVERIFIED,
+        "cpu",
+        "unverified",
+        f"未在应用私有 Python 环境中检测到适配当前显卡（{req_be}）的 GPU 版 PyTorch wheel 元数据，"
+        "不可仅凭文件存在按 GPU 就绪报告。",
+        action_zh,
+    )
+
+
 def check_tier_readiness(
     tier: str,
     data_dir: str | Path,
@@ -2805,6 +3240,7 @@ def check_tier_readiness(
     runtime_dir: str | Path | None = None,
     hardware_report: Mapping[str, Any] | None = None,
     _cached_gsv_status: Mapping[str, Any] | None = None,
+    _private_python_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate readiness of one voice tier independently of other tiers."""
     del candidate_dirs  # Candidates never block integrated tiers.
@@ -2926,12 +3362,63 @@ def check_tier_readiness(
                         resolved_be = "rocm"
                     elif hw_info["has_nvidia"] and not hw_info["has_amd"]:
                         resolved_be = "cuda"
-                components[0]["backend"] = resolved_be
+                gsv_pydeps = (
+                    gsv_st.get("pydeps_dir")
+                    or (
+                        getattr(audio_config, "tts_gpt_sovits_pydeps_dir", None)
+                        if audio_config is not None
+                        else None
+                    )
+                )
+                torch_wheel = _inspect_private_torch_wheel(
+                    resolved_install,
+                    runtime_dir,
+                    python_exe=_private_python_path or gsv_st.get("python_exe"),
+                    pydeps_dir=gsv_pydeps,
+                )
+                (
+                    wheel_status,
+                    wheel_backend,
+                    gpu_be_status,
+                    wheel_reason,
+                    wheel_action,
+                ) = _evaluate_static_medium_torch_wheel(
+                    torch_wheel,
+                    req_be=req_be,
+                    resolved_be=resolved_be,
+                    hw_info=hw_info,
+                )
+                if wheel_status != STATUS_PASS:
+                    components[0]["status"] = wheel_status
+                    components[0]["backend"] = "cpu"
+                    reasons.append(wheel_reason)
+                    actions.append(wheel_action)
+                    return {
+                        "status": wheel_status,
+                        "tier": norm,
+                        "engine": "gpt_sovits_v2proplus",
+                        "backend": "cpu",
+                        "reasons": reasons,
+                        "actions": actions,
+                        "components": components,
+                        "detail": {
+                            "gpt_sovits": gsv_st,
+                            "language_supported": True,
+                            "jp_unsupported": False,
+                            "requested_backend": req_be,
+                            "resolved_backend": resolved_be,
+                            "gpu_hardware_compatible": True,
+                            "gpu_backend_status": gpu_be_status,
+                            "gpu_backend_verified_static": False,
+                            "gpu_wheel_check": torch_wheel,
+                        },
+                    }
+                components[0]["backend"] = wheel_backend
                 return {
                     "status": STATUS_PASS,
                     "tier": norm,
                     "engine": "gpt_sovits_v2proplus",
-                    "backend": resolved_be,
+                    "backend": wheel_backend,
                     "reasons": [],
                     "actions": [],
                     "components": components,
@@ -2940,7 +3427,11 @@ def check_tier_readiness(
                         "language_supported": True,
                         "jp_unsupported": False,
                         "requested_backend": req_be,
+                        "resolved_backend": wheel_backend,
                         "gpu_hardware_compatible": True,
+                        "gpu_backend_status": gpu_be_status,
+                        "gpu_backend_verified_static": True,
+                        "gpu_wheel_check": torch_wheel,
                     },
                 }
             return {
@@ -3667,6 +4158,7 @@ def check_voice_environment(
                 install_root=resolved_install,
                 runtime_dir=rt_root,
                 _cached_gsv_status=shared_gsv_status if t in ("low", "medium", "high") else None,
+                _private_python_path=private_python.get("path") if private_py_ok else None,
             )
             # Never claim release readiness by borrowing dev/global Python.
             if (
@@ -3689,18 +4181,34 @@ def check_voice_environment(
             tiers[t] = tier_res
 
     # Deep probes execute real imports in the private interpreter/venv (not just
-    # file presence or exit codes) and can only downgrade a previously green tier.
+    # file presence or exit codes) and can certify or downgrade installed tiers.
     if deep and private_py_ok and not rt_blocked:
-        if any(tiers[tier_name]["status"] == STATUS_PASS for tier_name in ("low", "medium")):
+        if any(tiers[tier_name]["status"] != STATUS_MISSING for tier_name in ("low", "medium")):
             private_py = Path(str(private_python.get("path") or ""))
+            probe_kwargs: dict[str, Any] = {
+                "data_dir": data_path,
+                "timeout": 45.0,
+            }
+            if isinstance(shared_gsv_status, Mapping):
+                gsv_pydeps_raw = str(shared_gsv_status.get("pydeps_dir") or "").strip()
+                if gsv_pydeps_raw:
+                    gsv_pydeps_p = Path(gsv_pydeps_raw).expanduser().absolute()
+                    if (
+                        gsv_pydeps_p.is_dir()
+                        and _find_reparse_ancestor(gsv_pydeps_p) is None
+                        and (
+                            _is_within_lexical_and_real(gsv_pydeps_p, resolved_install)
+                            or _is_within_lexical_and_real(gsv_pydeps_p, rt_root)
+                        )
+                    ):
+                        probe_kwargs["extra_sys_path"] = [gsv_pydeps_p]
             gsv_probe = probe_python_runtime(
                 private_py,
                 ("torch", "numpy", "soundfile", "transformers"),
-                data_dir=data_path,
-                timeout=45.0,
+                **probe_kwargs,
             )
             for tier_name in ("low", "medium"):
-                if tiers[tier_name]["status"] == STATUS_PASS:
+                if tiers[tier_name]["status"] != STATUS_MISSING:
                     tiers[tier_name] = _record_deep_probe(
                         tiers[tier_name],
                         probe_name="gpt_sovits_python_deps",
@@ -3713,21 +4221,27 @@ def check_voice_environment(
                         ),
                     )
             # For medium GPU tier, importing CPU-only or wrong-vendor PyTorch is NOT GPU-ready.
+            med_cur = tiers["medium"]
+            med_cur_detail = dict(med_cur.get("detail") or {})
+            req_med_be = str(
+                med_cur_detail.get("requested_backend") or med_cur.get("backend") or "auto"
+            ).strip().lower()
             if (
-                tiers["medium"]["status"] == STATUS_PASS
-                and str(tiers["medium"].get("backend") or "").strip().lower() != "cpu"
+                gsv_probe.get("ok")
+                and med_cur["status"] != STATUS_MISSING
+                and req_med_be != "cpu"
+                and bool(med_cur_detail.get("gpu_hardware_compatible", True))
+                and not bool(med_cur_detail.get("jp_unsupported", False))
             ):
-                med = dict(tiers["medium"])
-                med_detail = dict(med.get("detail") or {})
-                req_med_be = str(
-                    med_detail.get("requested_backend") or med.get("backend") or "auto"
-                ).strip().lower()
+                med = dict(med_cur)
+                med_detail = dict(med_cur_detail)
                 torch_gpu = gsv_probe.get("torch_gpu")
                 torch_ver_str = str(
                     (gsv_probe.get("modules") or {}).get("torch") or ""
                 ).strip().lower()
                 gpu_verified = False
                 gpu_fail_reason = ""
+                gpu_fail_code = "cpu_only"
                 actual_gpu_be = "cpu"
                 if isinstance(torch_gpu, Mapping) and torch_gpu:
                     tg_avail = bool(torch_gpu.get("available", False))
@@ -3737,6 +4251,7 @@ def check_voice_environment(
                             gpu_verified = True
                             actual_gpu_be = "rocm"
                         else:
+                            gpu_fail_code = "cpu_only" if tg_be == "cpu" else "gpu_backend_mismatch"
                             gpu_fail_reason = (
                                 "当前应用私有 Python 中的 PyTorch 不支持 AMD ROCm GPU"
                                 f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
@@ -3747,6 +4262,7 @@ def check_voice_environment(
                             gpu_verified = True
                             actual_gpu_be = "cuda"
                         else:
+                            gpu_fail_code = "cpu_only" if tg_be == "cpu" else "gpu_backend_mismatch"
                             gpu_fail_reason = (
                                 "当前应用私有 Python 中的 PyTorch 不支持 NVIDIA CUDA GPU"
                                 f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
@@ -3757,6 +4273,7 @@ def check_voice_environment(
                             gpu_verified = True
                             actual_gpu_be = "directml"
                         else:
+                            gpu_fail_code = "gpu_backend_mismatch"
                             gpu_fail_reason = (
                                 "当前应用私有 Python 中的 PyTorch 不支持 DirectML GPU，"
                                 "不可按 DirectML 就绪报告。"
@@ -3766,6 +4283,7 @@ def check_voice_environment(
                             gpu_verified = True
                             actual_gpu_be = tg_be
                         else:
+                            gpu_fail_code = "cpu_only" if tg_be == "cpu" else "gpu_backend_mismatch"
                             gpu_fail_reason = (
                                 "当前应用私有 Python 中的 PyTorch 仅具备 CPU 能力"
                                 f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
@@ -3775,19 +4293,27 @@ def check_voice_environment(
                     torch_ver_str
                     and not any(tok in torch_ver_str for tok in ("+cu", "+rocm", "+hip"))
                 ):
+                    gpu_fail_code = "cpu_only"
                     gpu_fail_reason = (
                         f"当前应用私有 Python 安装的是纯 CPU 版 PyTorch（{torch_ver_str}），"
                         "中档 GPU 加速不可用，不可按 GPU 就绪报告。"
                     )
                 else:
                     gpu_verified = True
-                    actual_gpu_be = str(med.get("backend") or req_med_be)
+                    actual_gpu_be = str(
+                        med_detail.get("resolved_backend") or med.get("backend") or req_med_be
+                    )
 
                 if gpu_verified:
+                    med["status"] = STATUS_PASS
                     med["backend"] = actual_gpu_be
+                    med["reasons"] = []
+                    med["actions"] = []
                     med_detail["gpu_runtime_verified"] = True
+                    med_detail["gpu_backend_status"] = "verified_runtime"
                     comps = [dict(c) for c in (med.get("components") or [])]
                     if comps:
+                        comps[0]["status"] = STATUS_PASS
                         comps[0]["backend"] = actual_gpu_be
                     med["components"] = comps
                     med["detail"] = med_detail
@@ -3795,12 +4321,12 @@ def check_voice_environment(
                 else:
                     med["status"] = STATUS_DEGRADED
                     med["backend"] = "cpu"
-                    med["reasons"] = [*list(med.get("reasons") or []), gpu_fail_reason]
+                    med["reasons"] = [gpu_fail_reason]
                     med["actions"] = [
-                        *list(med.get("actions") or []),
                         "请在应用私有语音运行时中安装适配本机显卡的 GPU 版 PyTorch，或切回标准档（CPU）。",
                     ]
                     med_detail["gpu_runtime_verified"] = False
+                    med_detail["gpu_backend_status"] = gpu_fail_code
                     comps = [dict(c) for c in (med.get("components") or [])]
                     if comps:
                         comps[0]["status"] = STATUS_DEGRADED
@@ -3963,8 +4489,19 @@ def check_voice_environment(
         scoped_tier = _normalize_tier(active_tier)
         overall_status = tiers[scoped_tier]["status"]
     else:
+        # When no active_tier is scoped, medium shares GPT-SoVITS weights with low:
+        # a CPU-only low installation should not degrade overall_status solely because
+        # optional GPU PyTorch for medium is absent or unverified.
         installed_statuses = [
-            info["status"] for info in tiers.values() if info["status"] != STATUS_MISSING
+            info["status"]
+            for t_name, info in tiers.items()
+            if info["status"] != STATUS_MISSING
+            and not (
+                t_name == "medium"
+                and tiers["low"]["status"] == STATUS_PASS
+                and info["status"] in (STATUS_DEGRADED, STATUS_UNVERIFIED)
+                and not bool((info.get("detail") or {}).get("jp_unsupported", False))
+            )
         ]
         if not installed_statuses:
             overall_status = STATUS_MISSING
@@ -4523,8 +5060,14 @@ def repair_voice_environment(
             audio_config=audio_config,
         )
         actions.extend(stamp_actions)
+        repair_active_tier = (
+            str(getattr(audio_config, "tts_tier", "") or "").strip() or None
+            if audio_config is not None
+            else None
+        )
         env_report = check_voice_environment(
             data_path,
+            active_tier=repair_active_tier,
             audio_config=audio_config,
             install_root=resolved_install,
             runtime_dir=rt_root,

@@ -94,4 +94,57 @@ def install_valid_private_python(
     return target
 
 
-__all__ = ["install_valid_private_python"]
+def install_fake_gpu_torch_for_host(
+    install_root: Path,
+    *,
+    backend: str | None = None,
+) -> Path:
+    """Install a minimal pure-file GPU ``torch/version.py`` stub matching the host GPU.
+
+    Used by offline tier-rule / UI fixtures that expect ``medium`` GPU tier to
+    pass ``voice_env_guard`` fast checks without importing real PyTorch.
+    """
+    resolved_be = str(backend or "").strip().lower()
+    if resolved_be not in ("rocm", "cuda"):
+        try:
+            from openvts_live.storage.hardware import probe_hardware
+
+            hw = probe_hardware()
+            best = hw.get("best_gpu") if isinstance(hw, dict) else None
+            vendor = str((best or {}).get("vendor") or "").strip().upper()
+            resolved_be = "cuda" if vendor == "NVIDIA" else "rocm"
+        except Exception:
+            resolved_be = "rocm"
+
+    sp = Path(install_root) / "runtime" / "python" / "Lib" / "site-packages"
+    torch_dir = sp / "torch"
+    torch_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_be == "cuda":
+        ver = "2.6.0+cu126"
+        ver_py = (
+            "from typing import Optional\n"
+            f"__version__ = '{ver}'\n"
+            "cuda: Optional[str] = '12.6'\n"
+            "hip: Optional[str] = None\n"
+        )
+    else:
+        ver = "2.11.0+rocm10.0.0"
+        ver_py = (
+            "from typing import Optional\n"
+            f"__version__ = '{ver}'\n"
+            "cuda: Optional[str] = None\n"
+            "hip: Optional[str] = '10.0.0'\n"
+        )
+    (torch_dir / "__init__.py").write_text(f"__version__ = '{ver}'\n", encoding="utf-8")
+    ver_file = torch_dir / "version.py"
+    ver_file.write_text(ver_py, encoding="utf-8")
+    dist_info = sp / f"torch-{ver}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: torch\nVersion: {ver}\n",
+        encoding="utf-8",
+    )
+    return ver_file
+
+
+__all__ = ["install_fake_gpu_torch_for_host", "install_valid_private_python"]

@@ -669,9 +669,15 @@ def test_settings_dialog_and_preflight_four_tiers_reject_legacy_jp_offscreen(
         return {"status": "pass", "missing": []}
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
     monkeypatch.setattr(gpt_sovits_assets, "gpt_sovits_runtime_status", gsv_ok)
@@ -703,6 +709,7 @@ def test_settings_dialog_and_preflight_four_tiers_reject_legacy_jp_offscreen(
         for raw_lang in ("ZH", "EN", "JP", "ja-JP"):
             install_root = tmp_path / f"ui_{tier}_{raw_lang.replace('-', '_')}"
             install_valid_private_python(install_root)
+            install_fake_gpu_torch_for_host(install_root)
             data_dir = install_root / "data"
             (data_dir / "tts_runtime" / "indextts25").mkdir(parents=True, exist_ok=True)
             (data_dir / "config.yaml").write_text(

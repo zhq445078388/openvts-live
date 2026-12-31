@@ -583,12 +583,37 @@ def _set_seed(torch_mod: Any, seed: int) -> None:
             cuda_mod.manual_seed_all(seed)
 
 
+class GptSovitsFp32DowngradeFailedError(RuntimeError):
+    """Raised when FP16->FP32 model conversion fails midway (e.g., GPU OOM).
+
+    Half-converted models are immediately unloaded and the worker is marked
+    corrupted so it can never be reused as a healthy FP32 worker.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        cause_error: str,
+        precision: str = "fp16",
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason)
+        self.cause_error = str(cause_error)
+        self.precision = str(precision or "fp16")
+
+
+class GptSovitsWorkerCorruptedError(RuntimeError):
+    """Raised when a request targets a worker invalidated by a failed FP32 downgrade."""
+
+
 class GptSovitsFp16StreamAbortedError(RuntimeError):
     """Raised when FP16 streaming encounters a corrupt chunk or error after chunk 1 was emitted.
 
-    Models have already been safely downgraded to FP32 for subsequent requests; the
-    corrupted in-flight stream is aborted without replaying chunk 1 or emitting
-    zeroed/corrupt audio as normal speech.
+    When downgrade succeeds, models have been safely converted to FP32 for
+    subsequent requests; when downgrade fails midway, ``fallback_failed=True``
+    and the corrupted worker has been unloaded so it cannot be reused.
     """
 
     def __init__(
@@ -599,12 +624,16 @@ class GptSovitsFp16StreamAbortedError(RuntimeError):
         fallback_reason: str,
         chunk_count: int,
         precision: str = "fp32",
+        fallback_failed: bool = False,
+        fallback_error: str = "",
     ) -> None:
         super().__init__(message)
         self.reason = str(reason)
         self.fallback_reason = str(fallback_reason)
         self.chunk_count = int(chunk_count)
         self.precision = str(precision or "fp32")
+        self.fallback_failed = bool(fallback_failed)
+        self.fallback_error = str(fallback_error or "")
 
 
 class GptSovitsWorkerHolder:
@@ -637,6 +666,9 @@ class GptSovitsWorkerHolder:
         self._sv_device: Any = "cpu"
         self.model_dtype: Any = None
         self.precision: str = "fp32"
+        self.corrupted: bool = False
+        self.fallback_failed: bool = False
+        self.fallback_failure_error: str = ""
         self.gpu_audit: dict[str, Any] = {}
         self.module_placement: dict[str, dict[str, str]] = {}
         self.weight_digests: dict[str, str] = {}
@@ -659,8 +691,31 @@ class GptSovitsWorkerHolder:
         self._sola_window_cache: OrderedDict[tuple[int, str, str], tuple[Any, Any]] = OrderedDict()
         self._max_sola_cache = 16
 
+    @property
+    def loaded(self) -> bool:
+        """True iff all synthesis submodels are loaded and the worker is not corrupted."""
+        return bool(
+            not self.corrupted
+            and self.frontend is not None
+            and self.t2s_model is not None
+            and self.vits_model is not None
+        )
+
+    def _ensure_usable(self) -> None:
+        if self.corrupted or self.fallback_failed:
+            detail = self.fallback_failure_error or "fp32_downgrade_failed"
+            raise GptSovitsWorkerCorruptedError(
+                f"GPT-SoVITS worker 因 FP16->FP32 降级失败已损坏并卸载（{detail}），"
+                "不可继续复用，请重新启动干净的 worker 实例。"
+            )
+        if not self.loaded:
+            raise RuntimeError("GPT-SoVITS worker 模型尚未加载或已卸载。")
+
     def load(self) -> dict[str, Any]:
         t0 = time.perf_counter()
+        self.corrupted = False
+        self.fallback_failed = False
+        self.fallback_failure_error = ""
         _install_lean_import_shims(self.code_dir, self.pydeps_dir)
         _install_offline_socket_guard()
 
@@ -858,8 +913,53 @@ class GptSovitsWorkerHolder:
             "supports_ge_cache": True,
         }
 
+    def _invalidate_corrupted_models(
+        self,
+        *,
+        reason: str,
+        error: Exception,
+        keep_precision: str,
+    ) -> None:
+        """Unload half-converted submodels after failed FP32 downgrade without faking FP32."""
+        err_text = f"{type(error).__name__}: {error}"
+        sys.stderr.write(
+            f"[gsv-worker] FP16->FP32 downgrade FAILED ({reason}): {err_text}; "
+            "unloading half-converted models and marking worker corrupted.\n"
+        )
+        self.frontend = None
+        self.t2s_model = None
+        self.vits_model = None
+        self.sv_net = None
+        self.model_dtype = None
+        self.module_placement = {}
+        self.corrupted = True
+        self.fallback_failed = True
+        self.fallback_failure_error = err_text
+        self.precision = str(keep_precision or "fp16")
+        if isinstance(self.gpu_audit, dict):
+            self.gpu_audit["precision"] = self.precision
+            self.gpu_audit["corrupted"] = True
+            self.gpu_audit["fallback_failed"] = True
+            self.gpu_audit["fallback_failure_error"] = err_text
+            self.gpu_audit["fp16_fallback_reason"] = (
+                f"{reason} (fp32_downgrade_failed: {err_text})"
+            )
+        self._ge_tensor_cache.clear()
+        self._sola_window_cache.clear()
+        cuda_mod = getattr(self.torch, "cuda", None) if self.torch is not None else None
+        if cuda_mod is not None and callable(getattr(cuda_mod, "empty_cache", None)):
+            with contextlib.suppress(Exception):
+                cuda_mod.empty_cache()
+
     def _downgrade_to_fp32(self, reason: str) -> bool:
-        """Safely downgrade loaded GPU models from FP16 to FP32 on runtime numerical anomaly."""
+        """Atomically downgrade loaded GPU models from FP16 to FP32 on runtime anomaly.
+
+        Strictly two-phase: ``self.precision``, ``self.model_dtype``,
+        ``self.gpu_audit["precision"]``, and ``self.module_placement`` are updated
+        ONLY after every submodel completes ``.to(float32)`` cleanly. If any
+        conversion raises, half-converted models are immediately unloaded and the
+        worker is marked corrupted without falsely declaring FP32.
+        """
         torch = self.torch
         if torch is None:
             return False
@@ -869,18 +969,51 @@ class GptSovitsWorkerHolder:
         sys.stderr.write(
             f"[gsv-worker] FP16 runtime anomaly ({reason}); downgrading GPU models to FP32.\n"
         )
-        self.model_dtype = torch.float32
-        self.precision = "fp32"
-        if self.frontend is not None:
-            if getattr(self.frontend, "bert_model", None) is not None:
-                self.frontend.bert_model = self.frontend.bert_model.to(
+        orig_precision = str(self.precision or "fp16")
+        try:
+            new_bert = None
+            if (
+                self.frontend is not None
+                and getattr(self.frontend, "bert_model", None) is not None
+            ):
+                new_bert = self.frontend.bert_model.to(
                     device=self.device_obj, dtype=torch.float32
                 ).eval()
+            new_t2s = (
+                self.t2s_model.to(device=self.device_obj, dtype=torch.float32).eval()
+                if self.t2s_model is not None
+                else None
+            )
+            new_vits = (
+                self.vits_model.to(device=self.device_obj, dtype=torch.float32).eval()
+                if self.vits_model is not None
+                else None
+            )
+        except Exception as exc:
+            self._invalidate_corrupted_models(
+                reason=reason,
+                error=exc,
+                keep_precision=orig_precision,
+            )
+            raise GptSovitsFp32DowngradeFailedError(
+                f"FP16->FP32 降级转换失败（{type(exc).__name__}: {exc}），"
+                "已安全卸载半转换模型并标记 worker 不可复用，请重新加载干净实例。",
+                reason=reason,
+                cause_error=f"{type(exc).__name__}: {exc}",
+                precision=self.precision,
+            ) from exc
+
+        # Phase 2: Atomic commit ONLY after ALL submodels converted cleanly.
+        if self.frontend is not None:
+            if new_bert is not None:
+                self.frontend.bert_model = new_bert
             self.frontend.dtype = torch.float32
-        if self.t2s_model is not None:
-            self.t2s_model = self.t2s_model.to(device=self.device_obj, dtype=torch.float32).eval()
-        if self.vits_model is not None:
-            self.vits_model = self.vits_model.to(device=self.device_obj, dtype=torch.float32).eval()
+        if new_t2s is not None:
+            self.t2s_model = new_t2s
+        if new_vits is not None:
+            self.vits_model = new_vits
+        self.model_dtype = torch.float32
+        self.precision = "fp32"
         self.gpu_audit["precision"] = "fp32"
         self.gpu_audit["fp16_fallback_reason"] = str(reason)
         for mod_key in ("bert", "t2s", "vits"):
@@ -901,8 +1034,15 @@ class GptSovitsWorkerHolder:
         self.sv_net = None
         self.model_dtype = None
         self.precision = "fp32"
+        self.corrupted = False
+        self.fallback_failed = False
+        self.fallback_failure_error = ""
+        self.module_placement = {}
         if isinstance(self.gpu_audit, dict):
             self.gpu_audit["precision"] = "fp32"
+            self.gpu_audit.pop("corrupted", None)
+            self.gpu_audit.pop("fallback_failed", None)
+            self.gpu_audit.pop("fallback_failure_error", None)
         self._ge_tensor_cache.clear()
         self._sola_window_cache.clear()
         cuda_mod = getattr(self.torch, "cuda", None) if self.torch is not None else None
@@ -933,6 +1073,8 @@ class GptSovitsWorkerHolder:
                 if bad and self.model_dtype == getattr(torch, "float16", None):
                     self._downgrade_to_fp32(f"warmup_{bad_reason}")
                 del dummy_codes, dummy_phones, dummy_ge, wav_warm
+        except GptSovitsFp32DowngradeFailedError:
+            raise
         except Exception as exc:
             sys.stderr.write(f"[gsv-worker] GPU warmup warning (non-fatal): {exc}\n")
             if self.model_dtype == getattr(torch, "float16", None):
@@ -1258,6 +1400,7 @@ class GptSovitsWorkerHolder:
         _fp32_retried: bool = False,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Generate a deterministic 32 kHz rawgain neutral anchor waveform (ref_free=True)."""
+        self._ensure_usable()
         assert self.frontend is not None
         torch = self.torch
         t0 = time.perf_counter()
@@ -1304,6 +1447,8 @@ class GptSovitsWorkerHolder:
                     noise_scale=noise_scale,
                     _fp32_retried=True,
                 )
+        except (GptSovitsFp32DowngradeFailedError, GptSovitsWorkerCorruptedError):
+            raise
         except Exception as exc:
             if self.precision == "fp16" and not _fp32_retried:
                 self._downgrade_to_fp32(f"anchor_error:{type(exc).__name__}: {exc}")
@@ -1364,6 +1509,7 @@ class GptSovitsWorkerHolder:
         _fp32_retried: bool = False,
     ) -> dict[str, Any]:
         """True intra-sentence streaming with 3-point cooperative cancellation."""
+        self._ensure_usable()
         assert self.frontend is not None
         torch = self.torch
         t0 = time.perf_counter()
@@ -1539,7 +1685,22 @@ class GptSovitsWorkerHolder:
                         with contextlib.suppress(Exception):
                             generator.close()
                         if chunk_count == 0 and not _fp32_retried:
-                            self._downgrade_to_fp32(f"stream_{reason}")
+                            fb_reason = f"stream_{reason}"
+                            try:
+                                self._downgrade_to_fp32(fb_reason)
+                            except GptSovitsFp32DowngradeFailedError as df_exc:
+                                raise GptSovitsFp16StreamAbortedError(
+                                    f"FP16 流式首块检测到异常音频（{reason}），且降级 FP32 失败"
+                                    f"（{df_exc.cause_error}），已中止请求并卸载损坏模型。",
+                                    reason=reason,
+                                    fallback_reason=str(
+                                        self.gpu_audit.get("fp16_fallback_reason") or fb_reason
+                                    ),
+                                    chunk_count=chunk_count,
+                                    precision=self.precision,
+                                    fallback_failed=True,
+                                    fallback_error=df_exc.cause_error,
+                                ) from df_exc
                             return self.stream_synthesize(
                                 text=text,
                                 ge_mix=ge_mix,
@@ -1558,7 +1719,21 @@ class GptSovitsWorkerHolder:
                                 _fp32_retried=True,
                             )
                         fb_reason = f"stream_late_{reason}"
-                        self._downgrade_to_fp32(fb_reason)
+                        try:
+                            self._downgrade_to_fp32(fb_reason)
+                        except GptSovitsFp32DowngradeFailedError as df_exc:
+                            raise GptSovitsFp16StreamAbortedError(
+                                f"FP16 流式第 {chunk_count + 1} 块检测到异常音频（{reason}），"
+                                f"且降级 FP32 失败（{df_exc.cause_error}），已中止当前损坏流并卸载损坏模型。",
+                                reason=reason,
+                                fallback_reason=str(
+                                    self.gpu_audit.get("fp16_fallback_reason") or fb_reason
+                                ),
+                                chunk_count=chunk_count,
+                                precision=self.precision,
+                                fallback_failed=True,
+                                fallback_error=df_exc.cause_error,
+                            ) from df_exc
                         raise GptSovitsFp16StreamAbortedError(
                             f"FP16 流式第 {chunk_count + 1} 块检测到异常音频（{reason}），"
                             f"已中止当前损坏流并切换模型至 {self.precision.upper()} 供后续请求使用。",
@@ -1581,14 +1756,33 @@ class GptSovitsWorkerHolder:
                         },
                     )
                     chunk_count += 1
-        except GptSovitsFp16StreamAbortedError:
+        except (
+            GptSovitsFp16StreamAbortedError,
+            GptSovitsFp32DowngradeFailedError,
+            GptSovitsWorkerCorruptedError,
+        ):
             raise
         except Exception as exc:
             if self.precision == "fp16":
                 with contextlib.suppress(Exception):
                     generator.close()
                 if chunk_count == 0 and not _fp32_retried:
-                    self._downgrade_to_fp32(f"stream_error:{type(exc).__name__}: {exc}")
+                    fb_reason = f"stream_error:{type(exc).__name__}: {exc}"
+                    try:
+                        self._downgrade_to_fp32(fb_reason)
+                    except GptSovitsFp32DowngradeFailedError as df_exc:
+                        raise GptSovitsFp16StreamAbortedError(
+                            f"FP16 流式首块发生异常（{type(exc).__name__}: {exc}），且降级 FP32 失败"
+                            f"（{df_exc.cause_error}），已中止请求并卸载损坏模型。",
+                            reason="exception",
+                            fallback_reason=str(
+                                self.gpu_audit.get("fp16_fallback_reason") or fb_reason
+                            ),
+                            chunk_count=chunk_count,
+                            precision=self.precision,
+                            fallback_failed=True,
+                            fallback_error=df_exc.cause_error,
+                        ) from df_exc
                     return self.stream_synthesize(
                         text=text,
                         ge_mix=ge_mix,
@@ -1607,7 +1801,21 @@ class GptSovitsWorkerHolder:
                         _fp32_retried=True,
                     )
                 fb_reason = f"stream_late_error:{type(exc).__name__}: {exc}"
-                self._downgrade_to_fp32(fb_reason)
+                try:
+                    self._downgrade_to_fp32(fb_reason)
+                except GptSovitsFp32DowngradeFailedError as df_exc:
+                    raise GptSovitsFp16StreamAbortedError(
+                        f"FP16 流式第 {chunk_count + 1} 块发生异常（{type(exc).__name__}: {exc}），"
+                        f"且降级 FP32 失败（{df_exc.cause_error}），已中止当前损坏流并卸载损坏模型。",
+                        reason="exception",
+                        fallback_reason=str(
+                            self.gpu_audit.get("fp16_fallback_reason") or fb_reason
+                        ),
+                        chunk_count=chunk_count,
+                        precision=self.precision,
+                        fallback_failed=True,
+                        fallback_error=df_exc.cause_error,
+                    ) from df_exc
                 raise GptSovitsFp16StreamAbortedError(
                     f"FP16 流式第 {chunk_count + 1} 块发生异常（{type(exc).__name__}: {exc}），"
                     f"已中止当前损坏流并切换模型至 {self.precision.upper()} 供后续请求使用。",
@@ -1679,6 +1887,10 @@ def _dispatch_worker_ipc_request(
                 {
                     "type": "status",
                     "req_id": req_id,
+                    "loaded": holder.loaded,
+                    "corrupted": holder.corrupted,
+                    "fallback_failed": holder.fallback_failed,
+                    "fallback_failure_error": holder.fallback_failure_error,
                     "precision": holder.precision,
                     "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
                     "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
@@ -1693,6 +1905,8 @@ def _dispatch_worker_ipc_request(
                 },
             )
         elif cmd == "extract_ge":
+            if holder.corrupted or holder.fallback_failed:
+                holder._ensure_usable()
             tracks = hdr.get("tracks") or []
             weights = hdr.get("weights") or []
             recipe_digest = str(hdr.get("recipe_digest") or "")
@@ -1708,6 +1922,8 @@ def _dispatch_worker_ipc_request(
                 npz_bytes,
             )
         elif cmd in ("synthesize_stream", "synthesize_anchor"):
+            if holder.corrupted or holder.fallback_failed:
+                holder._ensure_usable()
             text = str(hdr.get("text") or "").strip()
             if not is_valid_speakable_text(text):
                 write_ipc_frame(
@@ -1818,6 +2034,9 @@ def _dispatch_worker_ipc_request(
             "req_id": req_id,
             "error": f"{type(exc).__name__}: {exc}",
             "precision": holder.precision,
+            "loaded": holder.loaded,
+            "worker_corrupted": holder.corrupted,
+            "fallback_failed": holder.fallback_failed,
             "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
             "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
             "actual_device_name": holder.gpu_audit.get("actual_device_name", "CPU"),
@@ -1825,9 +2044,23 @@ def _dispatch_worker_ipc_request(
         }
         if isinstance(exc, GptSovitsFp16StreamAbortedError):
             err_frame["aborted"] = True
-            err_frame["fp16_downgraded"] = True
+            err_frame["fp16_downgraded"] = not exc.fallback_failed
+            err_frame["fallback_failed"] = bool(exc.fallback_failed)
+            if exc.fallback_error:
+                err_frame["fallback_error"] = exc.fallback_error
             err_frame["chunk_count"] = exc.chunk_count
             err_frame["abort_reason"] = exc.reason
+        elif isinstance(exc, GptSovitsFp32DowngradeFailedError):
+            err_frame["aborted"] = True
+            err_frame["fp16_downgraded"] = False
+            err_frame["fallback_failed"] = True
+            err_frame["fallback_error"] = exc.cause_error
+            err_frame["abort_reason"] = exc.reason
+        elif isinstance(exc, GptSovitsWorkerCorruptedError):
+            err_frame["aborted"] = True
+            err_frame["fp16_downgraded"] = False
+            err_frame["fallback_failed"] = True
+            err_frame["worker_corrupted"] = True
         write_ipc_frame(out_stream, out_lock, err_frame)
 
 

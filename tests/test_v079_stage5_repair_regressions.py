@@ -35,6 +35,7 @@ from openvts_live.storage.voice_vectors import serialize_gpt_sovits_ge_npz
 from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
 from openvts_live.tts.gpt_sovits_native_worker import (
     GptSovitsFp16StreamAbortedError,
+    GptSovitsWorkerCorruptedError,
     GptSovitsWorkerHolder,
     _dispatch_worker_ipc_request,
     probe_gpt_sovits_gpu_device,
@@ -1541,3 +1542,678 @@ def test_defect7_startup_preflight_manual_recheck_and_stale_dialog_never_close_o
             super(_SpyDialog, d).deleteLater()
         drain_active_preflight_workers(wait_ms=1000)
         app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 Round 2: Defect 1 (#5) fast-check vs doctor vs worker GPU torch wheel contrast
+# ---------------------------------------------------------------------------
+
+
+def _write_fake_torch_wheel(
+    site_packages: Path,
+    *,
+    kind: str,
+) -> None:
+    """Write pure-file fake PyTorch wheel metadata (version.py + dist-info/METADATA)."""
+    torch_dir = site_packages / "torch"
+    if torch_dir.exists():
+        shutil.rmtree(torch_dir)
+    for old_di in list(site_packages.glob("torch-*.dist-info")):
+        shutil.rmtree(old_di)
+    if kind == "none":
+        return
+    torch_dir.mkdir(parents=True, exist_ok=True)
+    if kind == "cpu":
+        ver = "2.6.0+cpu"
+        ver_py = (
+            "from typing import Optional\n"
+            f"__version__ = '{ver}'\n"
+            "debug = False\n"
+            "cuda: Optional[str] = None\n"
+            "hip: Optional[str] = None\n"
+        )
+    elif kind == "rocm":
+        ver = "2.11.0+rocm10.0.0"
+        ver_py = (
+            "from typing import Optional\n"
+            f"__version__ = '{ver}'\n"
+            "debug = False\n"
+            "cuda: Optional[str] = None\n"
+            "hip: Optional[str] = '10.0.0'\n"
+        )
+    elif kind == "cuda":
+        ver = "2.6.0+cu126"
+        ver_py = (
+            "from typing import Optional\n"
+            f"__version__ = '{ver}'\n"
+            "debug = False\n"
+            "cuda: Optional[str] = '12.6'\n"
+            "hip: Optional[str] = None\n"
+        )
+    else:
+        raise ValueError(f"Unknown fake torch kind: {kind}")
+
+    (torch_dir / "__init__.py").write_text(f"__version__ = '{ver}'\n", encoding="utf-8")
+    (torch_dir / "version.py").write_text(ver_py, encoding="utf-8")
+    dist_info = site_packages / f"torch-{ver}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: torch\nVersion: {ver}\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    ("host_kind", "expected_gpu_be", "wrong_gpu_be"),
+    [
+        ("amd", "rocm", "cuda"),
+        ("nvidia", "cuda", "rocm"),
+    ],
+    ids=["amd_rocm", "nvidia_cuda"],
+)
+def test_defect5_r2_fast_check_doctor_and_worker_match_on_cpu_vs_gpu_torch_wheels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    expected_gpu_be: str,
+    wrong_gpu_be: str,
+) -> None:
+    import builtins
+
+    from openvts_live import cli as cli_mod
+    from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
+
+    reports = _make_hw_reports()
+    host_rep = reports[host_kind]
+    monkeypatch.setattr(hardware, "probe_hardware", lambda *_a, **_k: dict(host_rep))
+    monkeypatch.setattr(
+        hardware,
+        "compute_hardware_fingerprint",
+        lambda _r=None: host_rep["hardware_fingerprint"],
+    )
+
+    install_root = tmp_path / f"NakaLive_{host_kind}"
+    data_dir = install_root / "data"
+    rt_dir = data_dir / "tts_runtime"
+    py_dir = install_root / "runtime" / "python"
+    site_packages = py_dir / "Lib" / "site-packages"
+    site_packages.mkdir(parents=True, exist_ok=True)
+    private_py = py_dir / "python.exe"
+    private_py.write_bytes(b"MZ")
+    rt_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_check_private_python",
+        lambda _ir, python_executable=None: {
+            "status": voice_env_guard.STATUS_PASS,
+            "valid": True,
+            "exists": True,
+            "state": "valid",
+            "path": str(private_py),
+            "relative_base": "install_root",
+            "relative_path": "runtime/python/python.exe",
+            "reason_zh": "",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_gpt_sovits_status",
+        lambda _rt, audio_config=None: {
+            "ready": True,
+            "weights_ready": True,
+            "code_ready": True,
+            "python_exe": str(private_py),
+            "reason_zh": "ok",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_cosyvoice3_status",
+        lambda _rt: {"ready": False},
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_indextts25_status",
+        lambda _rt, audio_config=None: {"ready": False},
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "_probe_audio_and_tts",
+        lambda *_a, **_k: (
+            {"output_devices": 1, "input_devices": 1},
+            {"ready": True, "status": "ok", "gpt_sovits_ready": True, "gpt_sovits_status": "ok"},
+        ),
+    )
+
+    # Matching local hardware fingerprint manifest on the same install tree.
+    voice_env_guard.write_voice_dependency_manifest(
+        data_dir,
+        install_root=install_root,
+        audio_config=AudioConfig(
+            tts_tier="medium",
+            tts_runtime_dir=str(rt_dir),
+            tts_gpt_sovits_gpu_backend="auto",
+        ),
+    )
+    repo = AssetRepository(base_dir=data_dir)
+    cfg_med = AudioConfig(
+        tts_tier="medium",
+        tts_runtime_dir=str(rt_dir),
+        tts_gpt_sovits_gpu_backend="auto",
+    )
+    cfg_low = cfg_med.model_copy(update={"tts_tier": "low"})
+
+    def _run_fast_check_no_torch_import(ac: AudioConfig) -> dict[str, Any]:
+        real_import = builtins.__import__
+
+        def _guard_import(name: str, *a: Any, **kw: Any) -> Any:
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("deep=False fast check must NEVER import torch")
+            return real_import(name, *a, **kw)
+
+        monkeypatch.setattr(builtins, "__import__", _guard_import)
+        try:
+            return voice_env_guard.check_voice_environment(
+                data_dir,
+                active_tier=ac.tts_tier,
+                install_root=install_root,
+                audio_config=ac,
+                deep=False,
+            )
+        finally:
+            monkeypatch.setattr(builtins, "__import__", real_import)
+
+    def _make_probe_for(kind: str) -> dict[str, Any]:
+        if kind == "cpu":
+            return {
+                "ok": True,
+                "modules": {
+                    "torch": "2.6.0+cpu",
+                    "numpy": "1.26.4",
+                    "soundfile": "0.13.1",
+                    "transformers": "4.49.0",
+                },
+                "module_files": {},
+                "module_paths": {},
+                "origin_errors": {},
+                "errors": {},
+                "providers": [],
+                "torch_gpu": {
+                    "available": False,
+                    "backend": "cpu",
+                    "cuda_available": False,
+                    "hip_version": "",
+                    "cuda_version": "",
+                },
+                "returncode": 0,
+                "sys_executable": str(private_py),
+            }
+        ver = "2.11.0+rocm10.0.0" if kind == "rocm" else "2.6.0+cu126"
+        return {
+            "ok": True,
+            "modules": {
+                "torch": ver,
+                "numpy": "1.26.4",
+                "soundfile": "0.13.1",
+                "transformers": "4.49.0",
+            },
+            "module_files": {},
+            "module_paths": {},
+            "origin_errors": {},
+            "errors": {},
+            "providers": [],
+            "torch_gpu": {
+                "available": True,
+                "backend": kind,
+                "cuda_available": True,
+                "hip_version": "10.0.0" if kind == "rocm" else "",
+                "cuda_version": "12.6" if kind == "cuda" else "",
+            },
+            "returncode": 0,
+            "sys_executable": str(private_py),
+        }
+
+    def _make_worker_torch(kind: str) -> Any:
+        if kind == "cpu":
+            return types.SimpleNamespace(
+                version=types.SimpleNamespace(hip=None, cuda=None),
+                cuda=types.SimpleNamespace(is_available=lambda: False),
+                float32="float32",
+            )
+
+        class _GpuTensor(_MiniTensor):
+            def __init__(self, arr: np.ndarray, *, device: Any = "cuda:0", dtype: str = "float32") -> None:
+                super().__init__(arr, dtype=dtype)
+                self.device = str(device or "cuda:0")
+
+            def transpose(self, d0: int, d1: int) -> _GpuTensor:
+                axes = list(range(self._arr.ndim))
+                axes[d0], axes[d1] = axes[d1], axes[d0]
+                return _GpuTensor(np.transpose(self._arr, axes), device=self.device, dtype=self.dtype)
+
+            def to(self, device: Any = None, dtype: Any = None) -> _GpuTensor:
+                return _GpuTensor(
+                    self._arr.copy(),
+                    device=str(device or self.device),
+                    dtype=str(dtype or self.dtype),
+                )
+
+        class _IdentityOp:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self.device = "cpu"
+                self.dtype = "float32"
+
+            def to(self, device: Any = None, dtype: Any = None) -> _IdentityOp:
+                if device is not None:
+                    self.device = str(device)
+                if dtype is not None:
+                    self.dtype = str(dtype)
+                return self
+
+            def __call__(self, x: _GpuTensor) -> _GpuTensor:
+                return _GpuTensor(x._arr.copy(), device=self.device, dtype=self.dtype)
+
+        t_mod = _make_mini_torch()
+        t_mod.version = types.SimpleNamespace(
+            hip="10.0.0" if kind == "rocm" else None,
+            cuda="12.6" if kind == "cuda" else None,
+        )
+        t_mod.device = lambda d: str(d)
+        t_mod.randn = lambda shape, device=None, dtype=None: _GpuTensor(
+            np.ones(shape, dtype=np.float32),
+            device=str(device or "cuda:0"),
+            dtype=str(dtype or "float32"),
+        )
+        t_mod.matmul = lambda a, b: _GpuTensor(
+            np.matmul(a._arr, b._arr),
+            device=getattr(a, "device", "cuda:0"),
+            dtype=a.dtype,
+        )
+        t_mod.isfinite = lambda x: types.SimpleNamespace(
+            all=lambda: types.SimpleNamespace(item=lambda: bool(np.all(np.isfinite(x._arr))))
+        )
+        t_mod.nn = types.SimpleNamespace(
+            Conv1d=_IdentityOp,
+            ConvTranspose1d=_IdentityOp,
+            Linear=_IdentityOp,
+            functional=types.SimpleNamespace(),
+        )
+        t_mod.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_name=lambda _i=0: (
+                "AMD Radeon AI PRO R9700" if kind == "rocm" else "NVIDIA GeForce RTX 4090"
+            ),
+            get_device_properties=lambda _i=0: types.SimpleNamespace(
+                gcnArchName="gfx1201" if kind == "rocm" else "",
+                major=9 if kind == "cuda" else 12,
+                minor=0,
+            ),
+            synchronize=lambda: None,
+            empty_cache=lambda: None,
+        )
+        return t_mod
+
+    # --- A. Missing torch wheel metadata (exact Stage 6 counterexample) ---
+    _write_fake_torch_wheel(site_packages, kind="none")
+    fast_missing = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_missing["manifest"]["valid"] is True
+    assert fast_missing["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_missing["tiers"]["medium"]["status"] == voice_env_guard.STATUS_UNVERIFIED
+    assert fast_missing["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_missing["tiers"]["medium"]["detail"]["gpu_backend_status"] == "unverified"
+    assert fast_missing["ready_tiers"] == ["low"]
+    assert fast_missing["overall_status"] == voice_env_guard.STATUS_UNVERIFIED
+
+    # --- B. CPU-only PyTorch wheel: fast check, install dialog, doctor & worker ALL reject medium ---
+    _write_fake_torch_wheel(site_packages, kind="cpu")
+    fast_cpu = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_cpu["manifest"]["valid"] is True
+    assert fast_cpu["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_cpu["tiers"]["medium"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert fast_cpu["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_cpu["tiers"]["medium"]["detail"]["gpu_backend_status"] == "cpu_only"
+    assert fast_cpu["ready_tiers"] == ["low"]
+    assert "medium" not in fast_cpu["ready_tiers"]
+
+    # Production install dialog fast-check path agrees with guard (medium blocked, low ready).
+    dlg_worker_med = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="medium",
+        data_root=str(data_dir),
+        audio_config=cfg_med,
+    )
+    attached_cpu_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_cpu_med["ready"] is False
+    assert attached_cpu_med["guard"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert attached_cpu_med["guard"]["backend"] == "cpu"
+
+    dlg_worker_low = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="low",
+        data_root=str(data_dir),
+        audio_config=cfg_low,
+    )
+    attached_cpu_low = dlg_worker_low._attach_guard_summary({"ready": True})
+    assert attached_cpu_low["ready"] is True
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "probe_python_runtime",
+        lambda *_a, **_k: _make_probe_for("cpu"),
+    )
+    repo.save_config(AppConfig(data_dir=str(data_dir), audio=cfg_med))
+    doc_cpu_med = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+    assert doc_cpu_med["voice_environment"]["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert (
+        doc_cpu_med["voice_environment"]["tiers"]["medium"]["status"]
+        == voice_env_guard.STATUS_DEGRADED
+    )
+    assert doc_cpu_med["voice_environment"]["tiers"]["medium"]["backend"] == "cpu"
+    assert doc_cpu_med["voice_environment"]["ready_tiers"] == ["low"]
+    assert doc_cpu_med["tts"]["ready"] is False
+    assert doc_cpu_med["tts"]["effective_gate_ready"] is False
+
+    repo.save_config(AppConfig(data_dir=str(data_dir), audio=cfg_low))
+    doc_cpu_low = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+    assert doc_cpu_low["tts"]["ready"] is True
+    assert doc_cpu_low["tts"]["effective_gate_ready"] is True
+
+    worker_cpu = probe_gpt_sovits_gpu_device(
+        requested_device="gpu",
+        requested_backend="auto",
+        torch_module=_make_worker_torch("cpu"),
+    )
+    assert worker_cpu["actual_backend"] == "cpu"
+    assert worker_cpu["used_cpu_fallback"] is True
+
+    # --- C. Wrong-vendor GPU wheel (CUDA on AMD / ROCm on NVIDIA) also rejected in fast check ---
+    _write_fake_torch_wheel(site_packages, kind=wrong_gpu_be)
+    fast_wrong = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_wrong["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_wrong["tiers"]["medium"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert fast_wrong["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_wrong["tiers"]["medium"]["detail"]["gpu_backend_status"] == "gpu_backend_mismatch"
+    assert fast_wrong["ready_tiers"] == ["low"]
+
+    # --- D. Matching valid GPU wheel on same install tree: fast check, doctor & worker ALL pass ---
+    _write_fake_torch_wheel(site_packages, kind=expected_gpu_be)
+    fast_gpu = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_gpu["manifest"]["valid"] is True
+    assert fast_gpu["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_gpu["tiers"]["medium"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_gpu["tiers"]["medium"]["backend"] == expected_gpu_be
+    assert fast_gpu["tiers"]["medium"]["detail"]["gpu_backend_status"] == "verified_static"
+    assert "low" in fast_gpu["ready_tiers"]
+    assert "medium" in fast_gpu["ready_tiers"]
+
+    attached_gpu_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_gpu_med["ready"] is True
+    assert attached_gpu_med["guard"]["status"] == voice_env_guard.STATUS_PASS
+    assert attached_gpu_med["guard"]["backend"] == expected_gpu_be
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "probe_python_runtime",
+        lambda *_a, **_k: _make_probe_for(expected_gpu_be),
+    )
+    repo.save_config(AppConfig(data_dir=str(data_dir), audio=cfg_med))
+    doc_gpu_med = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+    assert doc_gpu_med["voice_environment"]["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert (
+        doc_gpu_med["voice_environment"]["tiers"]["medium"]["status"]
+        == voice_env_guard.STATUS_PASS
+    )
+    assert doc_gpu_med["voice_environment"]["tiers"]["medium"]["backend"] == expected_gpu_be
+    assert "medium" in doc_gpu_med["voice_environment"]["ready_tiers"]
+    assert doc_gpu_med["tts"]["ready"] is True
+    assert doc_gpu_med["tts"]["effective_gate_ready"] is True
+    assert doc_gpu_med["tts"]["active_tier_backend"] == expected_gpu_be
+
+    worker_gpu = probe_gpt_sovits_gpu_device(
+        requested_device="gpu",
+        requested_backend="auto",
+        torch_module=_make_worker_torch(expected_gpu_be),
+    )
+    assert worker_gpu["actual_backend"] == expected_gpu_be
+    assert worker_gpu["used_cpu_fallback"] is False
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 Round 2: Defect 2 (#2/#3) atomic FP32 downgrade failure & non-reuse contrast
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("failing_submodel", "bad_second_chunk"),
+    [
+        ("t2s", "nan"),
+        ("t2s", RuntimeError("HIP kernel failure")),
+        ("vits", "nan"),
+        ("bert", "nan"),
+    ],
+    ids=["t2s_oom_on_nan", "t2s_oom_on_exc", "vits_oom_on_nan", "bert_oom_on_nan"],
+)
+def test_defect2_3_r2_fp32_downgrade_failure_never_fakes_fp32_or_reuses_half_converted_worker(
+    tmp_path: Path,
+    failing_submodel: str,
+    bad_second_chunk: Any,
+) -> None:
+    ge_npz = _sample_ge_npz()
+    holder = _build_loaded_holder(
+        tmp_path,
+        backend="rocm",
+        precision="fp16",
+        stream_chunk_plan=["good", bad_second_chunk, "good"],
+    )
+
+    def _boom_to(device: Any = None, dtype: Any = None) -> Any:
+        _ = device, dtype
+        raise RuntimeError(f"CUDA out of memory while converting {failing_submodel} to fp32")
+
+    if failing_submodel == "t2s":
+        holder.t2s_model.to = _boom_to  # type: ignore[method-assign]
+    elif failing_submodel == "vits":
+        holder.vits_model.to = _boom_to  # type: ignore[method-assign]
+    else:
+        assert holder.frontend is not None
+        holder.frontend.bert_model.to = _boom_to  # type: ignore[method-assign]
+
+    frames = _dispatch_and_read_all(
+        holder,
+        {
+            "cmd": "synthesize_stream",
+            "req_id": "downgrade_oom_1",
+            "text": "首块有效加二块降级失败。",
+            "ge_cache_key": "k",
+        },
+        ge_npz,
+    )
+    chunk_frames = [(h, p) for h, p in frames if h.get("type") == "chunk"]
+    done_frames = [h for h, _p in frames if h.get("type") == "done"]
+    err_frames = [h for h, _p in frames if h.get("type") == "error"]
+
+    # 1. Chunk 0 emitted ONCE; bad chunk 1 NEVER emitted; no false done frame.
+    assert len(chunk_frames) == 1
+    assert chunk_frames[0][0]["chunk_index"] == 0
+    pcm0 = np.frombuffer(chunk_frames[0][1], dtype="<f4")
+    assert pcm0.size > 0 and np.all(np.isfinite(pcm0)) and float(np.max(np.abs(pcm0))) > 0.05
+    assert done_frames == []
+    assert len(err_frames) == 1
+
+    # 2. Honest error frame: aborted=True, fallback_failed=True, never claims precision="fp32".
+    err = err_frames[0]
+    assert err["aborted"] is True
+    assert err["fallback_failed"] is True
+    assert err["fp16_downgraded"] is False
+    assert err["worker_corrupted"] is True
+    assert err["loaded"] is False
+    assert err["precision"] == "fp16"
+    assert err["chunk_count"] == 1
+    assert "CUDA out of memory" in err["fallback_error"]
+
+    # 3. Holder state & actual models unloaded and consistent (no half-converted survivor).
+    assert holder.precision == "fp16"
+    assert holder.gpu_audit["precision"] == "fp16"
+    assert holder.loaded is False
+    assert holder.corrupted is True
+    assert holder.fallback_failed is True
+    assert holder.frontend is None
+    assert holder.t2s_model is None
+    assert holder.vits_model is None
+    assert holder.module_placement == {}
+
+    # 4. Status request agrees with IPC error frame & real model state.
+    st = _dispatch_and_read_all(holder, {"cmd": "status", "req_id": "st_after_oom"})[0][0]
+    assert st["type"] == "status"
+    assert st["loaded"] is False
+    assert st["corrupted"] is True
+    assert st["fallback_failed"] is True
+    assert st["precision"] == "fp16"
+    assert st["module_placement"] == {}
+    assert "CUDA out of memory" in st["fallback_failure_error"]
+
+    # 5. Subsequent direct request on the SAME corrupted holder is honestly rejected (zero chunks).
+    with pytest.raises(GptSovitsWorkerCorruptedError):
+        holder.stream_synthesize(
+            text="不能复用损坏实例。",
+            ge_mix=np.ones((1, 1024, 1), dtype=np.float32),
+            cancel_check=lambda: False,
+            emit_chunk=lambda _pcm, _m: None,
+        )
+    reuse_frames = _dispatch_and_read_all(
+        holder,
+        {"cmd": "synthesize_stream", "req_id": "reuse_corrupt", "text": "二次请求。", "ge_cache_key": "k"},
+        ge_npz,
+    )
+    assert [h for h, _ in reuse_frames if h.get("type") == "chunk"] == []
+    assert len(reuse_frames) == 1
+    assert reuse_frames[0][0]["type"] == "error"
+    assert reuse_frames[0][0]["worker_corrupted"] is True
+    assert reuse_frames[0][0]["fallback_failed"] is True
+    assert reuse_frames[0][0]["loaded"] is False
+    assert reuse_frames[0][0]["precision"] == "fp16"
+
+    # 6. Engine side: discards & kills corrupted worker, never claims fp32, cleanly spawns fresh worker.
+    good_pcm = (
+        0.25 * np.sin(2.0 * math.pi * 440.0 * (np.arange(3200, dtype=np.float32) / 32000.0))
+    ).astype("<f4").tobytes()
+
+    class _TrackedReplayWorker:
+        def __init__(self, queued: list[tuple[dict[str, Any], bytes]], *, prec: str) -> None:
+            self._q = list(queued)
+            self.killed = False
+            self.send_count = 0
+            self.ready = {
+                "type": "ready",
+                "actual_backend": "rocm",
+                "actual_device": "cuda:0",
+                "actual_device_name": "Fake ROCM GPU",
+                "precision": prec,
+                "supports_ge_cache": True,
+            }
+
+        def is_alive(self) -> bool:
+            return not self.killed
+
+        def send(self, hdr: dict[str, Any], payload: bytes = b"") -> None:
+            _ = payload
+            self.send_count += 1
+            rid = str(hdr.get("req_id") or "")
+            self._q = [({**h, "req_id": rid}, p) for h, p in self._q]
+
+        def read_frame(self, timeout: float | None = None) -> tuple[dict[str, Any], bytes] | None:
+            _ = timeout
+            return self._q.pop(0) if self._q else None
+
+        def kill(self) -> None:
+            self.killed = True
+
+    bad_worker = _TrackedReplayWorker(frames, prec="fp16")
+    fresh_worker = _TrackedReplayWorker(
+        [
+            (
+                {"type": "chunk", "chunk_index": 0, "tokens": 8, "is_final": True, "sample_rate": 32000},
+                good_pcm,
+            ),
+            (
+                {"type": "done", "cancelled": False, "chunk_count": 1, "sample_rate": 32000, "precision": "fp32"},
+                b"",
+            ),
+        ],
+        prec="fp32",
+    )
+    spawned: list[_TrackedReplayWorker] = []
+
+    def _factory() -> _TrackedReplayWorker:
+        w = bad_worker if not spawned else fresh_worker
+        spawned.append(w)
+        return w
+
+    eng = GptSovitsV2ProPlusEngine(
+        runtime_dir=tmp_path,
+        tier="medium",
+        device="gpu",
+        worker_factory=_factory,
+    )
+    eng.extract_or_blend_ge = lambda *_a, **_k: (  # type: ignore[method-assign]
+        ge_npz,
+        True,
+        {"recipe_digest": "a" * 64},
+    )
+
+    chunks_req1: list[Any] = []
+    with pytest.raises(RuntimeError, match="流式合成失败"):
+        for ch in eng.synthesize_stream("首块有效加二块降级失败。"):
+            chunks_req1.append(ch)
+    assert len(chunks_req1) == 1
+    assert bad_worker.killed is True
+    assert eng._worker is None
+    assert eng.precision == "fp16"
+    assert eng.runtime_device_info()["precision"] == "fp16"
+    assert eng.runtime_device_info()["fallback_failed"] is True
+    assert eng.runtime_device_info()["worker_corrupted"] is True
+
+    # Next request MUST spawn a brand new clean worker (bad_worker is NEVER reused).
+    chunks_req2 = list(eng.synthesize_stream("后续请求重建干净实例。"))
+    assert len(spawned) == 2
+    assert bad_worker.send_count == 1
+    assert fresh_worker.send_count == 1
+    assert len(chunks_req2) == 1
+    assert eng.precision == "fp32"
+
+
+def test_defect2_3_r2_chunk0_fp32_downgrade_failure_aborts_honestly(tmp_path: Path) -> None:
+    ge_npz = _sample_ge_npz()
+    holder = _build_loaded_holder(
+        tmp_path,
+        backend="cuda",
+        precision="fp16",
+        stream_chunk_plan=["nan", "good"],
+    )
+    holder.t2s_model.to = lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("OOM on chunk0"))  # type: ignore[method-assign]
+
+    frames = _dispatch_and_read_all(
+        holder,
+        {"cmd": "synthesize_stream", "req_id": "c0_oom", "text": "首块降级失败。", "ge_cache_key": "k"},
+        ge_npz,
+    )
+    assert [h for h, _ in frames if h.get("type") == "chunk"] == []
+    assert len(frames) == 1
+    err = frames[0][0]
+    assert err["type"] == "error"
+    assert err["aborted"] is True
+    assert err["fallback_failed"] is True
+    assert err["fp16_downgraded"] is False
+    assert err["worker_corrupted"] is True
+    assert err["loaded"] is False
+    assert err["precision"] == "fp16"
+    assert err["chunk_count"] == 0
+    assert holder.loaded is False
+    assert holder.corrupted is True
+    assert holder.precision == "fp16"
+    assert holder.gpu_audit["precision"] == "fp16"

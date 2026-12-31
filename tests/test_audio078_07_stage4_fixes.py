@@ -233,11 +233,18 @@ def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None
     from openvts_live.ui.widgets.preflight_panel import tts_tier_runtime_ready
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"
     rt_dir.mkdir(parents=True, exist_ok=True)
 
