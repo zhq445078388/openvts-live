@@ -1854,16 +1854,16 @@ def test_defect5_r2_fast_check_doctor_and_worker_match_on_cpu_vs_gpu_torch_wheel
         )
         return t_mod
 
-    # --- A. Missing torch wheel metadata (exact Stage 6 counterexample) ---
+    # --- A. Missing torch package in private site-packages -> BOTH low and medium missing ---
     _write_fake_torch_wheel(site_packages, kind="none")
     fast_missing = _run_fast_check_no_torch_import(cfg_med)
     assert fast_missing["manifest"]["valid"] is True
-    assert fast_missing["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
-    assert fast_missing["tiers"]["medium"]["status"] == voice_env_guard.STATUS_UNVERIFIED
-    assert fast_missing["tiers"]["medium"]["backend"] == "cpu"
-    assert fast_missing["tiers"]["medium"]["detail"]["gpu_backend_status"] == "unverified"
-    assert fast_missing["ready_tiers"] == ["low"]
-    assert fast_missing["overall_status"] == voice_env_guard.STATUS_UNVERIFIED
+    assert fast_missing["tiers"]["low"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_missing["tiers"]["medium"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_missing["tiers"]["medium"]["backend"] == "none"
+    assert fast_missing["tiers"]["medium"]["detail"]["gpu_backend_status"] == "missing"
+    assert fast_missing["ready_tiers"] == []
+    assert fast_missing["overall_status"] == voice_env_guard.STATUS_MISSING
 
     # --- B. CPU-only PyTorch wheel: fast check, install dialog, doctor & worker ALL reject medium ---
     _write_fake_torch_wheel(site_packages, kind="cpu")
@@ -2375,24 +2375,28 @@ def test_defect5_r3_orphan_pydeps_gpu_dist_info_never_shadows_cpu_site_packages_
         audio_config=cfg_low,
     )
 
-    # --- A. Orphan GPU dist-info in pydeps with NO torch package anywhere -> missing/unverified ---
+    # --- A. Orphan GPU dist-info in pydeps with NO torch package anywhere -> BOTH low & medium missing ---
     _write_orphan_torch_dist_info(pydeps_dir, kind=expected_gpu_be)
     _write_fake_torch_wheel(site_packages, kind="none")
 
     fast_orphan_only = _run_fast_check_no_torch_import(cfg_med)
     assert fast_orphan_only["manifest"]["valid"] is True
-    assert fast_orphan_only["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
-    assert fast_orphan_only["tiers"]["medium"]["status"] == voice_env_guard.STATUS_UNVERIFIED
-    assert fast_orphan_only["tiers"]["medium"]["backend"] == "cpu"
-    assert fast_orphan_only["tiers"]["medium"]["detail"]["gpu_backend_status"] == "unverified"
-    assert fast_orphan_only["ready_tiers"] == ["low"]
+    assert fast_orphan_only["tiers"]["low"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_orphan_only["tiers"]["medium"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_orphan_only["tiers"]["medium"]["backend"] == "none"
+    assert fast_orphan_only["tiers"]["medium"]["detail"]["gpu_backend_status"] == "missing"
+    assert fast_orphan_only["ready_tiers"] == []
+    assert "low" not in fast_orphan_only["ready_tiers"]
     assert "medium" not in fast_orphan_only["ready_tiers"]
 
     attached_orphan_med = dlg_worker_med._attach_guard_summary({"ready": True})
     assert attached_orphan_med["ready"] is False
-    assert attached_orphan_med["guard"]["status"] == voice_env_guard.STATUS_UNVERIFIED
-    assert attached_orphan_med["guard"]["backend"] == "cpu"
-    assert dlg_worker_low._attach_guard_summary({"ready": True})["ready"] is True
+    assert attached_orphan_med["guard"]["status"] == voice_env_guard.STATUS_MISSING
+    assert attached_orphan_med["guard"]["backend"] == "none"
+    attached_orphan_low = dlg_worker_low._attach_guard_summary({"ready": True})
+    assert attached_orphan_low["ready"] is False
+    assert attached_orphan_low["guard"]["status"] == voice_env_guard.STATUS_MISSING
+    assert attached_orphan_low["guard"]["backend"] == "none"
 
     # --- B. Exact counterexample: orphan same-vendor GPU dist-info in pydeps + CPU torch in site-packages ---
     _write_fake_torch_wheel(site_packages, kind="cpu")
@@ -2482,3 +2486,412 @@ def test_defect5_r3_orphan_pydeps_gpu_dist_info_never_shadows_cpu_site_packages_
     assert attached_real_med["ready"] is True
     assert attached_real_med["guard"]["status"] == voice_env_guard.STATUS_PASS
     assert attached_real_med["guard"]["backend"] == expected_gpu_be
+
+
+# ---------------------------------------------------------------------------
+# Stage 6 Round 3: Edge Case 1 (platform-valid extension filtering) &
+#                  Edge Case 2 (missing-torch orphan dist-info 4-way consistency)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("host_kind", "expected_gpu_be"),
+    [
+        ("amd", "rocm"),
+        ("nvidia", "cuda"),
+    ],
+    ids=["amd_rocm", "nvidia_cuda"],
+)
+def test_defect5_r4_invalid_platform_ext_torch_so_ignored_on_windows_and_never_fakes_gpu_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    expected_gpu_be: str,
+) -> None:
+    import builtins
+
+    from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
+
+    reports = _make_hw_reports()
+    host_rep = reports[host_kind]
+    monkeypatch.setattr(hardware, "probe_hardware", lambda *_a, **_k: dict(host_rep))
+    monkeypatch.setattr(
+        hardware,
+        "compute_hardware_fingerprint",
+        lambda _r=None: host_rep["hardware_fingerprint"],
+    )
+
+    install_root = tmp_path / f"NakaLive_r4_ext_{host_kind}"
+    data_dir = install_root / "data"
+    rt_dir = data_dir / "tts_runtime"
+    pydeps_dir = rt_dir / "gpt_sovits_v2proplus" / "pydeps"
+    py_dir = install_root / "runtime" / "python"
+    site_packages = py_dir / "Lib" / "site-packages"
+    pydeps_dir.mkdir(parents=True, exist_ok=True)
+    site_packages.mkdir(parents=True, exist_ok=True)
+    private_py = py_dir / "python.exe"
+    private_py.write_bytes(b"MZ")
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_check_private_python",
+        lambda _ir, python_executable=None: {
+            "status": voice_env_guard.STATUS_PASS,
+            "valid": True,
+            "exists": True,
+            "state": "valid",
+            "path": str(private_py),
+            "relative_base": "install_root",
+            "relative_path": "runtime/python/python.exe",
+            "reason_zh": "",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_gpt_sovits_status",
+        lambda _rt, audio_config=None: {
+            "ready": True,
+            "weights_ready": True,
+            "code_ready": True,
+            "python_exe": str(private_py),
+            "pydeps_dir": str(pydeps_dir),
+            "reason_zh": "ok",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_cosyvoice3_status",
+        lambda _rt: {"ready": False},
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_indextts25_status",
+        lambda _rt, audio_config=None: {"ready": False},
+    )
+
+    cfg_med = AudioConfig(
+        tts_tier="medium",
+        tts_runtime_dir=str(rt_dir),
+        tts_gpt_sovits_gpu_backend="auto",
+    )
+    cfg_low = cfg_med.model_copy(update={"tts_tier": "low"})
+    voice_env_guard.write_voice_dependency_manifest(
+        data_dir,
+        install_root=install_root,
+        audio_config=cfg_med,
+    )
+
+    def _run_fast_check_no_torch_import(ac: AudioConfig) -> dict[str, Any]:
+        real_import = builtins.__import__
+
+        def _guard_import(name: str, *a: Any, **kw: Any) -> Any:
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("deep=False fast check must NEVER import torch")
+            return real_import(name, *a, **kw)
+
+        monkeypatch.setattr(builtins, "__import__", _guard_import)
+        try:
+            return voice_env_guard.check_voice_environment(
+                data_dir,
+                active_tier=ac.tts_tier,
+                install_root=install_root,
+                audio_config=ac,
+                deep=False,
+            )
+        finally:
+            monkeypatch.setattr(builtins, "__import__", real_import)
+
+    dlg_worker_med = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="medium",
+        data_root=str(data_dir),
+        audio_config=cfg_med,
+    )
+    dlg_worker_low = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="low",
+        data_root=str(data_dir),
+        audio_config=cfg_low,
+    )
+
+    invalid_ext_name = "torch.so" if os.name == "nt" else "torch.pyd"
+
+    # --- A. Invalid platform extension (torch.so on Windows) + orphan GPU dist-info in pydeps,
+    #        real CPU-only torch in Lib/site-packages -> medium rejected, low independently ready ---
+    _write_orphan_torch_dist_info(pydeps_dir, kind=expected_gpu_be)
+    invalid_ext_path = pydeps_dir / invalid_ext_name
+    invalid_ext_path.write_bytes(b"")
+    _write_fake_torch_wheel(site_packages, kind="cpu")
+
+    fast_cpu = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_cpu["manifest"]["valid"] is True
+    assert fast_cpu["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_cpu["tiers"]["medium"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert fast_cpu["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_cpu["tiers"]["medium"]["detail"]["gpu_backend_status"] == "cpu_only"
+    assert fast_cpu["ready_tiers"] == ["low"]
+    assert "medium" not in fast_cpu["ready_tiers"]
+
+    attached_cpu_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_cpu_med["ready"] is False
+    assert attached_cpu_med["guard"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert attached_cpu_med["guard"]["backend"] == "cpu"
+    attached_cpu_low = dlg_worker_low._attach_guard_summary({"ready": True})
+    assert attached_cpu_low["ready"] is True
+    assert attached_cpu_low["guard"]["status"] == voice_env_guard.STATUS_PASS
+
+    # --- B. Same invalid extension + orphan GPU dist-info in pydeps, NO torch in site-packages -> missing ---
+    _write_fake_torch_wheel(site_packages, kind="none")
+    fast_missing = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_missing["manifest"]["valid"] is True
+    assert fast_missing["tiers"]["low"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_missing["tiers"]["medium"]["status"] == voice_env_guard.STATUS_MISSING
+    assert fast_missing["tiers"]["medium"]["backend"] == "none"
+    assert fast_missing["tiers"]["medium"]["detail"]["gpu_backend_status"] == "missing"
+    assert fast_missing["ready_tiers"] == []
+    assert fast_missing["overall_status"] == voice_env_guard.STATUS_MISSING
+
+    attached_missing_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_missing_med["ready"] is False
+    assert attached_missing_med["guard"]["status"] == voice_env_guard.STATUS_MISSING
+    attached_missing_low = dlg_worker_low._attach_guard_summary({"ready": True})
+    assert attached_missing_low["ready"] is False
+    assert attached_missing_low["guard"]["status"] == voice_env_guard.STATUS_MISSING
+
+    # --- C. Positive control: valid matching GPU torch wheel in pydeps passes fast check & dialog ---
+    if invalid_ext_path.exists():
+        invalid_ext_path.unlink()
+    _write_fake_torch_wheel(pydeps_dir, kind=expected_gpu_be)
+    fast_gpu = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_gpu["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_gpu["tiers"]["medium"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_gpu["tiers"]["medium"]["backend"] == expected_gpu_be
+    assert fast_gpu["tiers"]["medium"]["detail"]["gpu_backend_status"] == "verified_static"
+    assert "low" in fast_gpu["ready_tiers"]
+    assert "medium" in fast_gpu["ready_tiers"]
+    attached_gpu_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_gpu_med["ready"] is True
+    assert attached_gpu_med["guard"]["status"] == voice_env_guard.STATUS_PASS
+    assert attached_gpu_med["guard"]["backend"] == expected_gpu_be
+
+
+@pytest.mark.parametrize(
+    ("host_kind", "expected_gpu_be"),
+    [
+        ("amd", "rocm"),
+        ("nvidia", "cuda"),
+    ],
+    ids=["amd_rocm", "nvidia_cuda"],
+)
+def test_defect5_r4_missing_torch_orphan_dist_info_four_way_consistent_low_and_medium_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    expected_gpu_be: str,
+) -> None:
+    import builtins
+    import sys
+
+    from openvts_live import cli as cli_mod
+    from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
+
+    reports = _make_hw_reports()
+    host_rep = reports[host_kind]
+    monkeypatch.setattr(hardware, "probe_hardware", lambda *_a, **_k: dict(host_rep))
+    monkeypatch.setattr(
+        hardware,
+        "compute_hardware_fingerprint",
+        lambda _r=None: host_rep["hardware_fingerprint"],
+    )
+
+    install_root = tmp_path / f"NakaLive_r4_missing_{host_kind}"
+    data_dir = install_root / "data"
+    rt_dir = data_dir / "tts_runtime"
+    pydeps_dir = rt_dir / "gpt_sovits_v2proplus" / "pydeps"
+    py_dir = install_root / "runtime" / "python"
+    site_packages = py_dir / "Lib" / "site-packages"
+    pydeps_dir.mkdir(parents=True, exist_ok=True)
+    site_packages.mkdir(parents=True, exist_ok=True)
+    private_py = py_dir / "python.exe"
+    private_py.write_bytes(b"MZ")
+
+    # Other GPT-SoVITS deps exist in site-packages; ONLY torch is missing (with orphan GPU dist-info in pydeps).
+    for pkg_name, pkg_ver in (
+        ("numpy", "1.26.4"),
+        ("soundfile", "0.13.1"),
+        ("transformers", "4.49.0"),
+    ):
+        pkg_dir = site_packages / pkg_name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(f"__version__ = '{pkg_ver}'\n", encoding="utf-8")
+    _write_orphan_torch_dist_info(pydeps_dir, kind=expected_gpu_be)
+    _write_fake_torch_wheel(site_packages, kind="none")
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_check_private_python",
+        lambda _ir, python_executable=None: {
+            "status": voice_env_guard.STATUS_PASS,
+            "valid": True,
+            "exists": True,
+            "state": "valid",
+            "path": str(private_py),
+            "relative_base": "install_root",
+            "relative_path": "runtime/python/python.exe",
+            "reason_zh": "",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_gpt_sovits_status",
+        lambda _rt, audio_config=None: {
+            "ready": True,
+            "weights_ready": True,
+            "code_ready": True,
+            "python_exe": str(private_py),
+            "pydeps_dir": str(pydeps_dir),
+            "reason_zh": "ok",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_cosyvoice3_status",
+        lambda _rt: {"ready": False},
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_indextts25_status",
+        lambda _rt, audio_config=None: {"ready": False},
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "_probe_audio_and_tts",
+        lambda *_a, **_k: (
+            {"output_devices": 1, "input_devices": 1},
+            {"ready": True, "status": "ok", "gpt_sovits_ready": True, "gpt_sovits_status": "ok"},
+        ),
+    )
+
+    cfg_med = AudioConfig(
+        tts_tier="medium",
+        tts_runtime_dir=str(rt_dir),
+        tts_gpt_sovits_gpu_backend="auto",
+    )
+    cfg_low = cfg_med.model_copy(update={"tts_tier": "low"})
+    voice_env_guard.write_voice_dependency_manifest(
+        data_dir,
+        install_root=install_root,
+        audio_config=cfg_med,
+    )
+    repo = AssetRepository(base_dir=data_dir)
+
+    # 1. Fast check (deep=False, zero import torch): low & medium BOTH missing, ready_tiers=[].
+    real_import = builtins.__import__
+
+    def _forbid_torch_import(name: str, *a: Any, **kw: Any) -> Any:
+        if name == "torch" or name.startswith("torch."):
+            raise AssertionError("deep=False fast check must NEVER import torch")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _forbid_torch_import)
+    try:
+        fast_med = voice_env_guard.check_voice_environment(
+            data_dir,
+            active_tier="medium",
+            install_root=install_root,
+            audio_config=cfg_med,
+            deep=False,
+        )
+        fast_low = voice_env_guard.check_voice_environment(
+            data_dir,
+            active_tier="low",
+            install_root=install_root,
+            audio_config=cfg_low,
+            deep=False,
+        )
+    finally:
+        monkeypatch.setattr(builtins, "__import__", real_import)
+
+    for rep in (fast_med, fast_low):
+        assert rep["manifest"]["valid"] is True
+        assert rep["tiers"]["low"]["status"] == voice_env_guard.STATUS_MISSING
+        assert rep["tiers"]["medium"]["status"] == voice_env_guard.STATUS_MISSING
+        assert rep["ready_tiers"] == []
+        assert rep["overall_status"] == voice_env_guard.STATUS_MISSING
+
+    # 2. Install dialog (VoiceEngineInstallWorker): low & medium BOTH missing / ready=False.
+    for tier_name, ac in (("medium", cfg_med), ("low", cfg_low)):
+        dlg_worker = VoiceEngineInstallWorker(
+            runtime_dir=str(rt_dir),
+            python_exe=str(private_py),
+            cancel_event=threading.Event(),
+            tier=tier_name,
+            data_root=str(data_dir),
+            audio_config=ac,
+        )
+        attached = dlg_worker._attach_guard_summary({"ready": True})
+        assert attached["ready"] is False
+        assert attached["guard"]["status"] == voice_env_guard.STATUS_MISSING
+        assert attached["guard"]["backend"] == "none"
+
+    # 3. Doctor (deep=True, only torch missing while numpy/soundfile/transformers importable):
+    #    low & medium BOTH missing, ready_tiers=[], tts.ready=False.
+    monkeypatch.setattr(
+        voice_env_guard,
+        "probe_python_runtime",
+        lambda *_a, **_k: {
+            "ok": False,
+            "modules": {
+                "numpy": "1.26.4",
+                "soundfile": "0.13.1",
+                "transformers": "4.49.0",
+            },
+            "module_files": {},
+            "module_paths": {},
+            "origin_errors": {},
+            "errors": {"torch": "ModuleNotFoundError: No module named 'torch'"},
+            "providers": [],
+            "torch_gpu": {},
+            "returncode": 1,
+            "sys_executable": str(private_py),
+        },
+    )
+    for ac in (cfg_med, cfg_low):
+        repo.save_config(AppConfig(data_dir=str(data_dir), audio=ac))
+        doc = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+        assert doc["voice_environment"]["tiers"]["low"]["status"] == voice_env_guard.STATUS_MISSING
+        assert doc["voice_environment"]["tiers"]["medium"]["status"] == voice_env_guard.STATUS_MISSING
+        assert doc["voice_environment"]["ready_tiers"] == []
+        assert doc["tts"]["ready"] is False
+        assert doc["tts"]["effective_gate_ready"] is False
+
+    # 4. Worker probe with ONLY torch isolated/missing: probe_passed=False AND used_cpu_fallback=True.
+    saved_torch_mods = {
+        k: v for k, v in sys.modules.items() if k == "torch" or k.startswith("torch.")
+    }
+    for k in list(saved_torch_mods):
+        sys.modules.pop(k, None)
+
+    def _missing_torch_import(name: str, *a: Any, **kw: Any) -> Any:
+        if name == "torch" or name.startswith("torch."):
+            raise ModuleNotFoundError("No module named 'torch'")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_torch_import)
+    try:
+        worker_missing = probe_gpt_sovits_gpu_device(
+            requested_device="gpu",
+            requested_backend="auto",
+            torch_module=None,
+        )
+    finally:
+        monkeypatch.setattr(builtins, "__import__", real_import)
+        sys.modules.update(saved_torch_mods)
+
+    assert worker_missing["probe_passed"] is False
+    assert worker_missing["used_cpu_fallback"] is True
+    assert worker_missing["actual_backend"] == "cpu"

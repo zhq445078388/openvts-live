@@ -2797,7 +2797,8 @@ def _record_deep_probe(
 
 _TORCH_DIST_INFO_RE = re.compile(r"^torch-(.+)\.dist-info$", re.IGNORECASE)
 _TORCH_DIRECTML_DIST_RE = re.compile(r"^torch[-_]directml-.+\.dist-info$", re.IGNORECASE)
-_TORCH_EXT_MODULE_RE = re.compile(r"^torch(?:\.[^/\\]+)?\.(?:pyd|so)$", re.IGNORECASE)
+_TORCH_EXT_MODULE_WIN_RE = re.compile(r"^torch(?:\.[^/\\.]+)?\.pyd$", re.IGNORECASE)
+_TORCH_EXT_MODULE_POSIX_RE = re.compile(r"^torch(?:\.[^/\\.]+)?\.so$")
 _TORCH_STATIC_READ_LIMIT = 64 * 1024
 _TORCH_RECORD_READ_LIMIT = 512 * 1024
 
@@ -2932,6 +2933,18 @@ def _inspect_torch_native_libs(search_dir: Path, dist_info: Path | None) -> str:
     return ""
 
 
+def _is_valid_torch_extension_filename(filename: str) -> bool:
+    """Return True only for platform-valid CPython extension filenames for ``torch``.
+
+    On Windows (``os.name == "nt"``), CPython's ``importlib.machinery.EXTENSION_SUFFIXES``
+    accepts only ``.pyd`` / ``.cp*-win_*.pyd`` and ignores ``.so`` files.
+    On POSIX platforms, only ``.so`` extension modules are accepted.
+    """
+    if os.name == "nt":
+        return bool(_TORCH_EXT_MODULE_WIN_RE.match(filename))
+    return bool(_TORCH_EXT_MODULE_POSIX_RE.match(filename))
+
+
 def _has_importable_torch_module(sdir: Path) -> bool:
     """Return True if ``sdir`` provides a regular importable ``torch`` package or module."""
     init_py = sdir / "torch" / "__init__.py"
@@ -2944,7 +2957,7 @@ def _has_importable_torch_module(sdir: Path) -> bool:
         for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
             if (
                 entry.is_file()
-                and _TORCH_EXT_MODULE_RE.match(entry.name)
+                and _is_valid_torch_extension_filename(entry.name)
                 and _find_reparse_ancestor(entry) is None
             ):
                 return True
@@ -2955,10 +2968,10 @@ def _resolve_importable_torch_dir(search_dirs: Sequence[Path]) -> Path | None:
     """Locate the first search directory that actually provides an importable ``torch``.
 
     Mirrors Python's import precedence (PEP 420): regular packages (``torch/__init__.py``)
-    and single-file / extension modules (``torch.py``, ``torch*.pyd``, ``torch*.so``)
-    anywhere on ``sys.path`` take precedence over namespace-only ``torch/version.py``
-    layouts, while orphan ``torch-*.dist-info`` directories without a ``torch`` package
-    are ignored.
+    and single-file / platform-valid extension modules (``torch.py``, ``torch*.pyd`` on
+    Windows or ``torch*.so`` on POSIX) anywhere on ``sys.path`` take precedence over
+    namespace-only ``torch/version.py`` layouts, while orphan ``torch-*.dist-info``
+    directories without a ``torch`` package are ignored.
     """
     for sdir in search_dirs:
         if _has_importable_torch_module(sdir):
@@ -3008,6 +3021,7 @@ def _inspect_private_torch_wheel(
             "has_directml": has_directml,
             "evidence": "torch_not_found",
             "source": "",
+            "search_dirs_checked": bool(search_dirs),
         }
 
     sdir = resolved_dir
@@ -3139,6 +3153,7 @@ def _inspect_private_torch_wheel(
         "has_directml": has_directml,
         "evidence": evidence,
         "source": str(sdir),
+        "search_dirs_checked": bool(search_dirs),
     }
 
 
@@ -3353,6 +3368,51 @@ def check_tier_readiness(
                 },
             }
         if gsv_ready:
+            gsv_pydeps = (
+                gsv_st.get("pydeps_dir")
+                or (
+                    getattr(audio_config, "tts_gpt_sovits_pydeps_dir", None)
+                    if audio_config is not None
+                    else None
+                )
+            )
+            torch_wheel = _inspect_private_torch_wheel(
+                resolved_install,
+                runtime_dir,
+                python_exe=_private_python_path or gsv_st.get("python_exe"),
+                pydeps_dir=gsv_pydeps,
+            )
+            if bool(torch_wheel.get("search_dirs_checked")) and not bool(
+                torch_wheel.get("found", False)
+            ):
+                components[0]["status"] = STATUS_MISSING
+                components[0]["backend"] = "none"
+                reasons.append(
+                    "未在应用私有 Python 环境中检测到可导入的 PyTorch（torch）包，"
+                    "GPT-SoVITS v2ProPlus 运行依赖缺失。"
+                )
+                actions.append(
+                    "请在应用私有语音运行时中修复安装 PyTorch（torch）及 GPT-SoVITS 运行依赖，"
+                    "不要借用开发机 Python。"
+                )
+                return {
+                    "status": STATUS_MISSING,
+                    "tier": norm,
+                    "engine": "gpt_sovits_v2proplus",
+                    "backend": "none",
+                    "reasons": reasons,
+                    "actions": actions,
+                    "components": components,
+                    "detail": {
+                        "gpt_sovits": gsv_st,
+                        "language_supported": True,
+                        "jp_unsupported": False,
+                        "requested_backend": "cpu" if norm == "low" else req_be,
+                        "gpu_backend_status": "missing",
+                        "gpu_backend_verified_static": False,
+                        "gpu_wheel_check": torch_wheel,
+                    },
+                }
             if norm == "medium" and req_be != "cpu":
                 hw_info = _inspect_local_gpu_hardware(hardware_report)
                 gpu_hw_error = ""
@@ -3403,20 +3463,6 @@ def check_tier_readiness(
                         resolved_be = "rocm"
                     elif hw_info["has_nvidia"] and not hw_info["has_amd"]:
                         resolved_be = "cuda"
-                gsv_pydeps = (
-                    gsv_st.get("pydeps_dir")
-                    or (
-                        getattr(audio_config, "tts_gpt_sovits_pydeps_dir", None)
-                        if audio_config is not None
-                        else None
-                    )
-                )
-                torch_wheel = _inspect_private_torch_wheel(
-                    resolved_install,
-                    runtime_dir,
-                    python_exe=_private_python_path or gsv_st.get("python_exe"),
-                    pydeps_dir=gsv_pydeps,
-                )
                 (
                     wheel_status,
                     wheel_backend,
