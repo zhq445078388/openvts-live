@@ -2268,6 +2268,84 @@ def test_preferred_probe_failed_source_is_never_reported_as_fastest() -> None:
     assert failed_hit[-1]["message_zh"] == PROBING_ALL_FAILED_ZH
 
 
+def test_cache_hit_reapplies_current_preferred_urls_without_stale_preferred_label() -> None:
+    preferred_a = "https://original.example/model.bin"
+    backup_b = "https://backup.example/model.bin"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.headers.get("range", "") == "bytes=0-131071":
+            if host == "original.example":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"b" * 131072,
+            )
+        return httpx.Response(200, content=b"unused")
+
+    def _no_probe() -> httpx.Client:
+        raise AssertionError("cache hit must not probe")
+
+    cache: dict[str, Any] = {}
+    cold = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-cache-reapply",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert cold.used_cache is False
+    assert cold.ordered_urls == (preferred_a, backup_b)
+    assert cold.fastest_url == backup_b
+
+    hit_events: list[dict[str, Any]] = []
+    cached = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[],
+        session_cache=cache,
+        cache_key="preferred-cache-reapply",
+        progress_callback=hit_events.append,
+        client_factory=_no_probe,
+    )
+    assert cached.used_cache is True
+    assert cached.ordered_urls == (backup_b, preferred_a)
+    assert cached.fastest_url == backup_b
+    assert cached.best is not None and cached.best.reachable is True
+    assert cached.all_failed is False
+    assert "backup.example" in cached.best_display
+    hit = [event for event in hit_events if event.get("event") == "cache_hit"]
+    assert len(hit) == 1
+    assert hit[-1]["reachable"] is True
+    assert hit[-1]["all_failed"] is False
+    assert "backup.example" in str(hit[-1]["best_source"])
+    hit_msg = str(hit[-1]["message_zh"])
+    assert hit_msg.startswith("沿用已测速线路：")
+    assert "backup.example" in hit_msg
+    assert "original.example" not in hit_msg
+    assert "首选源" not in hit_msg
+    assert "测速未通过" not in hit_msg
+
+    preferred_events: list[dict[str, Any]] = []
+    preferred_hit = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-cache-reapply",
+        progress_callback=preferred_events.append,
+        client_factory=_no_probe,
+    )
+    assert preferred_hit.ordered_urls == (preferred_a, backup_b)
+    assert preferred_hit.fastest_url == backup_b
+    preferred_cache_hit = [
+        event for event in preferred_events if event.get("event") == "cache_hit"
+    ]
+    assert len(preferred_cache_hit) == 1
+    preferred_msg = str(preferred_cache_hit[-1]["message_zh"])
+    assert "将优先尝试首选源" in preferred_msg
+    assert "backup.example" in preferred_msg
+
+
 def test_failed_source_reorder_picks_reachable_source_not_unreachable_preferred() -> None:
     preferred_a = "https://original.example/model.bin"
     backup_b = "https://backup.example/model.bin"

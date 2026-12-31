@@ -675,10 +675,9 @@ def _cache_hit_summary(
     fallback_rank = len(rank)
     indexed = list(enumerate(urls))
 
-    def _sort_key(pair: tuple[int, str]) -> tuple[int, int, int]:
+    def _sort_key(pair: tuple[int, str]) -> tuple[int, int]:
         origin = source_origin_key(pair[1])
-        preferred = origin in preferred_origins and origin not in failed_origins
-        return (0 if preferred else 1, rank.get(origin, fallback_rank), pair[0])
+        return (rank.get(origin, fallback_rank), pair[0])
 
     ordered = sorted(
         indexed,
@@ -709,6 +708,7 @@ def _cache_hit_summary(
                     origin=origin,
                 )
             )
+    results = _rank_probe_results(results, preferred_origins - failed_origins)
     reachable = [item for item in results if item.reachable]
     all_failed = not reachable
     best = reachable[0] if reachable else None
@@ -738,7 +738,12 @@ def _cache_hit_summary(
     )
     head = results[0] if results else None
     if best is not None:
-        if head is not None and not head.reachable and head is not best:
+        if (
+            head is not None
+            and not head.reachable
+            and head is not best
+            and head.origin in preferred_origins
+        ):
             message = _format_preferred_fallback_message(
                 head, best, suffix="，继续下载…"
             )
