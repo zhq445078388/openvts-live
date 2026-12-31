@@ -13,6 +13,7 @@ import concurrent.futures
 import contextlib
 import functools
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -260,7 +261,13 @@ def _validate_probe_redirect_target(
 ) -> str:
     validated = _validate_probe_url(target_url, allow_insecure_http=allow_insecure_http)
     if not allow_insecure_http:
-        from openvts_live.storage.model_downloader import _validate_redirect_target
+        try:
+            from openvts_live.storage.model_downloader import _validate_redirect_target
+        except ModuleNotFoundError:
+            isolated = sys.modules.get("_openvts_isolated_model_downloader")
+            _validate_redirect_target = getattr(isolated, "_validate_redirect_target", None)
+            if _validate_redirect_target is None:
+                raise
 
         _validate_redirect_target(validated, base_url=base_url)
     return validated

@@ -325,7 +325,7 @@ def _catalog_language_filter(value: str | None) -> str | None:
         return "zh"
     if raw in {"en", "en-us", "en_us", "english", "英文"}:
         return "en"
-    raise ValueError("language must be zh, en, or omitted (Japanese is not supported in 0.7.9).")
+    raise ValueError("language must be zh, en, or omitted (Japanese is not supported in 0.7.10).")
 
 
 def _catalog_entry_payload(entry: Any) -> dict[str, Any]:

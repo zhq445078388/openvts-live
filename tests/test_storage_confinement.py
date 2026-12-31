@@ -1144,6 +1144,141 @@ def _write_handoff(data_dir: Path, *, install_dir: Path, legacy_data: Path) -> N
     )
 
 
+def _handoff_text(install_dir: Path, legacy_data: Path, from_version: str = "0.7.9") -> str:
+    return (
+        "[handoff]\n"
+        f"previous_install_dir={install_dir}\n"
+        f"previous_data_dir={legacy_data}\n"
+        f"preserved_data_dir={legacy_data}\n"
+        f"from_version={from_version}\n"
+    )
+
+
+def _encode_handoff(text: str, encoding_name: str) -> bytes:
+    if encoding_name == "utf16le-bom":
+        return b"\xff\xfe" + text.encode("utf-16le")
+    if encoding_name == "utf16be-bom":
+        return b"\xfe\xff" + text.encode("utf-16be")
+    if encoding_name == "utf8":
+        return text.encode("utf-8")
+    if encoding_name == "utf8-bom":
+        return text.encode("utf-8-sig")
+    if encoding_name == "mbcs":
+        if os.name != "nt":
+            pytest.skip("mbcs is Windows-only")
+        try:
+            return text.encode("mbcs")
+        except UnicodeEncodeError:
+            pytest.skip("current Windows ANSI code page cannot encode the Chinese path")
+    raise AssertionError(f"unknown handoff encoding: {encoding_name}")
+
+
+@pytest.mark.parametrize(
+    "encoding_name", ["utf16le-bom", "utf16be-bom", "utf8", "utf8-bom", "mbcs"]
+)
+def test_handoff_reader_and_rewrite_support_legacy_encodings_on_chinese_paths(
+    tmp_path: Path, encoding_name: str
+) -> None:
+    legacy_root = tmp_path / "ai智能体" / "OpenVTS-Live"
+    legacy_data = legacy_root / "data"
+    legacy_data.mkdir(parents=True)
+    install_root = tmp_path / "ai智能体" / "NakaLive"
+    data_dir = install_root / "data"
+    handoff = data_dir / "runtime" / "installer_handoff.ini"
+    handoff.parent.mkdir(parents=True)
+    payload = _encode_handoff(_handoff_text(legacy_root, legacy_data), encoding_name)
+    handoff.write_bytes(payload)
+    paths = storage_policy.resolve_storage_paths(data_dir, app_root=install_root)
+    assert storage_migration._read_installer_handoff(paths) == [
+        {
+            "previous_install_dir": str(legacy_root),
+            "previous_data_dir": str(legacy_data),
+            "preserved_data_dir": str(legacy_data),
+            "from_version": "0.7.9",
+        }
+    ]
+    storage_migration._rewrite_handoff_after_consumption(
+        paths,
+        {"install_dir": str(legacy_root), "data_dir": str(legacy_data)},
+    )
+    assert not handoff.exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xff\xfe" + "[handoff]\n".encode("utf-16le") + b"A",
+        b"\xff\xfe",
+        b"\xfe\xff" + "[handoff]\n".encode("utf-16be") + b"A",
+        b"\xff\xfe\x00\xd8",
+    ],
+    ids=["utf16le-truncated-tail", "utf16le-bom-only", "utf16be-truncated-tail", "lone-surrogate"],
+)
+def test_corrupt_utf16_handoff_is_safely_ignored_without_blocking_cleanup(
+    tmp_path: Path, payload: bytes
+) -> None:
+    legacy_root = tmp_path / "legacy" / "OpenVTS-Live"
+    legacy_data = legacy_root / "data"
+    legacy_data.mkdir(parents=True)
+    install_root = tmp_path / "NakaLive"
+    data_dir = install_root / "data"
+    handoff = data_dir / "runtime" / "installer_handoff.ini"
+    handoff.parent.mkdir(parents=True)
+    handoff.write_bytes(payload)
+    paths = storage_policy.resolve_storage_paths(data_dir, app_root=install_root)
+
+    assert storage_migration._read_installer_handoff(paths) == []
+    storage_migration._rewrite_handoff_after_consumption(
+        paths,
+        {"install_dir": str(legacy_root), "data_dir": str(legacy_data)},
+    )
+    assert handoff.read_bytes() == payload
+
+
+@pytest.mark.parametrize("encoding_name", ["utf16le-bom", "utf8", "mbcs"])
+def test_handoff_rewrite_removes_only_consumed_section_and_writes_utf8(
+    tmp_path: Path, encoding_name: str
+) -> None:
+    consumed_root = tmp_path / "ai智能体" / "OpenVTS-Live"
+    kept_root = tmp_path / "备用目录" / "OpenVTS-Live"
+    consumed_data = consumed_root / "data"
+    kept_data = kept_root / "data"
+    consumed_data.mkdir(parents=True)
+    kept_data.mkdir(parents=True)
+    install_root = tmp_path / "ai智能体" / "NakaLive"
+    data_dir = install_root / "data"
+    handoff = data_dir / "runtime" / "installer_handoff.ini"
+    handoff.parent.mkdir(parents=True)
+    text = (
+        _handoff_text(consumed_root, consumed_data)
+        + "\n[handoff_kept]\n"
+        + f"previous_install_dir={kept_root}\n"
+        + f"previous_data_dir={kept_data}\n"
+        + f"preserved_data_dir={kept_data}\n"
+        + "from_version=0.7.8\n"
+    )
+    handoff.write_bytes(_encode_handoff(text, encoding_name))
+    paths = storage_policy.resolve_storage_paths(data_dir, app_root=install_root)
+    storage_migration._rewrite_handoff_after_consumption(
+        paths,
+        {"install_dir": str(consumed_root), "data_dir": str(consumed_data)},
+    )
+    assert handoff.is_file()
+    rewritten = handoff.read_bytes()
+    assert not rewritten.startswith((b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf"))
+    decoded = rewritten.decode("utf-8")
+    assert str(kept_data) in decoded
+    assert str(consumed_data) not in decoded
+    assert storage_migration._read_installer_handoff(paths) == [
+        {
+            "previous_install_dir": str(kept_root),
+            "previous_data_dir": str(kept_data),
+            "preserved_data_dir": str(kept_data),
+            "from_version": "0.7.8",
+        }
+    ]
+
+
 def test_trusted_handoff_migrates_old_c_install_into_fresh_d_data(tmp_path: Path) -> None:
     legacy = _make_legacy_install(tmp_path)
     _write_full_old_config(legacy)

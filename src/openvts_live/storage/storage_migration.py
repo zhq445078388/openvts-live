@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import io
 import json
+import locale
 import os
 import re
 import shutil
@@ -1651,6 +1652,18 @@ def _record_consumed_legacy_root(
     return True
 
 
+def _read_handoff_text(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            return raw.decode("mbcs", errors="replace")
+        return raw.decode(locale.getpreferredencoding(False), errors="replace")
+
+
 def _rewrite_handoff_after_consumption(paths: StoragePaths, consumed_root: dict[str, str]) -> None:
     """Drop consumed legacy entries from installer_handoff.ini atomically."""
     path = _handoff_path(paths)
@@ -1658,7 +1671,7 @@ def _rewrite_handoff_after_consumption(paths: StoragePaths, consumed_root: dict[
         return
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+        parser.read_string(_read_handoff_text(path))
     except (OSError, configparser.Error):
         return
     consumed_data = _norm(
@@ -1792,7 +1805,7 @@ def _read_installer_handoff(paths: StoragePaths) -> list[dict[str, str]]:
         return []
     parser = configparser.ConfigParser(interpolation=None)
     try:
-        parser.read_string(path.read_text(encoding="utf-8", errors="replace"))
+        parser.read_string(_read_handoff_text(path))
     except (OSError, configparser.Error):
         return []
     entries: list[dict[str, str]] = []

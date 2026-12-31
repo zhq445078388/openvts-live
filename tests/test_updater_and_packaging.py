@@ -13,6 +13,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import uuid
 import zipfile
@@ -20,6 +22,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from openvts_live.storage import updater
@@ -845,6 +848,124 @@ def test_launcher_packaged_maintain_restores_bundled_wheel(
     assert pip_called == []
 
 
+def test_packaged_storage_loader_includes_speedtest_and_302_redirect_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packaged_root = tmp_path / "lite_storage"
+    packaged_file = _copy_launcher_to_packaged_root(packaged_root)
+    app_dir = packaged_root / "runtime" / "app"
+    py_dir = packaged_root / "runtime" / "python"
+    (py_dir / "python.exe").write_bytes(b"MZ")
+    (app_dir / "release_manifest.json").write_text(
+        json.dumps({"version": "0.7.10", "flavor": "lite"}), encoding="utf-8"
+    )
+    wheel = app_dir / "openvts_live-0.7.10-py3-none-any.whl"
+    src_pkg = ROOT / "src" / "openvts_live"
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for py_file in src_pkg.rglob("*.py"):
+            archive.write(py_file, f"openvts_live/{py_file.relative_to(src_pkg).as_posix()}")
+    site_storage = py_dir / "Lib" / "site-packages" / "openvts_live" / "storage"
+    site_storage.mkdir(parents=True)
+    (site_storage / "model_downloader.py").write_text(
+        "raise RuntimeError('stale site-packages must not be used')\n", encoding="utf-8"
+    )
+    assert not (site_storage / "source_speedtest.py").exists()
+    monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
+    saved_modules = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "openvts_live"
+        or key.startswith("openvts_live.")
+        or key.startswith("_openvts_isolated_")
+    }
+    try:
+        for key in list(sys.modules):
+            if (
+                key == "openvts_live"
+                or key.startswith("openvts_live.")
+                or key.startswith("_openvts_isolated_")
+            ):
+                sys.modules.pop(key, None)
+        packaged = _load_module("openvts_launch_packaged_storage_speedtest_test", packaged_file)
+        assert packaged.IS_PACKAGED is True
+        assert packaged._ISOLATED_STORAGE_PRELOAD_DEPS == (
+            "_io_utils",
+            "download_sources",
+            "source_speedtest",
+        )
+        for module_name in (
+            "model_downloader",
+            "updater",
+            "storage_migration",
+            "storage_policy",
+            "source_speedtest",
+            "resumable_download",
+        ):
+            loaded = packaged._load_packaged_storage_module(module_name)
+            assert str(wheel) in loaded.__file__
+
+        model_downloader = packaged._load_packaged_storage_module("model_downloader")
+        source_speedtest = sys.modules["_openvts_isolated_source_speedtest"]
+        sys.modules["openvts_live.storage.model_downloader"] = None
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("openvts_live.storage.model_downloader")
+        assert (
+            source_speedtest._validate_probe_redirect_target(
+                "https://1.1.1.1/model.bin",
+                base_url="https://example.com/model.bin",
+                allow_insecure_http=False,
+            )
+            == "https://1.1.1.1/model.bin"
+        )
+        with pytest.raises(model_downloader.ModelDownloadError, match="本机或内网"):
+            source_speedtest._validate_probe_redirect_target(
+                "https://127.0.0.1/private.bin",
+                base_url="https://example.com/model.bin",
+                allow_insecure_http=False,
+            )
+
+        requests: list[str] = []
+
+        def handle_redirect(request: httpx.Request) -> httpx.Response:
+            requests.append(str(request.url))
+            return httpx.Response(
+                302,
+                headers={"location": "https://127.0.0.1/private.bin"},
+                request=request,
+            )
+
+        result = source_speedtest._probe_one_source(
+            "https://example.com/model.bin",
+            display="example",
+            allow_insecure_http=False,
+            sample_bytes=1024,
+            connect_timeout=1.0,
+            read_timeout=1.0,
+            deadline=time.monotonic() + 5.0,
+            abort_event=threading.Event(),
+            client_factory=lambda: httpx.Client(
+                transport=httpx.MockTransport(handle_redirect), follow_redirects=False
+            ),
+            resources=source_speedtest._ActiveProbeResources(),
+        )
+        assert requests == ["https://example.com/model.bin"]
+        assert result is not None
+        assert result.reachable is False
+        assert result.status_code == 302
+        assert "本机或内网" in result.error
+        assert "No module named" not in result.error
+    finally:
+        sys.modules.pop("openvts_launch_packaged_storage_speedtest_test", None)
+        for key in list(sys.modules):
+            if (
+                key == "openvts_live"
+                or key.startswith("openvts_live.")
+                or key.startswith("_openvts_isolated_")
+            ):
+                sys.modules.pop(key, None)
+        sys.modules.update(saved_modules)
+
+
 def test_launcher_packaged_normal_launch_restores_upgraded_wheel_before_gui(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1221,6 +1342,104 @@ def test_launcher_cli_download_models_json_progress(
     assert calls["mirror_mode"] == "cn"
     assert Path(calls["tts_dir"]) == data_dir / "tts_runtime"
     assert Path(calls["stt_dir"]) == data_dir / "models" / "stt"
+
+
+def test_launcher_dispatch_prefers_bundled_wheel_for_model_commands_only(
+    launcher: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "data"
+    events: list[str] = []
+    monkeypatch.setenv("OPENVTS_MIRROR_MODE", "auto")
+    monkeypatch.setattr(launcher, "_prefer_bundled_openvts_wheel", lambda: events.append("prefer"))
+    monkeypatch.setattr(
+        launcher,
+        "build_model_status",
+        lambda *_args, **_kwargs: events.append("model_status") or {"status": "ok"},
+    )
+    parser = launcher.build_parser()
+    args = parser.parse_args(["--model-status", "--data-dir", str(data_dir)])
+    assert launcher._dispatch_main(args, data_dir, True) == 0
+    capsys.readouterr()
+    assert events == ["prefer", "model_status"]
+
+    events.clear()
+    monkeypatch.setattr(
+        launcher,
+        "_sync_storage_migration",
+        lambda *_args, **_kwargs: events.append("sync") or {},
+    )
+    monkeypatch.setattr(launcher, "_migration_blocker_info", lambda *_args, **_kwargs: (False, "", []))
+    monkeypatch.setattr(
+        launcher,
+        "_run_download_models",
+        lambda *_args, **_kwargs: events.append("download") or 0,
+    )
+    args = parser.parse_args(["--download-models", "--data-dir", str(data_dir)])
+    assert launcher._dispatch_main(args, data_dir, True) == 0
+    capsys.readouterr()
+    assert events == ["prefer", "sync", "download"]
+
+    events.clear()
+    monkeypatch.setattr(launcher, "_runtime_ready", lambda: True)
+    args = parser.parse_args(["--probe-ready", "--data-dir", str(data_dir)])
+    assert launcher._dispatch_main(args, data_dir, True) == 0
+    assert "prefer" not in events
+
+    events.clear()
+    monkeypatch.setattr(launcher, "_run_check_mode", lambda _data_dir: events.append("check") or 0)
+    args = parser.parse_args(["--check", "--data-dir", str(data_dir)])
+    assert launcher._dispatch_main(args, data_dir, True) == 0
+    assert events == ["check"]
+
+    events.clear()
+    monkeypatch.setattr(launcher, "_is_portable_interpreter", lambda: True)
+    monkeypatch.setattr(
+        launcher,
+        "maintain_runtime",
+        lambda **_kwargs: events.append("maintain") or 0,
+    )
+    args = parser.parse_args(["--maintain", "--data-dir", str(data_dir)])
+    assert launcher._dispatch_main(args, data_dir, True) == 0
+    assert events == ["sync", "maintain"]
+
+
+def test_launcher_download_models_human_progress_reports_probing_stage(
+    launcher: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fake_download(**kwargs: Any) -> dict[str, Any]:
+        callback = kwargs["progress_callback"]
+        callback("sensevoice", "听音识别", 0, 0, "probing_sources")
+        callback("sensevoice", "听音识别", 100, 100, "downloading")
+        callback("sensevoice", "听音识别", 100, 100, "done")
+        return {
+            "success": True,
+            "cancelled": False,
+            "downloaded": ["sensevoice"],
+            "skipped": [],
+            "failed": [],
+            "readiness": {
+                "tts_ready": True,
+                "stt_ready": True,
+                "vad_ready": True,
+                "all_ready": True,
+                "tts_status_zh": "已就绪",
+                "stt_status_zh": "已就绪",
+            },
+            "message_zh": "听音识别模型已就绪！",
+        }
+
+    fake_module = SimpleNamespace(download_missing_voice_models=fake_download)
+    monkeypatch.setattr(launcher, "_load_storage_module", lambda _name: fake_module)
+    rc = launcher._run_download_models(tmp_path / "data", json_progress=False)
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "正在测速下载源，挑选最快线路…" in output
 
 
 def test_launcher_model_bundle_selection(launcher: ModuleType) -> None:
@@ -1616,7 +1835,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.9"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.10"
 
 
 def test_build_release_find_tools(
@@ -2016,8 +2235,8 @@ def test_nsis_installer_script_contract() -> None:
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.9"' in text
-    assert '!define VERSION_4 "0.7.9.0"' in text
+    assert '!define VERSION "0.7.10"' in text
+    assert '!define VERSION_4 "0.7.10.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
@@ -2046,22 +2265,23 @@ def test_nsis_installer_script_contract() -> None:
 
 
 def test_release_version_metadata_aligned_075(builder: ModuleType) -> None:
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.9"
-    assert '__version__ = "0.7.9"' in (
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.10"
+    assert '__version__ = "0.7.10"' in (
         ROOT / "src" / "openvts_live" / "__init__.py"
     ).read_text(encoding="utf-8")
     launcher_text = (
         ROOT / "packaging" / "windows" / "launcher" / "OpenVTSLauncher.cs"
     ).read_text(encoding="utf-8")
-    assert 'return "0.7.9";' in launcher_text
+    assert 'return "0.7.10";' in launcher_text
     installer_text = (
         ROOT / "packaging" / "windows" / "installer" / "OpenVTS-Live.nsi"
     ).read_text(encoding="utf-8-sig")
-    assert '!define VERSION "0.7.9"' in installer_text
-    assert '!define VERSION_4 "0.7.9.0"' in installer_text
+    assert '!define VERSION "0.7.10"' in installer_text
+    assert '!define VERSION_4 "0.7.10.0"' in installer_text
     changelog_text = (ROOT / "packaging" / "windows" / "CHANGELOG.txt").read_text(
         encoding="utf-8-sig"
     )
+    assert "v0.7.10（2026-12-31）" in changelog_text
     assert "v0.7.9（2026-12-31）" in changelog_text
     assert "v0.7.7（2026-12-29）" in changelog_text
     assert "v0.7.6（2026-12-28）" in changelog_text

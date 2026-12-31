@@ -61,6 +61,26 @@ function Test-OpenVtsReparsePoint {
     }
 }
 
+function Read-NakaLiveIniText {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+    }
+    try {
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        return $strictUtf8.GetString($bytes)
+    } catch {
+        return [System.Text.Encoding]::Default.GetString($bytes)
+    }
+}
+
 $script:OpenVtsCleanAncestorCache = @{}
 
 function Reset-OpenVtsCleanAncestorCache {
@@ -2881,7 +2901,7 @@ function Test-NakaLiveRegValueMatches {
 function Set-NakaLiveRegTypedValue {
     param(
         [Parameter(Mandatory = $true)][Microsoft.Win32.RegistryKey]$Key,
-        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Name,
         [Parameter(Mandatory = $true)][string]$Kind,
         $Data
     )
@@ -2902,7 +2922,7 @@ function Set-NakaLiveRegTypedValue {
 
 function Test-NakaLiveValueMatchesExpectedSpec {
     param(
-        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Name,
         [Parameter(Mandatory = $true)][string]$Kind,
         $Data,
         [Parameter(Mandatory = $true)][hashtable]$ExpectedSpecs
@@ -3342,7 +3362,7 @@ function Restore-NakaLiveTargetState {
                     $safeToRemove = $true
                 } elseif ($relLower -eq 'data/runtime/installer_handoff.ini') {
                     try {
-                        $iniRaw = Get-Content -LiteralPath $dst -Raw -Encoding UTF8 -ErrorAction Stop
+                        $iniRaw = Read-NakaLiveIniText -Path $dst
                         if ($iniRaw -match [regex]::Escape($lFull)) { $safeToRemove = $true }
                     } catch { }
                 } elseif ($relLower -eq 'runtime/app/release_files.json') {
@@ -3703,7 +3723,7 @@ function Test-NakaLiveHandoffVerified {
         return @{ ok = $false; reason = ('缺少迁移交接文件（拒绝提前提交并销毁备份）：' + $handoffIni) }
     }
     try {
-        $iniText = Get-Content -LiteralPath $handoffIni -Raw -Encoding UTF8 -ErrorAction Stop
+        $iniText = Read-NakaLiveIniText -Path $handoffIni
         $foundPrevData = ''
         $foundPreserved = ''
         foreach ($ln in ($iniText -split '\r?\n')) {

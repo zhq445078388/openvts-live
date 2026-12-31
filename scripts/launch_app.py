@@ -3118,7 +3118,20 @@ def _exec_isolated_storage_module(
                 sys.modules[name] = previous
 
 
-_ISOLATED_STORAGE_PRELOAD_DEPS: tuple[str, ...] = ("download_sources",)
+_ISOLATED_STORAGE_PRELOAD_DEPS: tuple[str, ...] = (
+    "_io_utils",
+    "download_sources",
+    "source_speedtest",
+)
+
+
+def _isolated_storage_preload_names(module_name: str) -> tuple[str, ...]:
+    names = list(_ISOLATED_STORAGE_PRELOAD_DEPS)
+    if module_name in names:
+        names = names[: names.index(module_name)]
+    if module_name == "resumable_download":
+        names.append("model_downloader")
+    return tuple(names)
 
 
 def _load_packaged_storage_module(module_name: str) -> Any:
@@ -3152,7 +3165,7 @@ def _load_packaged_storage_module(module_name: str) -> Any:
                     else None
                 )
                 extra_modules: dict[str, tuple[str, str]] = {}
-                for dep in _ISOLATED_STORAGE_PRELOAD_DEPS:
+                for dep in _isolated_storage_preload_names(module_name):
                     dep_member = f"openvts_live/storage/{dep}.py"
                     if module_name != dep and dep_member in names:
                         extra_modules[dep] = (
@@ -3181,7 +3194,7 @@ def _load_packaged_storage_module(module_name: str) -> Any:
                 else None
             )
             extra_modules = {}
-            for dep in _ISOLATED_STORAGE_PRELOAD_DEPS:
+            for dep in _isolated_storage_preload_names(module_name):
                 dep_file = site_file.with_name(f"{dep}.py")
                 if module_name != dep and dep_file.is_file():
                     extra_modules[dep] = (
@@ -3442,7 +3455,7 @@ def build_voice_tier_status(
     audio_cfg: Any = None,
     _audio_cfg_loaded: bool = False,
 ) -> dict[str, Any]:
-    """Build read-only status for the active supported 0.7.9 voice tier (ZH/EN only)."""
+    """Build read-only status for the active supported 0.7.10 voice tier (ZH/EN only)."""
     if tts_runtime_dir is None:
         tts_runtime_dir, _ = resolve_model_dirs(data_dir)
     if IS_PACKAGED:
@@ -3518,7 +3531,7 @@ def build_voice_tier_status(
         if assets_ready:
             summary_zh = (
                 f"{meta['label_zh']} 模型资产已具备，但当前配置语言为日语（JP），"
-                "当前版本（0.7.9）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                "当前版本（0.7.10）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
             )
         else:
             base_missing = str(raw_status.get("summary_zh") or "").strip() or (
@@ -3526,7 +3539,7 @@ def build_voice_tier_status(
             )
             summary_zh = (
                 f"{base_missing}；同时当前配置语言为日语（JP），"
-                "当前版本（0.7.9）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                "当前版本（0.7.10）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
             )
     else:
         if assets_ready:
@@ -3566,7 +3579,7 @@ def build_voice_tier_status(
 
 
 def build_zipvoice_status(data_dir: str | Path) -> dict[str, Any]:
-    """Compatibility alias returning active 0.7.9 voice-tier status (OpenVoice V2 removed)."""
+    """Compatibility alias returning active 0.7.10 voice-tier status (OpenVoice V2 removed)."""
     return build_voice_tier_status(data_dir)
 
 
@@ -3779,7 +3792,9 @@ def _run_download_models(
                 }
             )
             return
-        if stage == "downloading":
+        if stage == "probing_sources":
+            _emit_human("正在测速下载源，挑选最快线路…")
+        elif stage == "downloading":
             if total > 0:
                 pct = int(min(100, max(0, done * 100 // total)))
                 _emit_human(
@@ -3854,7 +3869,7 @@ def _run_install_voice_tier(
     json_progress: bool = False,
     mirror_mode: str | None = None,
 ) -> int:
-    """Install or check the active supported 0.7.9 voice tier without legacy voicelab."""
+    """Install or check the active supported 0.7.10 voice tier without legacy voicelab."""
     resolved_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
     resolved_mode = _normalize_mirror_mode(mirror_mode or os.environ.get("OPENVTS_MIRROR_MODE"))
     meta = _VOICE_TIER_META[resolved_tier]
@@ -4766,7 +4781,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--install-voice-tier",
         action="store_true",
-        help="Install or check the active (or specified) supported 0.7.9 voice tier engine",
+        help="Install or check the active (or specified) supported 0.7.10 voice tier engine",
     )
     parser.add_argument(
         "--voice-tier",
@@ -5147,6 +5162,7 @@ def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -
         return 0
 
     if args.model_status:
+        _prefer_bundled_openvts_wheel()
         try:
             report = build_model_status(
                 data_dir,
@@ -5187,6 +5203,7 @@ def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -
         )
 
     if args.download_models:
+        _prefer_bundled_openvts_wheel()
         _sync_storage_migration(
             data_dir,
             emit=None if args.json_progress else (lambda m: safe_print(m)),

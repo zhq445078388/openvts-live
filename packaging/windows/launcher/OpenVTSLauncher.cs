@@ -1723,7 +1723,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.7.9";
+            return "0.7.10";
         }
     }
 
@@ -5355,11 +5355,18 @@ namespace OpenVTS.Launcher
                 string label = JsonLite.GetString(line, "label");
                 string stage = JsonLite.GetString(line, "stage");
                 if (label == null) label = "";
-                if (currentAttempt != null && stage == "downloading") currentAttempt.SetStage("下载语音模型");
+                if (currentAttempt != null && stage == "probing_sources") currentAttempt.SetStage("测速下载源");
+                else if (currentAttempt != null && stage == "downloading") currentAttempt.SetStage("下载语音模型");
                 else if (currentAttempt != null && stage == "extracting") currentAttempt.SetStage("解压语音模型");
                 else if (currentAttempt != null && stage == "verifying") currentAttempt.SetStage("校验语音模型");
                 else if (currentAttempt != null && stage == "installing") currentAttempt.SetStage("安装语音模型");
-                if (stage == "downloading")
+                if (stage == "probing_sources")
+                {
+                    string text = "正在测速下载源，挑选最快线路…";
+                    lblTaskDetail.Text = label.Length > 0 ? label + "：" + text : text;
+                    SetFooter(text);
+                }
+                else if (stage == "downloading")
                 {
                     progressModels.Value = percent;
                     string text;

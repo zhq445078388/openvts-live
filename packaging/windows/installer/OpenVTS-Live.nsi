@@ -8,10 +8,10 @@ ManifestDPIAware true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.7.9"
+  !define VERSION "0.7.10"
 !endif
 !ifndef VERSION_4
-  !define VERSION_4 "0.7.9.0"
+  !define VERSION_4 "0.7.10.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\..\dist\OpenVTS-Live"
@@ -753,6 +753,22 @@ ovts_leg_skip_graceful:
       IfFileExists "$LegacyInstDir\data\*.*" 0 ovts_leg_handoff_ready
         ClearErrors
         CreateDirectory "$INSTDIR\data\runtime"
+        Push $9
+        ClearErrors
+        FileOpen $9 "$INSTDIR\data\runtime\installer_handoff.ini" w
+        IfErrors ovts_leg_handoff_bom_open_fail
+        FileWriteUTF16LE /BOM $9 ""
+        IfErrors ovts_leg_handoff_bom_write_fail
+        FileClose $9
+        Pop $9
+        Goto ovts_leg_handoff_bom_ready
+ovts_leg_handoff_bom_write_fail:
+        FileClose $9
+ovts_leg_handoff_bom_open_fail:
+        Pop $9
+        Goto ovts_leg_commit_fail
+ovts_leg_handoff_bom_ready:
+        ClearErrors
         WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_install_dir" "$LegacyInstDir"
         WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_data_dir" "$LegacyInstDir\data"
         WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "preserved_data_dir" "$LegacyInstDir\data"
@@ -850,6 +866,21 @@ naka_default_old_data_missing:
   ${If} $MigrationNeeded == 1
   ${AndIf} $LegacyDataDir != ""
     CreateDirectory "$INSTDIR\data\runtime"
+    Push $9
+    ClearErrors
+    FileOpen $9 "$INSTDIR\data\runtime\installer_handoff.ini" w
+    IfErrors ovts_handoff_bom_open_fail
+    FileWriteUTF16LE /BOM $9 ""
+    IfErrors ovts_handoff_bom_write_fail
+    FileClose $9
+    Pop $9
+    Goto ovts_handoff_bom_ready
+ovts_handoff_bom_write_fail:
+    FileClose $9
+ovts_handoff_bom_open_fail:
+    Pop $9
+ovts_handoff_bom_ready:
+    ClearErrors
     WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_install_dir" "$ExistingInstDir"
     WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_data_dir" "$LegacyDataDir"
     WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "preserved_data_dir" "$LegacyDataDir"

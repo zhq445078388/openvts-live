@@ -1176,7 +1176,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 )
             },
             "language": {
-                "description": "Optional language filter: zh, en, or omitted (Japanese is not supported in 0.7.9)."
+                "description": "Optional language filter: zh, en, or omitted (Japanese is not supported in 0.7.10)."
             },
             "search": {
                 "description": (

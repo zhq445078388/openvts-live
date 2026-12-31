@@ -234,7 +234,7 @@ def test_single_identity_constants_and_legacy_shim_removed() -> None:
     assert builder.DEFAULT_REPO == "OpenVTS-Live/OpenVTS-Live"
 
     pp = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    assert pp["project"]["version"] == "0.7.9"
+    assert pp["project"]["version"] == "0.7.10"
     assert "mcp>=2.0" in pp["project"]["dependencies"]
     assert pp["project"]["scripts"]["nakalive"] == "openvts_live.cli:main"
 
@@ -346,6 +346,28 @@ def test_nsi_single_identity_and_uninstall_first_contract() -> None:
     assert "已取消安装，旧版 OpenVTS-Live 与所有数据未被改动。" in text
     # Real web URL unchanged
     assert '!define PRODUCT_WEB_SITE "https://github.com/OpenVTS-Live/OpenVTS-Live"' in text
+
+
+def test_nsi_handoff_writes_seed_utf16le_bom() -> None:
+    text = NSI_PATH.read_text(encoding="utf-8-sig")
+    first = 'WriteINIStr "$INSTDIR\\data\\runtime\\installer_handoff.ini" "handoff" "previous_data_dir" "$LegacyInstDir\\data"'
+    second = 'WriteINIStr "$INSTDIR\\data\\runtime\\installer_handoff.ini" "handoff" "previous_data_dir" "$LegacyDataDir"'
+    assert first in text and second in text
+    first_pos = text.index(first)
+    second_pos = text.index(second)
+    assert first_pos < second_pos
+    first_open = text.rfind('FileOpen $9 "$INSTDIR\\data\\runtime\\installer_handoff.ini" w', 0, first_pos)
+    assert first_open != -1
+    first_block = text[first_open:first_pos]
+    assert 'FileWriteUTF16LE /BOM $9 ""' in first_block
+    assert 'ovts_leg_handoff_bom_open_fail' in first_block
+    assert 'ovts_leg_handoff_bom_write_fail' in first_block
+    assert 'Goto ovts_leg_commit_fail' in first_block
+    second_open = text.rfind('FileOpen $9 "$INSTDIR\\data\\runtime\\installer_handoff.ini" w', first_pos, second_pos)
+    assert second_open != -1
+    second_block = text[second_open:second_pos]
+    assert 'FileWriteUTF16LE /BOM $9 ""' in second_block
+    assert text.count('FileWriteUTF16LE /BOM $9 ""') >= 2
 
 
 def test_release_manifest_single_exe_and_excludes_data(tmp_path: Path) -> None:
@@ -2327,6 +2349,335 @@ def test_get_nakalive_shortcut_info_unicode_paths_and_missing_target(tmp_path: P
         "target": str(uninst_target),
         "args": "",
     }
+
+
+def _run_handoff_ps_probe(
+    tmp_path: Path,
+    target: Path,
+    legacy: Path,
+    hold: Path,
+    handoff: Path,
+) -> dict[str, object]:
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_exe:
+        pytest.skip("PowerShell missing")
+    probe = tmp_path / "handoff_probe.ps1"
+    probe.write_text(
+        r"""
+param([string]$Common, [string]$OutFile)
+$ErrorActionPreference = 'Stop'
+. $Common
+$iniText = Read-NakaLiveIniText -Path $env:OPENVTS_PROBE_HANDOFF
+$v = Test-NakaLiveHandoffVerified -TargetDir $env:OPENVTS_PROBE_TARGET -LegacyDir $env:OPENVTS_PROBE_LEGACY -SkipRegistryCheck
+$r = Restore-NakaLiveTargetState -HoldDir $env:OPENVTS_PROBE_HOLD -SkipRegistryRestore -SkipShortcutRestore
+$result = [ordered]@{
+    raw_has_token = $iniText.Contains($env:OPENVTS_PROBE_TOKEN)
+    verify_ok = [bool]$v.ok
+    verify_reason = [string]$v.reason
+    rollback_ok = [bool]$r.ok
+    failed = @($r.failed)
+    conflicts = @($r.conflicts)
+    handoff_exists = (Test-Path -LiteralPath $env:OPENVTS_PROBE_HANDOFF)
+}
+$json = $result | ConvertTo-Json -Depth 8 -Compress
+[System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+""".lstrip(),
+        encoding="utf-8-sig",
+    )
+    out_file = tmp_path / "handoff_probe_result.json"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OPENVTS_")}
+    env.update(
+        {
+            "OPENVTS_PROBE_HANDOFF": str(handoff),
+            "OPENVTS_PROBE_TARGET": str(target),
+            "OPENVTS_PROBE_LEGACY": str(legacy),
+            "OPENVTS_PROBE_HOLD": str(hold),
+            "OPENVTS_PROBE_TOKEN": "ai智能体",
+        }
+    )
+    r = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(probe),
+            "-Common",
+            str(STORAGE_PS1),
+            "-OutFile",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+    return json.loads(out_file.read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell handoff encoding regression")
+def test_legacy_handoff_encodings_chinese_path_verify_and_rollback(tmp_path: Path) -> None:
+    legacy = tmp_path / "ai智能体" / "OpenVTS-Live"
+    legacy_data = legacy / "data"
+    target = tmp_path / "ai智能体" / "NakaLive"
+    legacy_data.mkdir(parents=True)
+    (target / "data" / "runtime").mkdir(parents=True)
+    handoff = target / "data" / "runtime" / "installer_handoff.ini"
+    hold = tmp_path / ".nakalive-preserve-probe"
+    hold.mkdir()
+    manifest = {
+        "schema": 4,
+        "owner": "nakalive-legacy-upgrade",
+        "tx_id": "a" * 32,
+        "target_dir": str(target),
+        "legacy_dir": str(legacy),
+        "stage_version": "0.7.9",
+        "is_same_dir": False,
+        "target_dir_existed": True,
+        "naka_sm_dir_existed": True,
+        "files": [
+            {
+                "rel": "data/runtime/installer_handoff.ini",
+                "existed": False,
+                "orig_size": 0,
+                "orig_sha256": "",
+                "backup_rel": "",
+                "stage_size": -1,
+                "stage_sha256": "",
+            }
+        ],
+        "registry": [],
+        "shortcuts": [],
+    }
+    (hold / "target_rollback_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    text = (
+        "[handoff]\n"
+        f"previous_install_dir={legacy}\n"
+        f"previous_data_dir={legacy_data}\n"
+        f"preserved_data_dir={legacy_data}\n"
+        "from_version=0.7.9\n"
+    )
+    variants: list[tuple[str, bytes]] = [
+        ("utf16le-bom", b"\xff\xfe" + text.encode("utf-16le")),
+        ("utf16be-bom", b"\xfe\xff" + text.encode("utf-16be")),
+        ("utf8", text.encode("utf-8")),
+        ("utf8-bom", text.encode("utf-8-sig")),
+    ]
+    with contextlib.suppress(UnicodeEncodeError):
+        variants.append(("ansi", text.encode("mbcs")))
+
+    for name, payload in variants:
+        handoff.parent.mkdir(parents=True, exist_ok=True)
+        handoff.write_bytes(payload)
+        result = _run_handoff_ps_probe(tmp_path, target, legacy, hold, handoff)
+        assert result["raw_has_token"] is True, name
+        assert result["verify_ok"] is True, f"{name}: {result['verify_reason']}"
+        assert result["verify_reason"] == "", name
+        assert result["rollback_ok"] is True, f"{name}: {result['failed']}"
+        assert result["failed"] == [], name
+        assert result["conflicts"] == [], name
+        assert result["handoff_exists"] is False, name
+
+    foreign_legacy = tmp_path / "其他目录" / "OpenVTS-Live"
+    foreign_text = (
+        "[handoff]\n"
+        f"previous_data_dir={foreign_legacy / 'data'}\n"
+        f"preserved_data_dir={foreign_legacy / 'data'}\n"
+    )
+    handoff.parent.mkdir(parents=True, exist_ok=True)
+    handoff.write_bytes(b"\xff\xfe" + foreign_text.encode("utf-16le"))
+    result = _run_handoff_ps_probe(tmp_path, target, legacy, hold, handoff)
+    assert result["verify_ok"] is False
+    assert result["handoff_exists"] is True
+    assert "target_added_foreign_kept/data/runtime/installer_handoff.ini" in result["conflicts"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows WritePrivateProfileStringW regression")
+def test_win32_profile_api_roundtrips_chinese_path_after_utf16_bom(tmp_path: Path) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    root = tmp_path / "ai智能体" / "OpenVTS-Live"
+    ini = root / "data" / "runtime" / "installer_handoff.ini"
+    ini.parent.mkdir(parents=True)
+    ini.write_bytes(b"\xff\xfe")
+    expected = {
+        "previous_install_dir": str(root),
+        "previous_data_dir": str(root / "data"),
+        "preserved_data_dir": str(root / "data"),
+        "from_version": "0.7.9",
+    }
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    write_api = kernel32.WritePrivateProfileStringW
+    write_api.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    write_api.restype = wintypes.BOOL
+    read_api = kernel32.GetPrivateProfileStringW
+    read_api.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+    ]
+    read_api.restype = wintypes.DWORD
+
+    for key, value in expected.items():
+        assert write_api("handoff", key, value, str(ini)), ctypes.get_last_error()
+    raw = ini.read_bytes()
+    assert raw.startswith(b"\xff\xfe")
+    decoded = raw[2:].decode("utf-16le")
+    assert expected["previous_data_dir"] in decoded
+    assert "??????" not in decoded
+    for key, value in expected.items():
+        buf = ctypes.create_unicode_buffer(32768)
+        n = read_api("handoff", key, "", buf, len(buf), str(ini))
+        assert n == len(value)
+        assert buf.value == value
+
+
+def _run_registry_restore_probe(tmp_path: Path, hold: Path) -> dict[str, object]:
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_exe:
+        pytest.skip("PowerShell missing")
+    probe = tmp_path / "registry_restore_probe.ps1"
+    probe.write_text(
+        r"""
+param([string]$Common, [string]$OutFile)
+$ErrorActionPreference = 'Stop'
+. $Common
+$r = Restore-NakaLiveTargetState -HoldDir $env:OPENVTS_PROBE_HOLD -SkipShortcutRestore
+$result = [ordered]@{
+    ok = [bool]$r.ok
+    failed = @($r.failed)
+    conflicts = @($r.conflicts)
+}
+$json = $result | ConvertTo-Json -Depth 8 -Compress
+[System.IO.File]::WriteAllText($OutFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+""".lstrip(),
+        encoding="utf-8-sig",
+    )
+    out_file = tmp_path / "registry_restore_probe.json"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OPENVTS_")}
+    env["OPENVTS_PROBE_HOLD"] = str(hold)
+    r = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(probe),
+            "-Common",
+            str(STORAGE_PS1),
+            "-OutFile",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+    return json.loads(out_file.read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows registry default-value rollback regression")
+def test_registry_rollback_handles_empty_default_value_name(tmp_path: Path) -> None:
+    import uuid
+    import winreg
+
+    uid = uuid.uuid4().hex[:10]
+    base_rel = f"Software\\NakaLiveRegRollbackTest_{uid}"
+    app_paths_rel = f"{base_rel}\\App Paths\\NakaLive.exe"
+    ps_key = "HKCU:\\" + app_paths_rel
+    target = tmp_path / "NakaLive"
+    legacy = tmp_path / "OpenVTS-Live"
+    target.mkdir()
+    legacy.mkdir()
+
+    def _write_manifest(hold: Path, *, existed: bool, orig_values: list[dict[str, str]]) -> None:
+        hold.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema": 4,
+            "owner": "nakalive-legacy-upgrade",
+            "tx_id": "b" * 32,
+            "target_dir": str(target),
+            "legacy_dir": str(legacy),
+            "stage_version": "0.7.10",
+            "is_same_dir": False,
+            "target_dir_existed": True,
+            "naka_sm_dir_existed": True,
+            "files": [],
+            "registry": [
+                {
+                    "name": "naka_app_paths",
+                    "ps_key": ps_key,
+                    "reg_key": "HKCU\\" + app_paths_rel,
+                    "existed": existed,
+                    "backup_file": "",
+                    "orig_values": orig_values,
+                }
+            ],
+            "shortcuts": [],
+        }
+        (hold / "target_rollback_manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+        )
+
+    try:
+        # Newly created naka_app_paths key: default value "" and Path must both be removed.
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, app_paths_rel) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(target / "NakaLive.exe"))
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_SZ, str(target))
+        hold_new = tmp_path / "hold_new"
+        _write_manifest(hold_new, existed=False, orig_values=[])
+        result = _run_registry_restore_probe(tmp_path, hold_new)
+        assert result["ok"] is True, result
+        assert result["failed"] == [], result
+        assert result["conflicts"] == [], result
+        with pytest.raises(FileNotFoundError):
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_paths_rel)
+
+        # Pre-existing naka_app_paths key: rollback restores original default value "" and Path.
+        orig_exe = str(tmp_path / "Old" / "NakaLive.exe")
+        orig_dir = str(tmp_path / "Old")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, app_paths_rel) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, orig_exe)
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_SZ, orig_dir)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_paths_rel, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(target / "NakaLive.exe"))
+            winreg.SetValueEx(key, "Path", 0, winreg.REG_SZ, str(target))
+        hold_existing = tmp_path / "hold_existing"
+        _write_manifest(
+            hold_existing,
+            existed=True,
+            orig_values=[
+                {"name": "", "kind": "String", "data": orig_exe},
+                {"name": "Path", "kind": "String", "data": orig_dir},
+            ],
+        )
+        result = _run_registry_restore_probe(tmp_path, hold_existing)
+        assert result["ok"] is True, result
+        assert result["failed"] == [], result
+        assert result["conflicts"] == [], result
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, app_paths_rel) as key:
+            assert winreg.QueryValueEx(key, "")[0] == orig_exe
+            assert winreg.QueryValueEx(key, "Path")[0] == orig_dir
+    finally:
+        for sub in (app_paths_rel, f"{base_rel}\\App Paths", base_rel):
+            with contextlib.suppress(OSError):
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
 
 
 def _extract_nsi_legacy_uninst_env_block(nsi_text: str) -> str:
