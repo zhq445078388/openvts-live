@@ -583,6 +583,30 @@ def _set_seed(torch_mod: Any, seed: int) -> None:
             cuda_mod.manual_seed_all(seed)
 
 
+class GptSovitsFp16StreamAbortedError(RuntimeError):
+    """Raised when FP16 streaming encounters a corrupt chunk or error after chunk 1 was emitted.
+
+    Models have already been safely downgraded to FP32 for subsequent requests; the
+    corrupted in-flight stream is aborted without replaying chunk 1 or emitting
+    zeroed/corrupt audio as normal speech.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        fallback_reason: str,
+        chunk_count: int,
+        precision: str = "fp32",
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason)
+        self.fallback_reason = str(fallback_reason)
+        self.chunk_count = int(chunk_count)
+        self.precision = str(precision or "fp32")
+
+
 class GptSovitsWorkerHolder:
     """In-worker runtime holding verified v2ProPlus models, ge cache, and streaming synthesis."""
 
@@ -612,6 +636,7 @@ class GptSovitsWorkerHolder:
         self.device_obj: Any = "cpu"
         self._sv_device: Any = "cpu"
         self.model_dtype: Any = None
+        self.precision: str = "fp32"
         self.gpu_audit: dict[str, Any] = {}
         self.module_placement: dict[str, dict[str, str]] = {}
         self.weight_digests: dict[str, str] = {}
@@ -691,7 +716,9 @@ class GptSovitsWorkerHolder:
             and str(self.gpu_audit.get("precision") or "fp32").lower() == "fp16"
         )
         self.model_dtype = torch.float16 if use_fp16 else torch.float32
-        prec_tag = "fp16" if use_fp16 else "fp32"
+        self.precision = "fp16" if use_fp16 else "fp32"
+        self.gpu_audit["precision"] = self.precision
+        prec_tag = self.precision
         dtype_name = "float16" if use_fp16 else "float32"
 
         # 3. Load BERT strictly offline.
@@ -817,7 +844,7 @@ class GptSovitsWorkerHolder:
             "actual_backend": self.gpu_audit["actual_backend"],
             "actual_device": self.gpu_audit["actual_device"],
             "actual_device_name": self.gpu_audit["actual_device_name"],
-            "precision": str(self.gpu_audit.get("precision") or "fp32"),
+            "precision": self.precision,
             "fp16_probe_passed": bool(self.gpu_audit.get("fp16_probe_passed", False)),
             "fp16_fallback_reason": str(self.gpu_audit.get("fp16_fallback_reason") or ""),
             "gpu_arch": str(self.gpu_audit.get("gpu_arch") or ""),
@@ -834,12 +861,16 @@ class GptSovitsWorkerHolder:
     def _downgrade_to_fp32(self, reason: str) -> bool:
         """Safely downgrade loaded GPU models from FP16 to FP32 on runtime numerical anomaly."""
         torch = self.torch
-        if torch is None or self.model_dtype != getattr(torch, "float16", None):
+        if torch is None:
+            return False
+        fp16_dtype = getattr(torch, "float16", None)
+        if self.precision != "fp16" and (fp16_dtype is None or self.model_dtype != fp16_dtype):
             return False
         sys.stderr.write(
             f"[gsv-worker] FP16 runtime anomaly ({reason}); downgrading GPU models to FP32.\n"
         )
         self.model_dtype = torch.float32
+        self.precision = "fp32"
         if self.frontend is not None:
             if getattr(self.frontend, "bert_model", None) is not None:
                 self.frontend.bert_model = self.frontend.bert_model.to(
@@ -861,6 +892,23 @@ class GptSovitsWorkerHolder:
             with contextlib.suppress(Exception):
                 cuda_mod.empty_cache()
         return True
+
+    def unload(self) -> None:
+        """Release loaded models and caches, resetting precision state to ``fp32``."""
+        self.frontend = None
+        self.t2s_model = None
+        self.vits_model = None
+        self.sv_net = None
+        self.model_dtype = None
+        self.precision = "fp32"
+        if isinstance(self.gpu_audit, dict):
+            self.gpu_audit["precision"] = "fp32"
+        self._ge_tensor_cache.clear()
+        self._sola_window_cache.clear()
+        cuda_mod = getattr(self.torch, "cuda", None) if self.torch is not None else None
+        if cuda_mod is not None and callable(getattr(cuda_mod, "empty_cache", None)):
+            with contextlib.suppress(Exception):
+                cuda_mod.empty_cache()
 
     def _run_gpu_warmup(self) -> float:
         """Lightweight post-load GPU kernel/MIOpen/allocator warmup (never emits audio)."""
@@ -1388,6 +1436,18 @@ class GptSovitsWorkerHolder:
                         )
                         last_overlap_tail = None
                         if tail.size > 0 and not cancel_check():
+                            if self.precision == "fp16" and not bool(np.all(np.isfinite(tail))):
+                                with contextlib.suppress(Exception):
+                                    generator.close()
+                                fb_reason = "stream_late_tail_non_finite"
+                                self._downgrade_to_fp32(fb_reason)
+                                raise GptSovitsFp16StreamAbortedError(
+                                    f"FP16 流式尾块检测到 NaN/Inf，已中止当前损坏流并切换至 {self.precision.upper()}。",
+                                    reason="non_finite",
+                                    fallback_reason=fb_reason,
+                                    chunk_count=chunk_count,
+                                    precision=self.precision,
+                                )
                             peak = float(np.max(np.abs(tail)))
                             if peak > 1.0:
                                 tail = (tail / peak).astype(np.float32, copy=False)
@@ -1476,9 +1536,9 @@ class GptSovitsWorkerHolder:
                     pcm = audio_out.detach().cpu().numpy().astype(np.float32, copy=True)
                     bad, reason = _is_bad_audio_output(pcm)
                     if bad and self.precision == "fp16":
+                        with contextlib.suppress(Exception):
+                            generator.close()
                         if chunk_count == 0 and not _fp32_retried:
-                            with contextlib.suppress(Exception):
-                                generator.close()
                             self._downgrade_to_fp32(f"stream_{reason}")
                             return self.stream_synthesize(
                                 text=text,
@@ -1497,10 +1557,16 @@ class GptSovitsWorkerHolder:
                                 emit_chunk=emit_chunk,
                                 _fp32_retried=True,
                             )
-                        self._downgrade_to_fp32(f"stream_late_{reason}")
-                        ge_t = self._ge_tensor(ge_mix, cache_key=ge_cache_key)
-                        ge_512 = self.vits_model.ge_to512(ge_t.transpose(2, 1)).transpose(2, 1)
-                        pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+                        fb_reason = f"stream_late_{reason}"
+                        self._downgrade_to_fp32(fb_reason)
+                        raise GptSovitsFp16StreamAbortedError(
+                            f"FP16 流式第 {chunk_count + 1} 块检测到异常音频（{reason}），"
+                            f"已中止当前损坏流并切换模型至 {self.precision.upper()} 供后续请求使用。",
+                            reason=reason,
+                            fallback_reason=fb_reason,
+                            chunk_count=chunk_count,
+                            precision=self.precision,
+                        )
                     peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
                     if peak > 1.0:
                         pcm = (pcm / peak).astype(np.float32, copy=False)
@@ -1515,28 +1581,41 @@ class GptSovitsWorkerHolder:
                         },
                     )
                     chunk_count += 1
+        except GptSovitsFp16StreamAbortedError:
+            raise
         except Exception as exc:
-            if getattr(self, "precision", "fp32") == "fp16" and chunk_count == 0 and not _fp32_retried:
+            if self.precision == "fp16":
                 with contextlib.suppress(Exception):
                     generator.close()
-                self._downgrade_to_fp32(f"stream_error:{type(exc).__name__}: {exc}")
-                return self.stream_synthesize(
-                    text=text,
-                    ge_mix=ge_mix,
-                    ge_cache_key=ge_cache_key,
-                    seed=seed,
-                    speed=speed,
-                    chunk_length=chunk_length,
-                    overlap_length=overlap_length,
-                    top_k=top_k,
-                    top_p=top_p,
-                    temperature=temperature,
-                    repetition_penalty=repetition_penalty,
-                    noise_scale=noise_scale,
-                    cancel_check=cancel_check,
-                    emit_chunk=emit_chunk,
-                    _fp32_retried=True,
-                )
+                if chunk_count == 0 and not _fp32_retried:
+                    self._downgrade_to_fp32(f"stream_error:{type(exc).__name__}: {exc}")
+                    return self.stream_synthesize(
+                        text=text,
+                        ge_mix=ge_mix,
+                        ge_cache_key=ge_cache_key,
+                        seed=seed,
+                        speed=speed,
+                        chunk_length=chunk_length,
+                        overlap_length=overlap_length,
+                        top_k=top_k,
+                        top_p=top_p,
+                        temperature=temperature,
+                        repetition_penalty=repetition_penalty,
+                        noise_scale=noise_scale,
+                        cancel_check=cancel_check,
+                        emit_chunk=emit_chunk,
+                        _fp32_retried=True,
+                    )
+                fb_reason = f"stream_late_error:{type(exc).__name__}: {exc}"
+                self._downgrade_to_fp32(fb_reason)
+                raise GptSovitsFp16StreamAbortedError(
+                    f"FP16 流式第 {chunk_count + 1} 块发生异常（{type(exc).__name__}: {exc}），"
+                    f"已中止当前损坏流并切换模型至 {self.precision.upper()} 供后续请求使用。",
+                    reason="exception",
+                    fallback_reason=fb_reason,
+                    chunk_count=chunk_count,
+                    precision=self.precision,
+                ) from exc
             raise
 
         return self._done_summary(
@@ -1566,7 +1645,7 @@ class GptSovitsWorkerHolder:
             "sample_rate": int(self.vits_sr),
             "elapsed_sec": round(time.perf_counter() - t0, 4),
             "norm_text": norm_text,
-            "precision": str(getattr(self, "precision", "fp32")),
+            "precision": self.precision,
             "actual_backend": gpu_audit.get("actual_backend", "cpu"),
             "actual_device": gpu_audit.get("actual_device", "cpu"),
             "actual_device_name": gpu_audit.get("actual_device_name", "CPU"),
@@ -1578,6 +1657,178 @@ class GptSovitsWorkerHolder:
         if extra:
             out.update(extra)
         return out
+
+
+def _dispatch_worker_ipc_request(
+    holder: GptSovitsWorkerHolder,
+    hdr: dict[str, Any],
+    payload: bytes,
+    *,
+    out_stream: Any,
+    out_lock: threading.Lock,
+    is_req_cancelled: Callable[[str], bool],
+) -> None:
+    """Dispatch a single decoded IPC request frame against ``holder``."""
+    cmd = str(hdr.get("cmd") or "").strip().lower()
+    req_id = str(hdr.get("req_id") or "")
+    try:
+        if cmd == "status":
+            write_ipc_frame(
+                out_stream,
+                out_lock,
+                {
+                    "type": "status",
+                    "req_id": req_id,
+                    "precision": holder.precision,
+                    "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
+                    "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
+                    "actual_device_name": holder.gpu_audit.get("actual_device_name", "CPU"),
+                    "used_cpu_fallback": bool(holder.gpu_audit.get("used_cpu_fallback", False)),
+                    "fallback_reason": str(holder.gpu_audit.get("fallback_reason") or ""),
+                    "fp16_fallback_reason": str(
+                        holder.gpu_audit.get("fp16_fallback_reason") or ""
+                    ),
+                    "module_placement": holder.module_placement,
+                    "sample_rate": holder.vits_sr,
+                },
+            )
+        elif cmd == "extract_ge":
+            tracks = hdr.get("tracks") or []
+            weights = hdr.get("weights") or []
+            recipe_digest = str(hdr.get("recipe_digest") or "")
+            _ge_mix, npz_bytes, meta = holder.extract_and_blend_ge(
+                tracks=tracks,
+                weights=weights,
+                recipe_digest=recipe_digest,
+            )
+            write_ipc_frame(
+                out_stream,
+                out_lock,
+                {"type": "ge_result", "req_id": req_id, "meta": meta},
+                npz_bytes,
+            )
+        elif cmd in ("synthesize_stream", "synthesize_anchor"):
+            text = str(hdr.get("text") or "").strip()
+            if not is_valid_speakable_text(text):
+                write_ipc_frame(
+                    out_stream,
+                    out_lock,
+                    {
+                        "type": "done",
+                        "req_id": req_id,
+                        "cancelled": False,
+                        "t2s_tokens": 0,
+                        "chunk_count": 0,
+                        "sample_rate": holder.vits_sr,
+                        "precision": holder.precision,
+                    },
+                )
+                return
+            ge_cache_key = str(hdr.get("ge_cache_key") or "").strip()
+            ge_mix, _ge_cache_hit = holder.resolve_ge_mix(
+                ge_cache_key=ge_cache_key,
+                payload=payload,
+                tracks=hdr.get("tracks") or [],
+                weights=hdr.get("weights") or [],
+                recipe_digest=str(hdr.get("recipe_digest") or ("0" * 64)),
+            )
+            seed = int(hdr.get("seed", DEFAULT_SEED))
+            speed = float(hdr.get("speed", 1.0))
+            top_k = int(hdr.get("top_k", 15))
+            top_p = float(hdr.get("top_p", 1.0))
+            temperature = float(hdr.get("temperature", 1.0))
+            repetition_penalty = float(hdr.get("repetition_penalty", 1.35))
+            noise_scale = float(hdr.get("noise_scale", 0.5))
+
+            if cmd == "synthesize_anchor":
+                wav32, meta = holder.synthesize_anchor(
+                    text=text,
+                    ge_mix=ge_mix,
+                    ge_cache_key=ge_cache_key,
+                    seed=seed,
+                    speed=speed,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    noise_scale=noise_scale,
+                )
+                write_ipc_frame(
+                    out_stream,
+                    out_lock,
+                    {"type": "anchor_result", "req_id": req_id, **meta},
+                    np.ascontiguousarray(wav32, dtype="<f4").tobytes(),
+                )
+            else:
+                chunk_length = int(hdr.get("chunk_length", DEFAULT_CHUNK_LENGTH))
+                overlap_length = int(hdr.get("overlap_length", DEFAULT_OVERLAP_LENGTH))
+
+                def _emit(
+                    pcm: np.ndarray,
+                    chunk_meta: dict[str, Any],
+                    rid: str = req_id,
+                ) -> None:
+                    write_ipc_frame(
+                        out_stream,
+                        out_lock,
+                        {"type": "chunk", "req_id": rid, **chunk_meta},
+                        np.ascontiguousarray(pcm, dtype="<f4").tobytes(),
+                    )
+
+                summary = holder.stream_synthesize(
+                    text=text,
+                    ge_mix=ge_mix,
+                    ge_cache_key=ge_cache_key,
+                    seed=seed,
+                    speed=speed,
+                    chunk_length=chunk_length,
+                    overlap_length=overlap_length,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    noise_scale=noise_scale,
+                    cancel_check=lambda rid=req_id: is_req_cancelled(rid),
+                    emit_chunk=_emit,
+                )
+                summary.update(
+                    {
+                        "seed": seed,
+                        "top_k": top_k,
+                        "top_p": top_p,
+                        "temperature": temperature,
+                        "repetition_penalty": repetition_penalty,
+                        "noise_scale": noise_scale,
+                    }
+                )
+                write_ipc_frame(
+                    out_stream,
+                    out_lock,
+                    {"type": "done", "req_id": req_id, **summary},
+                )
+        else:
+            write_ipc_frame(
+                out_stream,
+                out_lock,
+                {"type": "error", "req_id": req_id, "error": f"未知指令：{cmd!r}"},
+            )
+    except Exception as exc:
+        err_frame: dict[str, Any] = {
+            "type": "error",
+            "req_id": req_id,
+            "error": f"{type(exc).__name__}: {exc}",
+            "precision": holder.precision,
+            "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
+            "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
+            "actual_device_name": holder.gpu_audit.get("actual_device_name", "CPU"),
+            "fp16_fallback_reason": str(holder.gpu_audit.get("fp16_fallback_reason") or ""),
+        }
+        if isinstance(exc, GptSovitsFp16StreamAbortedError):
+            err_frame["aborted"] = True
+            err_frame["fp16_downgraded"] = True
+            err_frame["chunk_count"] = exc.chunk_count
+            err_frame["abort_reason"] = exc.reason
+        write_ipc_frame(out_stream, out_lock, err_frame)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1668,158 +1919,15 @@ def main(argv: list[str] | None = None) -> int:
         if item is None:
             break
         hdr, payload = item
-        cmd = str(hdr.get("cmd") or "").strip().lower()
         req_id = str(hdr.get("req_id") or "")
         try:
-            if cmd == "status":
-                write_ipc_frame(
-                    out_stream,
-                    out_lock,
-                    {
-                        "type": "status",
-                        "req_id": req_id,
-                        "precision": holder.precision,
-                        "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
-                        "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
-                        "actual_device_name": holder.gpu_audit.get("actual_device_name", "CPU"),
-                        "used_cpu_fallback": bool(holder.gpu_audit.get("used_cpu_fallback", False)),
-                        "fallback_reason": str(holder.gpu_audit.get("fallback_reason") or ""),
-                        "fp16_fallback_reason": str(
-                            holder.gpu_audit.get("fp16_fallback_reason") or ""
-                        ),
-                        "module_placement": holder.module_placement,
-                        "sample_rate": holder.vits_sr,
-                    },
-                )
-            elif cmd == "extract_ge":
-                tracks = hdr.get("tracks") or []
-                weights = hdr.get("weights") or []
-                recipe_digest = str(hdr.get("recipe_digest") or "")
-                _ge_mix, npz_bytes, meta = holder.extract_and_blend_ge(
-                    tracks=tracks,
-                    weights=weights,
-                    recipe_digest=recipe_digest,
-                )
-                write_ipc_frame(
-                    out_stream,
-                    out_lock,
-                    {"type": "ge_result", "req_id": req_id, "meta": meta},
-                    npz_bytes,
-                )
-            elif cmd in ("synthesize_stream", "synthesize_anchor"):
-                text = str(hdr.get("text") or "").strip()
-                if not is_valid_speakable_text(text):
-                    write_ipc_frame(
-                        out_stream,
-                        out_lock,
-                        {
-                            "type": "done",
-                            "req_id": req_id,
-                            "cancelled": False,
-                            "t2s_tokens": 0,
-                            "chunk_count": 0,
-                            "sample_rate": holder.vits_sr,
-                            "precision": holder.precision,
-                        },
-                    )
-                    continue
-                ge_cache_key = str(hdr.get("ge_cache_key") or "").strip()
-                ge_mix, _ge_cache_hit = holder.resolve_ge_mix(
-                    ge_cache_key=ge_cache_key,
-                    payload=payload,
-                    tracks=hdr.get("tracks") or [],
-                    weights=hdr.get("weights") or [],
-                    recipe_digest=str(hdr.get("recipe_digest") or ("0" * 64)),
-                )
-                seed = int(hdr.get("seed", DEFAULT_SEED))
-                speed = float(hdr.get("speed", 1.0))
-                top_k = int(hdr.get("top_k", 15))
-                top_p = float(hdr.get("top_p", 1.0))
-                temperature = float(hdr.get("temperature", 1.0))
-                repetition_penalty = float(hdr.get("repetition_penalty", 1.35))
-                noise_scale = float(hdr.get("noise_scale", 0.5))
-
-                if cmd == "synthesize_anchor":
-                    wav32, meta = holder.synthesize_anchor(
-                        text=text,
-                        ge_mix=ge_mix,
-                        ge_cache_key=ge_cache_key,
-                        seed=seed,
-                        speed=speed,
-                        top_k=top_k,
-                        top_p=top_p,
-                        temperature=temperature,
-                        repetition_penalty=repetition_penalty,
-                        noise_scale=noise_scale,
-                    )
-                    write_ipc_frame(
-                        out_stream,
-                        out_lock,
-                        {"type": "anchor_result", "req_id": req_id, **meta},
-                        np.ascontiguousarray(wav32, dtype="<f4").tobytes(),
-                    )
-                else:
-                    chunk_length = int(hdr.get("chunk_length", DEFAULT_CHUNK_LENGTH))
-                    overlap_length = int(hdr.get("overlap_length", DEFAULT_OVERLAP_LENGTH))
-
-                    def _emit(
-                        pcm: np.ndarray,
-                        chunk_meta: dict[str, Any],
-                        rid: str = req_id,
-                    ) -> None:
-                        write_ipc_frame(
-                            out_stream,
-                            out_lock,
-                            {"type": "chunk", "req_id": rid, **chunk_meta},
-                            np.ascontiguousarray(pcm, dtype="<f4").tobytes(),
-                        )
-
-                    summary = holder.stream_synthesize(
-                        text=text,
-                        ge_mix=ge_mix,
-                        ge_cache_key=ge_cache_key,
-                        seed=seed,
-                        speed=speed,
-                        chunk_length=chunk_length,
-                        overlap_length=overlap_length,
-                        top_k=top_k,
-                        top_p=top_p,
-                        temperature=temperature,
-                        repetition_penalty=repetition_penalty,
-                        noise_scale=noise_scale,
-                        cancel_check=lambda rid=req_id: _is_req_cancelled(rid),
-                        emit_chunk=_emit,
-                    )
-                    summary.update(
-                        {
-                            "seed": seed,
-                            "top_k": top_k,
-                            "top_p": top_p,
-                            "temperature": temperature,
-                            "repetition_penalty": repetition_penalty,
-                            "noise_scale": noise_scale,
-                        }
-                    )
-                    write_ipc_frame(
-                        out_stream,
-                        out_lock,
-                        {"type": "done", "req_id": req_id, **summary},
-                    )
-            else:
-                write_ipc_frame(
-                    out_stream,
-                    out_lock,
-                    {"type": "error", "req_id": req_id, "error": f"未知指令：{cmd!r}"},
-                )
-        except Exception as exc:
-            write_ipc_frame(
-                out_stream,
-                out_lock,
-                {
-                    "type": "error",
-                    "req_id": req_id,
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
+            _dispatch_worker_ipc_request(
+                holder,
+                hdr,
+                payload,
+                out_stream=out_stream,
+                out_lock=out_lock,
+                is_req_cancelled=_is_req_cancelled,
             )
         finally:
             if req_id:

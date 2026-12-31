@@ -184,6 +184,8 @@ def _verify_artifact(
             f"自定义源缺少对应的 SHA-256 校验值：{path.name}。",
             code="missing_sha256",
         )
+    if cancel_event is not None and cancel_event.is_set():
+        raise ResumableDownloadCancelled("已取消校验，已保留已下载进度。")
     if not verify_hashes and not expected_clean:
         return actual_size, ""
     actual_sha = _sha256_file(path, cancel_event=cancel_event)
@@ -716,6 +718,20 @@ def download_file_resumable(
 
                             if progress_callback is not None:
                                 progress_callback(label, received, total, redacted)
+                            if cancel_event is not None and cancel_event.is_set():
+                                _write_resume_state(
+                                    state_path,
+                                    url=url,
+                                    expected_size=pinned_total,
+                                    expected_sha256=expected_sha_clean,
+                                    total_size=total,
+                                    downloaded_bytes=received,
+                                    etag=resp_etag,
+                                    last_modified=resp_lm,
+                                )
+                                raise ResumableDownloadCancelled(
+                                    f"已取消下载 {label}，已保留续传进度。"
+                                )
 
                             # Guard against prematurely truncated streams while keeping .part for resume.
                             if total > 0 and received < total:
@@ -749,6 +765,10 @@ def download_file_resumable(
                             raise
                         raise ResumableDownloadCorruptError(str(exc)) from exc
 
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise ResumableDownloadCancelled(
+                            f"已取消下载 {label}，已保留续传进度。"
+                        )
                     _replace_with_retry(part_path, dest_path)
                     with contextlib.suppress(OSError):
                         state_path.unlink(missing_ok=True)

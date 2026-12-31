@@ -415,12 +415,14 @@ def run_doctor(
     priv_py_status = str((voice_env_info.get("private_python") or {}).get("status") or "unverified")
     overall_status = str(voice_env_info.get("overall_status") or "unverified")
     active_tier_status = overall_status
+    active_tier_backend = ""
     if active_tier is not None and str(active_tier).strip():
         tiers_map = voice_env_info.get("tiers")
         if isinstance(tiers_map, dict):
             tier_entry = tiers_map.get(str(active_tier).strip().lower())
             if isinstance(tier_entry, dict) and tier_entry.get("status"):
                 active_tier_status = str(tier_entry["status"])
+                active_tier_backend = str(tier_entry.get("backend") or "")
 
     private_py_pass = priv_py_status == STATUS_PASS
     effective_gate_ready = bool(
@@ -453,6 +455,8 @@ def run_doctor(
     tts_info["private_python_status"] = priv_py_status
     tts_info["effective_gate_status"] = effective_gate_status
     tts_info["effective_gate_ready"] = effective_gate_ready
+    tts_info["active_tier_backend"] = active_tier_backend
+    tts_info["ready_tiers"] = list(voice_env_info.get("ready_tiers") or [])
     if rt_blocked:
         tts_info["ready"] = False
         blocked_msg = (

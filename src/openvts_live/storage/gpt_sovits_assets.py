@@ -961,6 +961,181 @@ def probe_gpt_sovits_python_runtime(
     return result
 
 
+def _resolve_stamp_bases(
+    root: Path,
+    *,
+    install_root: str | Path | None = None,
+    data_dir: str | Path | None = None,
+) -> dict[str, Path | None]:
+    """Derive canonical ``root``, ``data_dir``, and ``install_root`` bases for a GPT-SoVITS stamp."""
+    root_abs = root.expanduser().resolve()
+    rt_dir = root_abs.parent
+    data_path: Path | None = (
+        Path(data_dir).expanduser().resolve()
+        if data_dir is not None and str(data_dir).strip()
+        else None
+    )
+    if data_path is None and (
+        rt_dir.name.lower() == "tts_runtime" or rt_dir.parent.name.lower() == "data"
+    ):
+        data_path = rt_dir.parent
+
+    inst_path: Path | None = (
+        Path(install_root).expanduser().resolve()
+        if install_root is not None and str(install_root).strip()
+        else None
+    )
+    if inst_path is None:
+        if data_path is not None and data_path.name.lower() == "data":
+            inst_path = data_path.parent
+        else:
+            inferred = _infer_app_install_root(rt_dir)
+            if inferred is not None:
+                inst_path = inferred.resolve()
+    return {
+        "root": root_abs,
+        "data_dir": data_path,
+        "install_root": inst_path,
+    }
+
+
+def _is_safe_rel_posix(raw: str) -> bool:
+    s = str(raw or "").strip().replace("\\", "/")
+    if not s or s.startswith("/") or (len(s) >= 2 and s[1] == ":"):
+        return False
+    parts = [p for p in s.split("/") if p]
+    return bool(parts) and all(p not in (".", "..") for p in parts)
+
+
+def _path_is_within(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _encode_stamp_path(
+    raw: str | Path | None,
+    bases: Mapping[str, Path | None],
+) -> tuple[str, str, str]:
+    """Encode a runtime path as ``(external_abs, rel_posix, rel_base)``.
+
+    Paths inside ``root``, ``data_dir``, or ``install_root`` are stored purely
+    as relative POSIX paths (no drive letters or host paths). External overrides
+    outside the install tree are kept in ``external_abs`` with ``rel_base='external'``.
+    """
+    raw_str = str(raw or "").strip()
+    if not raw_str:
+        return "", "", ""
+    if _is_safe_rel_posix(raw_str):
+        return "", raw_str.replace("\\", "/"), "root"
+    cand = Path(raw_str).expanduser().resolve()
+    for base_name in ("root", "data_dir", "install_root"):
+        base_dir = bases.get(base_name)
+        if base_dir is None:
+            continue
+        try:
+            rel = cand.relative_to(base_dir.resolve()).as_posix()
+        except ValueError:
+            continue
+        if rel and rel != ".":
+            return "", rel, base_name
+    return raw_str, "", "external"
+
+
+def _remap_legacy_portable_path(
+    raw_abs: str,
+    bases: Mapping[str, Path | None],
+    *,
+    expect_dir: bool,
+) -> Path | None:
+    """Remap a legacy stamp's absolute path onto the relocated install tree when layout matches."""
+    norm = str(raw_abs or "").strip().replace("\\", "/")
+    if not norm:
+        return None
+    raw_path = Path(raw_abs).expanduser()
+    # If the recorded path already points inside the current install/root tree, keep exact comparison.
+    for base_key in ("root", "data_dir", "install_root"):
+        b = bases.get(base_key)
+        if b is not None and _path_is_within(raw_path, b):
+            return None
+
+    low = norm.lower()
+    anchor_rules: tuple[tuple[str, str, str], ...] = (
+        ("/data/tts_runtime/gpt_sovits_v2proplus/", "root", ""),
+        ("/gpt_sovits_v2proplus/", "root", ""),
+        ("/runtime/python/", "install_root", "runtime/python/"),
+        ("/python_embeded/", "install_root", "python_embeded/"),
+        ("/data/tts_runtime/", "data_dir", "tts_runtime/"),
+    )
+    for marker, base_key, prefix in anchor_rules:
+        idx = low.rfind(marker)
+        if idx < 0:
+            continue
+        suffix = norm[idx + len(marker) :].strip("/")
+        if not suffix:
+            continue
+        rel_cand = f"{prefix}{suffix}" if prefix else suffix
+        if not _is_safe_rel_posix(rel_cand):
+            continue
+        base_dir = bases.get(base_key)
+        if base_dir is None:
+            continue
+        mapped = (base_dir / rel_cand).resolve()
+        if not _path_is_within(mapped, base_dir):
+            continue
+        if (mapped.is_dir() if expect_dir else mapped.is_file()):
+            return mapped
+    return None
+
+
+def _decode_stamp_path(
+    raw_abs: str,
+    raw_rel: str,
+    raw_base: str,
+    bases: Mapping[str, Path | None],
+    *,
+    expect_dir: bool,
+) -> Path | None:
+    """Resolve a portable relative or legacy absolute stamp path against current bases."""
+    rel = str(raw_rel or "").strip().replace("\\", "/")
+    base_key = str(raw_base or "").strip().lower()
+    if base_key != "external" and rel and _is_safe_rel_posix(rel):
+        ordered_bases: list[Path] = []
+        if base_key in bases and bases[base_key] is not None:
+            ordered_bases.append(bases[base_key])  # type: ignore[arg-type]
+        for fallback_key in ("root", "data_dir", "install_root"):
+            b = bases.get(fallback_key)
+            if b is not None and b not in ordered_bases:
+                ordered_bases.append(b)
+        for base_dir in ordered_bases:
+            cand = (base_dir / rel).resolve()
+            if _path_is_within(cand, base_dir):
+                return cand
+
+    raw_str = str(raw_abs or "").strip()
+    if not raw_str:
+        return None
+    if _is_safe_rel_posix(raw_str):
+        low = raw_str.replace("\\", "/").lower()
+        preferred = (
+            ("install_root", "root", "data_dir")
+            if low.startswith(("runtime/", "python_embeded/"))
+            else ("root", "data_dir", "install_root")
+        )
+        for key in preferred:
+            b = bases.get(key)
+            if b is not None:
+                cand = (b / raw_str).resolve()
+                if _path_is_within(cand, b):
+                    return cand
+    remapped = _remap_legacy_portable_path(raw_str, bases, expect_dir=expect_dir)
+    if remapped is not None:
+        return remapped
+    return Path(raw_str)
+
+
 def write_gpt_sovits_ready_stamp(
     root_dir: str | Path,
     *,
@@ -973,9 +1148,14 @@ def write_gpt_sovits_ready_stamp(
     python_exe: str = "",
     pydeps_dir: str = "",
     code_dir: str = "",
+    install_root: str | Path | None = None,
+    data_dir: str | Path | None = None,
 ) -> Path:
-    """Atomically write a portable ``.gpt_sovits_ready.json`` (relative paths only).
+    """Atomically write a portable ``.gpt_sovits_ready.json`` (relative paths for in-tree assets).
 
+    In-tree paths (under ``root_dir``, ``data_dir``, or ``install_root``) are
+    encoded strictly as relative POSIX paths so copying/moving the installation
+    directory to another drive works out-of-the-box without absolute-path lock-in.
     Does not fabricate upstream ``code_commit`` when callers have not verified
     it against the selected source directory.
     """
@@ -983,18 +1163,28 @@ def write_gpt_sovits_ready_stamp(
     root.mkdir(parents=True, exist_ok=True)
     stamp_path = root / GPT_SOVITS_READY_STAMP_NAME
     clean_digests = {str(k): str(v).lower() for k, v in (digests or {}).items() if v}
+    bases = _resolve_stamp_bases(root, install_root=install_root, data_dir=data_dir)
+    py_ext, py_rel, py_base = _encode_stamp_path(python_exe, bases)
+    deps_ext, deps_rel, deps_base = _encode_stamp_path(pydeps_dir, bases)
+    code_ext, code_rel_enc, code_base = _encode_stamp_path(code_dir, bases)
+    eff_code_rel = code_rel_enc if code_rel_enc else str(code_rel_dir).replace("\\", "/")
     payload = {
         "schema_version": GPT_SOVITS_READY_SCHEMA_VERSION,
         "engine_family": GPT_SOVITS_ENGINE_FAMILY,
         "weights_rel_dir": str(weights_rel_dir).replace("\\", "/"),
-        "code_rel_dir": str(code_rel_dir).replace("\\", "/"),
+        "code_rel_dir": eff_code_rel,
+        "code_rel_base": code_base,
         "source_repo": str(source_repo),
         "source_revision": str(source_revision),
         "code_commit": str(code_commit or "").strip(),
         "digests": clean_digests,
-        "python_exe": str(python_exe or ""),
-        "pydeps_dir": str(pydeps_dir or ""),
-        "code_dir": str(code_dir or ""),
+        "python_exe": py_ext,
+        "python_exe_rel": py_rel,
+        "python_exe_base": py_base,
+        "pydeps_dir": deps_ext,
+        "pydeps_rel_dir": deps_rel,
+        "pydeps_rel_base": deps_base,
+        "code_dir": code_ext,
         "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
     encoded = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
@@ -1046,19 +1236,39 @@ def remove_stale_gpt_sovits_ready_stamp(root_dir: str | Path) -> bool:
     if data is None:
         stamp_path.unlink(missing_ok=True)
         return True
-    recorded_py = str(data.get("python_exe") or "").strip()
-    recorded_deps = str(data.get("pydeps_dir") or "").strip() or None
-    recorded_code = str(data.get("code_dir") or "").strip() or None
-    if recorded_py:
-        py_path = Path(recorded_py)
+    bases = _resolve_stamp_bases(root)
+    py_path = _decode_stamp_path(
+        str(data.get("python_exe") or ""),
+        str(data.get("python_exe_rel") or ""),
+        str(data.get("python_exe_base") or ""),
+        bases,
+        expect_dir=False,
+    )
+    deps_path = _decode_stamp_path(
+        str(data.get("pydeps_dir") or ""),
+        str(data.get("pydeps_rel_dir") or ""),
+        str(data.get("pydeps_rel_base") or ""),
+        bases,
+        expect_dir=True,
+    )
+    code_path = _decode_stamp_path(
+        str(data.get("code_dir") or ""),
+        str(data.get("code_rel_dir") or ""),
+        str(data.get("code_rel_base") or ""),
+        bases,
+        expect_dir=True,
+    )
+    if py_path is not None:
         if not py_path.is_file():
             stamp_path.unlink(missing_ok=True)
             return True
-        py_probe = probe_gpt_sovits_python_runtime(py_path, pydeps_dir=recorded_deps, use_cache=False)
+        py_probe = probe_gpt_sovits_python_runtime(
+            py_path, pydeps_dir=deps_path, use_cache=False
+        )
         if not py_probe.get("python_ready"):
             stamp_path.unlink(missing_ok=True)
             return True
-    cdir = Path(recorded_code) if recorded_code else (root / GPT_SOVITS_CODE_SUBDIR)
+    cdir = code_path if code_path is not None else (root / GPT_SOVITS_CODE_SUBDIR)
     code_ok, _ = verify_lean_code_dir(cdir)
     if not code_ok:
         stamp_path.unlink(missing_ok=True)
@@ -1192,22 +1402,41 @@ def gpt_sovits_runtime_status(
                 if verify_sha256 and digests.get(rel) and recorded != digests.get(rel):
                     stamp_valid = False
                     break
-        recorded_py = str(stamp.get("python_exe") or "").strip()
-        if stamp_valid and recorded_py and _norm_p(recorded_py) != _norm_p(py_exe):
+        bases = _resolve_stamp_bases(root)
+        recorded_py = _decode_stamp_path(
+            str(stamp.get("python_exe") or ""),
+            str(stamp.get("python_exe_rel") or ""),
+            str(stamp.get("python_exe_base") or ""),
+            bases,
+            expect_dir=False,
+        )
+        if stamp_valid and recorded_py is not None and _norm_p(recorded_py) != _norm_p(py_exe):
             stamp_valid = False
-        if (
-            stamp_valid
-            and "pydeps_dir" in stamp
-            and _norm_p(stamp.get("pydeps_dir")) != _norm_p(deps_dir)
-        ):
-            stamp_valid = False
-        if (
-            stamp_valid
-            and "code_dir" in stamp
-            and str(stamp.get("code_dir") or "").strip()
-            and _norm_p(stamp.get("code_dir")) != _norm_p(cdir)
-        ):
-            stamp_valid = False
+        has_pydeps_field = "pydeps_dir" in stamp or "pydeps_rel_dir" in stamp
+        if stamp_valid and has_pydeps_field:
+            recorded_deps = _decode_stamp_path(
+                str(stamp.get("pydeps_dir") or ""),
+                str(stamp.get("pydeps_rel_dir") or ""),
+                str(stamp.get("pydeps_rel_base") or ""),
+                bases,
+                expect_dir=True,
+            )
+            if _norm_p(recorded_deps) != _norm_p(deps_dir):
+                stamp_valid = False
+        has_explicit_code_binding = bool(
+            str(stamp.get("code_dir") or "").strip()
+            or str(stamp.get("code_rel_base") or "").strip()
+        )
+        if stamp_valid and has_explicit_code_binding:
+            recorded_code = _decode_stamp_path(
+                str(stamp.get("code_dir") or ""),
+                str(stamp.get("code_rel_dir") or ""),
+                str(stamp.get("code_rel_base") or ""),
+                bases,
+                expect_dir=True,
+            )
+            if recorded_code is not None and _norm_p(recorded_code) != _norm_p(cdir):
+                stamp_valid = False
 
     # In fast probe mode, a stale/mismatched ready stamp MUST block ready=True.
     # In strict full re-verification mode (verify_sha256=True AND check_python_deps=True),

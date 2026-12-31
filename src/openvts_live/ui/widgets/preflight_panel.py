@@ -1655,7 +1655,7 @@ class PreflightCheckPanel(QWidget):
             self.summary_label.setText("检查没完成，请稍后再试")
 
     def _on_worker_snapshot(self, gen: int, snapshot: object) -> None:
-        if gen != self._recheck_gen:
+        if getattr(self, "_closed", False) or gen != self._recheck_gen:
             return
         self._worker = None
         self.recheck_btn.setEnabled(True)
@@ -1972,6 +1972,7 @@ class PreflightCheckPanel(QWidget):
         return dict(results)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
         self.shutdown_worker()
         super().closeEvent(event)
 

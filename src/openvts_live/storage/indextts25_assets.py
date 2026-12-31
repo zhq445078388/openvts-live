@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -1792,8 +1793,22 @@ def ensure_indextts25_private_soxr(
     }
 
 
+def _dir_has_entries(path: Path) -> bool:
+    """Return True when ``path`` is an existing directory containing at least one entry."""
+    if not path.is_dir():
+        return False
+    try:
+        return any(path.iterdir())
+    except OSError:
+        return True
+
+
 def _swap_dir_atomic(src_dir: Path, dst_dir: Path, backup_dir: Path) -> bool:
-    """Replace ``dst_dir`` with ``src_dir`` atomically, restoring backup if step 2 fails."""
+    """Replace ``dst_dir`` with ``src_dir`` atomically, restoring backup if step 2 fails.
+
+    If both commit and backup restore fail, raises an ``OSError`` containing the
+    exact preserved ``backup_dir`` path so callers never delete the sole backup.
+    """
     had_old = dst_dir.exists()
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
     if had_old:
@@ -1801,16 +1816,33 @@ def _swap_dir_atomic(src_dir: Path, dst_dir: Path, backup_dir: Path) -> bool:
         _replace_with_retry(dst_dir, backup_dir)
     try:
         _replace_with_retry(src_dir, dst_dir)
-    except Exception:
+    except Exception as commit_exc:
         if had_old and backup_dir.exists() and not dst_dir.exists():
-            with contextlib.suppress(OSError):
+            try:
                 _replace_with_retry(backup_dir, dst_dir)
+            except OSError as restore_exc:
+                logging.getLogger(__name__).error(
+                    "IndexTTS 2.5 atomic dir swap failed (%s) and backup restore failed (%s); "
+                    "preserving backup at %s (target=%s)",
+                    commit_exc,
+                    restore_exc,
+                    backup_dir,
+                    dst_dir,
+                )
+                raise OSError(
+                    f"提交目录失败（{commit_exc}），且复原旧备份失败（{restore_exc}）；"
+                    f"已保留旧资产备份于：{backup_dir}（原目标：{dst_dir}）"
+                ) from commit_exc
         raise
     return had_old
 
 
 def _swap_file_atomic(src_file: Path, dst_file: Path, backup_file: Path) -> bool:
-    """Replace ``dst_file`` with ``src_file`` atomically, restoring backup if step 2 fails."""
+    """Replace ``dst_file`` with ``src_file`` atomically, restoring backup if step 2 fails.
+
+    If both commit and backup restore fail, raises an ``OSError`` containing the
+    exact preserved ``backup_file`` path so callers never delete the sole backup.
+    """
     had_old = dst_file.is_file()
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     if had_old:
@@ -1818,10 +1850,23 @@ def _swap_file_atomic(src_file: Path, dst_file: Path, backup_file: Path) -> bool
         _replace_with_retry(dst_file, backup_file)
     try:
         _replace_with_retry(src_file, dst_file)
-    except Exception:
+    except Exception as commit_exc:
         if had_old and backup_file.exists() and not dst_file.exists():
-            with contextlib.suppress(OSError):
+            try:
                 _replace_with_retry(backup_file, dst_file)
+            except OSError as restore_exc:
+                logging.getLogger(__name__).error(
+                    "IndexTTS 2.5 atomic file swap failed (%s) and backup restore failed (%s); "
+                    "preserving backup at %s (target=%s)",
+                    commit_exc,
+                    restore_exc,
+                    backup_file,
+                    dst_file,
+                )
+                raise OSError(
+                    f"提交文件失败（{commit_exc}），且复原旧备份失败（{restore_exc}）；"
+                    f"已保留旧资产备份于：{backup_file}（原目标：{dst_file}）"
+                ) from commit_exc
         raise
     return had_old
 
@@ -1861,6 +1906,7 @@ def install_indextts25_assets(
 
     swapped: list[tuple[Path, Path, bool]] = []
     install_committed = False
+    preserve_backup_root = False
     try:
         offline_root = Path(cfg.offline_dir).expanduser().resolve() if cfg.offline_dir else None
         model_fname = _validate_safe_filename(cfg.model_filename)
@@ -2249,22 +2295,56 @@ def install_indextts25_assets(
         _atomic_write_json(indextts25_ready_stamp_path(runtime_dir), stamp_payload)
         install_committed = True
         return indextts25_runtime_status(runtime_dir, backend=cfg.backend)
-    except Exception:
+    except Exception as exc:
         # Roll back any committed entries so the prior working install & ready.json remain intact.
+        # Never discard backup_root if ANY old asset could not be restored to its original path.
+        unrestored: list[tuple[Path, Path, str]] = []
         for dst_path, bak_path, had_old in reversed(swapped):
-            with contextlib.suppress(OSError):
+            try:
                 if dst_path.is_dir():
-                    shutil.rmtree(dst_path, ignore_errors=True)
-                elif dst_path.is_file():
+                    shutil.rmtree(dst_path)
+                elif dst_path.is_file() or dst_path.is_symlink():
                     dst_path.unlink(missing_ok=True)
                 if had_old and bak_path.exists():
                     _replace_with_retry(bak_path, dst_path)
+            except OSError as restore_exc:
+                if had_old and bak_path.exists():
+                    preserve_backup_root = True
+                    unrestored.append((dst_path, bak_path, str(restore_exc)))
+                    logging.getLogger(__name__).error(
+                        "IndexTTS 2.5 outer rollback failed to restore %s -> %s (%s); "
+                        "preserving backup directory %s",
+                        bak_path,
+                        dst_path,
+                        restore_exc,
+                        backup_root,
+                    )
+        if _dir_has_entries(backup_root):
+            preserve_backup_root = True
+        if preserve_backup_root:
+            logging.getLogger(__name__).error(
+                "IndexTTS 2.5 install failed (%s) with unrestored backup preserved at %s",
+                exc,
+                backup_root,
+            )
+            if str(backup_root) not in str(exc):
+                detail_items = "; ".join(
+                    f"{bak} -> {dst} ({err})" for dst, bak, err in unrestored
+                )
+                extra = f"（未复原项：{detail_items}）" if detail_items else ""
+                raise OSError(
+                    f"IndexTTS 2.5 安装失败且部分旧资产复原未完成（原错误：{exc}）；"
+                    f"已保留旧资产备份目录于：{backup_root}{extra}"
+                ) from exc
         raise
     finally:
         with contextlib.suppress(OSError):
             shutil.rmtree(staging_root, ignore_errors=True)
-        with contextlib.suppress(OSError):
-            shutil.rmtree(backup_root, ignore_errors=True)
+        if install_committed or (
+            not preserve_backup_root and not _dir_has_entries(backup_root)
+        ):
+            with contextlib.suppress(OSError):
+                shutil.rmtree(backup_root, ignore_errors=True)
         if install_committed:
             with contextlib.suppress(OSError):
                 shutil.rmtree(dl_dir, ignore_errors=True)

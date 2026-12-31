@@ -1000,6 +1000,14 @@ class GptSovitsV2ProPlusEngine:
                             continue
                         ftype = str(hdr.get("type") or "")
                         if ftype == "error":
+                            err_prec = str(hdr.get("precision") or "").strip().lower()
+                            if err_prec in ("fp16", "fp32"):
+                                self._runtime_device_info["precision"] = err_prec
+                                self.precision = err_prec
+                            if hdr.get("fp16_fallback_reason"):
+                                self._runtime_device_info["fp16_fallback_reason"] = str(
+                                    hdr["fp16_fallback_reason"]
+                                )
                             raise RuntimeError(f"GPT-SoVITS 流式合成失败：{hdr.get('error')}")
                         if ftype == "chunk":
                             if _cancelled():
@@ -1252,6 +1260,14 @@ class GptSovitsV2ProPlusEngine:
                 raise RuntimeError("GPT-SoVITS worker 在生成定稿参考音时意外退出。")
             hdr, payload = frame
             if hdr.get("type") == "error":
+                err_prec = str(hdr.get("precision") or "").strip().lower()
+                if err_prec in ("fp16", "fp32"):
+                    self._runtime_device_info["precision"] = err_prec
+                    self.precision = err_prec
+                if hdr.get("fp16_fallback_reason"):
+                    self._runtime_device_info["fp16_fallback_reason"] = str(
+                        hdr["fp16_fallback_reason"]
+                    )
                 raise RuntimeError(f"生成定稿参考音失败：{hdr.get('error')}")
             if hdr.get("type") != "anchor_result":
                 raise RuntimeError(f"GPT-SoVITS worker 返回异常定稿帧：{hdr}")

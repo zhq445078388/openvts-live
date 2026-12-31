@@ -991,11 +991,75 @@ def resolve_cosyvoice3_asset_paths(runtime_dir: str | Path | None) -> dict[str, 
     }
 
 
-def cosyvoice3_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
-    """Return structured, non-GPU readiness status for quantized CosyVoice3 (`high` tier)."""
+def _evaluate_cosyvoice3_hardware_compat(
+    backend: str,
+    *,
+    hardware_report: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Verify whether the current machine's GPU hardware can host ``backend``."""
+    be = str(backend or "vulkan").strip().lower()
+    if be == "cpu":
+        return True, ""
+    try:
+        from openvts_live.storage.hardware import probe_hardware
+
+        hw = dict(hardware_report) if isinstance(hardware_report, Mapping) else probe_hardware()
+    except Exception:
+        return True, ""
+
+    best_gpu = hw.get("best_gpu")
+    adapters = [
+        a
+        for a in (hw.get("adapters") or [])
+        if isinstance(a, Mapping) and not a.get("is_virtual_filtered")
+    ]
+    vendors: set[str] = set()
+    has_discrete = False
+    for a in adapters:
+        if a.get("is_discrete"):
+            has_discrete = True
+            v = str(a.get("vendor") or "").strip().upper()
+            if v:
+                vendors.add(v)
+    if isinstance(best_gpu, Mapping) and not best_gpu.get("is_virtual_filtered"):
+        v = str(best_gpu.get("vendor") or "").strip().upper()
+        if v and (best_gpu.get("is_discrete") or hw.get("gpu_supported")):
+            vendors.add(v)
+        if best_gpu.get("is_discrete") or hw.get("gpu_supported"):
+            has_discrete = True
+    gpu_supported = bool(hw.get("gpu_supported", False))
+
+    if be == "cuda":
+        if "NVIDIA" in vendors:
+            return True, ""
+        return (
+            False,
+            "已安装的 CosyVoice3 CUDA 运行时需要 NVIDIA 显卡，当前机器未检测到可用 NVIDIA GPU（不可按 CUDA 就绪报告）",
+        )
+    if be == "vulkan":
+        if has_discrete or gpu_supported:
+            return True, ""
+        return (
+            False,
+            "已安装的 CosyVoice3 Vulkan GPU 运行时需要独立显卡，当前机器为纯 CPU 环境（不可按 Vulkan GPU 就绪报告）",
+        )
+    return True, ""
+
+
+def cosyvoice3_runtime_status(
+    runtime_dir: str | Path | None,
+    *,
+    hardware_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return structured readiness status for quantized CosyVoice3 (`high` tier)."""
     if not runtime_dir:
         return {
             "ready": False,
+            "files_ready": False,
+            "gpu_backend_compatible": False,
+            "gpu_backend_ready": False,
+            "gpu_incompat_reason": "",
+            "active_backend": "none",
             "engine_family": COSYVOICE3_ENGINE_FAMILY,
             "model_ready": False,
             "frontend_ready": False,
@@ -1047,16 +1111,29 @@ def cosyvoice3_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
         missing.extend(str(m) for m in rt_check.get("missing", ()))
     incompatible_notes.extend(str(x) for x in rt_check.get("incompatible", ()))
 
-    ready = bool(model_ok and frontend_ok and runtime_ok and stamp_ok and not incompatible_notes)
+    files_ready = bool(
+        model_ok and frontend_ok and runtime_ok and stamp_ok and not incompatible_notes
+    )
+    hw_ok, hw_reason = _evaluate_cosyvoice3_hardware_compat(
+        declared_backend, hardware_report=hardware_report
+    )
+    ready = bool(files_ready and hw_ok)
     if ready:
         summary_zh = f"高档语音引擎（CosyVoice3 量化版 · {declared_backend.upper()}）已就绪"
     elif incompatible_notes:
         summary_zh = incompatible_notes[0]
+    elif files_ready and not hw_ok:
+        summary_zh = hw_reason
     else:
         summary_zh = "高档语音引擎（CosyVoice3 量化版）尚未安装"
 
     return {
         "ready": ready,
+        "files_ready": files_ready,
+        "gpu_backend_compatible": hw_ok,
+        "gpu_backend_ready": bool(ready and declared_backend != "cpu"),
+        "gpu_incompat_reason": hw_reason,
+        "active_backend": declared_backend if ready else ("cpu" if files_ready else "none"),
         "engine_family": COSYVOICE3_ENGINE_FAMILY,
         "runtime_dir": str(Path(runtime_dir).expanduser()),
         "cosyvoice3_dir": str(paths["root"]),

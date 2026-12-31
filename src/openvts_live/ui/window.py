@@ -3514,6 +3514,7 @@ class OpenVTSMainWindow(FluentWindow):
             lambda pid, key, d=dialog: self._on_preflight_llm_quick_config(pid, key, d)
         )
         dialog.llm_probe_finished.connect(self.home_page.on_llm_probe_changed)
+        self._clear_startup_preflight_pending()
         self._open_preflight_dialog = dialog
         if exec_dialog:
             try:
@@ -3615,6 +3616,23 @@ class OpenVTSMainWindow(FluentWindow):
             state, reason, checked_at = get_llm_probe_info(self.repo, cfg)
             rv.set_llm_status(state, reason, checked_at=checked_at)
 
+    def _clear_startup_preflight_pending(
+        self, dialog: PreflightDialog | None = None
+    ) -> None:
+        pending = getattr(self, "_startup_preflight_pending", None)
+        if dialog is not None and pending is not dialog:
+            return
+        conn = getattr(self, "_startup_preflight_connection", None)
+        self._startup_preflight_connection = None
+        if conn is not None:
+            sig, slot = conn
+            disconnect_fn = getattr(sig, "disconnect", None)
+            if callable(disconnect_fn):
+                with contextlib.suppress(RuntimeError, TypeError):
+                    disconnect_fn(slot)
+        self._startup_preflight_pending = None
+        self._startup_preflight_pending_token = None
+
     def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
         if getattr(self, "_startup_preflight_shown", False):
             return None
@@ -3630,17 +3648,47 @@ class OpenVTSMainWindow(FluentWindow):
             self._startup_preflight_shown = True
             dialog.show()
             return dialog
+        token = int(getattr(self, "_startup_preflight_token", 0)) + 1
+        self._startup_preflight_token = token
         self._startup_preflight_pending = dialog
-        snapshot_signal.connect(
-            lambda _gen, ready, d=dialog: self._on_startup_preflight_snapshot(d, bool(ready))
-        )
+        self._startup_preflight_pending_token = token
+
+        def _on_first_snapshot(
+            _gen: int,
+            ready: bool,
+            d: PreflightDialog = dialog,
+            tok: int = token,
+        ) -> None:
+            self._on_startup_preflight_snapshot(d, bool(ready), token=tok)
+
+        self._startup_preflight_connection = (snapshot_signal, _on_first_snapshot)
+        snapshot_signal.connect(_on_first_snapshot)
+        finished_sig = getattr(dialog, "finished", None)
+        if finished_sig is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                finished_sig.connect(
+                    lambda _res=0, d=dialog: self._clear_startup_preflight_pending(d)
+                )
         return dialog
 
     def _on_startup_preflight_snapshot(
-        self, dialog: PreflightDialog, ready: bool
+        self,
+        dialog: PreflightDialog,
+        ready: bool,
+        *,
+        token: int | None = None,
     ) -> None:
-        if getattr(self, "_startup_preflight_pending", None) is dialog:
-            self._startup_preflight_pending = None
+        pending = getattr(self, "_startup_preflight_pending", None)
+        if pending is None or pending is not dialog:
+            return
+        pending_token = getattr(self, "_startup_preflight_pending_token", None)
+        if token is not None and pending_token is not None and token != pending_token:
+            return
+        current_open = getattr(self, "_open_preflight_dialog", None)
+        if current_open is not None and current_open is not dialog:
+            self._clear_startup_preflight_pending(dialog)
+            return
+        self._clear_startup_preflight_pending(dialog)
         if not _is_qt_alive(dialog):
             return
         if ready:

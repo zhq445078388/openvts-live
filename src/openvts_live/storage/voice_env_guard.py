@@ -1134,6 +1134,7 @@ _PYTHON_PROBE_SCRIPT = (
     "module_paths = {}\n"
     "errors = {}\n"
     "providers = []\n"
+    "torch_gpu = {}\n"
     "for name in mods:\n"
     "    try:\n"
     "        m = importlib.import_module(name)\n"
@@ -1158,12 +1159,55 @@ _PYTHON_PROBE_SCRIPT = (
     "        providers = [str(p) for p in ort.get_available_providers()]\n"
     "except Exception as exc:\n"
     "    errors.setdefault('onnxruntime_providers', f'{type(exc).__name__}: {exc}')\n"
+    "try:\n"
+    "    t_mod = sys.modules.get('torch')\n"
+    "    if t_mod is not None:\n"
+    "        hip_v = str(getattr(getattr(t_mod, 'version', None), 'hip', None) or '')\n"
+    "        cuda_v = str(getattr(getattr(t_mod, 'version', None), 'cuda', None) or '')\n"
+    "        cuda_m = getattr(t_mod, 'cuda', None)\n"
+    "        cuda_ok = bool(cuda_m is not None and callable(getattr(cuda_m, 'is_available', None)) and cuda_m.is_available())\n"
+    "        dev_cnt = 0\n"
+    "        dev_name = ''\n"
+    "        if cuda_ok:\n"
+    "            try:\n"
+    "                dev_cnt = int(cuda_m.device_count())\n"
+    "                if dev_cnt > 0:\n"
+    "                    dev_name = str(cuda_m.get_device_name(0))\n"
+    "            except Exception:\n"
+    "                pass\n"
+    "        dml_ok = False\n"
+    "        try:\n"
+    "            import torch_directml as _dml\n"
+    "            dml_ok = bool(callable(getattr(_dml, 'is_available', None)) and _dml.is_available())\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "        if cuda_ok and hip_v:\n"
+    "            t_be = 'rocm'\n"
+    "        elif cuda_ok:\n"
+    "            t_be = 'cuda'\n"
+    "        elif dml_ok:\n"
+    "            t_be = 'directml'\n"
+    "        else:\n"
+    "            t_be = 'cpu'\n"
+    "        torch_gpu = {\n"
+    "            'available': bool(cuda_ok or dml_ok),\n"
+    "            'backend': t_be,\n"
+    "            'cuda_available': cuda_ok,\n"
+    "            'cuda_version': cuda_v,\n"
+    "            'hip_version': hip_v,\n"
+    "            'device_count': dev_cnt,\n"
+    "            'device_name': dev_name,\n"
+    "            'directml_available': dml_ok,\n"
+    "        }\n"
+    "except Exception as exc:\n"
+    "    torch_gpu = {'available': False, 'backend': 'cpu', 'error': f'{type(exc).__name__}: {exc}'}\n"
     "payload = {\n"
     "    'modules': versions,\n"
     "    'module_files': module_files,\n"
     "    'module_paths': module_paths,\n"
     "    'errors': errors,\n"
     "    'providers': providers,\n"
+    "    'torch_gpu': torch_gpu,\n"
     "    'sys_executable': sys.executable,\n"
     "    'sys_prefix': sys.prefix,\n"
     "    'sys_path': list(sys.path),\n"
@@ -1195,6 +1239,7 @@ def probe_python_runtime(
         "errors": {},
         "sys_path": [],
         "providers": [],
+        "torch_gpu": {},
         "python_exe": str(exe_path),
         "sys_executable": "",
         "sys_prefix": "",
@@ -1303,6 +1348,7 @@ def probe_python_runtime(
     errs_out = dict(parsed.get("errors")) if isinstance(parsed.get("errors"), dict) else {}
     sys_path_out = parsed.get("sys_path") if isinstance(parsed.get("sys_path"), list) else []
     providers_out = parsed.get("providers") if isinstance(parsed.get("providers"), list) else []
+    torch_gpu_out = parsed.get("torch_gpu") if isinstance(parsed.get("torch_gpu"), dict) else {}
 
     origin_errors: dict[str, str] = {}
     if allowed_root_path is not None:
@@ -1342,6 +1388,7 @@ def probe_python_runtime(
             "errors": {str(k): str(v) for k, v in errs_out.items()},
             "sys_path": [str(p) for p in sys_path_out],
             "providers": [str(p) for p in providers_out],
+            "torch_gpu": dict(torch_gpu_out),
             "sys_executable": str(parsed.get("sys_executable") or ""),
             "sys_prefix": str(parsed.get("sys_prefix") or ""),
         }
@@ -1388,11 +1435,54 @@ def _classify_backend_entries(entries: Sequence[Mapping[str, Any]]) -> set[str]:
     return found
 
 
+def _inspect_local_gpu_hardware(
+    hardware_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Summarize the current machine's discrete GPU vendor & TTS GPU support."""
+    try:
+        from openvts_live.storage.hardware import probe_hardware
+
+        hw = dict(hardware_report) if isinstance(hardware_report, Mapping) else probe_hardware()
+    except Exception:
+        hw = {}
+    best_gpu = hw.get("best_gpu")
+    adapters = [
+        a
+        for a in (hw.get("adapters") or [])
+        if isinstance(a, Mapping) and not a.get("is_virtual_filtered")
+    ]
+    vendors: set[str] = set()
+    has_discrete = False
+    for a in adapters:
+        if a.get("is_discrete"):
+            has_discrete = True
+            v = str(a.get("vendor") or "").strip().upper()
+            if v:
+                vendors.add(v)
+    if isinstance(best_gpu, Mapping) and not best_gpu.get("is_virtual_filtered"):
+        v = str(best_gpu.get("vendor") or "").strip().upper()
+        if best_gpu.get("is_discrete") or hw.get("gpu_supported"):
+            has_discrete = True
+            if v:
+                vendors.add(v)
+    gpu_supported = bool(hw.get("gpu_supported", False))
+    return {
+        "report": hw,
+        "gpu_supported": gpu_supported,
+        "gpu_support_reason": str(hw.get("gpu_support_reason") or "").strip(),
+        "has_discrete_gpu": bool(has_discrete or gpu_supported),
+        "has_nvidia": "NVIDIA" in vendors,
+        "has_amd": "AMD" in vendors,
+        "vendors": sorted(vendors),
+    }
+
+
 def evaluate_cosyvoice3_backend(
     status: Mapping[str, Any],
     *,
     requested_backend: str = "vulkan",
     entries: Sequence[Mapping[str, Any]] | None = None,
+    hardware_report: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure evaluation of CosyVoice3 GGML backend readiness (CPU vs Vulkan/CUDA)."""
     req = str(requested_backend or status.get("ggml_backend") or "vulkan").strip().lower()
@@ -1405,6 +1495,7 @@ def evaluate_cosyvoice3_backend(
 
     available: set[str] = set()
     parsed_entries: list[dict[str, str]] = []
+    hw_mismatch_reason = ""
     if entries is not None:
         parsed_entries = [
             {
@@ -1416,12 +1507,25 @@ def evaluate_cosyvoice3_backend(
         ]
         available = _classify_backend_entries(parsed_entries)
     else:
+        hw_info = _inspect_local_gpu_hardware(hardware_report)
         if runtime_ready:
             available.add("cpu")
         if bool(status.get("has_vulkan_dll")):
-            available.add("vulkan")
+            if hw_info["has_discrete_gpu"]:
+                available.add("vulkan")
+            elif req == "vulkan":
+                hw_mismatch_reason = (
+                    "检测到 ggml-vulkan.dll，但当前机器为纯 CPU 环境（无可用独立显卡），"
+                    "不可按 Vulkan GPU 就绪报告。"
+                )
         if bool(status.get("has_cuda_dll")):
-            available.add("cuda")
+            if hw_info["has_nvidia"]:
+                available.add("cuda")
+            elif req == "cuda":
+                hw_mismatch_reason = (
+                    "检测到 ggml-cuda.dll，但当前机器未检测到 NVIDIA 显卡（可能为 AMD 显卡或纯 CPU），"
+                    "不可按 CUDA GPU 就绪报告。"
+                )
 
     avail_sorted = sorted(available)
     base_runtime_present = bool(runtime_ready or available)
@@ -1484,12 +1588,13 @@ def evaluate_cosyvoice3_backend(
             "active_backend": "cpu",
             "available_backends": avail_sorted,
             "entries": parsed_entries,
-            "reason_zh": (
+            "reason_zh": hw_mismatch_reason
+            or (
                 f"请求的 CosyVoice3 {req.upper()} GPU 后端不可用，"
                 "当前仅检测到 CPU 后端（已降级，不可按 GPU 就绪报告）。"
             ),
             "action_zh": (
-                f"请检查显卡驱动并补齐 {req.upper()} GGML 后端 DLL，或显式切换为 CPU 后端。"
+                f"请检查显卡硬件与驱动并补齐适配当前机器的 {req.upper()} GGML 后端，或显式切换为 CPU 后端。"
             ),
         }
 
@@ -2675,6 +2780,7 @@ def _record_deep_probe(
         "origin_errors": dict(probe.get("origin_errors") or {}),
         "errors": dict(probe.get("errors") or {}),
         "providers": list(probe.get("providers") or []),
+        "torch_gpu": dict(probe.get("torch_gpu") or {}),
         "sys_executable": str(probe.get("sys_executable") or ""),
     }
     updated["detail"] = detail
@@ -2697,6 +2803,7 @@ def check_tier_readiness(
     candidate_dirs: Mapping[str, str | Path] | None = None,
     install_root: str | Path | None = None,
     runtime_dir: str | Path | None = None,
+    hardware_report: Mapping[str, Any] | None = None,
     _cached_gsv_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate readiness of one voice tier independently of other tiers."""
@@ -2769,6 +2876,73 @@ def check_tier_readiness(
                 },
             }
         if gsv_ready:
+            if norm == "medium" and req_be != "cpu":
+                hw_info = _inspect_local_gpu_hardware(hardware_report)
+                gpu_hw_error = ""
+                if req_be == "cuda" and not hw_info["has_nvidia"]:
+                    gpu_hw_error = (
+                        "中档配置要求 NVIDIA CUDA，但当前机器未检测到 NVIDIA 显卡"
+                        "（可能为 AMD 显卡或纯 CPU），不可按 CUDA 就绪报告。"
+                    )
+                elif req_be == "rocm" and not hw_info["has_amd"]:
+                    gpu_hw_error = (
+                        "中档配置要求 AMD ROCm，但当前机器未检测到 AMD 显卡"
+                        "（可能为 NVIDIA 显卡或纯 CPU），不可按 ROCm 就绪报告。"
+                    )
+                elif not hw_info["has_discrete_gpu"] or (
+                    not hw_info["gpu_supported"] and req_be != "directml"
+                ):
+                    gpu_hw_error = (
+                        hw_info["gpu_support_reason"]
+                        or "当前机器未检测到受支持的独立显卡（纯 CPU 或不支持的显卡），"
+                        "中档 GPU 加速不可用，不可按 GPU 就绪报告。"
+                    )
+                if gpu_hw_error:
+                    components[0]["status"] = STATUS_DEGRADED
+                    components[0]["backend"] = "cpu"
+                    reasons.append(gpu_hw_error)
+                    actions.append(
+                        "请切回标准档（CPU），或在配备对应显卡的机器上重新安装适配当前显卡的 PyTorch 运行时。"
+                    )
+                    return {
+                        "status": STATUS_DEGRADED,
+                        "tier": norm,
+                        "engine": "gpt_sovits_v2proplus",
+                        "backend": "cpu",
+                        "reasons": reasons,
+                        "actions": actions,
+                        "components": components,
+                        "detail": {
+                            "gpt_sovits": gsv_st,
+                            "language_supported": True,
+                            "jp_unsupported": False,
+                            "requested_backend": req_be,
+                            "gpu_hardware_compatible": False,
+                        },
+                    }
+                resolved_be = req_be
+                if req_be == "auto":
+                    if hw_info["has_amd"] and not hw_info["has_nvidia"]:
+                        resolved_be = "rocm"
+                    elif hw_info["has_nvidia"] and not hw_info["has_amd"]:
+                        resolved_be = "cuda"
+                components[0]["backend"] = resolved_be
+                return {
+                    "status": STATUS_PASS,
+                    "tier": norm,
+                    "engine": "gpt_sovits_v2proplus",
+                    "backend": resolved_be,
+                    "reasons": [],
+                    "actions": [],
+                    "components": components,
+                    "detail": {
+                        "gpt_sovits": gsv_st,
+                        "language_supported": True,
+                        "jp_unsupported": False,
+                        "requested_backend": req_be,
+                        "gpu_hardware_compatible": True,
+                    },
+                }
             return {
                 "status": STATUS_PASS,
                 "tier": norm,
@@ -2781,6 +2955,7 @@ def check_tier_readiness(
                     "gpt_sovits": gsv_st,
                     "language_supported": True,
                     "jp_unsupported": False,
+                    "requested_backend": "cpu" if norm == "low" else req_be,
                 },
             }
         reasons.append(str(gsv_st.get("reason_zh") or "GPT-SoVITS v2ProPlus 运行时未就绪。"))
@@ -2813,6 +2988,7 @@ def check_tier_readiness(
             else _safe_call_gpt_sovits_status(runtime_dir, audio_config=audio_config)
         )
         c3_ready = bool(c3_st.get("ready"))
+        c3_files_ready = bool(c3_st.get("files_ready", c3_ready))
         gpt_anchor_ready = bool(gsv_st.get("ready"))
 
         req_backend = (
@@ -2834,6 +3010,7 @@ def check_tier_readiness(
             backend_eval = evaluate_cosyvoice3_backend(
                 c3_st,
                 requested_backend=req_backend,
+                hardware_report=hardware_report,
             )
         else:
             backend_eval = {
@@ -2850,7 +3027,11 @@ def check_tier_readiness(
             [
                 {
                     "id": "cosyvoice3_gguf",
-                    "status": STATUS_PASS if c3_ready else STATUS_MISSING,
+                    "status": (
+                        str(backend_eval.get("status") or STATUS_PASS)
+                        if c3_files_ready
+                        else STATUS_MISSING
+                    ),
                     "backend": backend_eval.get("active_backend", "none"),
                     "required": True,
                 },
@@ -2864,7 +3045,7 @@ def check_tier_readiness(
             ]
         )
 
-        if not c3_ready:
+        if not c3_files_ready and not c3_ready:
             reasons.append(
                 str(c3_st.get("summary_zh") or "高档语音（CosyVoice3 量化版）尚未安装或组件不完整。")
             )
@@ -3185,11 +3366,11 @@ def _inspect_manifest_state(
                 "schema_version": parsed.get("schema_version"),
                 "error": f"unsafe_path:{key}",
             }
+    from openvts_live.storage.hardware import compute_hardware_fingerprint
+
+    current_hw_fp = compute_hardware_fingerprint()
     stored_hw_fp = str(parsed.get("hardware_fingerprint") or "").strip()
     if stored_hw_fp:
-        from openvts_live.storage.hardware import compute_hardware_fingerprint
-
-        current_hw_fp = compute_hardware_fingerprint()
         if stored_hw_fp != current_hw_fp:
             return {
                 "exists": True,
@@ -3200,7 +3381,48 @@ def _inspect_manifest_state(
                 "error": f"hardware_fingerprint_mismatch:{stored_hw_fp}!={current_hw_fp}",
                 "hardware_fingerprint": stored_hw_fp,
                 "current_hardware_fingerprint": current_hw_fp,
+                "hardware_verified": False,
+                "hardware_fingerprint_missing": False,
             }
+        return {
+            "exists": True,
+            "valid": True,
+            "status": STATUS_PASS,
+            "path": rel_display,
+            "schema_version": parsed.get("schema_version"),
+            "error": "",
+            "hardware_fingerprint": stored_hw_fp,
+            "current_hardware_fingerprint": current_hw_fp,
+            "hardware_verified": True,
+            "hardware_fingerprint_missing": False,
+        }
+
+    # Legacy manifest lacking hardware_fingerprint: never allow it to certify GPU tiers!
+    parsed_tiers = parsed.get("tiers")
+    claims_gpu_ready = False
+    if isinstance(parsed_tiers, Mapping):
+        for gpu_tier_key in ("medium", "high"):
+            t_entry = parsed_tiers.get(gpu_tier_key)
+            if not isinstance(t_entry, Mapping):
+                continue
+            t_status = str(t_entry.get("status") or "").strip().lower()
+            t_backend = str(t_entry.get("backend") or "").strip().lower()
+            if t_status == STATUS_PASS and t_backend not in ("", "cpu", "none"):
+                claims_gpu_ready = True
+                break
+    if claims_gpu_ready:
+        return {
+            "exists": True,
+            "valid": False,
+            "status": STATUS_UNVERIFIED,
+            "path": rel_display,
+            "schema_version": parsed.get("schema_version"),
+            "error": "hardware_fingerprint_missing",
+            "hardware_fingerprint": "",
+            "current_hardware_fingerprint": current_hw_fp,
+            "hardware_verified": False,
+            "hardware_fingerprint_missing": True,
+        }
     return {
         "exists": True,
         "valid": True,
@@ -3208,6 +3430,10 @@ def _inspect_manifest_state(
         "path": rel_display,
         "schema_version": parsed.get("schema_version"),
         "error": "",
+        "hardware_fingerprint": "",
+        "current_hardware_fingerprint": current_hw_fp,
+        "hardware_verified": False,
+        "hardware_fingerprint_missing": True,
     }
 
 
@@ -3486,6 +3712,102 @@ def check_voice_environment(
                             "不要借用开发机 Python。"
                         ),
                     )
+            # For medium GPU tier, importing CPU-only or wrong-vendor PyTorch is NOT GPU-ready.
+            if (
+                tiers["medium"]["status"] == STATUS_PASS
+                and str(tiers["medium"].get("backend") or "").strip().lower() != "cpu"
+            ):
+                med = dict(tiers["medium"])
+                med_detail = dict(med.get("detail") or {})
+                req_med_be = str(
+                    med_detail.get("requested_backend") or med.get("backend") or "auto"
+                ).strip().lower()
+                torch_gpu = gsv_probe.get("torch_gpu")
+                torch_ver_str = str(
+                    (gsv_probe.get("modules") or {}).get("torch") or ""
+                ).strip().lower()
+                gpu_verified = False
+                gpu_fail_reason = ""
+                actual_gpu_be = "cpu"
+                if isinstance(torch_gpu, Mapping) and torch_gpu:
+                    tg_avail = bool(torch_gpu.get("available", False))
+                    tg_be = str(torch_gpu.get("backend") or "cpu").strip().lower()
+                    if req_med_be == "rocm":
+                        if tg_avail and tg_be == "rocm":
+                            gpu_verified = True
+                            actual_gpu_be = "rocm"
+                        else:
+                            gpu_fail_reason = (
+                                "当前应用私有 Python 中的 PyTorch 不支持 AMD ROCm GPU"
+                                f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
+                                "不可按 ROCm 就绪报告。"
+                            )
+                    elif req_med_be == "cuda":
+                        if tg_avail and tg_be == "cuda":
+                            gpu_verified = True
+                            actual_gpu_be = "cuda"
+                        else:
+                            gpu_fail_reason = (
+                                "当前应用私有 Python 中的 PyTorch 不支持 NVIDIA CUDA GPU"
+                                f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
+                                "不可按 CUDA 就绪报告。"
+                            )
+                    elif req_med_be == "directml":
+                        if tg_avail and tg_be == "directml":
+                            gpu_verified = True
+                            actual_gpu_be = "directml"
+                        else:
+                            gpu_fail_reason = (
+                                "当前应用私有 Python 中的 PyTorch 不支持 DirectML GPU，"
+                                "不可按 DirectML 就绪报告。"
+                            )
+                    else:  # auto
+                        if tg_avail and tg_be in ("rocm", "cuda", "directml"):
+                            gpu_verified = True
+                            actual_gpu_be = tg_be
+                        else:
+                            gpu_fail_reason = (
+                                "当前应用私有 Python 中的 PyTorch 仅具备 CPU 能力"
+                                f"（实测后端={tg_be}，torch={torch_ver_str or 'unknown'}），"
+                                "中档 GPU 加速不可用，不可按 GPU 就绪报告。"
+                            )
+                elif "+cpu" in torch_ver_str or (
+                    torch_ver_str
+                    and not any(tok in torch_ver_str for tok in ("+cu", "+rocm", "+hip"))
+                ):
+                    gpu_fail_reason = (
+                        f"当前应用私有 Python 安装的是纯 CPU 版 PyTorch（{torch_ver_str}），"
+                        "中档 GPU 加速不可用，不可按 GPU 就绪报告。"
+                    )
+                else:
+                    gpu_verified = True
+                    actual_gpu_be = str(med.get("backend") or req_med_be)
+
+                if gpu_verified:
+                    med["backend"] = actual_gpu_be
+                    med_detail["gpu_runtime_verified"] = True
+                    comps = [dict(c) for c in (med.get("components") or [])]
+                    if comps:
+                        comps[0]["backend"] = actual_gpu_be
+                    med["components"] = comps
+                    med["detail"] = med_detail
+                    tiers["medium"] = med
+                else:
+                    med["status"] = STATUS_DEGRADED
+                    med["backend"] = "cpu"
+                    med["reasons"] = [*list(med.get("reasons") or []), gpu_fail_reason]
+                    med["actions"] = [
+                        *list(med.get("actions") or []),
+                        "请在应用私有语音运行时中安装适配本机显卡的 GPU 版 PyTorch，或切回标准档（CPU）。",
+                    ]
+                    med_detail["gpu_runtime_verified"] = False
+                    comps = [dict(c) for c in (med.get("components") or [])]
+                    if comps:
+                        comps[0]["status"] = STATUS_DEGRADED
+                        comps[0]["backend"] = "cpu"
+                    med["components"] = comps
+                    med["detail"] = med_detail
+                    tiers["medium"] = med
 
         # OpenVoice V2 / MeloTTS has been removed; high tier CosyVoice3 uses native C++ GGUF.
 
@@ -3571,6 +3893,60 @@ def check_voice_environment(
             runtime_dir=rt_root,
             install_root=resolved_install,
         )
+        # Reconcile cross-machine hardware fingerprint invalidation or legacy
+        # fingerprint-less manifest with GPU tier readiness (CPU tiers stay independent).
+        if manifest_state.get("exists") and not manifest_state.get("hardware_verified", False):
+            hw_fp_missing = bool(manifest_state.get("hardware_fingerprint_missing", False))
+            fp_reason = (
+                "旧版语音环境清单缺少硬件指纹，GPU 档位不可仅凭本地文件/旧印章直接报就绪，需在本机重新验证。"
+                if hw_fp_missing
+                else "检测到跨机或显卡硬件变更（硬件指纹不匹配），GPU 档位需在本机重新验证或修复后才可启用。"
+            )
+            fp_action = "请运行语音环境修复或在设置页重新校验/安装适配当前显卡的运行时（标准档 CPU 可独立使用）。"
+            has_gpu_tier_installed = False
+            for gpu_tier_name in ("medium", "high"):
+                t_info = tiers.get(gpu_tier_name)
+                if not isinstance(t_info, Mapping):
+                    continue
+                t_status = str(t_info.get("status") or "")
+                t_backend = str(t_info.get("backend") or "").strip().lower()
+                t_detail = t_info.get("detail") or {}
+                req_gpu_be = str(
+                    t_detail.get("requested_backend")
+                    or (t_detail.get("backend_eval") or {}).get("requested_backend")
+                    or t_backend
+                ).strip().lower()
+                if t_status != STATUS_MISSING and req_gpu_be not in ("", "cpu", "none"):
+                    has_gpu_tier_installed = True
+                if t_status != STATUS_PASS or t_backend in ("", "cpu", "none"):
+                    continue
+                # Live deep verification on this machine may confirm GPU runtime capability.
+                live_verified = False
+                if gpu_tier_name == "medium":
+                    live_verified = bool(t_detail.get("gpu_runtime_verified", False))
+                elif gpu_tier_name == "high":
+                    be_eval = t_detail.get("backend_eval") or {}
+                    live_verified = bool(deep and be_eval.get("entries"))
+                if not live_verified:
+                    updated_t = dict(t_info)
+                    updated_t["status"] = STATUS_UNVERIFIED
+                    updated_t["backend"] = "cpu"
+                    updated_t["reasons"] = [*list(updated_t.get("reasons") or []), fp_reason]
+                    updated_t["actions"] = [*list(updated_t.get("actions") or []), fp_action]
+                    upd_detail = dict(t_detail)
+                    upd_detail["hardware_fingerprint_verified"] = False
+                    updated_t["detail"] = upd_detail
+                    comps = [dict(c) for c in (updated_t.get("components") or [])]
+                    if comps:
+                        comps[0]["status"] = STATUS_UNVERIFIED
+                        comps[0]["backend"] = "cpu"
+                    updated_t["components"] = comps
+                    tiers[gpu_tier_name] = updated_t
+            if hw_fp_missing and has_gpu_tier_installed and manifest_state.get("valid", False):
+                manifest_state = dict(manifest_state)
+                manifest_state["valid"] = False
+                manifest_state["status"] = STATUS_UNVERIFIED
+                manifest_state["error"] = "hardware_fingerprint_missing"
     components = _collect_environment_components(
         data_path,
         resolved_install,
@@ -3637,6 +4013,9 @@ def check_voice_environment(
         "deps_root": str(deps_root),
         "private_python": private_python,
         "tiers": tiers,
+        "ready_tiers": ready_tiers,
+        "degraded_tiers": degraded_tiers,
+        "unverified_tiers": unverified_tiers,
         "candidates": candidates,
         "components": components,
         "manifest": manifest_state,
