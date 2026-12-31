@@ -29,6 +29,7 @@ from openvts_live.storage.download_sources import (
     format_probe_best_message,
     format_probe_source_message,
     friendly_source_display_name,
+    install_http_log_redaction_filter,
     redact_source_url,
 )
 
@@ -99,6 +100,8 @@ class SpeedtestSummary:
     reachable_count: int = 0
     origin_order: tuple[str, ...] = ()
     origin_results: tuple[SourceProbeResult, ...] = ()
+    effective_cache_key: str = ""
+    failed_origins: tuple[str, ...] = ()
 
     @property
     def best_display(self) -> str:
@@ -109,6 +112,10 @@ class SpeedtestSummary:
         if self.best is None or not self.best.bytes_per_sec:
             return None
         return int(self.best.bytes_per_sec)
+
+    @property
+    def fastest_url(self) -> str:
+        return self.best.url if self.best is not None else ""
 
     @property
     def ordered_displays(self) -> tuple[str, ...]:
@@ -188,6 +195,58 @@ def _safe_error_text(exc: BaseException) -> str:
     return text[:160]
 
 
+def _default_probe_timeout(connect_timeout: float, read_timeout: float) -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=max(0.05, float(connect_timeout)),
+        read=max(0.05, float(read_timeout)),
+        write=max(0.05, float(read_timeout)),
+        pool=max(0.05, float(connect_timeout)),
+    )
+
+
+def probe_client_factory_for_client(
+    client: httpx.Client | None,
+    *,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> Callable[[], httpx.Client] | None:
+    """Return a disposable per-probe client factory for an injected transport.
+
+    A regular long-lived client owns a connection pool that must not be shared or
+    closed by speedtests, so callers get independent clients in that case. Only
+    lightweight injected transports such as ``MockTransport`` are reused, and
+    each derived client is still closed independently.
+    """
+    if client is None:
+        return None
+    transport = getattr(client, "_transport", None)
+    if transport is None or isinstance(transport, httpx.HTTPTransport):
+        return None
+
+    def _factory() -> httpx.Client:
+        return httpx.Client(
+            transport=transport,
+            follow_redirects=False,
+            timeout=_default_probe_timeout(connect_timeout, read_timeout),
+        )
+
+    return _factory
+
+
+def _validate_probe_redirect_target(
+    target_url: str,
+    *,
+    base_url: str,
+    allow_insecure_http: bool,
+) -> str:
+    validated = _validate_probe_url(target_url, allow_insecure_http=allow_insecure_http)
+    if not allow_insecure_http:
+        from openvts_live.storage.model_downloader import _validate_redirect_target
+
+        _validate_redirect_target(validated, base_url=base_url)
+    return validated
+
+
 def _validate_probe_url(url: str, *, allow_insecure_http: bool) -> str:
     raw = str(url or "").strip()
     if not raw or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
@@ -217,6 +276,67 @@ def _probe_timeout(remaining: float, connect_timeout: float, read_timeout: float
     )
 
 
+class _ActiveProbeResources:
+    """Thread-safe registry so timeout/cancel can close every live probe stream."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._clients: set[httpx.Client] = set()
+        self._responses: set[httpx.Response] = set()
+
+    def register_client(self, client: httpx.Client) -> None:
+        with self._lock:
+            self._clients.add(client)
+
+    def unregister_client(self, client: httpx.Client) -> None:
+        with self._lock:
+            self._clients.discard(client)
+
+    def register_response(self, response: httpx.Response) -> None:
+        with self._lock:
+            self._responses.add(response)
+
+    def unregister_response(self, response: httpx.Response) -> None:
+        with self._lock:
+            self._responses.discard(response)
+
+    def close_all(self) -> None:
+        with self._lock:
+            responses = list(self._responses)
+            clients = list(self._clients)
+            self._responses.clear()
+            self._clients.clear()
+        for response in responses:
+            with contextlib.suppress(Exception):
+                response.close()
+        for client in clients:
+            with contextlib.suppress(Exception):
+                client.close()
+
+
+@contextlib.contextmanager
+def _open_probe_stream(
+    client: httpx.Client,
+    resources: _ActiveProbeResources,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: httpx.Timeout,
+):
+    with client.stream(
+        "GET",
+        url,
+        headers=headers,
+        timeout=timeout,
+        follow_redirects=False,
+    ) as response:
+        resources.register_response(response)
+        try:
+            yield response
+        finally:
+            resources.unregister_response(response)
+
+
 def _probe_one_source(
     url: str,
     *,
@@ -228,9 +348,7 @@ def _probe_one_source(
     deadline: float,
     abort_event: threading.Event,
     client_factory: Callable[[], httpx.Client],
-    close_client: bool,
-    active_clients: set[httpx.Client],
-    active_lock: threading.Lock,
+    resources: _ActiveProbeResources,
 ) -> SourceProbeResult | None:
     """Probe one URL; returns None when aborted by cancel_event."""
     origin = source_origin_key(url)
@@ -240,6 +358,8 @@ def _probe_one_source(
     status_code: int | None = None
     client: httpx.Client | None = None
     try:
+        if abort_event.is_set():
+            raise _ProbeAborted()
         try:
             client = client_factory()
         except Exception as exc:
@@ -250,9 +370,7 @@ def _probe_one_source(
                 error=_safe_error_text(exc),
                 origin=origin,
             )
-        if close_client:
-            with active_lock:
-                active_clients.add(client)
+        resources.register_client(client)
         current_url = url
         for _hop in range(DEFAULT_MAX_REDIRECTS + 1):
             if abort_event.is_set():
@@ -283,22 +401,24 @@ def _probe_one_source(
                 "Accept-Encoding": "identity",
                 "User-Agent": _USER_AGENT,
             }
-            with client.stream(
-                "GET",
+            with _open_probe_stream(
+                client,
+                resources,
                 current_url,
                 headers=headers,
                 timeout=_probe_timeout(remaining, connect_timeout, read_timeout),
-                follow_redirects=False,
             ) as resp:
                 status_code = int(resp.status_code)
                 location = resp.headers.get("location", "")
                 if status_code in (301, 302, 303, 307, 308) and location:
                     next_url = urljoin(str(resp.url), location.strip())
                     try:
-                        current_url = _validate_probe_url(
-                            next_url, allow_insecure_http=allow_insecure_http
+                        current_url = _validate_probe_redirect_target(
+                            next_url,
+                            base_url=str(resp.url),
+                            allow_insecure_http=allow_insecure_http,
                         )
-                    except ValueError as exc:
+                    except Exception as exc:
                         return SourceProbeResult(
                             url=url,
                             display=display,
@@ -334,7 +454,7 @@ def _probe_one_source(
                 except _ProbeAborted:
                     raise
                 except Exception as exc:
-                    if abort_event.is_set():
+                    if abort_event.is_set() and received <= 0:
                         raise _ProbeAborted() from exc
                     if received <= 0:
                         return SourceProbeResult(
@@ -373,18 +493,18 @@ def _probe_one_source(
     except Exception as exc:
         if abort_event.is_set():
             return None
+        error = "测速超时" if time.monotonic() >= deadline else _safe_error_text(exc)
         return SourceProbeResult(
             url=url,
             display=display,
             reachable=False,
             status_code=status_code,
-            error=_safe_error_text(exc),
+            error=error,
             origin=origin,
         )
     finally:
-        if client is not None and close_client:
-            with active_lock:
-                active_clients.discard(client)
+        if client is not None:
+            resources.unregister_client(client)
             with contextlib.suppress(Exception):
                 client.close()
 
@@ -430,8 +550,8 @@ def _rank_probe_results(
 
     def _compare(left: SourceProbeResult, right: SourceProbeResult) -> int:
         if preferred:
-            left_preferred = bool(left.reachable and left.origin in preferred)
-            right_preferred = bool(right.reachable and right.origin in preferred)
+            left_preferred = left.origin in preferred
+            right_preferred = right.origin in preferred
             if left_preferred != right_preferred:
                 return -1 if left_preferred else 1
             if left_preferred and right_preferred:
@@ -449,8 +569,11 @@ def _emit_event(callback: ProbeProgressCallback | None, event: SpeedtestEvent) -
 
 
 def _move_failed_origin(summary: SpeedtestSummary, failed_origin: str) -> SpeedtestSummary:
-    if not failed_origin or failed_origin not in summary.origin_order:
+    if not failed_origin:
         return summary
+    failed_origins = tuple(dict.fromkeys((*summary.failed_origins, failed_origin)))
+    if failed_origin not in summary.origin_order:
+        return replace(summary, failed_origins=failed_origins)
     new_order = tuple(item for item in summary.origin_order if item != failed_origin) + (
         failed_origin,
     )
@@ -462,14 +585,27 @@ def _move_failed_origin(summary: SpeedtestSummary, failed_origin: str) -> Speedt
         by_origin[origin] for origin in new_order if origin in by_origin
     )
     reachable = [item for item in ordered_origin_results if item.reachable]
-    best = reachable[0] if reachable else None
+    rank = {origin: index for index, origin in enumerate(new_order)}
+    updated_results = tuple(
+        sorted(
+            (
+                replace(item, reachable=False) if item.origin == failed_origin else item
+                for item in summary.results
+            ),
+            key=lambda item: rank.get(item.origin, len(rank)),
+        )
+    )
+    best = updated_results[0] if updated_results and reachable else None
     return replace(
         summary,
+        results=updated_results,
+        ordered_urls=tuple(item.url for item in updated_results),
         origin_order=new_order,
         origin_results=ordered_origin_results,
         best=best,
         all_failed=best is None,
         reachable_count=len(reachable),
+        failed_origins=failed_origins,
     )
 
 
@@ -496,18 +632,22 @@ def _cache_hit_summary(
     displays: list[str],
     preferred_origins: set[str],
     callback: ProbeProgressCallback | None,
+    effective_cache_key: str,
 ) -> SpeedtestSummary:
     rank = {origin: index for index, origin in enumerate(cached.origin_order)}
     outcomes = {item.origin: item for item in cached.origin_results}
+    failed_origins = set(cached.failed_origins)
     fallback_rank = len(rank)
     indexed = list(enumerate(urls))
+
+    def _sort_key(pair: tuple[int, str]) -> tuple[int, int, int]:
+        origin = source_origin_key(pair[1])
+        preferred = origin in preferred_origins and origin not in failed_origins
+        return (0 if preferred else 1, rank.get(origin, fallback_rank), pair[0])
+
     ordered = sorted(
         indexed,
-        key=lambda pair: (
-            0 if source_origin_key(pair[1]) in preferred_origins else 1,
-            rank.get(source_origin_key(pair[1]), fallback_rank),
-            pair[0],
-        ),
+        key=_sort_key,
     )
     results: list[SourceProbeResult] = []
     for original_index, url in ordered:
@@ -515,7 +655,15 @@ def _cache_hit_summary(
         display = displays[original_index]
         prior = outcomes.get(origin)
         if prior is not None:
-            results.append(replace(prior, url=url, display=display, origin=origin))
+            results.append(
+                replace(
+                    prior,
+                    url=url,
+                    display=display,
+                    origin=origin,
+                    reachable=bool(prior.reachable and origin not in failed_origins),
+                )
+            )
         else:
             results.append(
                 SourceProbeResult(
@@ -527,8 +675,16 @@ def _cache_hit_summary(
                 )
             )
     reachable = [item for item in results if item.reachable]
-    best = reachable[0] if reachable else None
+    all_failed = not reachable
+    best = None if all_failed or not results else results[0]
     ordered_urls = tuple(item.url for item in results)
+    origin_order: list[str] = []
+    origin_results: list[SourceProbeResult] = []
+    for item in results:
+        origin = item.origin or source_origin_key(item.url)
+        if origin and origin not in origin_order:
+            origin_order.append(origin)
+            origin_results.append(item)
     summary = replace(
         cached,
         results=tuple(results),
@@ -536,10 +692,14 @@ def _cache_hit_summary(
         best=best,
         probed=False,
         used_cache=True,
-        all_failed=not reachable,
+        all_failed=all_failed,
         elapsed_ms=0.0,
         total_count=len(urls),
         reachable_count=len(reachable),
+        origin_order=tuple(origin_order),
+        origin_results=tuple(origin_results),
+        failed_origins=cached.failed_origins,
+        effective_cache_key=effective_cache_key or cached.effective_cache_key,
     )
     if best is not None:
         message = f"沿用已测速线路：{redact_source_url(best.display)}，继续下载…"
@@ -551,6 +711,7 @@ def _cache_hit_summary(
             event="cache_hit",
             total=len(urls),
             done=len(urls),
+            reachable=best is not None and best.reachable,
             best_source=best.display if best is not None else "",
             best_speed_bps=summary.best_speed_bps,
             all_failed=summary.all_failed,
@@ -562,27 +723,15 @@ def _cache_hit_summary(
     return summary
 
 
-def _close_active_clients(
-    active_clients: set[httpx.Client], active_lock: threading.Lock
-) -> None:
-    with active_lock:
-        clients = list(active_clients)
-        active_clients.clear()
-    for client in clients:
-        with contextlib.suppress(Exception):
-            client.close()
-
-
 def _shutdown_executor(
     executor: concurrent.futures.ThreadPoolExecutor,
     futures: Sequence[concurrent.futures.Future[SourceProbeResult | None]],
     *,
     abort_event: threading.Event,
-    active_clients: set[httpx.Client],
-    active_lock: threading.Lock,
+    resources: _ActiveProbeResources,
 ) -> None:
     abort_event.set()
-    _close_active_clients(active_clients, active_lock)
+    resources.close_all()
     for future in futures:
         with contextlib.suppress(Exception):
             future.cancel()
@@ -645,17 +794,24 @@ def race_and_rank_sources(
       returned unchanged (never adds hardcoded sources).
     - Only https sources are probed by default; plain HTTP (including an
       HTTPS->HTTP redirect) is rejected unless allow_insecure_http=True.
+    - Redirect targets use the same private-host guard as downloads unless
+      allow_insecure_http=True explicitly authorizes plain/local sources.
     - cancel_event aborts in-flight probes promptly and raises SpeedtestCancelled.
+    - Every client produced by client_factory is treated as disposable and closed;
+      use probe_client_factory_for_client() when adapting an injected transport.
     - session_cache + cache_key reuses the origin ranking within the same
-      install session without touching disk.
+      install session without touching disk; effective_cache_key reports the key.
     """
+    # Legacy call-signature parameter; probe clients are always disposable now.
+    del close_clients
+    install_http_log_redaction_filter()
     raw_urls = [str(item or "").strip() for item in urls]
     deduped: list[str] = []
     for item in raw_urls:
         if item and item not in deduped:
             deduped.append(item)
     if not deduped:
-        return SpeedtestSummary()
+        return SpeedtestSummary(effective_cache_key=str(cache_key or "").strip())
 
     label_map: dict[str, str] = {}
     if isinstance(labels, Mapping):
@@ -670,6 +826,11 @@ def race_and_rank_sources(
 
     displays = [_display_for(url) for url in deduped]
     total = len(deduped)
+    key = str(cache_key or "").strip()
+    if not key:
+        origins = sorted({source_origin_key(item) for item in deduped if source_origin_key(item)})
+        if origins:
+            key = "origins:" + "|".join(origins)
     if total == 1:
         only = deduped[0]
         result = SourceProbeResult(
@@ -691,6 +852,7 @@ def race_and_rank_sources(
             reachable_count=0,
             origin_order=(result.origin,) if result.origin else (),
             origin_results=(result,),
+            effective_cache_key=key,
         )
 
     if cancel_event is not None and cancel_event.is_set():
@@ -700,11 +862,6 @@ def race_and_rank_sources(
         source_origin_key(item) for item in (preferred_urls or ()) if str(item or "").strip()
     }
 
-    key = str(cache_key or "").strip()
-    if not key and session_cache is not None:
-        origins = sorted({source_origin_key(item) for item in deduped if source_origin_key(item)})
-        if origins:
-            key = "origins:" + "|".join(origins)
     if session_cache is not None and key:
         cached = session_cache.get(key)
         if isinstance(cached, SpeedtestSummary) and cached.origin_order:
@@ -714,25 +871,19 @@ def race_and_rank_sources(
                 displays=displays,
                 preferred_origins=preferred_origins,
                 callback=progress_callback,
+                effective_cache_key=key,
             )
 
     started_wall = time.monotonic()
     deadline = started_wall + max(0.05, float(total_timeout))
     abort_event = threading.Event()
-    active_clients: set[httpx.Client] = set()
-    active_lock = threading.Lock()
-    owns_clients = bool(close_clients or client_factory is None)
+    resources = _ActiveProbeResources()
     if client_factory is None:
 
         def client_factory() -> httpx.Client:  # type: ignore[misc]
             return httpx.Client(
                 follow_redirects=False,
-                timeout=httpx.Timeout(
-                    connect=max(0.05, float(connect_timeout)),
-                    read=max(0.05, float(read_timeout)),
-                    write=max(0.05, float(read_timeout)),
-                    pool=max(0.05, float(connect_timeout)),
-                ),
+                timeout=_default_probe_timeout(connect_timeout, read_timeout),
             )
 
     def _on_probe_done(result: SourceProbeResult, done_count: int) -> None:
@@ -796,9 +947,7 @@ def race_and_rank_sources(
                     deadline=deadline,
                     abort_event=abort_event,
                     client_factory=client_factory,
-                    close_client=owns_clients,
-                    active_clients=active_clients,
-                    active_lock=active_lock,
+                    resources=resources,
                 )
             )
         pending = set(futures)
@@ -810,29 +959,11 @@ def race_and_rank_sources(
                     executor,
                     futures,
                     abort_event=abort_event,
-                    active_clients=active_clients,
-                    active_lock=active_lock,
+                    resources=resources,
                 )
                 raise SpeedtestCancelled("已取消测速下载源。")
             now = time.monotonic()
             if now >= deadline:
-                grace_end = time.monotonic() + 0.35
-                while pending and time.monotonic() < grace_end:
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    grace_wait = max(0.01, min(0.05, grace_end - time.monotonic()))
-                    grace_done, pending = concurrent.futures.wait(
-                        pending,
-                        timeout=grace_wait,
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    for future in grace_done:
-                        result = _collect_probe_future(
-                            future, futures, deduped, displays, collected
-                        )
-                        if result is not None:
-                            completed_count += 1
-                            _on_probe_done(result, completed_count)
                 break
             wait_for = min(0.05, max(0.0, deadline - now))
             done, pending = concurrent.futures.wait(
@@ -852,15 +983,29 @@ def race_and_rank_sources(
                 executor,
                 futures,
                 abort_event=abort_event,
-                active_clients=active_clients,
-                active_lock=active_lock,
+                resources=resources,
             )
             raise SpeedtestCancelled("已取消测速下载源。")
         if pending:
             # Soft deadline reached: stop leftover probes/connections promptly;
             # they are recorded as timeout fallbacks below.
-            abort_event.set()
-            _close_active_clients(active_clients, active_lock)
+            resources.close_all()
+            settle_end = time.monotonic() + 0.2
+            while pending and time.monotonic() < settle_end:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                settled, pending = concurrent.futures.wait(
+                    pending,
+                    timeout=max(0.01, min(0.03, settle_end - time.monotonic())),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in settled:
+                    result = _collect_probe_future(
+                        future, futures, deduped, displays, collected
+                    )
+                    if result is not None:
+                        completed_count += 1
+                        _on_probe_done(result, completed_count)
 
         for index, future in enumerate(futures):
             if index in collected:
@@ -876,8 +1021,7 @@ def race_and_rank_sources(
                     executor,
                     futures,
                     abort_event=abort_event,
-                    active_clients=active_clients,
-                    active_lock=active_lock,
+                    resources=resources,
                 )
                 raise SpeedtestCancelled("已取消测速下载源。")
             url = deduped[index]
@@ -891,6 +1035,7 @@ def race_and_rank_sources(
             completed_count += 1
             _on_probe_done(collected[index], completed_count)
     finally:
+        resources.close_all()
         with contextlib.suppress(Exception):
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -899,7 +1044,8 @@ def race_and_rank_sources(
     if cancel_event is not None and cancel_event.is_set():
         raise SpeedtestCancelled("已取消测速下载源。")
     reachable_count = sum(1 for item in ranked if item.reachable)
-    best = next((item for item in ranked if item.reachable), None)
+    all_failed = reachable_count == 0
+    best = None if all_failed or not ranked else ranked[0]
     origin_order: list[str] = []
     origin_results: list[SourceProbeResult] = []
     for item in ranked:
@@ -907,7 +1053,6 @@ def race_and_rank_sources(
         if origin and origin not in origin_order:
             origin_order.append(origin)
             origin_results.append(item)
-    all_failed = reachable_count == 0
     elapsed_ms = (time.monotonic() - started_wall) * 1000.0
     message = (
         PROBING_ALL_FAILED_ZH
@@ -926,6 +1071,7 @@ def race_and_rank_sources(
         reachable_count=reachable_count,
         origin_order=tuple(origin_order),
         origin_results=tuple(origin_results),
+        effective_cache_key=key,
     )
     if session_cache is not None and key:
         session_cache[key] = summary
@@ -935,7 +1081,7 @@ def race_and_rank_sources(
             event="complete",
             total=total,
             done=total,
-            reachable=best is not None,
+            reachable=best is not None and best.reachable,
             best_source=best.display if best is not None else "",
             best_speed_bps=summary.best_speed_bps,
             all_failed=all_failed,
@@ -957,6 +1103,7 @@ __all__ = [
     "SpeedtestEvent",
     "SpeedtestSummary",
     "SourceProbeResult",
+    "probe_client_factory_for_client",
     "race_and_rank_sources",
     "record_source_failure",
     "source_origin_key",

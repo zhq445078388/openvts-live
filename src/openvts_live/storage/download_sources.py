@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import uuid
@@ -55,6 +57,7 @@ _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|sig|signature|"
     r"sessdata|password|passwd|proxy|credential)=)[^&#\s]+"
 )
+_LOG_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _UNSAFE_SOURCE_RE = re.compile(r"[=\s\x00-\x1f\x7f]")
 
 
@@ -153,6 +156,55 @@ def redact_source_url(value: str | None) -> str:
     clean = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", r"\1 ***", clean)
     clean = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{6,}", "***", clean)
     return clean[:320]
+
+
+def _redact_log_text(value: str) -> str:
+    redacted = _LOG_URL_RE.sub(lambda match: redact_source_url(match.group(0)), value)
+    return redact_source_url(redacted)
+
+
+def _redact_log_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_log_text(value)
+    if isinstance(value, tuple):
+        return tuple(_redact_log_value(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_log_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_log_value(item) for key, item in value.items()}
+    module = type(value).__module__ or ""
+    if module.startswith(("httpx", "httpcore")):
+        return _redact_log_text(str(value))
+    return value
+
+
+class _UrlRedactionFilter(logging.Filter):
+    """Strip credentials and query secrets from HTTP client log records."""
+
+    _openvts_url_redaction_filter = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        with contextlib.suppress(Exception):
+            record.msg = _redact_log_value(record.msg)
+            if record.args:
+                record.args = _redact_log_value(record.args)
+        return True
+
+
+def install_http_log_redaction_filter() -> None:
+    """Install one idempotent redaction filter on HTTP client loggers."""
+    names = {"httpx", "httpcore", "httpcore.connection", "httpcore.http11"}
+    for name, candidate in list(logging.Logger.manager.loggerDict.items()):
+        if name.startswith(("httpx", "httpcore")) and isinstance(candidate, logging.Logger):
+            names.add(name)
+    filter_obj = _UrlRedactionFilter()
+    for name in names:
+        logger = logging.getLogger(name)
+        if not any(
+            getattr(existing, "_openvts_url_redaction_filter", False)
+            for existing in logger.filters
+        ):
+            logger.addFilter(filter_obj)
 
 
 def friendly_source_display_name(url: str | None, label: str = "") -> str:
@@ -587,6 +639,7 @@ __all__ = [
     "format_probe_source_message",
     "format_speed_amount",
     "friendly_source_display_name",
+    "install_http_log_redaction_filter",
     "launcher_prefs_path",
     "normalize_mirror_mode",
     "parse_download_progress_fields",

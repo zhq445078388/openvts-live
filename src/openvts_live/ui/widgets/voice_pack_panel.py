@@ -94,6 +94,7 @@ class _ModelDownloadWorker(QThread):
     """Unparented background worker running the voice pack downloader."""
 
     progress = Signal(str, str, int, int, str)
+    progress_detail = Signal(object)
     completed = Signal(object)
 
     def __init__(
@@ -124,6 +125,7 @@ class _ModelDownloadWorker(QThread):
                 "only": self._only,
                 "cancel_event": self._cancel_event,
                 "progress_callback": self._on_progress,
+                "progress_detail_callback": self._on_progress_detail,
             }
             if not self._probe_tts:
                 dl_kwargs["probe_tts"] = False
@@ -158,6 +160,9 @@ class _ModelDownloadWorker(QThread):
         stage: str,
     ) -> None:
         self.progress.emit(bundle_id, label_zh, done, total, stage)
+
+    def _on_progress_detail(self, detail: object) -> None:
+        self.progress_detail.emit(detail)
 
 
 class VoicePackPanel(QWidget):
@@ -552,6 +557,9 @@ class VoicePackPanel(QWidget):
         worker.finished.connect(lambda w=worker: _ACTIVE_MODEL_WORKERS.discard(w))
         worker.finished.connect(worker.deleteLater)
         worker.progress.connect(self._on_progress)
+        detail_signal = getattr(worker, "progress_detail", None)
+        if detail_signal is not None:
+            detail_signal.connect(self._on_progress_detail)
         worker.completed.connect(self._on_completed)
         self._worker = worker
         worker.start()
@@ -600,6 +608,17 @@ class VoicePackPanel(QWidget):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
             self.progress_label.setText(f"{label_zh}已就绪")
+
+    def _on_progress_detail(self, detail: object) -> None:
+        if not isinstance(detail, dict):
+            return
+        if str(detail.get("stage") or "") != STAGE_PROBING:
+            return
+        message = str(detail.get("message_zh") or "").strip()
+        if not message:
+            return
+        self.progress_bar.setRange(0, 0)
+        self.progress_label.setText(message)
 
     def _on_completed(self, report: object) -> None:
         data = report if isinstance(report, dict) else {}
@@ -658,6 +677,10 @@ class VoicePackPanel(QWidget):
         self._worker = None
         with contextlib.suppress(RuntimeError, TypeError):
             worker.progress.disconnect(self._on_progress)
+        detail_signal = getattr(worker, "progress_detail", None)
+        if detail_signal is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                detail_signal.disconnect(self._on_progress_detail)
         with contextlib.suppress(RuntimeError, TypeError):
             worker.completed.disconnect(self._on_completed)
         with contextlib.suppress(RuntimeError):

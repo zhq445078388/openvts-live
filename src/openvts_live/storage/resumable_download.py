@@ -42,6 +42,7 @@ from openvts_live.storage._io_utils import (
 from openvts_live.storage.download_sources import (
     PROBING_STAGE_TITLE_ZH,
     STAGE_PROBING,
+    install_http_log_redaction_filter,
     redact_source_url,
 )
 from openvts_live.storage.model_downloader import (
@@ -386,6 +387,7 @@ def download_file_resumable(
       before trying the next candidate URL or failing.
     - On network/HTTP errors: keeps ``.part`` + state and tries the next candidate URL.
     """
+    install_http_log_redaction_filter()
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = partial_file_path(dest_path)
@@ -473,27 +475,25 @@ def download_file_resumable(
         with contextlib.suppress(Exception):
             progress_callback(STAGE_PROBING, done, total, message)
 
+    cross_mirror_safe = bool(
+        pinned_total
+        and expected_sha_clean
+        and _HEX64_RE.fullmatch(expected_sha_clean) is not None
+    )
     resume_preferred: list[str] = []
     if part_path.is_file() and part_path.stat().st_size > 0:
         preview_state = _read_state(state_path)
-        cross_mirror_safe = bool(
-            pinned_total
-            and expected_sha_clean
-            and _HEX64_RE.fullmatch(expected_sha_clean) is not None
-        )
         if preview_state is not None and not cross_mirror_safe:
             saved_url = str(preview_state.get("source_url") or "").strip()
             if saved_url in url_list:
                 resume_preferred.append(saved_url)
 
+    effective_cache_key = str(speedtest_cache_key or "").strip()
     if len(url_list) >= 2:
         try:
             summary = race_and_rank_sources(
                 url_list,
-                preferred_urls=tuple(resume_preferred)
-                + tuple(preferred_urls or ())
-                if resume_preferred or preferred_urls
-                else None,
+                preferred_urls=tuple(preferred_urls or ()) or None,
                 cancel_event=cancel_event,
                 allow_insecure_http=allow_insecure_http,
                 connect_timeout=speedtest_connect_timeout,
@@ -505,8 +505,16 @@ def download_file_resumable(
                 progress_callback=_emit_probe_progress,
                 client_factory=client_factory,
             )
+            effective_cache_key = summary.effective_cache_key or effective_cache_key
             if summary.ordered_urls:
-                url_list = list(summary.ordered_urls)
+                ordered = list(summary.ordered_urls)
+                if resume_preferred:
+                    exact_resume = [item for item in resume_preferred if item in url_list]
+                    ordered = exact_resume + [item for item in ordered if item not in exact_resume]
+                for candidate in url_list:
+                    if candidate not in ordered:
+                        ordered.append(candidate)
+                url_list = ordered
         except SpeedtestCancelled as exc:
             raise ResumableDownloadCancelled("已取消测速下载源。") from exc
 
@@ -530,14 +538,25 @@ def download_file_resumable(
 
             redacted = redact_source_url(url)
             state = _read_state(state_path)
+            defer_cleanup = False
             if not _state_compatible_for_resume(
                 state,
                 url=url,
                 expected_size=pinned_total,
                 expected_sha256=expected_sha_clean,
             ):
-                # Incompatible stale state (e.g. different version/hash or unpinned mirror switch).
-                if part_path.exists() or state_path.exists():
+                saved_url = str(state.get("source_url") or "").strip() if state else ""
+                existing_partial_bytes = part_path.stat().st_size if part_path.is_file() else 0
+                if (
+                    not cross_mirror_safe
+                    and state is not None
+                    and existing_partial_bytes > 0
+                    and saved_url != url
+                ):
+                    # Unpinned partial belongs to another exact URL. Keep it until a
+                    # replacement source actually returns a usable download response.
+                    defer_cleanup = True
+                elif part_path.exists() or state_path.exists():
                     cleanup_partial_files(dest_path)
                 state = None
 
@@ -546,7 +565,11 @@ def download_file_resumable(
                     if cancel_event is not None and cancel_event.is_set():
                         raise ResumableDownloadCancelled()
 
-                    existing = part_path.stat().st_size if part_path.is_file() else 0
+                    existing = (
+                        0
+                        if defer_cleanup
+                        else (part_path.stat().st_size if part_path.is_file() else 0)
+                    )
                     if pinned_total is not None and existing > pinned_total:
                         cleanup_partial_files(dest_path)
                         existing = 0
@@ -593,7 +616,8 @@ def download_file_resumable(
                             parsed_cr = _parse_content_range(resp.headers.get("content-range"))
                             if parsed_cr is None:
                                 if restart_attempt == 0:
-                                    cleanup_partial_files(dest_path)
+                                    if not defer_cleanup:
+                                        cleanup_partial_files(dest_path)
                                     state = None
                                     need_restart = True
                                 else:
@@ -604,7 +628,8 @@ def download_file_resumable(
                                 cr_start, cr_end, cr_total = parsed_cr
                                 if cr_start != existing or cr_end < cr_start:
                                     if restart_attempt == 0:
-                                        cleanup_partial_files(dest_path)
+                                        if not defer_cleanup:
+                                            cleanup_partial_files(dest_path)
                                         state = None
                                         need_restart = True
                                     else:
@@ -617,7 +642,8 @@ def download_file_resumable(
                                     and cr_total > 0
                                     and cr_total != pinned_total
                                 ):
-                                    cleanup_partial_files(dest_path)
+                                    if not defer_cleanup:
+                                        cleanup_partial_files(dest_path)
                                     state = None
                                     raise ResumableDownloadCorruptError(
                                         f"远端文件大小不匹配（{label}）：期望 {pinned_total} B，实际 {cr_total} B。"
@@ -646,7 +672,8 @@ def download_file_resumable(
                                         )
                                     ):
                                         if restart_attempt == 0:
-                                            cleanup_partial_files(dest_path)
+                                            if not defer_cleanup:
+                                                cleanup_partial_files(dest_path)
                                             state = None
                                             need_restart = True
                                         else:
@@ -657,7 +684,8 @@ def download_file_resumable(
                             cl_header = resp.headers.get("content-length")
                             resp_len = int(cl_header) if cl_header and cl_header.isdigit() else 0
                             if pinned_total is not None and resp_len > 0 and resp_len != pinned_total:
-                                cleanup_partial_files(dest_path)
+                                if not defer_cleanup:
+                                    cleanup_partial_files(dest_path)
                                 state = None
                                 raise ResumableDownloadCorruptError(
                                     f"远端文件大小不匹配（{label}）：期望 {pinned_total} B，实际 {resp_len} B。"
@@ -680,10 +708,18 @@ def download_file_resumable(
                             if ct.startswith("text/html") and not dest_path.name.lower().endswith(
                                 (".html", ".htm")
                             ):
-                                cleanup_partial_files(dest_path)
+                                if not defer_cleanup:
+                                    cleanup_partial_files(dest_path)
                                 raise ResumableDownloadCorruptError(
                                     f"下载源返回了 HTML 页面而非模型文件（{label}）。"
                                 )
+
+                            if defer_cleanup:
+                                # The replacement source returned a usable response;
+                                # only now replace the old unpinned partial breakpoint.
+                                cleanup_partial_files(dest_path)
+                                state = None
+                                defer_cleanup = False
 
                             # Check disk space again if total was previously unknown.
                             if pinned_total is None and total > 0:
@@ -858,7 +894,7 @@ def download_file_resumable(
                 if not isinstance(exc, ResumableDownloadCorruptError):
                     all_corrupt = False
                 attempt_errors.append(f"{redacted}: {exc}")
-                record_source_failure(session_cache, speedtest_cache_key or None, url)
+                record_source_failure(session_cache, effective_cache_key or None, url)
                 continue
 
     finally:

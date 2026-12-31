@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import logging
 import os
 import tarfile
 import threading
@@ -117,6 +119,86 @@ class _SpeedServer:
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=1.0)
+
+
+class _SlowHeaderServer:
+    """Local server that drips response headers slowly and tracks live handlers."""
+
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, float]] = []
+        self.active = 0
+        self._lock = threading.Lock()
+        self.stop_event = threading.Event()
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path
+                rng = self.headers.get("Range", "")
+                self.close_connection = True
+                with owner._lock:
+                    owner.requests.append((path, rng, time.monotonic()))
+                    owner.active += 1
+                try:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                    self.wfile.flush()
+                    for _ in range(200):
+                        if owner.stop_event.is_set():
+                            return
+                        self.wfile.write(b"a")
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+                finally:
+                    with owner._lock:
+                        owner.active -= 1
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=1.0)
+
+
+def _wait_until(predicate: Any, timeout: float = 1.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def _live_speedtest_threads() -> list[threading.Thread]:
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("openvts-srcspeed") and thread.is_alive()
+    ]
+
+
+def _pump_qt_until(app: Any, predicate: Any, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(predicate())
 
 
 class _SlowProbeStream(httpx.SyncByteStream):
@@ -1244,4 +1326,931 @@ def test_install_worker_translates_probe_progress_into_snapshots(tmp_path: Path)
     assert details[-1].stage.startswith("已选最快源：hf-mirror.com")
     assert details[-1].actual_source == "hf-mirror.com"
     assert legacy[-1][0] == -1
+
+
+# ---------------------------------------------------------------------------
+# 7. D3 regressions: lifecycle, redirect/log safety, resume, cache, summaries
+# ---------------------------------------------------------------------------
+
+
+def _seed_unpinned_partial(
+    dest: Path,
+    prefix: bytes,
+    *,
+    full_size: int,
+    source_url: str,
+    etag: str = '"v1"',
+) -> None:
+    part = rdl.partial_file_path(dest)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(prefix)
+    rdl._write_resume_state(
+        rdl.state_file_path(dest),
+        url=source_url,
+        expected_size=0,
+        expected_sha256="",
+        total_size=full_size,
+        downloaded_bytes=len(prefix),
+        etag=etag,
+        last_modified="",
+    )
+
+
+def test_slow_header_timeout_and_cancel_close_probe_resources(tmp_path: Path) -> None:
+    assert _wait_until(lambda: not _live_speedtest_threads(), 1.0)
+    server = _SlowHeaderServer()
+    try:
+        started = time.monotonic()
+        summary = sst.race_and_rank_sources(
+            [server.base + "/slow-a", server.base + "/slow-b"],
+            allow_insecure_http=True,
+            connect_timeout=1.0,
+            read_timeout=5.0,
+            total_timeout=0.35,
+        )
+        timeout_elapsed = time.monotonic() - started
+        assert summary.all_failed is True
+        assert timeout_elapsed < 0.65
+        assert _wait_until(
+            lambda: server.active == 0 and not _live_speedtest_threads(), 0.8
+        )
+
+        requests_before = len(server.requests)
+        cancel_event = threading.Event()
+
+        def _trigger_cancel() -> None:
+            _wait_until(lambda: len(server.requests) - requests_before >= 2, 1.0)
+            cancel_event.set()
+
+        threading.Thread(target=_trigger_cancel, daemon=True).start()
+        started = time.monotonic()
+        with pytest.raises(rdl.ResumableDownloadCancelled):
+            rdl.download_file_resumable(
+                [server.base + "/slow-c", server.base + "/slow-d"],
+                tmp_path / "cancelled.bin",
+                label="cancelled.bin",
+                expected_size=None,
+                expected_sha256="",
+                allow_insecure_http=True,
+                cancel_event=cancel_event,
+                speedtest_read_timeout=5.0,
+                speedtest_total_timeout=6.0,
+            )
+        cancel_elapsed = time.monotonic() - started
+        assert cancel_elapsed < 0.8
+        new_requests = server.requests[requests_before:]
+        assert new_requests
+        assert all(rng.startswith("bytes=0-") for _path, rng, _ts in new_requests)
+        assert _wait_until(
+            lambda: server.active == 0 and not _live_speedtest_threads(), 0.8
+        )
+        assert not (tmp_path / "cancelled.bin").exists()
+    finally:
+        server.close()
+
+
+def test_model_downloader_probe_factory_does_not_borrow_download_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = md.ModelBundle(
+        bundle_id="factory-check",
+        kind="vad",
+        label_zh="听音识别",
+        target="stt",
+        github_tag="asr-models",
+        github_filename="factory-check.onnx",
+        archive=False,
+        archive_size=4,
+        required_groups=(("factory-check.onnx",),),
+        sha256=_sha(b"data"),
+        hf_repo=None,
+    )
+    monkeypatch.delenv("OPENVTS_GITHUB_MIRROR", raising=False)
+    monkeypatch.setattr(md, "GITHUB_RELEASE_BASE", "https://official.test/releases/download")
+    monkeypatch.setattr(md, "CN_GITHUB_MIRROR_PREFIXES", ("https://mirror.test/",))
+    captured: dict[str, Any] = {}
+
+    def fake_race(urls: Any, **kwargs: Any) -> sst.SpeedtestSummary:
+        captured.update(kwargs)
+        return sst.SpeedtestSummary(ordered_urls=tuple(urls))
+
+    monkeypatch.setattr(md, "race_and_rank_sources", fake_race)
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=b"ok", headers={"content-length": "2"})
+    )
+    with httpx.Client(transport=transport) as client:
+        md._build_source_candidates(bundle, "auto", client=client)
+        factory = captured.get("client_factory")
+        assert callable(factory)
+        first = factory()
+        second = factory()
+        try:
+            assert first is not client and second is not client
+            assert first is not second
+        finally:
+            first.close()
+            second.close()
+        assert client.is_closed is False
+        assert client.get("https://shared.example/ok").status_code == 200
+
+
+def test_gpt_sovits_cancel_during_probe_closes_owned_client_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _CountingClient(httpx.Client):
+        def __init__(self) -> None:
+            super().__init__(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(503)),
+                follow_redirects=True,
+            )
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            super().close()
+
+    created: list[_CountingClient] = []
+
+    def fake_create_http_client(*, allow_insecure_http: bool = False) -> _CountingClient:
+        del allow_insecure_http
+        client = _CountingClient()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(gsi, "_create_http_client", fake_create_http_client)
+    cancel_event = threading.Event()
+    cancel_event.set()
+    with pytest.raises(gsi.GptSovitsInstallCancelled):
+        gsi.download_file_resumable(
+            ["https://a.example/file.bin", "https://b.example/file.bin"],
+            tmp_path / "cancelled.bin",
+            cancel_event=cancel_event,
+            label="cancelled.bin",
+        )
+    assert len(created) == 1
+    assert created[0].close_calls == 1
+    assert created[0].is_closed is True
+
+
+def test_probe_redirect_guard_blocks_private_targets_and_allows_explicit_http() -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        host = request.url.host
+        if host == "public.example":
+            return httpx.Response(
+                302, headers={"location": "https://127.0.0.1/secret"}
+            )
+        if host == "public2.example":
+            return httpx.Response(302, headers={"location": "https://10.0.0.8/secret"})
+        if host == "safe.example":
+            return httpx.Response(302, headers={"location": "https://8.8.8.8/file"})
+        if host == "8.8.8.8":
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-0/1"},
+                content=b"x",
+            )
+        return httpx.Response(503)
+
+    blocked = sst.race_and_rank_sources(
+        ["https://public.example/a", "https://public2.example/b"],
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert blocked.all_failed is True
+    assert not any("127.0.0.1" in url or "10.0.0.8" in url for url in requested)
+
+    allowed_public = sst.race_and_rank_sources(
+        ["https://safe.example/a", "https://dead.example/b"],
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert allowed_public.reachable_count == 1
+    assert any("8.8.8.8" in url for url in requested)
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if request.url.path == "/start":
+            return httpx.Response(307, headers={"location": "/next"})
+        return httpx.Response(
+            206,
+            headers={"content-range": "bytes 0-0/1"},
+            content=b"x",
+        )
+
+    allowed_internal = sst.race_and_rank_sources(
+        ["http://intranet.example/start", "http://intranet2.example/start"],
+        allow_insecure_http=True,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(http_handler)),
+    )
+    assert allowed_internal.reachable_count == 2
+    assert any(url.endswith("/next") for url in requested)
+
+
+def test_httpx_info_logging_redacts_query_tokens_for_probe_and_download(
+    tmp_path: Path,
+) -> None:
+    logger = logging.getLogger("httpx")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setLevel(logging.INFO)
+    original_level = logger.level
+    original_propagate = logger.propagate
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        def probe_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"p" * 131072,
+            )
+
+        sst.race_and_rank_sources(
+            [
+                "https://alpha.example/file.bin?token=secret123",
+                "https://beta.example/file.bin?token=secret456",
+            ],
+            client_factory=lambda: httpx.Client(
+                transport=httpx.MockTransport(probe_handler)
+            ),
+        )
+
+        payload = b"download-secret-test"
+
+        def download_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"content-length": str(len(payload))},
+            )
+
+        rdl.download_file_resumable(
+            ["https://download.example/file.bin?token=secret789"],
+            tmp_path / "logged.bin",
+            label="logged.bin",
+            expected_size=len(payload),
+            expected_sha256=_sha(payload),
+            client_factory=lambda: httpx.Client(
+                transport=httpx.MockTransport(download_handler)
+            ),
+        )
+        logs = stream.getvalue()
+        assert "HTTP Request" in logs
+        for secret in ("secret123", "secret456", "secret789"):
+            assert secret not in logs
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(original_level)
+        logger.propagate = original_propagate
+
+
+def test_unpinned_partial_resumes_exact_original_source_after_probe_timeout(
+    tmp_path: Path,
+) -> None:
+    payload = b"ABCD" * (64 * 1024)
+    prefix = payload[:65536]
+    dest = tmp_path / "resume.bin"
+    original = "https://original.example/model.bin"
+    backup = "https://backup.example/model.bin"
+    _seed_unpinned_partial(dest, prefix, full_size=len(payload), source_url=original)
+    requests: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        requests.append((host, rng, request.headers.get("if-range", "")))
+        if rng == "bytes=0-131071":
+            if host == "original.example":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"b" * 131072,
+            )
+        if host == "original.example":
+            body = payload[len(prefix) :]
+            return httpx.Response(
+                206,
+                headers={
+                    "content-range": f"bytes {len(prefix)}-{len(payload) - 1}/{len(payload)}",
+                    "content-length": str(len(body)),
+                    "etag": '"v1"',
+                },
+                content=body,
+            )
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    src, size, _digest = rdl.download_file_resumable(
+        [original, backup],
+        dest,
+        label="resume.bin",
+        expected_size=None,
+        expected_sha256="",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert src == original
+    assert size == len(payload)
+    assert dest.read_bytes() == payload
+    full_requests = [item for item in requests if not item[1].startswith("bytes=0-131071")]
+    assert full_requests == [("original.example", f"bytes={len(prefix)}-", '"v1"')]
+
+
+def test_unpinned_same_origin_exact_url_wins_over_other_path(tmp_path: Path) -> None:
+    payload = b"WXYZ" * (32 * 1024)
+    prefix = payload[:32768]
+    dest = tmp_path / "same-origin.bin"
+    original = "https://mirror.example/original.bin"
+    alternate = "https://mirror.example/alternate.bin"
+    _seed_unpinned_partial(dest, prefix, full_size=len(payload), source_url=original)
+    requests: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("range", "")
+        requests.append(
+            (request.url.path, rng, request.headers.get("if-range", ""))
+        )
+        if rng == "bytes=0-131071":
+            if request.url.path == "/original.bin":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"a" * 131072,
+            )
+        if request.url.path == "/original.bin":
+            body = payload[len(prefix) :]
+            return httpx.Response(
+                206,
+                headers={
+                    "content-range": f"bytes {len(prefix)}-{len(payload) - 1}/{len(payload)}",
+                    "content-length": str(len(body)),
+                    "etag": '"v1"',
+                },
+                content=body,
+            )
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    src, _size, _digest = rdl.download_file_resumable(
+        [alternate, original],
+        dest,
+        label="same-origin.bin",
+        expected_size=None,
+        expected_sha256="",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert src == original
+    assert dest.read_bytes() == payload
+    full_requests = [item for item in requests if not item[1].startswith("bytes=0-131071")]
+    assert full_requests == [("/original.bin", f"bytes={len(prefix)}-", '"v1"')]
+
+
+def test_unpinned_switch_preserves_original_partial_when_replacement_fails(
+    tmp_path: Path,
+) -> None:
+    payload = b"PQRS" * (16 * 1024)
+    prefix = payload[:16384]
+    dest = tmp_path / "keep-part.bin"
+    original = "https://original.example/keep.bin"
+    backup = "https://backup.example/keep.bin"
+    _seed_unpinned_partial(dest, prefix, full_size=len(payload), source_url=original)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            if host == "backup.example":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-131071/262144"},
+                    content=b"b" * 131072,
+                )
+            return httpx.Response(503)
+        return httpx.Response(503)
+
+    with pytest.raises(rdl.ResumableDownloadError):
+        rdl.download_file_resumable(
+            [original, backup],
+            dest,
+            label="keep-part.bin",
+            expected_size=None,
+            expected_sha256="",
+            client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+    part = rdl.partial_file_path(dest)
+    state_path = rdl.state_file_path(dest)
+    assert part.read_bytes() == prefix
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["source_url"] == original
+
+
+def test_effective_cache_key_is_exposed_for_auto_explicit_and_single() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206,
+            headers={"content-range": "bytes 0-131071/262144"},
+            content=b"x" * 131072,
+        )
+
+    cache: dict[str, Any] = {}
+    auto = sst.race_and_rank_sources(
+        ["https://a.example/f", "https://b.example/f"],
+        session_cache=cache,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert auto.effective_cache_key == "origins:https://a.example|https://b.example"
+    assert auto.effective_cache_key in cache
+
+    explicit = sst.race_and_rank_sources(
+        ["https://a.example/g", "https://b.example/g"],
+        session_cache={},
+        cache_key="explicit-key",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert explicit.effective_cache_key == "explicit-key"
+
+    single = sst.race_and_rank_sources(["https://single.example/file"])
+    assert single.effective_cache_key == "origins:https://single.example"
+
+
+def test_auto_cache_key_demotes_source_that_fails_actual_download(tmp_path: Path) -> None:
+    payload = b"auto-cache-payload"
+    fast = "https://fast.example/a.bin"
+    backup = "https://backup.example/a.bin"
+    probes: list[str] = []
+    full_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            probes.append(host)
+            if host == "backup.example":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-131071/262144"},
+                    stream=_SlowProbeStream(chunks=4, chunk_bytes=32768, delay=0.05),
+                )
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"f" * 131072,
+            )
+        full_hosts.append(host)
+        if host == "fast.example":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    cache: dict[str, Any] = {}
+    transport = httpx.MockTransport(handler)
+    src, _size, _digest = rdl.download_file_resumable(
+        [fast, backup],
+        tmp_path / "one.bin",
+        label="one.bin",
+        expected_size=len(payload),
+        expected_sha256=_sha(payload),
+        session_cache=cache,
+        client_factory=lambda: httpx.Client(transport=transport),
+    )
+    assert src == backup
+    assert len(cache) == 1
+    cached = next(iter(cache.values()))
+    assert isinstance(cached, sst.SpeedtestSummary)
+    assert cached.effective_cache_key.startswith("origins:")
+    assert sst.source_origin_key(fast) in cached.failed_origins
+    assert cached.ordered_urls[0] == backup
+    assert cached.fastest_url == backup
+
+    probes_before = len(probes)
+    full_before = len(full_hosts)
+    fast2 = "https://fast.example/b.bin"
+    backup2 = "https://backup.example/b.bin"
+    src2, _size2, _digest2 = rdl.download_file_resumable(
+        [fast2, backup2],
+        tmp_path / "two.bin",
+        label="two.bin",
+        expected_size=len(payload),
+        expected_sha256=_sha(payload),
+        session_cache=cache,
+        client_factory=lambda: httpx.Client(transport=transport),
+    )
+    assert src2 == backup2
+    assert len(probes) == probes_before
+    assert full_hosts[full_before:] == ["backup.example"]
+
+
+def test_preferred_source_priority_and_actual_failure_demotion_stay_consistent(
+    tmp_path: Path,
+) -> None:
+    payload = b"preferred-cache-payload"
+    custom_a = "https://custom.example/model-a.bin"
+    fast_a = "https://fast.example/model-a.bin"
+    probes: list[str] = []
+    full_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            probes.append(host)
+            if host == "custom.example":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"f" * 131072,
+            )
+        full_hosts.append(host)
+        if host == "custom.example":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    cache: dict[str, Any] = {}
+    transport = httpx.MockTransport(handler)
+    first_events: list[dict[str, Any]] = []
+    src, _size, _digest = rdl.download_file_resumable(
+        [custom_a, fast_a],
+        tmp_path / "preferred-a.bin",
+        label="preferred-a.bin",
+        expected_size=len(payload),
+        expected_sha256=_sha(payload),
+        probe_progress_callback=first_events.append,
+        session_cache=cache,
+        speedtest_cache_key="explicit-custom",
+        preferred_urls=(custom_a,),
+        client_factory=lambda: httpx.Client(transport=transport),
+    )
+    assert src == fast_a
+    assert full_hosts == ["custom.example", "fast.example"]
+    cached = cache["explicit-custom"]
+    assert isinstance(cached, sst.SpeedtestSummary)
+    assert cached.effective_cache_key == "explicit-custom"
+    assert sst.source_origin_key(custom_a) in cached.failed_origins
+    assert cached.ordered_urls[0] == fast_a
+    assert cached.fastest_url == fast_a
+
+    probes_before = len(probes)
+    full_before = len(full_hosts)
+    second_events: list[dict[str, Any]] = []
+    custom_b = "https://custom.example/model-b.bin"
+    fast_b = "https://fast.example/model-b.bin"
+    src2, _size2, _digest2 = rdl.download_file_resumable(
+        [custom_b, fast_b],
+        tmp_path / "preferred-b.bin",
+        label="preferred-b.bin",
+        expected_size=len(payload),
+        expected_sha256=_sha(payload),
+        probe_progress_callback=second_events.append,
+        session_cache=cache,
+        speedtest_cache_key="explicit-custom",
+        preferred_urls=(custom_b,),
+        client_factory=lambda: httpx.Client(transport=transport),
+    )
+    assert src2 == fast_b
+    assert len(probes) == probes_before
+    assert full_hosts[full_before:] == ["fast.example"]
+    cache_events = [event for event in second_events if event.get("event") == "cache_hit"]
+    assert len(cache_events) == 1
+    assert "fast.example" in str(cache_events[0].get("message_zh") or "")
+    assert "custom.example" not in str(cache_events[0].get("message_zh") or "")
+
+
+def test_model_downloader_production_bundles_probe_independently_with_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENVTS_GITHUB_MIRROR", raising=False)
+    monkeypatch.setattr(md, "GITHUB_RELEASE_BASE", "https://official.test/releases/download")
+    monkeypatch.setattr(md, "HF_MIRROR_BASE", "https://hf.test")
+    monkeypatch.setattr(md, "CN_GITHUB_MIRROR_PREFIXES", ("https://mirror.test/",))
+    monkeypatch.setattr(
+        "openvts_live.storage.storage_policy.ensure_storage_ready",
+        lambda *_args, **_kwargs: None,
+    )
+
+    probes: list[tuple[str, str]] = []
+    installs: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            probes.append((url, host))
+            if "sense-voice" in url:
+                if host == "hf.test":
+                    return httpx.Response(
+                        206,
+                        headers={"content-range": "bytes 0-131071/262144"},
+                        content=b"h" * 131072,
+                    )
+                if host == "official.test":
+                    return httpx.Response(
+                        206,
+                        headers={"content-range": "bytes 0-131071/262144"},
+                        stream=_SlowProbeStream(chunks=8, chunk_bytes=16384, delay=0.05),
+                    )
+                return httpx.Response(503)
+            if "silero_vad.onnx" in url:
+                if host == "mirror.test":
+                    return httpx.Response(
+                        206,
+                        headers={"content-range": "bytes 0-131071/262144"},
+                        content=b"v" * 131072,
+                    )
+                return httpx.Response(503)
+            return httpx.Response(503)
+        return httpx.Response(200, content=b"unused")
+
+    def fake_install(
+        bundle: md.ModelBundle,
+        target: Path,
+        downloads: Path,
+        url: str,
+        **_kwargs: Any,
+    ) -> None:
+        del target, downloads
+        installs.append((bundle.bundle_id, url))
+
+    monkeypatch.setattr(md, "_install_from_hf", fake_install)
+    monkeypatch.setattr(md, "_install_from_archive", fake_install)
+    monkeypatch.setattr(md, "_install_single_file", fake_install)
+
+    cache: dict[str, Any] = {}
+    legacy: list[tuple[Any, ...]] = []
+    details: list[dict[str, Any]] = []
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        for bundle in (md.SENSEVOICE_BUNDLE, md.SILERO_BUNDLE):
+            md._install_bundle(
+                bundle,
+                tmp_path / bundle.bundle_id,
+                mirror_mode="auto",
+                cancel_event=None,
+                progress_callback=lambda *args: legacy.append(args),
+                progress_detail_callback=details.append,
+                client=client,
+                probe_fn=None,
+                max_workers=1,
+                session_cache=cache,
+            )
+        probes_after_both = len(probes)
+        hit_details: list[dict[str, Any]] = []
+        hit_legacy: list[tuple[Any, ...]] = []
+        md._install_bundle(
+            md.SILERO_BUNDLE,
+            tmp_path / "silero-cache-hit",
+            mirror_mode="auto",
+            cancel_event=None,
+            progress_callback=lambda *args: hit_legacy.append(args),
+            progress_detail_callback=hit_details.append,
+            client=client,
+            probe_fn=None,
+            max_workers=1,
+            session_cache=cache,
+        )
+
+    assert set(cache) == {
+        "model_downloader:sensevoice",
+        "model_downloader:silero_vad",
+    }
+    assert sum("sense-voice" in url for url, _host in probes) == 3
+    assert sum("silero_vad.onnx" in url for url, _host in probes) == 2
+    assert len(probes) == probes_after_both
+    assert installs[0][0] == "sensevoice"
+    assert installs[0][1] == md.SENSEVOICE_BUNDLE.hf_repo
+    assert installs[1][0] == "silero_vad"
+    assert installs[1][1].startswith("https://mirror.test/")
+
+    assert legacy and all(len(item) == 5 for item in legacy)
+    assert {item[0] for item in legacy} == {"sensevoice", "silero_vad"}
+    assert all(item[4] == STAGE_PROBING for item in legacy)
+    for bundle_id, expected_host in (
+        ("sensevoice", "hf.test"),
+        ("silero_vad", "mirror.test"),
+    ):
+        bundle_details = [item for item in details if item.get("bundle_id") == bundle_id]
+        complete = [item for item in bundle_details if item.get("event") == "complete"]
+        assert complete
+        message = str(complete[-1].get("message_zh") or "")
+        assert message.startswith("已选最快源：")
+        assert expected_host in message
+        assert "MB/s" in message
+        assert complete[-1].get("all_failed") is False
+
+    hit_events = [item for item in hit_details if item.get("event") == "cache_hit"]
+    assert len(hit_events) == 1
+    assert str(hit_events[0].get("message_zh") or "").startswith("沿用已测速线路：")
+    assert "mirror.test" in str(hit_events[0].get("message_zh") or "")
+    assert hit_legacy and all(len(item) == 5 for item in hit_legacy)
+
+    failed_probes: list[tuple[str, str]] = []
+    failed_details: list[dict[str, Any]] = []
+
+    def failed_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("range") == "bytes=0-131071":
+            failed_probes.append((str(request.url), request.url.host))
+            return httpx.Response(503)
+        return httpx.Response(503)
+
+    failed_cache: dict[str, Any] = {}
+    with httpx.Client(transport=httpx.MockTransport(failed_handler)) as client:
+        for bundle in (md.SENSEVOICE_BUNDLE, md.SILERO_BUNDLE):
+            md._build_source_candidates(
+                bundle,
+                "auto",
+                client=client,
+                progress_callback=None,
+                progress_detail_callback=failed_details.append,
+                session_cache=failed_cache,
+            )
+    assert sum("sense-voice" in url for url, _host in failed_probes) == 3
+    assert sum("silero_vad.onnx" in url for url, _host in failed_probes) == 2
+    for bundle_id in ("sensevoice", "silero_vad"):
+        complete = [
+            item
+            for item in failed_details
+            if item.get("bundle_id") == bundle_id and item.get("event") == "complete"
+        ]
+        assert complete
+        assert complete[-1].get("all_failed") is True
+        assert complete[-1].get("message_zh") == PROBING_ALL_FAILED_ZH
+
+
+def test_offscreen_voice_pack_panel_and_stt_dialog_show_probe_result_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _qt_app()
+    from openvts_live.storage.repository import AssetRepository
+    from openvts_live.ui import window as win_mod
+    from openvts_live.ui.widgets import voice_pack_panel as vpp
+    from openvts_live.ui.widgets.voice_pack_panel import VoicePackPanel
+
+    summary_text = "已选最快源：fast.example（约 12.4 MB/s），开始下载…"
+    fail_text = PROBING_ALL_FAILED_ZH
+
+    def _report() -> dict[str, Any]:
+        return {
+            "success": True,
+            "cancelled": False,
+            "downloaded": ["sensevoice", "silero_vad"],
+            "skipped": [],
+            "failed": [],
+            "errors": {},
+            "readiness": {},
+            "message_zh": "语音包已就绪",
+        }
+
+    panel_release = threading.Event()
+
+    def fake_panel_download(**kwargs: Any) -> dict[str, Any]:
+        progress = kwargs["progress_callback"]
+        detail = kwargs.get("progress_detail_callback")
+        progress("sensevoice", "听音识别", 1, 2, STAGE_PROBING)
+        assert callable(detail)
+        detail(
+            {
+                "stage": STAGE_PROBING,
+                "event": "complete",
+                "message_zh": summary_text,
+                "bundle_id": "sensevoice",
+            }
+        )
+        panel_release.wait(2.0)
+        return _report()
+
+    monkeypatch.setattr(vpp, "download_missing_voice_models", fake_panel_download)
+    repo = AssetRepository(base_dir=tmp_path / "panel_repo")
+    panel = VoicePackPanel(repo)
+    panel.action_btn.click()
+    assert _pump_qt_until(app, lambda: panel.progress_label.text() == summary_text)
+    assert "正在测速（" not in panel.progress_label.text()
+    panel_worker = panel._worker
+    panel_release.set()
+    assert panel_worker is not None and panel_worker.wait(5000)
+    _pump_qt_until(app, lambda: not panel._downloading, 2.0)
+    panel.close()
+
+    dialog_release = threading.Event()
+
+    def fake_dialog_download(**kwargs: Any) -> dict[str, Any]:
+        progress = kwargs["progress_callback"]
+        detail = kwargs.get("progress_detail_callback")
+        progress("silero_vad", "听音识别", 1, 2, STAGE_PROBING)
+        assert callable(detail)
+        detail(
+            {
+                "stage": STAGE_PROBING,
+                "event": "complete",
+                "message_zh": fail_text,
+                "bundle_id": "silero_vad",
+                "all_failed": True,
+            }
+        )
+        dialog_release.wait(2.0)
+        return _report()
+
+    monkeypatch.setattr(vpp, "download_missing_voice_models", fake_dialog_download)
+    dialog = win_mod._SttInstallProgressDialog(
+        tts_dir=str(tmp_path / "tts"),
+        stt_dir=str(tmp_path / "stt"),
+        probe_tts=False,
+    )
+    dialog.start_download()
+    assert _pump_qt_until(app, lambda: dialog.status_label.text() == fail_text)
+    assert "正在测速（" not in dialog.status_label.text()
+    dialog_worker = dialog._worker
+    dialog_release.set()
+    assert dialog_worker is not None and dialog_worker.wait(5000)
+    _pump_qt_until(app, lambda: not dialog.is_worker_running(), 2.0)
+    dialog.close()
+
+
+def test_cli_human_progress_prints_probe_result_summaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from openvts_live import cli
+
+    summary_text = "已选最快源：fast.example（约 12.4 MB/s），开始下载…"
+
+    def _report() -> dict[str, Any]:
+        return {
+            "success": True,
+            "cancelled": False,
+            "downloaded": ["sensevoice", "silero_vad"],
+            "skipped": [],
+            "failed": [],
+            "errors": {},
+            "readiness": {
+                "tts_ready": True,
+                "stt_ready": True,
+                "vad_ready": True,
+                "all_ready": True,
+                "tts_status_zh": "已就绪",
+                "stt_status_zh": "已就绪",
+                "summary_zh": "声音与识别已就绪",
+            },
+            "message_zh": "语音包已就绪，可以直接开播了！",
+        }
+
+    def _fake_download_factory(expected_message: str) -> Any:
+        def fake_download(**kwargs: Any) -> dict[str, Any]:
+            progress = kwargs["progress_callback"]
+            detail = kwargs.get("progress_detail_callback")
+            assert callable(detail)
+            progress("sensevoice", "听音识别", 1, 2, STAGE_PROBING)
+            detail(
+                {
+                    "stage": STAGE_PROBING,
+                    "event": "source_done",
+                    "message_zh": "正在测速（1/2）：fast.example 12.4 MB/s",
+                }
+            )
+            progress("sensevoice", "听音识别", 2, 2, STAGE_PROBING)
+            detail(
+                {
+                    "stage": STAGE_PROBING,
+                    "event": "complete",
+                    "message_zh": expected_message,
+                }
+            )
+            return _report()
+
+        return fake_download
+
+    for expected_message in (summary_text, PROBING_ALL_FAILED_ZH):
+        monkeypatch.setattr(
+            md,
+            "download_missing_voice_models",
+            _fake_download_factory(expected_message),
+        )
+        rc = cli.main(
+            [
+                "download-models",
+                "--data-dir",
+                str(tmp_path / "cli"),
+                "--only",
+                "all",
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert expected_message in captured.err
+        assert captured.err.strip().splitlines()[-1] == expected_message
 

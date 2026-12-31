@@ -316,6 +316,9 @@ class _SttInstallProgressDialog(QDialog):
         worker.finished.connect(self._on_worker_finished)
         worker.finished.connect(worker.deleteLater)
         worker.progress.connect(self._on_progress)
+        detail_signal = getattr(worker, "progress_detail", None)
+        if detail_signal is not None:
+            detail_signal.connect(self._on_progress_detail)
         worker.completed.connect(self._on_completed)
         self._worker = worker
         worker.start()
@@ -358,6 +361,17 @@ class _SttInstallProgressDialog(QDialog):
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
             self.status_label.setText(f"{label_zh}已就绪")
+
+    def _on_progress_detail(self, detail: object) -> None:
+        if self._cancelling or not isinstance(detail, dict):
+            return
+        if str(detail.get("stage") or "") != STAGE_PROBING:
+            return
+        message = str(detail.get("message_zh") or "").strip()
+        if not message:
+            return
+        self.progress_bar.setRange(0, 0)
+        self.status_label.setText(message)
 
     def _finalize_report(self, data: dict[str, Any]) -> None:
         self._worker = None

@@ -50,6 +50,7 @@ from openvts_live.storage.download_sources import (
     PROBING_STAGE_TITLE_ZH,
     STAGE_PROBING,
     DownloadSourceSelection,
+    install_http_log_redaction_filter,
     redact_source_url,
     select_pypi_indexes,
 )
@@ -93,6 +94,7 @@ from openvts_live.storage.model_downloader import (
 )
 from openvts_live.storage.source_speedtest import (
     SpeedtestCancelled,
+    probe_client_factory_for_client,
     race_and_rank_sources,
     record_source_failure,
 )
@@ -507,6 +509,7 @@ def _validate_gsv_redirect(
 
 
 def _create_http_client(*, allow_insecure_http: bool = False) -> httpx.Client:
+    install_http_log_redaction_filter()
     event_hooks: dict[str, list[Any]] = {}
     if not allow_insecure_http:
         event_hooks["response"] = [
@@ -598,6 +601,7 @@ def download_file_resumable(
     - On size or SHA-256 mismatch, deletes the corrupted ``.part`` and tries the
       next candidate mirror URL; never overwrites an existing valid ``dest_path``.
     """
+    install_http_log_redaction_filter()
     url_list: list[str] = []
     for candidate in urls:
         value = str(candidate).strip()
@@ -615,6 +619,7 @@ def download_file_resumable(
 
     owns_client = client is None
     active_client = client or _create_http_client(allow_insecure_http=allow_insecure_http)
+    effective_cache_key = str(speedtest_cache_key or "").strip()
     errors: list[str] = []
 
     def _emit_probe_event(event: dict[str, Any]) -> None:
@@ -642,30 +647,37 @@ def download_file_resumable(
             probing_total=total,
         )
 
-    if len(url_list) >= 2:
-        probe_client_factory = (lambda: client) if client is not None else None
-        try:
-            summary = race_and_rank_sources(
-                url_list,
-                preferred_urls=preferred_urls,
-                cancel_event=cancel_event,
-                allow_insecure_http=allow_insecure_http,
-                connect_timeout=speedtest_connect_timeout,
-                read_timeout=speedtest_read_timeout,
-                total_timeout=speedtest_total_timeout,
-                sample_bytes=speedtest_sample_bytes,
-                session_cache=session_cache,
-                cache_key=speedtest_cache_key or None,
-                progress_callback=_emit_probe_event,
-                client_factory=probe_client_factory,
-                close_clients=client is None,
-            )
-            if summary.ordered_urls:
-                url_list = list(summary.ordered_urls)
-        except SpeedtestCancelled as exc:
-            raise GptSovitsInstallCancelled(
-                "用户已取消测速下载源（已保留断点续传缓存）。"
-            ) from exc
+    probe_completed = False
+    try:
+        if len(url_list) >= 2:
+            probe_client_factory = probe_client_factory_for_client(client)
+            try:
+                summary = race_and_rank_sources(
+                    url_list,
+                    preferred_urls=preferred_urls,
+                    cancel_event=cancel_event,
+                    allow_insecure_http=allow_insecure_http,
+                    connect_timeout=speedtest_connect_timeout,
+                    read_timeout=speedtest_read_timeout,
+                    total_timeout=speedtest_total_timeout,
+                    sample_bytes=speedtest_sample_bytes,
+                    session_cache=session_cache,
+                    cache_key=speedtest_cache_key or None,
+                    progress_callback=_emit_probe_event,
+                    client_factory=probe_client_factory,
+                )
+                effective_cache_key = summary.effective_cache_key or effective_cache_key
+                if summary.ordered_urls:
+                    url_list = list(summary.ordered_urls)
+            except SpeedtestCancelled as exc:
+                raise GptSovitsInstallCancelled(
+                    "用户已取消测速下载源（已保留断点续传缓存）。"
+                ) from exc
+        probe_completed = True
+    finally:
+        if not probe_completed and owns_client:
+            with contextlib.suppress(Exception):
+                active_client.close()
 
     try:
         _emit_progress(
@@ -840,7 +852,7 @@ def download_file_resumable(
                         break
                     if attempt + 1 < retries_per_source:
                         time.sleep(min(1.5, 0.4 * (attempt + 1)))
-            record_source_failure(session_cache, speedtest_cache_key or None, url)
+            record_source_failure(session_cache, effective_cache_key or None, url)
 
         detail = "；".join(errors[-4:]) if errors else "未知网络错误"
         raise GptSovitsInstallError(f"下载 {display_label} 失败（已尝试所有可用源）：{detail}")

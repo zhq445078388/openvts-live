@@ -645,8 +645,17 @@ def run_download_models(
     )
 
     callback = progress
+    detail_callback: Any | None = None
     if callback is None and not json_output:
         state: dict[str, Any] = {"last": ""}
+
+        def _emit_line(line: str) -> None:
+            if line == state["last"]:
+                return
+            state["last"] = line
+            sys.stderr.write(line + "\n")
+            with contextlib.suppress(Exception):
+                sys.stderr.flush()
 
         def _stderr_progress(
             bundle_id: str,
@@ -686,22 +695,34 @@ def run_download_models(
                 line = f"{label_zh}已就绪"
             else:
                 return
-            if line == state["last"]:
+            _emit_line(line)
+
+        def _stderr_probe_detail(event: object) -> None:
+            if not isinstance(event, dict):
                 return
-            state["last"] = line
-            sys.stderr.write(line + "\n")
-            with contextlib.suppress(Exception):
-                sys.stderr.flush()
+            from openvts_live.storage.download_sources import STAGE_PROBING
+
+            if str(event.get("stage") or "") != STAGE_PROBING:
+                return
+            message = str(event.get("message_zh") or "").strip()
+            if message:
+                _emit_line(message)
 
         callback = _stderr_progress
+        detail_callback = _stderr_probe_detail
 
+    download_kwargs: dict[str, Any] = {
+        "tts_dir": resolved_tts,
+        "stt_dir": resolved_stt,
+        "only": only,
+        "mirror_mode": mirror,
+        "force": bool(force),
+        "progress_callback": callback,
+    }
+    if detail_callback is not None:
+        download_kwargs["progress_detail_callback"] = detail_callback
     return download_missing_voice_models(
-        tts_dir=resolved_tts,
-        stt_dir=resolved_stt,
-        only=only,
-        mirror_mode=mirror,
-        force=bool(force),
-        progress_callback=callback,
+        **download_kwargs,
     )
 
 

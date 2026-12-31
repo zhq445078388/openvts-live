@@ -37,9 +37,13 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
-from openvts_live.storage.download_sources import STAGE_PROBING
+from openvts_live.storage.download_sources import (
+    STAGE_PROBING,
+    install_http_log_redaction_filter,
+)
 from openvts_live.storage.source_speedtest import (
     SpeedtestCancelled,
+    probe_client_factory_for_client,
     race_and_rank_sources,
     record_source_failure,
 )
@@ -718,6 +722,7 @@ def _build_source_candidates(
     probe_fn: Callable[[str], float | None] | None = None,
     cancel_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
     session_cache: dict[str, Any] | None = None,
     cache_key: str | None = None,
 ) -> list[_Source]:
@@ -788,30 +793,30 @@ def _build_source_candidates(
         return base_sources
 
     def _on_probe_event(event: dict[str, Any]) -> None:
-        if progress_callback is None:
-            return
         event_name = str(event.get("event") or "")
-        if event_name not in ("start", "source_done", "complete"):
+        if event_name not in ("start", "source_done", "complete", "cache_hit"):
             return
-        with contextlib.suppress(Exception):
-            progress_callback(
-                bundle.bundle_id,
-                bundle.label_zh,
-                int(event.get("done") or 0),
-                int(event.get("total") or 0),
-                STAGE_PROBING,
-            )
+        done = int(event.get("done") or 0)
+        total = int(event.get("total") or 0)
+        if progress_callback is not None:
+            with contextlib.suppress(Exception):
+                progress_callback(
+                    bundle.bundle_id,
+                    bundle.label_zh,
+                    done,
+                    total,
+                    STAGE_PROBING,
+                )
+        if progress_detail_callback is not None:
+            detail = dict(event)
+            detail["bundle_id"] = bundle.bundle_id
+            detail["label_zh"] = bundle.label_zh
+            detail["stage"] = STAGE_PROBING
+            with contextlib.suppress(Exception):
+                progress_detail_callback(detail)
 
-    probe_client_factory: Callable[[], httpx.Client] | None = None
-    if client is not None:
-
-        def probe_client_factory() -> httpx.Client:
-            assert client is not None
-            return client
-
-    key = cache_key or (
-        f"model_downloader:{bundle.target}" if session_cache is not None else None
-    )
+    probe_client_factory = probe_client_factory_for_client(client)
+    key = cache_key or f"model_downloader:{bundle.bundle_id}"
     try:
         summary = race_and_rank_sources(
             probe_urls,
@@ -821,7 +826,6 @@ def _build_source_candidates(
             cache_key=key,
             progress_callback=_on_probe_event,
             client_factory=probe_client_factory,
-            close_clients=client is None,
         )
     except SpeedtestCancelled as exc:
         raise ModelDownloadCancelled("已取消测速下载源。") from exc
@@ -1763,6 +1767,7 @@ def _install_bundle(
     probe_fn: Callable[[str], float | None] | None,
     max_workers: int,
     session_cache: dict[str, Any] | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
 
@@ -1785,6 +1790,7 @@ def _install_bundle(
     downloads_dir = target_dir / DOWNLOAD_DIR_NAME
     downloads_dir.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
+    bundle_cache_key = f"model_downloader:{bundle.bundle_id}"
     try:
         sources = _build_source_candidates(
             bundle,
@@ -1793,7 +1799,9 @@ def _install_bundle(
             probe_fn=probe_fn,
             cancel_event=cancel_event,
             progress_callback=progress_callback,
+            progress_detail_callback=progress_detail_callback,
             session_cache=session_cache,
+            cache_key=bundle_cache_key,
         )
         for source in sources:
             if cancel_event is not None and cancel_event.is_set():
@@ -1846,7 +1854,7 @@ def _install_bundle(
                 )
                 record_source_failure(
                     session_cache,
-                    f"model_downloader:{bundle.target}",
+                    bundle_cache_key,
                     _source_probe_url(bundle, source),
                 )
                 _unlink_partial_files(downloads_dir)
@@ -1882,6 +1890,7 @@ def download_missing_voice_models(
     force: bool = False,
     cancel_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
     client: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
     probe_fn: Callable[[str], float | None] | None = None,
@@ -1894,6 +1903,7 @@ def download_missing_voice_models(
     Returns a structured report with ``success``, ``downloaded``, ``skipped``,
     ``failed``, ``cancelled``, ``errors``, ``readiness`` and ``message_zh``.
     """
+    install_http_log_redaction_filter()
     selected = _select_bundles(only)
     normalized_only = (only or "all").strip().lower()
     if normalized_only in ("both",):
@@ -1968,6 +1978,7 @@ def download_missing_voice_models(
                     mirror_mode=mirror_mode,
                     cancel_event=cancel_event,
                     progress_callback=progress_callback,
+                    progress_detail_callback=progress_detail_callback,
                     client=http_client,
                     probe_fn=probe_fn,
                     max_workers=max_workers,
