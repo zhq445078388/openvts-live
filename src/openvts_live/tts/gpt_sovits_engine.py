@@ -27,11 +27,13 @@ import contextlib
 import io
 import logging
 import math
+import os
 import secrets
 import threading
 import time
 import uuid
 import wave
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -209,7 +211,7 @@ def resample_32k_to_24k_rawgain(samples_32k: np.ndarray, src_sr: int = 32000) ->
         out = resample_poly(arr, up, down).astype(np.float32, copy=False)
         method = f"scipy_resample_poly_{up}_{down}"
     except Exception:
-        from openvts_live.tts.moss_nano_engine import resample_bandlimited_multichannel
+        from openvts_live.tts.audio_resample import resample_bandlimited_multichannel
 
         out_2d = resample_bandlimited_multichannel(
             arr, sr, GPT_SOVITS_ANCHOR_SAMPLE_RATE
@@ -312,7 +314,7 @@ def extract_active_tracks_and_weights(voice_profile: Any | None) -> tuple[list[l
     active_idx, norm_w = validate_and_normalize_weights(candidate_weights)
     active_files: list[list[str]] = []
     active_weights: list[float] = []
-    for cand_pos, w in zip(active_idx, norm_w):
+    for cand_pos, w in zip(active_idx, norm_w, strict=True):
         ui_no = candidate_ui_nos[cand_pos]
         declared_files = candidate_files[cand_pos]
         if declared_files:
@@ -385,7 +387,12 @@ class GptSovitsV2ProPlusEngine:
         )
         self.language = normalize_tts_language(language, allow_legacy_jp=True)
 
-        # Enforce tier device contract: low is strictly CPU FP32.
+        # Enforce tier device contract: low is strictly CPU FP32; medium prefers GPU FP16
+        # (honoring OPENVTS_GSV_FORCE_FP32=1 to force FP32) with probe & runtime FP32 fallback.
+        force_fp32 = any(
+            str(os.environ.get(k) or "").strip().lower() in ("1", "true", "yes", "on")
+            for k in ("OPENVTS_GSV_FORCE_FP32", "OPENVTS_GPT_SOVITS_FORCE_FP32")
+        )
         if self.tier == "low":
             self.device = "cpu"
             self.gpu_backend = "cpu"
@@ -393,7 +400,11 @@ class GptSovitsV2ProPlusEngine:
         else:
             self.device = str(device or "gpu").strip().lower() or "gpu"
             self.gpu_backend = str(gpu_backend or "auto").strip().lower() or "auto"
-            self.precision = "fp32"
+            self.precision = (
+                "fp32"
+                if (force_fp32 or self.device == "cpu" or self.gpu_backend == "cpu")
+                else "fp16"
+            )
 
         self.fallback_to_cpu = bool(fallback_to_cpu)
         self.threads = max(0, int(threads or 0))
@@ -417,11 +428,15 @@ class GptSovitsV2ProPlusEngine:
             "actual_backend": "cpu",
             "actual_device": "cpu",
             "actual_device_name": "CPU",
+            "precision": "fp32",
             "used_cpu_fallback": False,
             "fallback_reason": "",
             "module_placement": {},
         }
-        self._mem_ge_cache: dict[str, bytes] = {}
+        self._mem_ge_cache: OrderedDict[str, tuple[bytes, dict[str, Any]]] = OrderedDict()
+        self._max_mem_ge_cache = 32
+        self._worker_cached_ge_keys: set[str] = set()
+        self._worker_supports_ge_cache: bool = False
         self._last_synthesis_meta: dict[str, Any] = {}
 
     @property
@@ -572,10 +587,14 @@ class GptSovitsV2ProPlusEngine:
             )
 
         ready_hdr = getattr(client, "ready", None) or {}
+        actual_prec = str(ready_hdr.get("precision") or "fp32").strip().lower() or "fp32"
         self._runtime_device_info = {
             "actual_backend": str(ready_hdr.get("actual_backend") or "cpu"),
             "actual_device": str(ready_hdr.get("actual_device") or "cpu"),
             "actual_device_name": str(ready_hdr.get("actual_device_name") or "CPU"),
+            "precision": actual_prec,
+            "fp16_probe_passed": bool(ready_hdr.get("fp16_probe_passed", False)),
+            "fp16_fallback_reason": str(ready_hdr.get("fp16_fallback_reason") or ""),
             "gpu_arch": str(ready_hdr.get("gpu_arch") or ""),
             "sdpa_backend": str(ready_hdr.get("sdpa_backend") or "default"),
             "used_cpu_fallback": bool(ready_hdr.get("used_cpu_fallback", False)),
@@ -583,6 +602,9 @@ class GptSovitsV2ProPlusEngine:
             "module_placement": dict(ready_hdr.get("module_placement") or {}),
             "weight_digests": dict(ready_hdr.get("weight_digests") or {}),
         }
+        self.precision = actual_prec
+        self._worker_cached_ge_keys.clear()
+        self._worker_supports_ge_cache = bool(ready_hdr.get("supports_ge_cache", False))
         self._worker = client
         return client
 
@@ -597,11 +619,12 @@ class GptSovitsV2ProPlusEngine:
         info = self._runtime_device_info
         be = str(info.get("actual_backend") or "cpu").upper()
         dev = str(info.get("actual_device_name") or info.get("actual_device") or "CPU")
+        prec = str(info.get("precision") or self.precision or "fp32").upper()
         if self.tier == "low":
             return "GPT-SoVITS v2ProPlus (CPU FP32)"
         if info.get("used_cpu_fallback"):
-            return f"GPT-SoVITS v2ProPlus (中档 GPU 不可用，已回退 CPU FP32)"
-        return f"GPT-SoVITS v2ProPlus ({be} {dev} FP32)"
+            return "GPT-SoVITS v2ProPlus (中档 GPU 不可用，已回退 CPU FP32)"
+        return f"GPT-SoVITS v2ProPlus ({be} {dev} {prec})"
 
     def cancel_inflight(self) -> None:
         """Cooperatively cancel the active in-flight synthesis request."""
@@ -651,19 +674,12 @@ class GptSovitsV2ProPlusEngine:
         model_version = compute_gpt_sovits_ge_model_version(s2g_sha, sv_sha)
         mem_key = f"{recipe_digest}:{model_version}"
 
-        # 1. In-memory cache hit
-        cached_mem = self._mem_ge_cache.get(mem_key)
-        if cached_mem is not None:
-            try:
-                _ge, meta = parse_and_validate_gpt_sovits_ge_npz(
-                    cached_mem,
-                    expected_recipe_digest=recipe_digest,
-                    expected_s2g_sha256=s2g_sha,
-                    expected_sv_sha256=sv_sha,
-                )
-                return cached_mem, True, meta
-            except ValueError:
-                self._mem_ge_cache.pop(mem_key, None)
+        # 1. In-memory validated cache hit (skips repeated zip decompression & validation)
+        cached_entry = self._mem_ge_cache.get(mem_key)
+        if cached_entry is not None:
+            self._mem_ge_cache.move_to_end(mem_key)
+            cached_bytes, cached_meta = cached_entry
+            return cached_bytes, True, dict(cached_meta)
 
         # 2. Persistent repository vector cache hit
         if callable(self.gpt_ge_resolver):
@@ -693,8 +709,10 @@ class GptSovitsV2ProPlusEngine:
                         exc,
                     )
                 else:
-                    self._mem_ge_cache[mem_key] = raw
-                    return raw, True, meta
+                    meta_with_key = dict(meta)
+                    meta_with_key["_ge_cache_key"] = mem_key
+                    self._store_mem_ge_cache(mem_key, raw, meta_with_key)
+                    return raw, True, dict(meta_with_key)
             elif resolve_reason:
                 logger.debug("GPT-SoVITS ge cache miss: %s", resolve_reason)
 
@@ -733,7 +751,10 @@ class GptSovitsV2ProPlusEngine:
             expected_s2g_sha256=s2g_sha,
             expected_sv_sha256=sv_sha,
         )
-        self._mem_ge_cache[f"{recipe_digest}:{model_version}"] = payload
+        final_key = f"{recipe_digest}:{model_version}"
+        meta_with_key = dict(meta)
+        meta_with_key["_ge_cache_key"] = final_key
+        self._store_mem_ge_cache(final_key, payload, meta_with_key)
 
         if callable(self.gpt_ge_saver):
             self.gpt_ge_saver(
@@ -741,7 +762,13 @@ class GptSovitsV2ProPlusEngine:
                 payload,
                 model_version=model_version,
             )
-        return payload, False, meta
+        return payload, False, dict(meta_with_key)
+
+    def _store_mem_ge_cache(self, key: str, raw: bytes, meta: dict[str, Any]) -> None:
+        self._mem_ge_cache[key] = (raw, dict(meta))
+        self._mem_ge_cache.move_to_end(key)
+        while len(self._mem_ge_cache) > self._max_mem_ge_cache:
+            self._mem_ge_cache.popitem(last=False)
 
     def prewarm_voice_profile(
         self,
@@ -770,6 +797,8 @@ class GptSovitsV2ProPlusEngine:
     def _reset_broken_worker(self) -> None:
         worker = self._worker
         self._worker = None
+        self._worker_cached_ge_keys.clear()
+        self._worker_supports_ge_cache = False
         if worker is not None:
             with contextlib.suppress(Exception):
                 worker.kill()
@@ -909,6 +938,16 @@ class GptSovitsV2ProPlusEngine:
                 req_id = f"syn_{uuid.uuid4().hex[:12]}"
                 self._active_req_id = req_id
                 cancel_sent_at: float | None = None
+                ge_cache_key = str(_ge_meta.get("_ge_cache_key") or _ge_meta.get("recipe_digest") or "")
+                send_payload = (
+                    b""
+                    if (
+                        self._worker_supports_ge_cache
+                        and ge_cache_key
+                        and ge_cache_key in self._worker_cached_ge_keys
+                    )
+                    else ge_npz
+                )
                 try:
                     worker.send(
                         {
@@ -916,6 +955,7 @@ class GptSovitsV2ProPlusEngine:
                             "req_id": req_id,
                             "text": seg_text,
                             "language": req_lang,
+                            "ge_cache_key": ge_cache_key,
                             "seed": base_seed + seg_idx,
                             "speed": effective_speed,
                             "chunk_length": self.chunk_length,
@@ -926,8 +966,10 @@ class GptSovitsV2ProPlusEngine:
                             "repetition_penalty": float(sampling["repetition_penalty"]),
                             "noise_scale": float(sampling["noise_scale"]),
                         },
-                        ge_npz,
+                        send_payload,
                     )
+                    if self._worker_supports_ge_cache and ge_cache_key:
+                        self._worker_cached_ge_keys.add(ge_cache_key)
                     while True:
                         if _cancelled() and cancel_sent_at is None:
                             cancel_sent_at = time.perf_counter()
@@ -1018,6 +1060,10 @@ class GptSovitsV2ProPlusEngine:
                             )
                             global_chunk_idx += 1
                         elif ftype == "done":
+                            done_prec = str(hdr.get("precision") or "").strip().lower()
+                            if done_prec in ("fp16", "fp32"):
+                                self._runtime_device_info["precision"] = done_prec
+                                self.precision = done_prec
                             was_cancelled = bool(hdr.get("cancelled", False)) or _cancelled()
                             if was_cancelled:
                                 yield GptSovitsStreamChunk(
@@ -1097,7 +1143,7 @@ class GptSovitsV2ProPlusEngine:
         out_wav = raw_wav
         if apply_postprocess and out_wav.size > 0:
             out_wav, _pp_stats = postprocess_audio(
-                out_wav, sr, options=self.postprocess_options
+                out_wav, sr, options=self.postprocess_options, collect_stats=False
             )
 
         info = self._runtime_device_info
@@ -1175,11 +1221,22 @@ class GptSovitsV2ProPlusEngine:
         with self._lock:
             worker = self._ensure_worker()
             req_id = f"anc_{uuid.uuid4().hex[:12]}"
+            ge_cache_key = str(ge_meta.get("_ge_cache_key") or ge_meta.get("recipe_digest") or "")
+            send_payload = (
+                b""
+                if (
+                    self._worker_supports_ge_cache
+                    and ge_cache_key
+                    and ge_cache_key in self._worker_cached_ge_keys
+                )
+                else ge_npz
+            )
             worker.send(
                 {
                     "cmd": "synthesize_anchor",
                     "req_id": req_id,
                     "text": clean_text,
+                    "ge_cache_key": ge_cache_key,
                     "seed": eff_seed,
                     "speed": 1.0,
                     "top_k": int(eff_sampling["top_k"]),
@@ -1188,8 +1245,10 @@ class GptSovitsV2ProPlusEngine:
                     "repetition_penalty": float(eff_sampling["repetition_penalty"]),
                     "noise_scale": float(eff_sampling["noise_scale"]),
                 },
-                ge_npz,
+                send_payload,
             )
+            if self._worker_supports_ge_cache and ge_cache_key:
+                self._worker_cached_ge_keys.add(ge_cache_key)
             frame = worker.read_frame()
             if frame is None:
                 self._reset_broken_worker()
@@ -1199,6 +1258,10 @@ class GptSovitsV2ProPlusEngine:
                 raise RuntimeError(f"生成定稿参考音失败：{hdr.get('error')}")
             if hdr.get("type") != "anchor_result":
                 raise RuntimeError(f"GPT-SoVITS worker 返回异常定稿帧：{hdr}")
+            anc_prec = str(hdr.get("precision") or "").strip().lower()
+            if anc_prec in ("fp16", "fp32"):
+                self._runtime_device_info["precision"] = anc_prec
+                self.precision = anc_prec
 
         wav32 = float32_pcm_from_bytes(payload)
         src_sr = int(hdr.get("sample_rate") or GPT_SOVITS_SAMPLE_RATE)

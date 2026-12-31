@@ -115,8 +115,8 @@ def create_tts_engine(
     device = _resolve_device_for_tier(effective_tier, audio_cfg)
 
     if effective_tier == "high":
-        raw_chunk_val = getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 50)
-        raw_chunk_tokens = 50 if raw_chunk_val is None else int(raw_chunk_val)
+        raw_chunk_val = getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 20)
+        raw_chunk_tokens = 20 if raw_chunk_val is None else int(raw_chunk_val)
         cfg_be = str(getattr(audio_cfg, "tts_cosyvoice3_backend", "vulkan") or "vulkan").strip()
         effective_device = device
         if device == "gpu" and cfg_be.lower() in ("cpu", "cuda", "vulkan"):
@@ -140,7 +140,11 @@ def create_tts_engine(
         idx_backend = str(
             getattr(audio_cfg, "tts_indextts25_backend", "cpu") or "cpu"
         ).strip().lower()
-        idx_threads = int(getattr(audio_cfg, "tts_indextts25_threads", 4) or 4)
+        raw_idx_threads = getattr(audio_cfg, "tts_indextts25_threads", None)
+        if raw_idx_threads is None or int(raw_idx_threads or 0) <= 0:
+            idx_threads = max(4, min((os.cpu_count() or 8) // 2, 8))
+        else:
+            idx_threads = int(raw_idx_threads)
         idx_offline = str(getattr(audio_cfg, "tts_indextts25_offline_dir", "") or "").strip()
         idx_seed_raw = getattr(audio_cfg, "tts_indextts25_seed", None)
         idx_seed = int(idx_seed_raw) if idx_seed_raw is not None else None

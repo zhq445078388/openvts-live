@@ -453,8 +453,30 @@ class Indextts25StreamChunk:
     streaming_granularity: str = "segment"
 
 
+def default_indextts25_threads() -> int:
+    """Choose adaptive default CPU thread count for IndexTTS 2.5 (overridable via env)."""
+    raw = os.environ.get("OPENVTS_INDEXTTS25_THREADS", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = int(raw)
+            if val > 0:
+                return max(1, min(32, val))
+    return max(4, min((os.cpu_count() or 8) // 2, 8))
+
+
+def _read_worker_frame_bounded(
+    worker: Any, timeout: float | None
+) -> tuple[dict[str, Any], bytes] | None:
+    if timeout is None:
+        return worker.read_frame()
+    try:
+        return worker.read_frame(timeout=max(0.05, float(timeout)))
+    except TypeError:
+        return worker.read_frame()
+
+
 class Indextts25TTSEngine:
-    """Isolated loopback ``audiocpp_server.exe`` wrapper for IndexTTS 2.5 Q8_0 (`xhigh`)."""
+    """Isolated zero-port ``audiocpp`` DLL worker wrapper for IndexTTS 2.5 Q8_0 (`xhigh`)."""
 
     engine_name: str = ENGINE_NAME_INDEXTTS25
 
@@ -465,7 +487,7 @@ class Indextts25TTSEngine:
         data_dir: str | Path | None = None,
         language: str = "ZH",
         backend_preference: str = "cpu",
-        threads: int = 4,
+        threads: int | None = None,
         device: str = "cpu",
         fallback_to_cpu: bool = True,
         postprocess_options: Mapping[str, bool] | None = None,
@@ -487,7 +509,11 @@ class Indextts25TTSEngine:
         raw_pref = str(backend_preference or device or "cpu").strip().lower()
         self._backend_preference: str = "vulkan" if raw_pref == "vulkan" else "cpu"
         self._device_preference: str = self._backend_preference
-        self.threads = max(1, min(32, int(threads or 4)))
+        self.threads = (
+            max(1, min(32, int(threads)))
+            if threads is not None and int(threads) > 0
+            else default_indextts25_threads()
+        )
         self.fallback_to_cpu = bool(fallback_to_cpu)
         self.postprocess_options = normalize_postprocess_options(postprocess_options)
         self.speed_multiplier = _clamp_speed_multiplier(speed_multiplier)
@@ -533,6 +559,8 @@ class Indextts25TTSEngine:
 
         self._fallback_engine: Any | None = None
         self._missing_warned = False
+        self._file_sha_cache: dict[tuple[str, int, int], str] = {}
+        self._ref_prep_cache: dict[tuple[str, int, int, str], tuple[Path, list[str]]] = {}
 
     @property
     def refs_dir(self) -> Path | None:
@@ -975,7 +1003,7 @@ class Indextts25TTSEngine:
         if candidate is None or not candidate.is_file():
             return None
         try:
-            actual_sha = file_sha256(candidate)
+            actual_sha = self._cached_file_sha256(candidate)
         except OSError:
             return None
         if actual_sha != expected_sha:
@@ -1018,7 +1046,7 @@ class Indextts25TTSEngine:
                 fp_tokens: list[str] = []
                 for p in sorted(fps, key=lambda x: str(x)):
                     if p.is_file():
-                        fp_tokens.append(f"{file_sha256(p)}:{p.stat().st_size}")
+                        fp_tokens.append(f"{self._cached_file_sha256(p)}:{p.stat().st_size}")
                     else:
                         fp_tokens.append(f"MISSING:{p}")
                 parts.append(f"t:{src_type}:{vid}:{w}:{','.join(fp_tokens)}")
@@ -1099,6 +1127,19 @@ class Indextts25TTSEngine:
             True,
         )
 
+    def _cached_file_sha256(self, path: Path) -> str:
+        resolved = path.resolve()
+        st = resolved.stat()
+        key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+        cached = self._file_sha_cache.get(key)
+        if cached is not None:
+            return cached
+        digest = file_sha256(resolved)
+        self._file_sha_cache[key] = digest
+        if len(self._file_sha_cache) > 64:
+            self._file_sha_cache.pop(next(iter(self._file_sha_cache)))
+        return digest
+
     def _prepare_reference_wav(
         self,
         *,
@@ -1115,6 +1156,20 @@ class Indextts25TTSEngine:
         )
         warnings: list[str] = []
         if self.runtime_dir is not None:
+            cache_key: tuple[str, int, int, str] | None = None
+            try:
+                st = raw_wav.stat()
+                cache_key = (
+                    str(raw_wav.resolve()),
+                    int(st.st_size),
+                    int(st.st_mtime_ns),
+                    str(self._active_bin_dir or ""),
+                )
+                cached = self._ref_prep_cache.get(cache_key)
+                if cached is not None and cached[0].is_file():
+                    return cached[0], ref_kind, used_bridge, list(cached[1])
+            except OSError:
+                cache_key = None
             prep = prepare_indextts25_reference_for_runtime(
                 raw_wav,
                 self.runtime_dir,
@@ -1122,7 +1177,12 @@ class Indextts25TTSEngine:
             )
             if prep.get("used_derived_copy") and prep.get("warning_zh"):
                 warnings.append(str(prep["warning_zh"]))
-            return Path(str(prep["ref_path"])), ref_kind, used_bridge, warnings
+            out_path = Path(str(prep["ref_path"]))
+            if cache_key is not None:
+                self._ref_prep_cache[cache_key] = (out_path, list(warnings))
+                if len(self._ref_prep_cache) > 32:
+                    self._ref_prep_cache.pop(next(iter(self._ref_prep_cache)))
+            return out_path, ref_kind, used_bridge, warnings
         return raw_wav, ref_kind, used_bridge, warnings
 
     def prewarm_anchor_prompt(
@@ -1361,7 +1421,9 @@ class Indextts25TTSEngine:
             arr = time_stretch_preserving_pitch(arr, sample_rate, speed=eff_speed)
         elif abs(clamped_pitch) >= 1e-3:
             arr = shift_pitch_formant_preserving(arr, sample_rate, semitones=clamped_pitch)
-        arr, _postprocess_stats = postprocess_audio(arr, sample_rate, options=self.postprocess_options)
+        arr, _postprocess_stats = postprocess_audio(
+            arr, sample_rate, options=self.postprocess_options, collect_stats=False
+        )
         return _apply_peak_guard(arr)
 
     # -----------------------------------------------------------------------
@@ -1440,9 +1502,6 @@ class Indextts25TTSEngine:
                     language=self.language,
                 )
                 warnings.extend(ref_warnings)
-                worker = self._ensure_native_worker()
-                if self._vulkan_fallback_warning:
-                    warnings.append(self._vulkan_fallback_warning)
                 if self._cancel_event.is_set() or (callable(cancel_check) and cancel_check()):
                     return SynthesizedAudio(
                         samples=np.zeros(0, dtype=np.float32),
@@ -1477,6 +1536,9 @@ class Indextts25TTSEngine:
                             warnings=tuple(dict.fromkeys(warnings)),
                         )
                     try:
+                        worker = self._ensure_native_worker()
+                        if self._vulkan_fallback_warning:
+                            warnings.append(self._vulkan_fallback_warning)
                         attempt_seed = (
                             (seed + attempt)
                             if seed is not None
@@ -1484,6 +1546,7 @@ class Indextts25TTSEngine:
                         )
                         req_id = self._next_req_id()
                         self._active_req_id = req_id
+                        t_req_start = time.monotonic()
                         worker.send(
                             {
                                 "cmd": "synth",
@@ -1500,9 +1563,14 @@ class Indextts25TTSEngine:
                         chunks_acc: list[np.ndarray] = []
                         cand_sr = INDEXTTS25_EXPECTED_SAMPLE_RATE
                         while True:
-                            frame = worker.read_frame()
+                            rem = self.request_timeout_sec - (time.monotonic() - t_req_start)
+                            if rem <= 0:
+                                raise TimeoutError(
+                                    f"IndexTTS 2.5 原生合成超时（{self.request_timeout_sec:g}s）"
+                                )
+                            frame = _read_worker_frame_bounded(worker, rem)
                             if frame is None:
-                                raise RuntimeError(
+                                raise EOFError(
                                     f"IndexTTS 2.5 原生 DLL Worker 意外断开；stderr={worker.stderr_tail()}"
                                 )
                             hdr, payload = frame
@@ -1552,6 +1620,9 @@ class Indextts25TTSEngine:
                     except Exception as exc:
                         self._active_req_id = ""
                         last_exc = exc
+                        if isinstance(exc, (BrokenPipeError, EOFError, TimeoutError, OSError)):
+                            with self._server_lock:
+                                self._stop_server_locked()
                         if attempt == 0:
                             logger.warning(
                                 "IndexTTS 2.5 synthesis attempt 1 failed (%s); retrying once.",
@@ -1724,8 +1795,22 @@ class Indextts25TTSEngine:
                     }
                 )
                 while True:
-                    frame = worker.read_frame()
+                    rem = self.request_timeout_sec - (time.monotonic() - t_start)
+                    if rem <= 0:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise TimeoutError(
+                            f"IndexTTS 2.5 流式合成超时（{self.request_timeout_sec:g}s）"
+                        )
+                    try:
+                        frame = _read_worker_frame_bounded(worker, rem)
+                    except TimeoutError:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise
                     if frame is None:
+                        with self._server_lock:
+                            self._stop_server_locked()
                         raise RuntimeError(
                             f"IndexTTS 2.5 原生 DLL Worker 意外断开；stderr={worker.stderr_tail()}"
                         )

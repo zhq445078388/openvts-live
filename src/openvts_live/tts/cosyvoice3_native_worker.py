@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--speech-tokenizer", required=True)
     parser.add_argument("--campplus", required=True)
     parser.add_argument("--cache-dir", default="")
-    parser.add_argument("--chunk-tokens", type=int, default=50)
+    parser.add_argument("--chunk-tokens", type=int, default=20)
     parser.add_argument("--max-speakers", type=int, default=8)
     args = parser.parse_args(argv)
 

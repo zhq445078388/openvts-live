@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import struct
 import subprocess
 import threading
@@ -27,23 +28,39 @@ MAX_PAYLOAD_BYTES = 64 * 1024 * 1024    # 64 MiB safety cap on raw PCM frames
 DEFAULT_STDERR_TAIL_LINES = 60
 
 
+_MERGED_WRITE_MAX_BYTES = 1024 * 1024  # Coalesce header + payload <= 1 MiB into one write syscall
+
+
 def write_ipc_frame(
     stream: BinaryIO,
     lock: threading.Lock,
     header: dict[str, Any],
-    payload: bytes = b"",
+    payload: bytes | bytearray | memoryview = b"",
 ) -> None:
     """Write a single length-prefixed JSON+binary frame safely under ``lock``."""
     hdr_bytes = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(hdr_bytes) > MAX_HEADER_BYTES:
         raise ValueError(f"IPC header exceeds limit ({len(hdr_bytes)} > {MAX_HEADER_BYTES})")
-    if len(payload) > MAX_PAYLOAD_BYTES:
-        raise ValueError(f"IPC payload exceeds limit ({len(payload)} > {MAX_PAYLOAD_BYTES})")
-    frame_hdr = struct.pack(">I", len(hdr_bytes)) + hdr_bytes + struct.pack(">I", len(payload))
+    plen = len(payload)
+    if plen > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"IPC payload exceeds limit ({plen} > {MAX_PAYLOAD_BYTES})")
+    frame_hdr = struct.pack(">I", len(hdr_bytes)) + hdr_bytes + struct.pack(">I", plen)
+    if plen == 0:
+        with lock:
+            stream.write(frame_hdr)
+            stream.flush()
+        return
+    if plen <= _MERGED_WRITE_MAX_BYTES:
+        buf = bytearray(len(frame_hdr) + plen)
+        buf[: len(frame_hdr)] = frame_hdr
+        buf[len(frame_hdr) :] = payload
+        with lock:
+            stream.write(buf)
+            stream.flush()
+        return
     with lock:
         stream.write(frame_hdr)
-        if payload:
-            stream.write(payload)
+        stream.write(payload)
         stream.flush()
 
 
@@ -133,7 +150,8 @@ def build_no_http_worker_env(
         env.setdefault("MIOPEN_FIND_MODE", "FAST")
     elif be == "auto":
         env.pop("GGML_VK_DISABLE", None)
-        env.setdefault("MIOPEN_FIND_MODE", "FAST")
+        # Do NOT force MIOPEN_FIND_MODE=FAST here under 'auto' so NVIDIA CUDA stays
+        # untouched; the worker sets MIOPEN_FIND_MODE=FAST only when AMD ROCm/HIP is detected.
     return env
 
 
@@ -224,50 +242,64 @@ class NativePipeClient:
             bufsize=0,
             creationflags=creationflags,
         )
+        self._closed = False
+        self._frame_q: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name=f"{name}-stderr",
             daemon=True,
         )
         self._stderr_thread.start()
+        self._stdout_thread = threading.Thread(
+            target=self._drain_stdout,
+            name=f"{name}-stdout",
+            daemon=True,
+        )
+        self._stdout_thread.start()
 
         # Wait for the initial {"type": "ready"} frame with bounded timeout.
-        result_box: list[Any] = []
-        err_box: list[BaseException] = []
-
-        def _read_ready() -> None:
-            try:
-                assert self.proc.stdout is not None
-                result_box.append(read_ipc_frame(self.proc.stdout))
-            except BaseException as exc:  # pragma: no cover - defensive
-                err_box.append(exc)
-
-        rt = threading.Thread(target=_read_ready, name=f"{name}-ready", daemon=True)
-        rt.start()
-        rt.join(timeout=startup_timeout_sec)
-        if rt.is_alive():
+        try:
+            ready_frame = self.read_frame(timeout=startup_timeout_sec)
+        except TimeoutError as exc:
             self.kill()
             raise TimeoutError(
                 f"{self.name} 启动超时（>{startup_timeout_sec:.0f}s）；stderr={self.stderr_tail()}"
-            )
-        if err_box:
+            ) from exc
+        except Exception as exc:
             self.kill()
             raise RuntimeError(
-                f"{self.name} 启动读取失败：{err_box[0]}；stderr={self.stderr_tail()}"
-            )
-        if not result_box or result_box[0] is None:
+                f"{self.name} 启动读取失败：{exc}；stderr={self.stderr_tail()}"
+            ) from exc
+        if ready_frame is None:
             self.kill()
             raise RuntimeError(
                 f"{self.name} 在 ready 前退出（code={self.proc.poll()}）；stderr={self.stderr_tail()}"
             )
-        ready_hdr, _ = result_box[0]
+        ready_hdr, _ = ready_frame
         if ready_hdr.get("type") != "ready":
             self.kill()
             raise RuntimeError(
                 f"{self.name} 首帧异常：{ready_hdr}；stderr={self.stderr_tail()}"
             )
         self.ready: dict[str, Any] = ready_hdr
-        self._closed = False
+
+    def _drain_stdout(self) -> None:
+        stream = self.proc.stdout
+        if stream is None:
+            self._frame_q.put(("eof", None))
+            return
+        try:
+            while True:
+                frame = read_ipc_frame(stream)
+                if frame is None:
+                    self._frame_q.put(("eof", None))
+                    return
+                self._frame_q.put(("frame", frame))
+        except BaseException as exc:
+            if self._closed:
+                self._frame_q.put(("eof", None))
+            else:
+                self._frame_q.put(("error", exc))
 
     def _drain_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -307,9 +339,27 @@ class NativePipeClient:
                 f"向 {self.name} 写入匿名管道失败：{exc}；stderr={self.stderr_tail()}"
             ) from exc
 
-    def read_frame(self) -> tuple[dict[str, Any], bytes] | None:
-        assert self.proc.stdout is not None
-        return read_ipc_frame(self.proc.stdout)
+    def read_frame(self, timeout: float | None = None) -> tuple[dict[str, Any], bytes] | None:
+        """Read the next IPC frame with optional bounded timeout.
+
+        On timeout, terminates the hung worker process cleanly so the caller's lock
+        is never permanently deadlocked and raises ``TimeoutError``.
+        """
+        if timeout is not None and timeout <= 0.0:
+            self.kill()
+            raise TimeoutError(f"{self.name} 读取响应超时；stderr={self.stderr_tail()}")
+        try:
+            kind, val = self._frame_q.get(timeout=timeout)
+        except queue.Empty as exc:
+            self.kill()
+            raise TimeoutError(
+                f"{self.name} 读取响应超时（>{float(timeout or 0.0):.1f}s）；stderr={self.stderr_tail()}"
+            ) from exc
+        if kind == "eof":
+            return None
+        if kind == "error":
+            raise val
+        return val
 
     def send_cancel(self, req_id: str) -> None:
         """Best-effort asynchronous cancel sent without blocking on the active request."""
@@ -317,6 +367,15 @@ class NativePipeClient:
             return
         with _silence_pipe_errors():
             self.send({"cmd": "cancel", "req_id": req_id, "ts": time.monotonic()})
+
+    def _join_reader_threads(self) -> None:
+        cur = threading.current_thread()
+        for th in (getattr(self, "_stdout_thread", None), getattr(self, "_stderr_thread", None)):
+            if th is not None and th is not cur and th.is_alive():
+                try:
+                    th.join(timeout=0.5)
+                except Exception:
+                    pass
 
     def close(self, *, graceful_timeout_sec: float = 5.0) -> None:
         if self._closed:
@@ -337,6 +396,8 @@ class NativePipeClient:
                         stream.close()
                     except Exception:
                         pass
+            self._frame_q.put(("eof", None))
+            self._join_reader_threads()
             if self._log_fp is not None:
                 try:
                     self._log_fp.close()
@@ -353,6 +414,8 @@ class NativePipeClient:
                     stream.close()
                 except Exception:
                     pass
+        self._frame_q.put(("eof", None))
+        self._join_reader_threads()
         if self._log_fp is not None:
             try:
                 self._log_fp.close()

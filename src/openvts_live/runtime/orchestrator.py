@@ -945,6 +945,9 @@ class LiveSessionOrchestrator:
         from openvts_live.tts.factory import create_tts_engine
 
         normalized = normalize_tts_tier(tier)
+        if hasattr(self, "invalidate_ack_cache"):
+            with contextlib.suppress(Exception):
+                self.invalidate_ack_cache(cancel_warmup=True)
         audio_cfg = getattr(self.config, "audio", None)
         if audio_cfg is not None:
             with contextlib.suppress(Exception):
@@ -1002,6 +1005,10 @@ class LiveSessionOrchestrator:
             if self.tts_service is not None:
                 if hasattr(self.tts_service, "replace_synthesizer"):
                     self.tts_service.replace_synthesizer(new_engine)
+                    join_fn = getattr(self.tts_service, "join_pending_disposes", None)
+                    if callable(join_fn):
+                        with contextlib.suppress(Exception):
+                            join_fn(timeout=5.0)
                 else:
                     old_engine = getattr(self.tts_service, "_synthesizer", None)
                     self.tts_service._synthesizer = new_engine
