@@ -23,6 +23,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,15 @@ def cleanup_partial_files(dest_path: Path) -> None:
     for target in (partial_file_path(dest_path), state_file_path(dest_path)):
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)
+
+
+def _discard_active_partial(dest_path: Path, alt_staging_path: Path | None) -> None:
+    """Discard only the working partial; keep an unmatching original breakpoint intact."""
+    if alt_staging_path is not None:
+        with contextlib.suppress(OSError):
+            alt_staging_path.unlink(missing_ok=True)
+        return
+    cleanup_partial_files(dest_path)
 
 
 def inspect_resumable_cache(downloads_dir: str | Path) -> dict[str, Any]:
@@ -553,13 +563,20 @@ def download_file_resumable(
                     and existing_partial_bytes > 0
                     and saved_url != url
                 ):
-                    # Unpinned partial belongs to another exact URL. Keep it until a
-                    # replacement source actually returns a usable download response.
+                    # Unpinned partial belongs to another exact URL. Keep both its
+                    # bytes and resume state untouched while this replacement source
+                    # downloads into an isolated staging file.
                     defer_cleanup = True
                 elif part_path.exists() or state_path.exists():
                     cleanup_partial_files(dest_path)
                 state = None
 
+            alt_staging_path = (
+                dest_path.with_name(f"{dest_path.name}.part.alt.{uuid.uuid4().hex}")
+                if defer_cleanup
+                else None
+            )
+            working_part_path = alt_staging_path or part_path
             try:
                 for restart_attempt in range(2):
                     if cancel_event is not None and cancel_event.is_set():
@@ -567,11 +584,11 @@ def download_file_resumable(
 
                     existing = (
                         0
-                        if defer_cleanup
+                        if alt_staging_path is not None
                         else (part_path.stat().st_size if part_path.is_file() else 0)
                     )
                     if pinned_total is not None and existing > pinned_total:
-                        cleanup_partial_files(dest_path)
+                        _discard_active_partial(dest_path, alt_staging_path)
                         existing = 0
                         state = None
 
@@ -684,8 +701,7 @@ def download_file_resumable(
                             cl_header = resp.headers.get("content-length")
                             resp_len = int(cl_header) if cl_header and cl_header.isdigit() else 0
                             if pinned_total is not None and resp_len > 0 and resp_len != pinned_total:
-                                if not defer_cleanup:
-                                    cleanup_partial_files(dest_path)
+                                _discard_active_partial(dest_path, alt_staging_path)
                                 state = None
                                 raise ResumableDownloadCorruptError(
                                     f"远端文件大小不匹配（{label}）：期望 {pinned_total} B，实际 {resp_len} B。"
@@ -708,18 +724,10 @@ def download_file_resumable(
                             if ct.startswith("text/html") and not dest_path.name.lower().endswith(
                                 (".html", ".htm")
                             ):
-                                if not defer_cleanup:
-                                    cleanup_partial_files(dest_path)
+                                _discard_active_partial(dest_path, alt_staging_path)
                                 raise ResumableDownloadCorruptError(
                                     f"下载源返回了 HTML 页面而非模型文件（{label}）。"
                                 )
-
-                            if defer_cleanup:
-                                # The replacement source returned a usable response;
-                                # only now replace the old unpinned partial breakpoint.
-                                cleanup_partial_files(dest_path)
-                                state = None
-                                defer_cleanup = False
 
                             # Check disk space again if total was previously unknown.
                             if pinned_total is None and total > 0:
@@ -736,36 +744,38 @@ def download_file_resumable(
                             last_emit = 0.0
                             last_state_flush = received
                             last_state_flush_at = time.monotonic()
-                            _write_resume_state(
-                                state_path,
-                                url=url,
-                                expected_size=pinned_total,
-                                expected_sha256=expected_sha_clean,
-                                total_size=total,
-                                downloaded_bytes=received,
-                                etag=resp_etag,
-                                last_modified=resp_lm,
-                            )
+                            if alt_staging_path is None:
+                                _write_resume_state(
+                                    state_path,
+                                    url=url,
+                                    expected_size=pinned_total,
+                                    expected_sha256=expected_sha_clean,
+                                    total_size=total,
+                                    downloaded_bytes=received,
+                                    etag=resp_etag,
+                                    last_modified=resp_lm,
+                                )
                             if progress_callback is not None:
                                 progress_callback(label, received, total, redacted)
                             try:
-                                with part_path.open(mode) as out_f:
+                                with working_part_path.open(mode) as out_f:
                                     for chunk in resp.iter_bytes(_DEFAULT_READ_SIZE):
                                         if chunk:
                                             out_f.write(chunk)
                                             received += len(chunk)
                                         if cancel_event is not None and cancel_event.is_set():
                                             out_f.flush()
-                                            _write_resume_state(
-                                                state_path,
-                                                url=url,
-                                                expected_size=pinned_total,
-                                                expected_sha256=expected_sha_clean,
-                                                total_size=total,
-                                                downloaded_bytes=received,
-                                                etag=resp_etag,
-                                                last_modified=resp_lm,
-                                            )
+                                            if alt_staging_path is None:
+                                                _write_resume_state(
+                                                    state_path,
+                                                    url=url,
+                                                    expected_size=pinned_total,
+                                                    expected_sha256=expected_sha_clean,
+                                                    total_size=total,
+                                                    downloaded_bytes=received,
+                                                    etag=resp_etag,
+                                                    last_modified=resp_lm,
+                                                )
                                             raise ResumableDownloadCancelled()
                                         if not chunk:
                                             continue
@@ -777,16 +787,17 @@ def download_file_resumable(
                                             out_f.flush()
                                             last_state_flush = received
                                             last_state_flush_at = now
-                                            _write_resume_state(
-                                                state_path,
-                                                url=url,
-                                                expected_size=pinned_total,
-                                                expected_sha256=expected_sha_clean,
-                                                total_size=total,
-                                                downloaded_bytes=received,
-                                                etag=resp_etag,
-                                                last_modified=resp_lm,
-                                            )
+                                            if alt_staging_path is None:
+                                                _write_resume_state(
+                                                    state_path,
+                                                    url=url,
+                                                    expected_size=pinned_total,
+                                                    expected_sha256=expected_sha_clean,
+                                                    total_size=total,
+                                                    downloaded_bytes=received,
+                                                    etag=resp_etag,
+                                                    last_modified=resp_lm,
+                                                )
                                         if progress_callback is not None and (
                                             now - last_emit >= _EMIT_INTERVAL_SEC
                                         ):
@@ -798,16 +809,17 @@ def download_file_resumable(
                             except OSError as exc:
                                 # Persist progress before surfacing disk-full or I/O error.
                                 with contextlib.suppress(OSError):
-                                    _write_resume_state(
-                                        state_path,
-                                        url=url,
-                                        expected_size=pinned_total,
-                                        expected_sha256=expected_sha_clean,
-                                        total_size=total,
-                                        downloaded_bytes=received,
-                                        etag=resp_etag,
-                                        last_modified=resp_lm,
-                                    )
+                                    if alt_staging_path is None:
+                                        _write_resume_state(
+                                            state_path,
+                                            url=url,
+                                            expected_size=pinned_total,
+                                            expected_sha256=expected_sha_clean,
+                                            total_size=total,
+                                            downloaded_bytes=received,
+                                            etag=resp_etag,
+                                            last_modified=resp_lm,
+                                        )
                                 if getattr(exc, "errno", None) == 28 or "space" in str(exc).lower():
                                     raise ResumableDownloadSpaceError(
                                         f"磁盘空间不足，无法继续下载 {label}（已保留续传进度）。"
@@ -815,16 +827,17 @@ def download_file_resumable(
                                 raise
                             except Exception:
                                 with contextlib.suppress(OSError):
-                                    _write_resume_state(
-                                        state_path,
-                                        url=url,
-                                        expected_size=pinned_total,
-                                        expected_sha256=expected_sha_clean,
-                                        total_size=total,
-                                        downloaded_bytes=received,
-                                        etag=resp_etag,
-                                        last_modified=resp_lm,
-                                    )
+                                    if alt_staging_path is None:
+                                        _write_resume_state(
+                                            state_path,
+                                            url=url,
+                                            expected_size=pinned_total,
+                                            expected_sha256=expected_sha_clean,
+                                            total_size=total,
+                                            downloaded_bytes=received,
+                                            etag=resp_etag,
+                                            last_modified=resp_lm,
+                                        )
                                 raise
 
                             if progress_callback is not None:
@@ -851,14 +864,16 @@ def download_file_resumable(
                                 )
 
                     # Stream completed (or 416 already matched full size): verify integrity.
-                    if _looks_like_html_or_lfs_error(part_path, expected_name=dest_path.name):
-                        cleanup_partial_files(dest_path)
+                    if _looks_like_html_or_lfs_error(
+                        working_part_path, expected_name=dest_path.name
+                    ):
+                        _discard_active_partial(dest_path, alt_staging_path)
                         raise ResumableDownloadCorruptError(
                             f"下载内容疑似 HTML 错误页或 LFS 指针文本（{label}），已清除损坏缓存。"
                         )
                     try:
                         actual_size, actual_sha = _verify_artifact(
-                            part_path,
+                            working_part_path,
                             expected_size=pinned_total,
                             expected_sha256=expected_sha_clean,
                             verify_hashes=verify_hashes,
@@ -866,12 +881,12 @@ def download_file_resumable(
                             cancel_event=cancel_event,
                         )
                         if validate_file is not None:
-                            validate_file(part_path)
+                            validate_file(working_part_path)
                     except ResumableDownloadCancelled:
                         raise
                     except Exception as exc:
                         # Corrupt payload: delete partial bytes so next source/retry starts clean!
-                        cleanup_partial_files(dest_path)
+                        _discard_active_partial(dest_path, alt_staging_path)
                         if isinstance(exc, ResumableDownloadCorruptError):
                             raise
                         raise ResumableDownloadCorruptError(str(exc)) from exc
@@ -880,9 +895,13 @@ def download_file_resumable(
                         raise ResumableDownloadCancelled(
                             f"已取消下载 {label}，已保留续传进度。"
                         )
-                    _replace_with_retry(part_path, dest_path)
-                    with contextlib.suppress(OSError):
-                        state_path.unlink(missing_ok=True)
+                    if alt_staging_path is not None:
+                        _replace_with_retry(alt_staging_path, dest_path)
+                        cleanup_partial_files(dest_path)
+                    else:
+                        _replace_with_retry(part_path, dest_path)
+                        with contextlib.suppress(OSError):
+                            state_path.unlink(missing_ok=True)
                     return redacted, actual_size, actual_sha
 
             except ResumableDownloadCancelled:
@@ -896,6 +915,10 @@ def download_file_resumable(
                 attempt_errors.append(f"{redacted}: {exc}")
                 record_source_failure(session_cache, effective_cache_key or None, url)
                 continue
+            finally:
+                if alt_staging_path is not None:
+                    with contextlib.suppress(OSError):
+                        alt_staging_path.unlink(missing_ok=True)
 
     finally:
         if shared_client is not None:

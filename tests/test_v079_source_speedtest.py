@@ -213,6 +213,24 @@ class _SlowProbeStream(httpx.SyncByteStream):
             time.sleep(self._delay)
 
 
+class _CloseSensitiveTransport(httpx.BaseTransport):
+    """Caller-owned custom transport that breaks after being closed."""
+
+    def __init__(self, handler: Any) -> None:
+        self._inner = httpx.MockTransport(handler)
+        self.close_calls = 0
+        self.closed = False
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self.closed:
+            raise httpx.ReadError("transport closed", request=request)
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+
+
 def _probe_handler(
     payload: bytes,
     *,
@@ -1454,6 +1472,121 @@ def test_model_downloader_probe_factory_does_not_borrow_download_client(
         assert client.get("https://shared.example/ok").status_code == 200
 
 
+def test_probe_factory_never_closes_borrowed_custom_transport() -> None:
+    probes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("range", "") == "bytes=0-131071":
+            probes.append(str(request.url.host))
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"p" * 131072,
+            )
+        return httpx.Response(200, content=b"ok", headers={"content-length": "2"})
+
+    transport = _CloseSensitiveTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        factory = sst.probe_client_factory_for_client(client)
+        assert factory is not None
+        summary = sst.race_and_rank_sources(
+            ["https://a.example/f", "https://b.example/f"],
+            client_factory=factory,
+        )
+        assert summary.reachable_count == 2
+        assert set(probes) == {"a.example", "b.example"}
+        assert transport.closed is False
+        assert transport.close_calls == 0
+        response = client.get("https://after.example/ok")
+        assert response.status_code == 200
+        assert response.content == b"ok"
+
+
+def test_stt_probe_factory_keeps_injected_custom_transport_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENVTS_GITHUB_MIRROR", raising=False)
+    monkeypatch.setattr(md, "GITHUB_RELEASE_BASE", "https://official.test/releases/download")
+    monkeypatch.setattr(md, "HF_MIRROR_BASE", "https://hf.test")
+    monkeypatch.setattr(md, "CN_GITHUB_MIRROR_PREFIXES", ("https://mirror.test/",))
+    probes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("range", "") == "bytes=0-131071":
+            probes.append(str(request.url.host))
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"h" * 131072,
+            )
+        return httpx.Response(
+            200, content=b"still-open", headers={"content-length": "10"}
+        )
+
+    transport = _CloseSensitiveTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        candidates = md._build_source_candidates(
+            md.SENSEVOICE_BUNDLE,
+            "auto",
+            client=client,
+            session_cache={},
+        )
+        assert candidates
+        assert set(probes) == {"hf.test", "official.test", "mirror.test"}
+        assert transport.closed is False
+        assert transport.close_calls == 0
+        response = client.get("https://after.example/ok")
+        assert response.status_code == 200
+        assert response.content == b"still-open"
+
+
+def test_gpt_sovits_probe_factory_keeps_injected_custom_transport_open(
+    tmp_path: Path,
+) -> None:
+    payload = b"gpt-sovits-transport-payload"
+    probes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.headers.get("range", "") == "bytes=0-131071":
+            probes.append(str(host))
+            if host == "slow.example":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-131071/262144"},
+                    stream=_SlowProbeStream(),
+                )
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"f" * 131072,
+            )
+        return httpx.Response(
+            200, content=payload, headers={"content-length": str(len(payload))}
+        )
+
+    transport = _CloseSensitiveTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=True) as client:
+        info = gsi.download_file_resumable(
+            ["https://slow.example/f.bin", "https://fast.example/f.bin"],
+            tmp_path / "gsv.bin",
+            expected_size=len(payload),
+            expected_sha256=_sha(payload),
+            client=client,
+            session_cache={},
+            speedtest_cache_key="close-sensitive",
+            max_workers=1,
+            retries_per_source=1,
+        )
+        assert "fast.example" in str(info["source_url"])
+        assert set(probes) == {"slow.example", "fast.example"}
+        assert transport.closed is False
+        assert transport.close_calls == 0
+        response = client.get("https://after.example/ok")
+        assert response.status_code == 200
+        assert response.content == payload
+
+
 def test_gpt_sovits_cancel_during_probe_closes_owned_client_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1752,6 +1885,107 @@ def test_unpinned_switch_preserves_original_partial_when_replacement_fails(
     assert saved["source_url"] == original
 
 
+def test_unpinned_replacement_midstream_failure_preserves_original_breakpoint(
+    tmp_path: Path,
+) -> None:
+    payload = b"NOPQ" * (16 * 1024)
+    prefix = payload[: 16 * 1024]
+    dest = tmp_path / "midstream.bin"
+    original = "https://original.example/midstream.bin"
+    backup = "https://backup.example/midstream.bin"
+    _seed_unpinned_partial(dest, prefix, full_size=len(payload), source_url=original)
+
+    class _FailingAfter18KiBStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield payload[: 18 * 1024]
+            raise httpx.ReadError("connection dropped mid-stream")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            if host == "backup.example":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-131071/262144"},
+                    content=b"b" * 131072,
+                )
+            return httpx.Response(503)
+        if host == "original.example":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(payload))},
+            stream=_FailingAfter18KiBStream(),
+        )
+
+    part = rdl.partial_file_path(dest)
+    state_path = rdl.state_file_path(dest)
+    original_state = state_path.read_text(encoding="utf-8")
+
+    with pytest.raises(rdl.ResumableDownloadError):
+        rdl.download_file_resumable(
+            [original, backup],
+            dest,
+            label="midstream.bin",
+            expected_size=None,
+            expected_sha256="",
+            client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
+    assert dest.exists() is False
+    assert part.read_bytes() == prefix
+    assert state_path.read_text(encoding="utf-8") == original_state
+    assert json.loads(original_state)["source_url"] == original
+    assert [p.name for p in tmp_path.iterdir() if ".part.alt." in p.name] == []
+
+
+def test_unpinned_replacement_success_commits_and_cleans_original_breakpoint(
+    tmp_path: Path,
+) -> None:
+    payload = b"RSTU" * (16 * 1024)
+    prefix = payload[: 16 * 1024]
+    dest = tmp_path / "replace-ok.bin"
+    original = "https://original.example/replace.bin"
+    backup = "https://backup.example/replace.bin"
+    _seed_unpinned_partial(dest, prefix, full_size=len(payload), source_url=original)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        rng = request.headers.get("range", "")
+        if rng == "bytes=0-131071":
+            if host == "backup.example":
+                return httpx.Response(
+                    206,
+                    headers={"content-range": "bytes 0-131071/262144"},
+                    content=b"b" * 131072,
+                )
+            return httpx.Response(503)
+        if host == "original.example":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    src, size, digest = rdl.download_file_resumable(
+        [original, backup],
+        dest,
+        label="replace-ok.bin",
+        expected_size=None,
+        expected_sha256="",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert src == backup
+    assert size == len(payload)
+    assert digest == _sha(payload)
+    assert dest.read_bytes() == payload
+    assert rdl.partial_file_path(dest).exists() is False
+    assert rdl.state_file_path(dest).exists() is False
+    assert [p.name for p in tmp_path.iterdir() if ".part.alt." in p.name] == []
+
+
 def test_effective_cache_key_is_exposed_for_auto_explicit_and_single() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -1929,6 +2163,149 @@ def test_preferred_source_priority_and_actual_failure_demotion_stay_consistent(
     assert len(cache_events) == 1
     assert "fast.example" in str(cache_events[0].get("message_zh") or "")
     assert "custom.example" not in str(cache_events[0].get("message_zh") or "")
+
+
+def test_preferred_probe_failed_source_is_never_reported_as_fastest() -> None:
+    preferred_a = "https://original.example/model.bin"
+    backup_b = "https://backup.example/model.bin"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.headers.get("range", "") == "bytes=0-131071":
+            if host == "original.example":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"b" * 131072,
+            )
+        return httpx.Response(200, content=b"unused")
+
+    def _no_probe() -> httpx.Client:
+        raise AssertionError("cache hit must not probe")
+
+    cache: dict[str, Any] = {}
+    complete_events: list[dict[str, Any]] = []
+    summary = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-probe-fail",
+        progress_callback=complete_events.append,
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert summary.ordered_urls == (preferred_a, backup_b)
+    assert summary.results[0].url == preferred_a
+    assert summary.results[0].reachable is False
+    assert summary.fastest_url == backup_b
+    assert summary.best is not None and summary.best.url == backup_b
+    assert summary.best.reachable is True
+    assert summary.all_failed is False
+    complete = [event for event in complete_events if event.get("event") == "complete"]
+    assert len(complete) == 1
+    assert complete[-1]["reachable"] is True
+    assert complete[-1]["all_failed"] is False
+    assert complete[-1]["best_source"] == summary.best.display
+    complete_msg = str(complete[-1]["message_zh"])
+    assert "将优先尝试首选源" in complete_msg
+    assert "测速未通过" in complete_msg
+    assert "最快可用线路" in complete_msg
+    assert "backup.example" in complete_msg
+    assert "已选最快源" not in complete_msg
+
+    hit_events: list[dict[str, Any]] = []
+    cached = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-probe-fail",
+        progress_callback=hit_events.append,
+        client_factory=_no_probe,
+    )
+    assert cached.used_cache is True
+    assert cached.ordered_urls == (preferred_a, backup_b)
+    assert cached.fastest_url == backup_b
+    assert cached.best is not None and cached.best.reachable is True
+    assert cached.all_failed is False
+    hit = [event for event in hit_events if event.get("event") == "cache_hit"]
+    assert len(hit) == 1
+    assert hit[-1]["reachable"] is True
+    assert hit[-1]["all_failed"] is False
+    hit_msg = str(hit[-1]["message_zh"])
+    assert "将优先尝试首选源" in hit_msg
+    assert "测速未通过" in hit_msg
+    assert "最快可用线路" in hit_msg
+    assert "backup.example" in hit_msg
+    assert "已选最快源" not in hit_msg
+
+    sst.record_source_failure(cache, "preferred-probe-fail", backup_b)
+    after = cache["preferred-probe-fail"]
+    assert isinstance(after, sst.SpeedtestSummary)
+    assert after.ordered_urls == (preferred_a, backup_b)
+    assert after.fastest_url is None
+    assert after.best is None
+    assert after.all_failed is True
+    assert after.reachable_count == 0
+    assert sst.source_origin_key(backup_b) in after.failed_origins
+
+    failed_hit_events: list[dict[str, Any]] = []
+    all_failed = sst.race_and_rank_sources(
+        [preferred_a, backup_b],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-probe-fail",
+        progress_callback=failed_hit_events.append,
+        client_factory=_no_probe,
+    )
+    assert all_failed.ordered_urls == (preferred_a, backup_b)
+    assert all_failed.fastest_url is None
+    assert all_failed.best is None
+    assert all_failed.all_failed is True
+    failed_hit = [event for event in failed_hit_events if event.get("event") == "cache_hit"]
+    assert len(failed_hit) == 1
+    assert failed_hit[-1]["reachable"] is False
+    assert failed_hit[-1]["all_failed"] is True
+    assert failed_hit[-1]["message_zh"] == PROBING_ALL_FAILED_ZH
+
+
+def test_failed_source_reorder_picks_reachable_source_not_unreachable_preferred() -> None:
+    preferred_a = "https://original.example/model.bin"
+    backup_b = "https://backup.example/model.bin"
+    backup_c = "https://backup-c.example/model.bin"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.headers.get("range", "") == "bytes=0-131071":
+            if host == "original.example":
+                return httpx.Response(503)
+            return httpx.Response(
+                206,
+                headers={"content-range": "bytes 0-131071/262144"},
+                content=b"c" * 131072,
+            )
+        return httpx.Response(200, content=b"unused")
+
+    cache: dict[str, Any] = {}
+    summary = sst.race_and_rank_sources(
+        [preferred_a, backup_b, backup_c],
+        preferred_urls=[preferred_a],
+        session_cache=cache,
+        cache_key="preferred-three",
+        client_factory=lambda: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    assert summary.ordered_urls[0] == preferred_a
+    assert set(summary.ordered_urls[1:]) == {backup_b, backup_c}
+    assert summary.fastest_url in (backup_b, backup_c)
+    assert summary.fastest_url != preferred_a
+
+    sst.record_source_failure(cache, "preferred-three", backup_b)
+    after = cache["preferred-three"]
+    assert isinstance(after, sst.SpeedtestSummary)
+    assert after.ordered_urls[0] == preferred_a
+    assert after.fastest_url == backup_c
+    assert after.best is not None and after.best.reachable is True
+    assert after.all_failed is False
+    assert sst.source_origin_key(backup_b) in after.failed_origins
 
 
 def test_model_downloader_production_bundles_probe_independently_with_details(

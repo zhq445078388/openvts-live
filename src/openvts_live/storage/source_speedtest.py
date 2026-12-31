@@ -28,6 +28,7 @@ from openvts_live.storage.download_sources import (
     STAGE_PROBING,
     format_probe_best_message,
     format_probe_source_message,
+    format_speed_amount,
     friendly_source_display_name,
     install_http_log_redaction_filter,
     redact_source_url,
@@ -114,8 +115,8 @@ class SpeedtestSummary:
         return int(self.best.bytes_per_sec)
 
     @property
-    def fastest_url(self) -> str:
-        return self.best.url if self.best is not None else ""
+    def fastest_url(self) -> str | None:
+        return self.best.url if self.best is not None else None
 
     @property
     def ordered_displays(self) -> tuple[str, ...]:
@@ -204,6 +205,22 @@ def _default_probe_timeout(connect_timeout: float, read_timeout: float) -> httpx
     )
 
 
+class _BorrowedTransportProxy(httpx.BaseTransport):
+    """Close-safe proxy for a caller-owned transport borrowed by probe clients."""
+
+    def __init__(self, transport: httpx.BaseTransport) -> None:
+        self._transport = transport
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._transport.handle_request(request)
+
+    def close(self) -> None:
+        # The caller still owns the underlying transport (and may be downloading
+        # with it); probe clients must never close shared connections out from
+        # under it. Only the per-probe wrapper is discarded.
+        return None
+
+
 def probe_client_factory_for_client(
     client: httpx.Client | None,
     *,
@@ -214,8 +231,10 @@ def probe_client_factory_for_client(
 
     A regular long-lived client owns a connection pool that must not be shared or
     closed by speedtests, so callers get independent clients in that case. Only
-    lightweight injected transports such as ``MockTransport`` are reused, and
-    each derived client is still closed independently.
+    lightweight injected transports such as ``MockTransport`` or caller-owned
+    custom ``BaseTransport`` instances are reused, through a close-safe proxy:
+    each derived client closes its own proxy without closing the borrowed
+    transport.
     """
     if client is None:
         return None
@@ -225,7 +244,7 @@ def probe_client_factory_for_client(
 
     def _factory() -> httpx.Client:
         return httpx.Client(
-            transport=transport,
+            transport=_BorrowedTransportProxy(transport),
             follow_redirects=False,
             timeout=_default_probe_timeout(connect_timeout, read_timeout),
         )
@@ -568,6 +587,22 @@ def _emit_event(callback: ProbeProgressCallback | None, event: SpeedtestEvent) -
         callback(event.as_dict())
 
 
+def _format_preferred_fallback_message(
+    preferred: SourceProbeResult,
+    best: SourceProbeResult,
+    *,
+    suffix: str = "",
+) -> str:
+    preferred_name = redact_source_url(str(preferred.display or "下载源"))
+    best_name = redact_source_url(str(best.display or "下载源"))
+    speed = format_speed_amount(best.bytes_per_sec)
+    speed_part = f"（约 {speed}）" if speed else ""
+    return (
+        f"将优先尝试首选源 {preferred_name}（测速未通过），"
+        f"最快可用线路：{best_name}{speed_part}{suffix}"
+    )
+
+
 def _move_failed_origin(summary: SpeedtestSummary, failed_origin: str) -> SpeedtestSummary:
     if not failed_origin:
         return summary
@@ -595,7 +630,7 @@ def _move_failed_origin(summary: SpeedtestSummary, failed_origin: str) -> Speedt
             key=lambda item: rank.get(item.origin, len(rank)),
         )
     )
-    best = updated_results[0] if updated_results and reachable else None
+    best = next((item for item in updated_results if item.reachable), None)
     return replace(
         summary,
         results=updated_results,
@@ -676,7 +711,7 @@ def _cache_hit_summary(
             )
     reachable = [item for item in results if item.reachable]
     all_failed = not reachable
-    best = None if all_failed or not results else results[0]
+    best = reachable[0] if reachable else None
     ordered_urls = tuple(item.url for item in results)
     origin_order: list[str] = []
     origin_results: list[SourceProbeResult] = []
@@ -701,8 +736,14 @@ def _cache_hit_summary(
         failed_origins=cached.failed_origins,
         effective_cache_key=effective_cache_key or cached.effective_cache_key,
     )
+    head = results[0] if results else None
     if best is not None:
-        message = f"沿用已测速线路：{redact_source_url(best.display)}，继续下载…"
+        if head is not None and not head.reachable and head is not best:
+            message = _format_preferred_fallback_message(
+                head, best, suffix="，继续下载…"
+            )
+        else:
+            message = f"沿用已测速线路：{redact_source_url(best.display)}，继续下载…"
     else:
         message = PROBING_ALL_FAILED_ZH
     _emit_event(
@@ -1044,8 +1085,8 @@ def race_and_rank_sources(
     if cancel_event is not None and cancel_event.is_set():
         raise SpeedtestCancelled("已取消测速下载源。")
     reachable_count = sum(1 for item in ranked if item.reachable)
-    all_failed = reachable_count == 0
-    best = None if all_failed or not ranked else ranked[0]
+    best = next((item for item in ranked if item.reachable), None)
+    all_failed = best is None
     origin_order: list[str] = []
     origin_results: list[SourceProbeResult] = []
     for item in ranked:
@@ -1054,11 +1095,13 @@ def race_and_rank_sources(
             origin_order.append(origin)
             origin_results.append(item)
     elapsed_ms = (time.monotonic() - started_wall) * 1000.0
-    message = (
-        PROBING_ALL_FAILED_ZH
-        if all_failed or best is None
-        else format_probe_best_message(best.display, best.bytes_per_sec)
-    )
+    head = ranked[0] if ranked else None
+    if all_failed or best is None:
+        message = PROBING_ALL_FAILED_ZH
+    elif head is not None and not head.reachable and head is not best:
+        message = _format_preferred_fallback_message(head, best, suffix="，开始下载…")
+    else:
+        message = format_probe_best_message(best.display, best.bytes_per_sec)
     summary = SpeedtestSummary(
         results=tuple(ranked),
         ordered_urls=tuple(item.url for item in ranked),
