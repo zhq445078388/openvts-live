@@ -1,4 +1,4 @@
-"""Reusable Voice Library picker, multi-track Voice Mixer, and MeloTTS selector dialogs."""
+"""Reusable Voice Library picker and multi-track Voice Mixer dialogs."""
 
 from __future__ import annotations
 
@@ -85,6 +85,7 @@ from openvts_live.ui.theme import (
     TRACK_PALETTE,
     make_card,
 )
+from openvts_live.ui.voice_copy import voice_gate_tooltip, voice_gate_user_hint
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.confirm import ask_confirm
 from openvts_live.ui.widgets.friendly_errors import friendly_error_zh
@@ -212,6 +213,10 @@ def _format_preview_cache_label(facts: Mapping[str, bool]) -> str:
 
 _ACTIVE_PREVIEW_WORKERS: set[_VoicePreviewWorker] = set()
 _PREVIEW_ENGINE_CACHE_LOCK = threading.Lock()
+_PREVIEW_ENGINE_GENERATION = 0
+_PREVIEW_ENGINE_CLOSE_COND = threading.Condition()
+_PREVIEW_ENGINE_PENDING_CLOSES = 0
+_PREVIEW_ENGINE_CLOSE_THREADS: set[threading.Thread] = set()
 
 
 @dataclass
@@ -230,6 +235,63 @@ def _close_engine_safe(engine: Any | None) -> None:
         return
     with contextlib.suppress(Exception):
         engine.close()
+
+
+def _schedule_engine_close(engine: Any | None) -> threading.Thread | None:
+    """Close a retired preview engine off the GUI thread."""
+    if engine is None:
+        return None
+    global _PREVIEW_ENGINE_PENDING_CLOSES
+    with _PREVIEW_ENGINE_CLOSE_COND:
+        _PREVIEW_ENGINE_PENDING_CLOSES += 1
+
+    def _run_close() -> None:
+        global _PREVIEW_ENGINE_PENDING_CLOSES
+        try:
+            _close_engine_safe(engine)
+        finally:
+            with _PREVIEW_ENGINE_CLOSE_COND:
+                _PREVIEW_ENGINE_PENDING_CLOSES = max(0, _PREVIEW_ENGINE_PENDING_CLOSES - 1)
+                _PREVIEW_ENGINE_CLOSE_COND.notify_all()
+            _PREVIEW_ENGINE_CLOSE_THREADS.discard(threading.current_thread())
+
+    thread = threading.Thread(
+        target=_run_close,
+        name="openvts-preview-engine-close",
+        daemon=True,
+    )
+    _PREVIEW_ENGINE_CLOSE_THREADS.add(thread)
+    thread.start()
+    return thread
+
+
+def _wait_for_pending_engine_closes(timeout_s: float | None = None) -> bool:
+    """Block the calling (worker) thread until retired engines finished closing."""
+    import time as _time
+
+    deadline = None if timeout_s is None else _time.monotonic() + max(0.0, float(timeout_s))
+    with _PREVIEW_ENGINE_CLOSE_COND:
+        while _PREVIEW_ENGINE_PENDING_CLOSES > 0:
+            if deadline is None:
+                _PREVIEW_ENGINE_CLOSE_COND.wait(0.5)
+            else:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    return False
+                _PREVIEW_ENGINE_CLOSE_COND.wait(min(0.5, remaining))
+        return True
+
+
+def drain_cached_preview_engine_closes(timeout_ms: int = 3000) -> int:
+    """Wait briefly for background preview-engine close threads on shutdown."""
+    _wait_for_pending_engine_closes(max(0, int(timeout_ms)) / 1000.0)
+    with _PREVIEW_ENGINE_CLOSE_COND:
+        return int(_PREVIEW_ENGINE_PENDING_CLOSES)
+
+
+def wait_for_preview_engine_closes(timeout_ms: int = 3000) -> bool:
+    """Public helper used by tests/shutdown to wait for async engine closes."""
+    return _wait_for_pending_engine_closes(max(0, int(timeout_ms)) / 1000.0)
 
 
 def _build_preview_engine_cache_key(
@@ -285,7 +347,7 @@ def _build_preview_engine_cache_key(
             getattr(audio_config, "tts_indextts25_seed", None),
             getattr(audio_config, "tts_cosyvoice_fp16", None),
             str(getattr(audio_config, "tts_cosyvoice3_backend", "vulkan") or "vulkan"),
-            int(getattr(audio_config, "tts_cosyvoice3_chunk_tokens", 50) or 0),
+            int(getattr(audio_config, "tts_cosyvoice3_chunk_tokens", 20) or 0),
             str(getattr(audio_config, "tts_gpt_sovits_model_dir", "") or ""),
             str(getattr(audio_config, "tts_gpt_sovits_offline_dir", "") or ""),
             str(getattr(audio_config, "tts_gpt_sovits_code_dir", "") or ""),
@@ -313,30 +375,52 @@ def _acquire_cached_preview_engine(
     key: tuple[Any, ...],
     factory: Callable[[], Any],
 ) -> _CachedPreviewEngineEntry:
-    global _PREVIEW_ENGINE_CACHE
-    with _PREVIEW_ENGINE_CACHE_LOCK:
-        current = _PREVIEW_ENGINE_CACHE
-        if current is not None and not current.retired and current.key == key:
-            current.refcount += 1
-            return current
+    global _PREVIEW_ENGINE_CACHE, _PREVIEW_ENGINE_GENERATION
+    for _attempt in range(3):
+        with _PREVIEW_ENGINE_CACHE_LOCK:
+            generation = _PREVIEW_ENGINE_GENERATION
+            current = _PREVIEW_ENGINE_CACHE
+            if current is not None and not current.retired and current.key == key:
+                current.refcount += 1
+                return current
+        # Never spawn a new native engine while a retired one is still closing.
+        _wait_for_pending_engine_closes()
+        with _PREVIEW_ENGINE_CACHE_LOCK:
+            current = _PREVIEW_ENGINE_CACHE
+            if current is not None and not current.retired and current.key == key:
+                current.refcount += 1
+                return current
+            generation = _PREVIEW_ENGINE_GENERATION
 
-    created = factory()
-    to_close: Any | None = None
-    with _PREVIEW_ENGINE_CACHE_LOCK:
-        current = _PREVIEW_ENGINE_CACHE
-        if current is not None and not current.retired and current.key == key:
-            current.refcount += 1
-            to_close = created
-            chosen = current
-        else:
-            if current is not None:
-                current.retired = True
-                if current.refcount <= 0:
-                    to_close = current.engine
-            chosen = _CachedPreviewEngineEntry(key=key, engine=created, refcount=1)
-            _PREVIEW_ENGINE_CACHE = chosen
-    _close_engine_safe(to_close)
-    return chosen
+        created = factory()
+        to_close: list[Any] = []
+        stale_created = False
+        with _PREVIEW_ENGINE_CACHE_LOCK:
+            if generation != _PREVIEW_ENGINE_GENERATION:
+                stale_created = True
+                to_close.append(created)
+                chosen: _CachedPreviewEngineEntry | None = None
+            else:
+                current = _PREVIEW_ENGINE_CACHE
+                if current is not None and not current.retired and current.key == key:
+                    current.refcount += 1
+                    to_close.append(created)
+                    chosen = current
+                else:
+                    if current is not None:
+                        current.retired = True
+                        if current.refcount <= 0:
+                            to_close.append(current.engine)
+                            current.engine = None
+                    chosen = _CachedPreviewEngineEntry(key=key, engine=created, refcount=1)
+                    _PREVIEW_ENGINE_CACHE = chosen
+        for engine in to_close:
+            _schedule_engine_close(engine)
+        if stale_created:
+            _wait_for_pending_engine_closes()
+            continue
+        return chosen  # type: ignore[return-value]
+    raise RuntimeError("试听引擎正在重新加载，请稍后重试。")
 
 
 def _release_cached_preview_engine(
@@ -344,25 +428,27 @@ def _release_cached_preview_engine(
     *,
     invalidate: bool = False,
 ) -> None:
-    global _PREVIEW_ENGINE_CACHE
+    global _PREVIEW_ENGINE_CACHE, _PREVIEW_ENGINE_GENERATION
     to_close: Any | None = None
     with _PREVIEW_ENGINE_CACHE_LOCK:
         entry.refcount = max(0, entry.refcount - 1)
         if invalidate:
             entry.retired = True
+            _PREVIEW_ENGINE_GENERATION += 1
             if _PREVIEW_ENGINE_CACHE is entry:
                 _PREVIEW_ENGINE_CACHE = None
         if entry.retired and entry.refcount <= 0:
             to_close = entry.engine
             entry.engine = None
-    _close_engine_safe(to_close)
+    _schedule_engine_close(to_close)
 
 
 def invalidate_cached_preview_engine() -> None:
     """Drop any cached preview synthesizer (e.g. after install/repair or tier change)."""
-    global _PREVIEW_ENGINE_CACHE
+    global _PREVIEW_ENGINE_CACHE, _PREVIEW_ENGINE_GENERATION
     to_close: Any | None = None
     with _PREVIEW_ENGINE_CACHE_LOCK:
+        _PREVIEW_ENGINE_GENERATION += 1
         current = _PREVIEW_ENGINE_CACHE
         _PREVIEW_ENGINE_CACHE = None
         if current is not None:
@@ -370,7 +456,7 @@ def invalidate_cached_preview_engine() -> None:
             if current.refcount <= 0:
                 to_close = current.engine
                 current.engine = None
-    _close_engine_safe(to_close)
+    _schedule_engine_close(to_close)
 
 
 def _split_preview_status(message: str) -> tuple[str, str]:
@@ -468,24 +554,6 @@ def drain_active_preview_workers(timeout_ms: int = 3000) -> int:
         except RuntimeError:
             _ACTIVE_PREVIEW_WORKERS.discard(worker)
     return remaining
-
-
-def _has_cached_melotts_chinese(runtime_dir: str | Path | None) -> bool:
-    """Best-effort check for cached MeloTTS-Chinese weights in ``hf_cache``."""
-    if not runtime_dir:
-        return False
-    hub_dir = Path(runtime_dir) / "hf_cache" / "hub"
-    if not hub_dir.is_dir():
-        return False
-    for entry in hub_dir.iterdir():
-        if not entry.is_dir():
-            continue
-        low = entry.name.lower()
-        if "melotts" in low and "chinese" in low:
-            snaps = entry / "snapshots"
-            if snaps.is_dir() and any(snaps.iterdir()):
-                return True
-    return False
 
 
 class _VoicePreviewProgressDialog(QDialog):
@@ -1881,7 +1949,7 @@ class _VoicePreviewWorker(QObject):
             if peak_amp < 1e-4:
                 self._finish_preview(
                     False,
-                    "试听输出几乎静音（无有效人声），已禁止报告成功；请检查参考音频与模型状态后重试。",
+                    "这段参考音几乎没有声音（接近静音），请换一段音频或重试。",
                     outcome="failed",
                     error_kind="silent_audio",
                 )
@@ -2170,19 +2238,10 @@ def _ensure_preview_model(parent: QWidget, audio: Any, pack: VoicePack, label: Q
         except Exception:
             gate = {"blocked": False}
         if gate.get("blocked"):
-            is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-            hint = (
-                str(gate.get("hint_zh") or "").strip()
-                or str(gate.get("repair_hint") or "").strip()
-                or str(gate.get("migration_hint") or "").strip()
-            )
-            if not hint:
-                hint = (
-                    "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                    if is_private_py
-                    else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-                )
-            label.setText(hint)
+            label.setText(voice_gate_user_hint(gate))
+            tip_fn = getattr(label, "setToolTip", None)
+            if callable(tip_fn):
+                tip_fn(voice_gate_tooltip(gate))
             return False
     from openvts_live.storage.indextts25_assets import indextts25_runtime_status
 
@@ -3000,7 +3059,7 @@ def _inspect_frozen_voice_state(
         "status": "not_applicable",
         "reason": "direct_reference_clone",
         "message": (
-            "超高档（IndexTTS 2.5 Q8_0）直接使用参考音频克隆，无需固化特征"
+            "超高档直接使用参考音频克隆，无需固化特征"
             "（旧预设中的历史特征与原音已只读保留）。"
         ),
     }
@@ -3484,6 +3543,7 @@ def drain_active_import_threads(timeout_ms: int = 3000) -> int:
     workers: list[Any] = [
         *_ACTIVE_IMPORT_THREADS,
         *_ACTIVE_DECODER_REPAIR_THREADS,
+        *_ACTIVE_BUNDLE_VERIFY_WORKERS,
     ]
     for worker in workers:
         with contextlib.suppress(RuntimeError):
@@ -3499,6 +3559,7 @@ def drain_active_import_threads(timeout_ms: int = 3000) -> int:
             else:
                 _ACTIVE_IMPORT_THREADS.discard(worker)
                 _ACTIVE_DECODER_REPAIR_THREADS.discard(worker)
+                _ACTIVE_BUNDLE_VERIFY_WORKERS.discard(worker)
     return remaining
 
 
@@ -3514,6 +3575,95 @@ _IMPORT_STAGE_LABELS_ZH: dict[str, str] = {
     "write": "写入 24kHz WAV",
     "done": "降噪完成",
 }
+
+_ACTIVE_BUNDLE_VERIFY_WORKERS: set[Any] = set()
+
+
+def _resolve_bundle_media_metadata_only(
+    bundle_dir: str | Path,
+    entry: Mapping[str, Any],
+    *,
+    require_denoised: bool = False,
+) -> Path | None:
+    """Fast metadata/size check for managed media without hashing file contents."""
+    if not isinstance(entry, Mapping):
+        return None
+    from openvts_live.storage.voice_assets import bundle_rel_path, validate_archive_member_path
+
+    blob_id = str(entry.get("blob_id") or entry.get("sha256") or "").strip().lower()
+    ext = str(entry.get("ext") or "").strip().lower()
+    role = str(entry.get("role") or "effective").strip().lower()
+    if role not in ("original", "effective"):
+        role = "effective"
+    rel_raw = str(entry.get("rel_path") or "").strip()
+    try:
+        rel = (
+            validate_archive_member_path(rel_raw)
+            if rel_raw
+            else bundle_rel_path(role, blob_id, ext)
+        )
+    except ValueError:
+        return None
+    if require_denoised and (
+        role != "effective" or not bool(entry.get("denoise_applied", False))
+    ):
+        return None
+    path = Path(bundle_dir) / rel
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        expected_size = entry.get("size_bytes")
+        if expected_size is not None and int(expected_size) != path.stat().st_size:
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    if require_denoised:
+        try:
+            if not is_valid_effective_wav(path):
+                return None
+        except Exception:
+            return None
+    return path
+
+
+class _BundleMediaVerifyWorker(QThread):
+    """Background SHA-256 verification for managed voice media opened in the editor."""
+
+    completed = Signal(int, object)
+
+    def __init__(
+        self,
+        generation: int,
+        bundle_dir: Path,
+        jobs: list[tuple[str, dict[str, Any], bool]],
+    ) -> None:
+        super().__init__(None)
+        self._generation = int(generation)
+        self._bundle_dir = bundle_dir
+        self._jobs = list(jobs)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        invalid: list[str] = []
+        for uid, entry, require_denoised in self._jobs:
+            if self._cancel_event.is_set():
+                return
+            try:
+                verified = (
+                    verify_effective_denoised_media(self._bundle_dir, entry)
+                    if require_denoised
+                    else verify_bundle_media(self._bundle_dir, entry)
+                )
+            except Exception:
+                verified = None
+            if verified is None:
+                invalid.append(uid)
+        if self._cancel_event.is_set():
+            return
+        self.completed.emit(self._generation, invalid)
 
 
 class VoiceMixerDialog(QDialog):
@@ -3586,6 +3736,8 @@ class VoiceMixerDialog(QDialog):
         self._track_widgets: list[tuple[QFrame, QLabel, QSlider, PushButton]] = []
         self._track_import_widgets: list[_TrackImportWidgets] = []
         self._import_threads: dict[str, _ReferenceImportThread] = {}
+        self._bundle_verify_worker: _BundleMediaVerifyWorker | None = None
+        self._bundle_verify_generation = 0
         self._decoder_repair_thread: _AudioDecoderRepairThread | None = None
         self._decoder_repair_busy: bool = False
         self._decoder_repair_uid: str | None = None
@@ -3706,8 +3858,13 @@ class VoiceMixerDialog(QDialog):
         old_workers = list(self._import_threads.values())
         self._import_threads.clear()
         for worker in old_workers:
+            with contextlib.suppress(RuntimeError, TypeError):
+                worker.progress_changed.disconnect()
+                worker.warning_ready.disconnect()
+                worker.result_ready.disconnect()
             with contextlib.suppress(RuntimeError):
                 worker.request_cancel()
+        self._stop_bundle_media_verify_worker()
         if self._decoder_repair_thread is not None:
             with contextlib.suppress(RuntimeError):
                 self._decoder_repair_thread.request_cancel()
@@ -3752,12 +3909,14 @@ class VoiceMixerDialog(QDialog):
         self._name_auto_managed = False
         self._tracks = []
         pending_auto_start: list[str] = []
+        verify_jobs: list[tuple[str, dict[str, Any], bool]] = []
+        bundle_dir: Path | None = None
         if pack.tracks:
-            bundle_dir = None
             with contextlib.suppress(Exception):
                 bundle_dir = self.repo.voice_bundle_dir(pack.id)
 
             for track in pack.tracks:
+                track_verify_jobs: list[tuple[dict[str, Any], bool]] = []
                 managed_entries = [
                     dict(e)
                     for e in (getattr(track, "managed_media", None) or ())
@@ -3779,7 +3938,9 @@ class VoiceMixerDialog(QDialog):
                             and raw_slot >= 0
                         )
                         if role == "original":
-                            verified = verify_bundle_media(bundle_dir, entry)
+                            verified = _resolve_bundle_media_metadata_only(
+                                bundle_dir, entry, require_denoised=False
+                            )
                             if verified is None:
                                 next_orig += 1
                                 continue
@@ -3787,11 +3948,10 @@ class VoiceMixerDialog(QDialog):
                             next_orig = max(next_orig + 1, slot + 1)
                             entry["slot_index"] = slot
                             orig_by_slot[slot] = verified
+                            track_verify_jobs.append((dict(entry), False))
                         else:
-                            verified = (
-                                verify_effective_denoised_media(bundle_dir, entry)
-                                if denoise
-                                else verify_bundle_media(bundle_dir, entry)
+                            verified = _resolve_bundle_media_metadata_only(
+                                bundle_dir, entry, require_denoised=denoise
                             )
                             if verified is None:
                                 had_invalid_eff = True
@@ -3801,6 +3961,7 @@ class VoiceMixerDialog(QDialog):
                             next_eff = max(next_eff + 1, slot + 1)
                             entry["slot_index"] = slot
                             eff_by_slot[slot] = verified
+                            track_verify_jobs.append((dict(entry), bool(denoise)))
                 all_slots = sorted(set(orig_by_slot) | set(eff_by_slot))
                 missing_indices = [
                     s for s in all_slots if s not in orig_by_slot and s in eff_by_slot
@@ -3918,6 +4079,8 @@ class VoiceMixerDialog(QDialog):
                                 "已改用预设内原始录音" if orig_by_slot else "已改用原文件"
                             )
                 self._tracks.append(state)
+                for verify_entry, require_denoised in track_verify_jobs:
+                    verify_jobs.append((state.uid, verify_entry, require_denoised))
         if not self._tracks:
             self._tracks = [
                 _MixerTrackState(weight=50),
@@ -3930,6 +4093,8 @@ class VoiceMixerDialog(QDialog):
             self._updating_name_programmatically = False
         self._rebuild_track_rows()
         self._initial_snapshot = self._draft_snapshot()
+        if bundle_dir is not None and verify_jobs:
+            self._start_bundle_media_verification(bundle_dir, verify_jobs)
         for uid in pending_auto_start:
             QTimer.singleShot(0, lambda u=uid: self._auto_start_track_import(u))
 
@@ -3958,8 +4123,8 @@ class VoiceMixerDialog(QDialog):
             ratio_card,
         )
         self.blend_tip_label.setToolTip(
-            "底层引擎：GPT-SoVITS v2ProPlus（唯一捏声，标准档 CPU FP32 / 中档 GPU FP32 直出，"
-            "最多 12 轨参考声线混合）"
+            "试听会优先复用当前音色特征；最多可混合 12 轨参考声线"
+            "（标准档使用 CPU，中档可使用显卡加速；底层引擎：GPT-SoVITS v2ProPlus）。"
         )
         self.blend_tip_label.setWordWrap(True)
         self.blend_tip_label.setStyleSheet(MUTED_TEXT_STYLE)
@@ -4020,8 +4185,7 @@ class VoiceMixerDialog(QDialog):
         self.target_register_combo.addItem("中音域", "mid")
         self.target_register_combo.addItem("高音域", "high")
         self.target_register_combo.setToolTip(
-            "独立于引擎档位、性别与音调偏移的配方元数据；"
-            "当前不强制固定音高，修改后会更新配方指纹并使不匹配的引擎向量缓存失效。"
+            "独立于运行档位、性别与音调偏移；当前不会强制改变音高，修改后请重新试听。"
         )
         self._set_target_register_combo(self._target_vocal_register)
         self.target_register_combo.currentIndexChanged.connect(
@@ -4029,7 +4193,7 @@ class VoiceMixerDialog(QDialog):
         )
         reg_row.addWidget(self.target_register_combo)
         reg_hint = QLabel(
-            "配方元数据（与运行档位/性别/音调偏移独立，当前不硬改音高）",
+            "目标音域（与运行档位/性别/音调偏移独立，当前不会强制改变音高）",
             self,
         )
         reg_hint.setStyleSheet(MUTED_TEXT_STYLE)
@@ -5002,9 +5166,87 @@ class VoiceMixerDialog(QDialog):
             is_files and show_details and not repairing and track.details_expanded
         )
 
+    def _stop_bundle_media_verify_worker(self) -> None:
+        worker = self._bundle_verify_worker
+        self._bundle_verify_worker = None
+        self._bundle_verify_generation += 1
+        if worker is None:
+            return
+        worker.request_cancel()
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.completed.disconnect(self._on_bundle_media_verified)
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                _ACTIVE_BUNDLE_VERIFY_WORKERS.add(worker)
+
+    def _start_bundle_media_verification(
+        self,
+        bundle_dir: Path,
+        jobs: list[tuple[str, dict[str, Any], bool]],
+    ) -> None:
+        self._bundle_verify_generation += 1
+        generation = self._bundle_verify_generation
+        worker = _BundleMediaVerifyWorker(generation, bundle_dir, jobs)
+        _ACTIVE_BUNDLE_VERIFY_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_BUNDLE_VERIFY_WORKERS.discard(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.completed.connect(self._on_bundle_media_verified)
+        self._bundle_verify_worker = worker
+        worker.start()
+
+    def _on_bundle_media_verified(self, generation: int, invalid_obj: object) -> None:
+        worker = self.sender()
+        if isinstance(worker, _BundleMediaVerifyWorker) and self._bundle_verify_worker is worker:
+            self._bundle_verify_worker = None
+        if int(generation) != int(self._bundle_verify_generation) or self._closing:
+            return
+        if not isinstance(invalid_obj, (list, tuple, set)):
+            return
+        bad_uids = {str(uid) for uid in invalid_obj if str(uid).strip()}
+        if not bad_uids:
+            return
+        changed = False
+        for track in self._tracks:
+            if track.uid not in bad_uids:
+                continue
+            track.active_paths = []
+            track.import_state = "failed"
+            track.import_error_kind = "file"
+            track.import_error = "参考音频校验未通过，请重新导入。"
+            track.import_detail = "参考音频校验未通过"
+            changed = True
+        if changed:
+            self._rebuild_track_rows()
+            self.preview_status_label.setText(
+                "有参考音频校验未通过，请重新导入后再保存或试听。"
+            )
+
+    def wait_for_bundle_media_verification(self, timeout_ms: int = 3000) -> bool:
+        """Pump events until background media verification finishes (tests)."""
+        import time as _time
+
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        deadline = _time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+        while _time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            worker = self._bundle_verify_worker
+            if worker is None:
+                return True
+            if not worker.isRunning():
+                if app is not None:
+                    app.processEvents()
+                if self._bundle_verify_worker is None:
+                    return True
+            _time.sleep(0.01)
+        return self._bundle_verify_worker is None
+
     def _shutdown_import_tasks(self) -> None:
         self._closing = True
         self._import_timer.stop()
+        self._stop_bundle_media_verify_worker()
         workers = list(self._import_threads.values())
         self._import_threads.clear()
         repair_worker = self._decoder_repair_thread
@@ -6159,8 +6401,8 @@ class VoiceMixerDialog(QDialog):
         if tier == "xhigh":
             extra_anchor = "（已只读保留旧预设的定稿数据）" if has_anchor else ""
             self.icl_status_label.setText(
-                "超高档（IndexTTS 2.5 Q8_0）直接使用参考音频克隆，无需固化特征；"
-                "支持句/段级分段输出与原生情绪向量，不支持原生笑声/吸气。" + extra_anchor
+                "超高档直接使用参考音频克隆，无需固化特征；"
+                "支持句/段级分段输出与情绪向量，不支持原生笑声/吸气。" + extra_anchor
             )
         elif has_anchor:
             mode = str(self._icl_anchor.get("stability_mode") or "balanced")
@@ -7194,8 +7436,8 @@ class VoicePickerWidget(QWidget):
                 self,
                 "导出包含可复用原音与声线特征",
                 (
-                    "完整导出会包含原始参考录音、有效参考音频与历史兼容声线特征，"
-                    "IndexTTS 2.5（xhigh）会直接复用参考音频。请仅分享给信任对象。\n"
+                    "完整导出会包含参考录音与声音特征，方便在新电脑恢复声音；"
+                    "请仅分享给信任的对象。\n"
                     "选择「仅导出配置」可只分享音色配比与参数。"
                 ),
                 confirm_text="完整导出（含原音）",

@@ -11,9 +11,13 @@ On non-Windows platforms this module degrades safely without raising errors.
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import json
 import os
 import re
 import sys
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -810,13 +814,91 @@ def resolve_allowed_tts_tier(
     )
 
 
+_HARDWARE_PROBE_CACHE_TTL_SEC = 60.0
+_HARDWARE_PROBE_CACHE_LOCK = threading.Lock()
+_HARDWARE_PROBE_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+def clear_hardware_probe_cache() -> None:
+    """Clear the in-process hardware probe TTL cache (for tests or hotplug events)."""
+    global _HARDWARE_PROBE_CACHE
+    with _HARDWARE_PROBE_CACHE_LOCK:
+        _HARDWARE_PROBE_CACHE = None
+
+
+def compute_hardware_fingerprint(report: Mapping[str, Any] | None = None) -> str:
+    """Compute a stable fingerprint of the active GPU backend & identity.
+
+    Used by portable ready stamps/caches so copying an install directory between
+    AMD, NVIDIA, and CPU-only machines automatically invalidates stale GPU stamps.
+    """
+    src = probe_hardware() if report is None else report
+    best = src.get("best_gpu") if isinstance(src, Mapping) else None
+    if isinstance(best, Mapping):
+        gpu_sig = {
+            "vendor": str(best.get("vendor") or "").strip().lower(),
+            "name": str(best.get("name") or "").strip().lower(),
+            "vendor_id": str(best.get("vendor_id") or "").strip().lower(),
+            "device_id": str(best.get("device_id") or "").strip().lower(),
+            "vram_mb": int(best.get("dedicated_vram_mb") or best.get("vram_mb") or 0),
+            "driver": str(best.get("driver_version") or "").strip().lower(),
+            "supported": bool(best.get("is_supported_tts_gpu", src.get("gpu_supported", False))),
+        }
+    else:
+        gpu_sig = {
+            "vendor": "cpu",
+            "name": "",
+            "vendor_id": 0,
+            "device_id": 0,
+            "vram_mb": 0,
+            "driver": "",
+            "supported": False,
+        }
+    payload = {
+        "platform": str(src.get("platform") or sys.platform) if isinstance(src, Mapping) else sys.platform,
+        "detection_source": str(src.get("detection_source") or "") if isinstance(src, Mapping) else "",
+        "gpu": gpu_sig,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "hw:" + hashlib.sha256(raw).hexdigest()[:24]
+
+
 def probe_hardware(
     *,
     adapters: Sequence[RawAdapterDescriptor] | None = None,
     cpu_cores: int | None = None,
     ram_mb: int | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Probe local GPUs (64-bit VRAM), CPU cores, RAM, and voice-tier hard gate."""
+    global _HARDWARE_PROBE_CACHE
+    use_cache = adapters is None and cpu_cores is None and ram_mb is None
+    if use_cache and not force_refresh:
+        now = time.monotonic()
+        with _HARDWARE_PROBE_CACHE_LOCK:
+            cached = _HARDWARE_PROBE_CACHE
+        if cached is not None and (now - cached[0]) < _HARDWARE_PROBE_CACHE_TTL_SEC:
+            base = dict(cached[1])
+            gate = evaluate_hardware_tts_tiers(
+                base.get("best_gpu"),
+                int(base.get("cpu_cores") or 1),
+                int(base.get("ram_mb") or 0),
+            )
+            base.update(
+                {
+                    "recommended_tier": gate["recommended_tier"],
+                    "recommendation_text": gate["recommendation_text"],
+                    "allowed_tiers": gate["allowed_tiers"],
+                    "max_tier": gate["max_tier"],
+                    "tier_restrictions": gate["tier_restrictions"],
+                    "gpu_supported": gate["gpu_supported"],
+                    "gpu_support_reason": gate["gpu_support_reason"],
+                    "effective_vram_mb": gate["effective_vram_mb"],
+                    "gate_overridden": gate["gate_overridden"],
+                }
+            )
+            return base
+
     detection_source: str
     raw_adapters: list[RawAdapterDescriptor]
     if adapters is not None:
@@ -839,7 +921,7 @@ def probe_hardware(
     mem_mb = detect_total_ram_mb() if ram_mb is None else max(0, int(ram_mb))
     gate = evaluate_hardware_tts_tiers(best_gpu, cores, mem_mb)
 
-    return {
+    report = {
         "status": "ok",
         "platform": sys.platform,
         "detection_source": detection_source,
@@ -857,6 +939,11 @@ def probe_hardware(
         "effective_vram_mb": gate["effective_vram_mb"],
         "gate_overridden": gate["gate_overridden"],
     }
+    report["hardware_fingerprint"] = compute_hardware_fingerprint(report)
+    if use_cache:
+        with _HARDWARE_PROBE_CACHE_LOCK:
+            _HARDWARE_PROBE_CACHE = (time.monotonic(), dict(report))
+    return dict(report)
 
 
 __all__ = [
@@ -875,6 +962,8 @@ __all__ = [
     "ZIPVOICE_CPU_MIN_RAM_MB",
     "classify_adapter",
     "classify_vendor",
+    "clear_hardware_probe_cache",
+    "compute_hardware_fingerprint",
     "detect_cpu_cores",
     "detect_total_ram_mb",
     "detect_virtual_filter_reason",

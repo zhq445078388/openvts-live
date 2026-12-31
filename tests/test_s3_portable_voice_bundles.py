@@ -10,7 +10,6 @@ import time
 import wave
 import zipfile
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
@@ -36,11 +35,11 @@ from openvts_live.tts.voice_features import (
     compute_model_fingerprint,
     save_frozen_feature_atomic,
 )
+from openvts_live.ui.widgets import voice_picker as vp
+from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
 # Legacy engine_family key retained read-only for backward compatibility.
 QWEN_ENGINE_FAMILY = "qwen3_tts"
-from openvts_live.ui.widgets import voice_picker as vp
-from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
 
 def _qapp() -> QApplication:

@@ -26,7 +26,6 @@ from openvts_live.models.assets import (
 )
 from openvts_live.models.config import AudioConfig
 from openvts_live.storage.cosyvoice3_assets import CosyVoice3SourceConfig
-from openvts_live.storage.moss_nano_assets import MossNanoSourceConfig
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.voice_vectors import (
     ENGINE_SPACE_COSYVOICE3_ANCHOR_PROMPT,
@@ -40,12 +39,6 @@ from openvts_live.tts.cosyvoice3_engine import (
     CosyVoice3TTSEngine,
 )
 from openvts_live.tts.engine import ENGINE_NAME_FALLBACK, SynthesizedAudio
-from openvts_live.tts.moss_nano_engine import (
-    ENGINE_NAME_MOSS_NANO,
-    MOSS_NANO_SAMPLE_RATE,
-    MossNanoStreamChunk,
-    MossNanoTTSEngine,
-)
 from openvts_live.tts.service import TTSService
 from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
 from openvts_live.ui.widgets.voice_picker import (
@@ -103,50 +96,7 @@ class _StubPlayer:
 
 
 # ---------------------------------------------------------------------------
-# #1: MOSS is_real_model_ready + status aliases + non-headless preview worker
-# ---------------------------------------------------------------------------
-
-
-def test_fix1_moss_is_real_model_ready_and_aliases(tmp_path: Path) -> None:
-    eng = MossNanoTTSEngine(runtime_dir=tmp_path)
-    assert hasattr(eng, "is_real_model_ready")
-    assert eng.is_real_model_ready() is False
-    assert eng.is_real_model_ready(voice_profile=object()) is False
-    assert callable(getattr(eng, "runtime_status", None))
-    assert callable(getattr(eng, "get_status", None))
-    st = eng.get_status()
-    assert st["ready"] is False
-    assert eng.runtime_status()["ready"] is False
-
-    with patch.object(eng, "_resolve_status", return_value={"ready": True}):
-        assert eng.is_real_model_ready() is True
-
-    # Non-headless preview worker on unready MOSS must emit install_needed (no AttributeError)
-    pack = VoicePack(
-        id="v_moss_nh",
-        name="非headlessMOSS",
-        tracks=[_builtin_track("b1", 1.0)],
-    )
-    worker = _VoicePreviewWorker(
-        pack,
-        models_dir=tmp_path,
-        headless=False,
-        audio_config=AudioConfig(tts_tier="low", tts_runtime_dir=str(tmp_path)),
-        shared_engine=eng,
-        use_engine_cache=False,
-    )
-    install_events: list[tuple[str, str]] = []
-    results: list[tuple[bool, str]] = []
-    worker.install_needed.connect(lambda t, r: install_events.append((t, r)))
-    worker.finished_preview.connect(lambda ok, msg: results.append((ok, msg)))
-    with patch.object(eng, "_resolve_status", return_value={"ready": False}):
-        worker._run_wrapper()
-    assert install_events and install_events[0][0] == "low"
-    assert results and results[0][0] is False
-
-
-# ---------------------------------------------------------------------------
-# #2: MOSS synthesize_async + TTSService missing-attr guard + 5 live paths
+# #2: TTSService missing-attr guard
 # ---------------------------------------------------------------------------
 
 
@@ -159,72 +109,8 @@ def test_fix2_service_supports_kwarg_guards_missing_synthesize_async() -> None:
     assert svc._synthesizer_supports_kwarg("cancel_check") is False
 
 
-@pytest.mark.asyncio
-async def test_fix2_moss_synthesize_async_and_service_paths(tmp_path: Path) -> None:
-    eng = MossNanoTTSEngine(runtime_dir=tmp_path)
-    assert inspect.iscoroutinefunction(getattr(eng, "synthesize_async", None))
-
-    def _fake_stream(text: str, **_kwargs: Any):
-        pcm = np.full(2400, 0.1, dtype=np.float32)
-        yield MossNanoStreamChunk(
-            samples=pcm,
-            sample_rate=MOSS_NANO_SAMPLE_RATE,
-            chunk_index=0,
-            elapsed_sec=0.01,
-            is_final=True,
-            engine_name=ENGINE_NAME_MOSS_NANO,
-        )
-
-    with patch.object(eng, "synthesize_stream", side_effect=_fake_stream):
-        res = await eng.synthesize_async("你好世界", speed=1.0, pitch_shift=0.5, emotion="happy")
-        assert res.samples.size == 2400
-        assert res.engine_name == ENGINE_NAME_MOSS_NANO
-
-        player = _StubPlayer(headless=True)
-        svc = TTSService(synthesizer=eng, player=player, tts_tier="low", realtime=False)
-        await svc.start()
-        try:
-            # Plain
-            r1 = await svc.speak("你好世界", wait_done=True)
-            assert r1["ok"] is True
-            # Non-zero pitch_shift (forces buffered _synthesize_chunk path)
-            svc.set_active_voice_profile(None, pitch_shift=1.5)
-            r2 = await svc.speak("测试变调路径", wait_done=True)
-            assert r2["ok"] is True
-            # Non-normal speech_style (forces buffered _synthesize_chunk path)
-            r3 = await svc.speak("测试风格路径", speech_style="tongue_out", wait_done=True)
-            assert r3["ok"] is True
-            # Rich text emotion tag (programmatic prosody path)
-            r4 = await svc.speak("<情绪=开心>今天真不错", wait_done=True)
-            assert r4["ok"] is True
-        finally:
-            await svc.close()
-
-    # Unready MOSS fallback via OV2 path must not crash synthesize_async
-    from unittest.mock import create_autospec
-
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
-
-    fake_fb = create_autospec(OpenVoiceMixerTTSEngine, instance=True)
-    fake_fb.synthesize.side_effect = lambda text, **_kw: SynthesizedAudio(
-        samples=np.full(1200, 0.05, dtype=np.float32),
-        sample_rate=22050,
-        duration_sec=1200 / 22050.0,
-        voice_id="v1",
-        text=text,
-        engine_name=ENGINE_NAME_FALLBACK,
-    )
-    fake_fb.close.return_value = None
-    eng_unready = MossNanoTTSEngine(runtime_dir=tmp_path, legacy_fallback=fake_fb)
-    with patch.object(
-        eng_unready, "_resolve_status", return_value={"ready": False, "reason_zh": "未安装"}
-    ):
-        out = await eng_unready.synthesize_async("回退测试")
-        assert out.samples.size > 0
-
-
 # ---------------------------------------------------------------------------
-# #3 & #12: Preview cache key includes repo identity & new MOSS/CV3 fields
+# #3 & #12: Preview cache key includes repo identity & new CV3 fields
 # ---------------------------------------------------------------------------
 
 
@@ -296,7 +182,6 @@ def test_fix3_preview_worker_and_cli_inject_repo_hooks(tmp_path: Path) -> None:
 
 
 def test_fix4_cv3_preview_worker_emits_icl_candidate(tmp_path: Path) -> None:
-    from openvts_live.ui.widgets import voice_picker as vp_mod
 
     cv3 = CosyVoice3TTSEngine(runtime_dir=tmp_path, language="ZH")
     raw = np.full(4800, 0.12, dtype=np.float32)
@@ -330,7 +215,6 @@ def test_fix4_cv3_preview_worker_emits_icl_candidate(tmp_path: Path) -> None:
     with (
         patch.object(cv3, "is_real_model_ready", return_value=True),
         patch.object(cv3, "synthesize", side_effect=_fake_synth),
-        patch.object(vp_mod, "_has_cached_melotts_chinese", return_value=True),
     ):
         worker._run_wrapper()
     # Stage 7 invariant: GPT-SoVITS v2ProPlus is the SOLE voice designer;
@@ -344,16 +228,28 @@ def test_fix4_cv3_preview_worker_emits_icl_candidate(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None:
+def test_fix5_and_fix6_readiness_and_packaging_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from openvts_live.storage.model_downloader import get_voice_model_readiness
     from openvts_live.ui.widgets.preflight_panel import tts_tier_runtime_ready
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
 
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"
     rt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -366,14 +262,6 @@ def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None
         patch(
             "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
             return_value={"ready": False, "weights_ready": False, "code_ready": False},
-        ),
-        patch(
-            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-            return_value={
-                "ready": True,
-                "encode_ready": True,
-                "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-            },
         ),
         patch(
             "openvts_live.storage.model_downloader.voicelab_runtime_status",
@@ -450,84 +338,11 @@ def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None
         assert ok_high_nogpu is False
         assert "VULKAN" in msg_high_nogpu or "CPU" in msg_high_nogpu
 
-    # Launcher & release packaging must include moss-nano extras/modules (#5)
+    # Launcher & release packaging must omit retired moss-nano extra
     launch_src = Path("scripts/launch_app.py").read_text(encoding="utf-8")
     build_src = Path("scripts/build_windows_release.py").read_text(encoding="utf-8")
-    assert "moss-nano" in launch_src
-    assert "onnxruntime" in launch_src
-    assert "sentencepiece" in launch_src
-    assert "moss-nano" in build_src
-    assert "onnxruntime" in build_src
-    assert "sentencepiece" in build_src
-
-
-# ---------------------------------------------------------------------------
-# #7: MOSS non-finalized mix LRU cache key includes recipe digest
-# ---------------------------------------------------------------------------
-
-
-def test_fix7_moss_mix_cache_key_tracks_recipe_digest(tmp_path: Path) -> None:
-    eng = MossNanoTTSEngine(runtime_dir=tmp_path, language="ZH")
-    codec_dir = tmp_path / "codec"
-    codec_dir.mkdir(parents=True, exist_ok=True)
-    encode_calls = 0
-
-    def _fake_encode(*_args: Any, **_kwargs: Any):
-        nonlocal encode_calls
-        encode_calls += 1
-        return np.full((4, 4), encode_calls, dtype=np.int64), _make_moss_npz()
-
-    from unittest.mock import create_autospec
-
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
-
-    fake_legacy = create_autospec(OpenVoiceMixerTTSEngine, instance=True)
-    fake_legacy.synthesize.side_effect = lambda text, **_kw: SynthesizedAudio(
-        samples=np.full(2400, 0.1, dtype=np.float32),
-        sample_rate=24000,
-        duration_sec=0.1,
-        voice_id="preview_voice",
-        text=text,
-        engine_name="openvoice_v2",
-    )
-    fake_legacy.close.return_value = None
-    eng._legacy_fallback = fake_legacy
-    eng._loaded_model_dir = tmp_path
-    eng._codec_meta = {
-        "sample_rate": 24000,
-        "codec_config": {"num_quantizers": 16, "codebook_size": 1024},
-    }
-    eng._encoder_fp = {
-        "digest": "e" * 64,
-        "spec": {"num_quantizers": 16, "codebook_size": 1024},
-    }
-
-    pack_a = VoicePack(
-        id="preview_voice",
-        name="A",
-        tracks=[_builtin_track("voice_a", 1.0)],
-    )
-    pack_b = VoicePack(
-        id="preview_voice",
-        name="B",
-        tracks=[_builtin_track("voice_b", 1.0)],
-    )
-    with (
-        patch.object(
-            eng,
-            "_ensure_meta_and_encoder_fp",
-            return_value=(tmp_path, eng._codec_meta, eng._encoder_fp),
-        ),
-        patch.object(eng, "_encode_wav_to_codes", side_effect=_fake_encode),
-    ):
-        codes_1, hit_1 = eng._resolve_prompt_codes(voice_profile=pack_a, voice_id="preview_voice")
-        codes_2, hit_2 = eng._resolve_prompt_codes(voice_profile=pack_a, voice_id="preview_voice")
-        codes_3, hit_3 = eng._resolve_prompt_codes(voice_profile=pack_b, voice_id="preview_voice")
-    assert hit_1 is False
-    assert hit_2 is True
-    assert hit_3 is False
-    assert encode_calls == 2
-    assert not np.array_equal(codes_1, codes_3)
+    assert "moss-nano" not in launch_src
+    assert "moss-nano" not in build_src
 
 
 # ---------------------------------------------------------------------------
@@ -714,9 +529,6 @@ def test_fix11_audio_config_source_fields_mapped_to_installer(tmp_path: Path) ->
         tts_cosyvoice3_model_url="http://127.0.0.1:8080/model.gguf",
         tts_cosyvoice3_model_sha256="1" * 64,
         tts_cosyvoice3_allow_http=True,
-        tts_moss_nano_base_url="http://127.0.0.1:8081",
-        tts_moss_nano_offline_dir=str(tmp_path / "moss_off"),
-        tts_moss_nano_allow_http=True,
     )
     worker = VoiceEngineInstallWorker(
         runtime_dir=str(tmp_path),
@@ -733,30 +545,14 @@ def test_fix11_audio_config_source_fields_mapped_to_installer(tmp_path: Path) ->
     assert c3_cfg.model_sha256 == "1" * 64
     assert c3_cfg.allow_insecure_http is True
 
-    moss_cfg = MossNanoSourceConfig.from_env(
-        base_url=env.get("OPENVTS_MOSS_NANO_BASE_URL", ""),
-        offline_dir=env.get("OPENVTS_MOSS_NANO_OFFLINE_DIR", ""),
-        allow_insecure_http=env.get("OPENVTS_MOSS_NANO_ALLOW_HTTP", "") == "1",
-    )
-    assert moss_cfg.base_url == "http://127.0.0.1:8081"
-    assert moss_cfg.offline_dir == str(tmp_path / "moss_off")
-    assert moss_cfg.allow_insecure_http is True
-
     # Without opt-in, plain HTTP must still be rejected
-    strict_cfg = MossNanoSourceConfig(base_url="http://127.0.0.1:8081", allow_insecure_http=False)
-    with pytest.raises(ValueError, match="HTTP"):
-        strict_cfg.candidate_urls_for(
-            SimpleNamespace(
-                subdir="MOSS-TTS-Nano-100M-ONNX",
-                filename="tokenizer.model",
-                repo_id="r",
-                revision="rev",
-                size_bytes=1,
-                sha256="a" * 64,
-                required_for_live=True,
-                required_for_encode=False,
-            )  # type: ignore[arg-type]
-        )
+    from openvts_live.storage.cosyvoice3_assets import (
+        CosyVoice3ValidationError,
+        _validate_download_url,
+    )
+
+    with pytest.raises(CosyVoice3ValidationError, match="http"):
+        _validate_download_url("http://127.0.0.1:8080/model.gguf", allow_insecure_http=False)
 
 
 # ---------------------------------------------------------------------------

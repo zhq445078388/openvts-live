@@ -31,9 +31,15 @@ from openvts_live.storage.repository import AssetRepository
 from openvts_live.ui.widgets import preflight_panel
 
 try:
-    from tests._voice_private_python import install_valid_private_python
+    from tests._voice_private_python import (
+        install_fake_gpu_torch_for_host,
+        install_valid_private_python,
+    )
 except ImportError:
-    from _voice_private_python import install_valid_private_python
+    from _voice_private_python import (
+        install_fake_gpu_torch_for_host,
+        install_valid_private_python,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -245,15 +251,6 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
     py_path.write_bytes(b"not-valid-python")
 
     # Mock tier runtime statuses as ready so only private Python validity decides readiness.
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda _rt, audio_config=None: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        },
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": True})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -283,13 +280,6 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
             "weights_ready": True,
             "code_ready": True,
             "python_exe": "python.exe",
-        },
-    )
-    monkeypatch.setattr(
-        "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-        lambda _rt, **_k: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
         },
     )
     monkeypatch.setattr(preflight_panel, "get_llm_probe_info", lambda _r, _c: ("ok", "", ""))
@@ -344,6 +334,7 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
 
     # 5. Restoring a valid private Python immediately clears the block in-process
     install_valid_private_python(install_root, venv_layout=False)
+    install_fake_gpu_torch_for_host(install_root)
     shallow_ok = veg.check_voice_environment(data_dir, active_tier="low", deep=False)
     assert shallow_ok["private_python"]["status"] == veg.STATUS_PASS
     assert shallow_ok["private_python"]["valid"] is True
@@ -370,7 +361,7 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _ensure_qapp()
-    from openvts_live.storage import cosyvoice3_assets, indextts25_assets, moss_nano_assets
+    from openvts_live.storage import cosyvoice3_assets, indextts25_assets
     from openvts_live.ui.widgets import running_view as rv_mod
     from openvts_live.ui.widgets import settings_dialog as sd_mod
     from openvts_live.ui.widgets import voice_install_dialog as vid_mod
@@ -414,7 +405,6 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
 
     monkeypatch.setattr(model_downloader, "voicelab_runtime_status", _rec_vl)
     monkeypatch.setattr(gpt_sovits_assets, "gpt_sovits_runtime_status", _rec_gsv)
-    monkeypatch.setattr(moss_nano_assets, "moss_nano_runtime_status", _rec_moss)
     monkeypatch.setattr(indextts25_assets, "indextts25_runtime_status", _rec_indextts25)
     monkeypatch.setattr(vid_mod, "indextts25_runtime_status", _rec_indextts25)
     monkeypatch.setattr(cosyvoice3_assets, "cosyvoice3_runtime_status", _rec_c3)
@@ -428,12 +418,15 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
         assert status["ready"] is False
         assert status["blocked"] is True
         assert status["blocked_reason"] == "private_python_invalid"
-        assert "runtime/python" in status["reason_zh"]
+        assert "修复" in status["reason_zh"]
+        assert "runtime/python" not in status["reason_zh"]
         assert "--migrate-storage" not in status["reason_zh"]
+        assert "runtime/python" in status["detail_zh"]
         assert "迁移" not in dlg.voicelab_status_badge.text()
         assert "修复" in dlg.voicelab_status_badge.text()
         assert dlg.voicelab_status_badge.styleSheet() == sd_mod.MISSING_BADGE_STYLE
-        assert "私有 Python" in dlg.tts_device_status_label.text()
+        assert "修复" in dlg.tts_device_status_label.text()
+        assert "runtime/python" in dlg.tts_device_status_label.toolTip()
         assert "迁移" not in dlg.tts_device_status_label.text()
 
         # Install click blocked with repair hint, no confirmation dialog
@@ -443,7 +436,9 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
             lambda *_a, **_k: pytest.fail("ask_confirm must not open when private Python invalid"),
         )
         dlg._on_voicelab_install_clicked()
-        assert "runtime/python" in dlg.voicelab_progress_label.text()
+        assert "修复" in dlg.voicelab_progress_label.text()
+        assert "runtime/python" not in dlg.voicelab_progress_label.text()
+        assert "runtime/python" in dlg.voicelab_progress_label.toolTip()
         assert "--migrate-storage" not in dlg.voicelab_progress_label.text()
         assert probe_calls == []
     finally:
@@ -467,7 +462,7 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
             "tts_status_zh": "已就绪" if probe_tts else "未检测",
         }
 
-    monkeypatch.setattr(vpp_mod, "get_voice_model_readiness", _fake_voice_readiness)
+    monkeypatch.setattr(vpp_mod, "get_ui_voice_model_readiness", _fake_voice_readiness)
     panel = vpp_mod.VoicePackPanel(repo, show_badges=True)
     try:
         probe_calls.clear()
@@ -480,8 +475,9 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
         assert rd["vad_ready"] is True
         assert "修复" in rd["tts_status_zh"]
         assert "迁移" not in rd["tts_status_zh"]
-        assert "runtime/python" in rd["hint_zh"]
+        assert "修复" in rd["hint_zh"]
         assert "--migrate-storage" not in rd["hint_zh"]
+        assert "runtime/python" in rd["detail_zh"]
         assert "已就绪" in panel.hearing_badge.text()
         assert probe_calls == []
     finally:
@@ -490,7 +486,7 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
 
     # 3. RunningView: _tts_ready False, chip shows repair (not migration)
     monkeypatch.setattr(rv_mod, "get_llm_probe_info", lambda _r, _c: ("ok", "", ""))
-    monkeypatch.setattr(rv_mod, "get_voice_model_readiness", _fake_voice_readiness)
+    monkeypatch.setattr(rv_mod, "get_ui_voice_model_readiness", _fake_voice_readiness)
     rv = rv_mod.RunningViewWidget(repo)
     try:
         probe_calls.clear()
@@ -517,8 +513,9 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
     assert w_status["ready"] is False
     assert w_status["blocked"] is True
     assert w_status["blocked_reason"] == "private_python_invalid"
-    assert "runtime/python" in w_status["hint_zh"]
+    assert "修复" in w_status["hint_zh"]
     assert "--migrate-storage" not in w_status["hint_zh"]
+    assert "runtime/python" in w_status["detail_zh"]
     assert probe_calls == []
 
     monkeypatch.setattr(
@@ -534,13 +531,15 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
         data_dir=data_dir,
     )
     assert ok_prompt is False
-    assert "runtime/python" in msg_prompt
+    assert "修复" in msg_prompt
+    assert "runtime/python" not in msg_prompt
     assert "--migrate-storage" not in msg_prompt
     assert probe_calls == []
 
     # 5. Restoring valid venv-layout private Python restores normal UI behavior
     shutil.rmtree(install_root / "runtime" / "python")
     install_valid_private_python(install_root, venv_layout=True)
+    install_fake_gpu_torch_for_host(install_root)
 
     dlg_ok = sd_mod.SettingsDialog(repo)
     try:
@@ -628,8 +627,12 @@ def test_r6_source_mode_external_precedence_and_cache_invalidation(
     # Cached after the first real launch probe
     assert probe_count == 1
 
-    # Deleting the file immediately invalidates and reports missing
+    # Deleting the interpreter immediately invalidates and reports missing.
+    # On POSIX the real venv layout also contains bin/python launchers alongside
+    # the root runtime/python/python copy used as the fixture entrypoint.
     py_path.unlink()
+    if os.name != "nt":
+        shutil.rmtree(py_path.parent / "bin", ignore_errors=True)
     gate_deleted = veg.resolve_runtime_probe_gate(pkg_data, runtime_dir=internal_rt)
     assert gate_deleted["blocked"] is True
     assert gate_deleted["blocked_reason"] == "private_python_missing"

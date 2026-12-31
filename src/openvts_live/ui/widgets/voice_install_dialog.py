@@ -38,6 +38,9 @@ from openvts_live.storage.download_sources import (
     CUSTOM_SOURCE_LABELS,
     MIRROR_LABELS,
     MIRROR_MODES,
+    PROBING_ALL_FAILED_ZH,
+    PROBING_STAGE_TITLE_ZH,
+    STAGE_PROBING,
     DownloadSourceSelection,
     InstallProgressSnapshot,
     derive_data_root,
@@ -61,6 +64,11 @@ from openvts_live.storage.indextts25_assets import (
 from openvts_live.storage.runtime_paths import resolve_console_python_exe
 from openvts_live.tts.capabilities import normalize_tts_tier
 from openvts_live.ui.theme import MUTED_TEXT_STYLE
+from openvts_live.ui.voice_copy import (
+    voice_gate_blocked_status,
+    voice_gate_tooltip,
+    voice_gate_user_hint,
+)
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.confirm import ask_confirm
 
@@ -109,8 +117,8 @@ VOICE_TIER_NAMES_ZH: dict[str, str] = {
 TIER_FRIENDLY_ZH: dict[str, str] = {
     "low": "标准 · 任何电脑都能用（默认）",
     "medium": "中档 · 用显卡（GPU）加速，回复更快",
-    "high": "高档 · 声音更有感情（Fun-CosyVoice3-0.5B-2512 量化版 · Vulkan/CPU）",
-    "xhigh": "超高档 · 本地 IndexTTS 2.5 Q8_0（向量情绪/强度，分段输出，CPU 已实测）",
+    "high": "高档 · 声音更有感情（支持中文/英文）",
+    "xhigh": "超高档 · 情绪表现更丰富（支持中文/英文）",
 }
 
 
@@ -126,38 +134,34 @@ def tier_friendly_tooltip(tier_key: str) -> str:
 
 _TIER_DESCRIPTIONS_ZH: dict[str, str] = {
     "low": (
-        "即将自动下载并配置标准档语音引擎（GPT-SoVITS v2ProPlus，纯 CPU FP32，零 HTTP 匿名管道）："
-        "包含 6 个上游权重（约 1.1 GB）、固定提交精简推理源码与隔离 Python 依赖。"
-        "支持断点续传、国内/海外镜像自动切换与离线目录复用，加载前强制校验字节大小与 SHA-256 摘要，"
-        "取消或失败不会损坏已有就绪环境。\n\n"
-        "许可声明：部分上游预训练权重许可尚未完全厘清（NOT_FULLY_CLEARED），"
-        "本软件不随安装包打包或再分发权重，安装时按需从可配置来源获取并强制校验 SHA-256。"
+        "即将自动下载并配置标准档语音引擎（GPT-SoVITS v2ProPlus，使用电脑处理器运行）："
+        "约 1.1 GB，支持中文和英语，下载后会自动校验文件完整性。"
+        "支持断点续传、国内/海外镜像切换与本地离线目录；取消或失败不会损坏已有环境。\n\n"
+        "许可声明：部分上游预训练权重许可尚未完全明确，"
+        "本软件不随安装包分发权重，安装时按需从可配置来源获取并校验。"
     ),
     "medium": (
-        "即将自动下载并配置中档语音引擎（GPT-SoVITS v2ProPlus，优先 GPU FP32，零 HTTP 匿名管道）："
-        "自动隔离探测 NVIDIA CUDA / AMD ROCm 并安装对应 PyTorch 与推理依赖；"
-        "若显卡不支持将显式提示并回退至 GPT-SoVITS CPU FP32。"
-        "支持断点续传、镜像切换与离线目录复用，失败或取消不会损坏已有环境。\n\n"
-        "许可声明：部分上游预训练权重许可尚未完全厘清（NOT_FULLY_CLEARED），"
-        "本软件不随安装包打包或再分发权重，安装时按需从可配置来源获取并强制校验 SHA-256。"
+        "即将自动下载并配置中档语音引擎（GPT-SoVITS v2ProPlus，优先使用显卡加速）："
+        "会自动检测 NVIDIA CUDA / AMD ROCm 并安装对应组件；"
+        "如果显卡不支持，会提示并自动改用电脑处理器运行（稍慢）。"
+        "支持断点续传、镜像切换与离线目录，失败或取消不会损坏已有环境。\n\n"
+        "许可声明：部分上游预训练权重许可尚未完全明确，"
+        "本软件不随安装包分发权重，安装时按需从可配置来源获取并校验。"
     ),
     "high": (
-        "即将下载并安装高档语音引擎（Fun-CosyVoice3-0.5B-2512 量化 GGUF + INT8 ONNX 前端"
-        " + 独立 GGML 1.x 组件，合计约 0.9 GB，常驻 cosyvoice.dll 匿名管道，默认优先 Vulkan 独显并支持 CPU 回退）。\n"
-        "支持断点续传：取消或重启后下次自动从已下载位置继续，安装失败不会损坏原有高档环境。\n"
-        "前置说明：仅支持中文/英文语音；使用已定稿 24 kHz 参考音或单条 WAV 参考音时无需其他引擎；"
+        "即将下载并安装高档语音组件（支持中文/英语，约 0.9 GB）：优先使用独立显卡加速，"
+        "也可回退到电脑处理器运行。支持断点续传，取消或重启后会从已下载位置继续，"
+        "安装失败不会损坏原有环境。\n\n"
+        "使用说明：可直接使用已定稿的 24 kHz 参考音或单条 WAV；"
         "多轨/内置音色捏声需要另装标准档 GPT-SoVITS v2ProPlus。\n\n"
-        "许可声明：CosyVoice3 为 Apache-2.0；GPT-SoVITS 上游权重请勿随安装包再分发。"
+        "许可声明：CosyVoice3 使用 Apache-2.0 许可；GPT-SoVITS 上游权重请勿随安装包再分发。"
     ),
     "xhigh": (
-        "即将下载并安装超高档语音引擎（IndexTTS 2.5 Q8_0 单 GGUF 模型约 3.26 GiB + "
-        "audio.cpp 原生 C API lib- 运行时 CPU 版约 20 MB；可选 Vulkan 候选版约 36 MB；"
-        "附带私有 soxr.dll 重采样组件约 0.2 MB，全程零 HTTP/端口）。\n"
-        "支持断点续传：取消或重启后保留下载进度，换源/重试自动续传，失败不会损坏原有安装。\n"
-        "能力与实测边界：支持中文/英文（日语 0.7.8 暂不开放）、参考音频直接克隆（无需固化特征）、原生 8 维情绪向量与连续强度（alpha），"
-        "输出 22050 Hz 单声道 WAV，流式为宿主切句/段级分段输出（非 token 级），不支持原生笑声/吸气标签。"
-        "CPU 中文离线合成已实测通过（单条约 20–30 秒）；Vulkan 仅 R9700 冒烟（默认 CPU，其他显卡未验证）；"
-        "英文尚未单独实测。多轨/内置音色捏声同样依赖标准档 GPT-SoVITS v2ProPlus（定稿/单参考音直用无需 GPT）。\n\n"
+        "即将下载并安装超高档语音组件（约 3.5 GB，支持中文/英语）：参考音频可直接克隆，"
+        "支持情绪向量与连续强度，输出 22050 Hz 单声道音频并按句/段输出，"
+        "不支持原生笑声/吸气标签。默认使用电脑处理器运行（未启用显卡加速），中文单条约 20–30 秒；"
+        "显卡加速目前尚未充分验证。支持断点续传，取消或重启后会保留进度，失败不会损坏原有安装。\n\n"
+        "使用说明：多轨/内置音色捏声需要另装标准档 GPT-SoVITS v2ProPlus。\n\n"
         f"{INDEXTTS25_LICENSE_NOTICE_ZH}"
     ),
 }
@@ -440,6 +444,12 @@ def friendly_install_stage_text(stage: str) -> str:
     if not text or _CJK_RE.search(text):
         return text
     low = text.lower()
+    if low == STAGE_PROBING or low.startswith("probing_sources") or low in (
+        "probing",
+        "speedtest",
+        "source speedtest",
+    ):
+        return PROBING_STAGE_TITLE_ZH
     if any(k in low for k in ("fail", "error", "retry", "timeout")):
         return INSTALL_RETRY_HINT_ZH
     if any(k in low for k in ("download", "model", "weight", "checkpoint", "mirror", "hf=")):
@@ -447,6 +457,18 @@ def friendly_install_stage_text(stage: str) -> str:
     if any(k in low for k in ("verify", "check", "validat", "smoke", "import test")):
         return "正在检查安装…"
     return "正在准备环境…"
+
+
+def _extract_probe_best_source(message: str) -> str:
+    text = str(message or "").strip()
+    prefix = "已选最快源："
+    if not text.startswith(prefix):
+        return ""
+    rest = text[len(prefix) :].strip()
+    for separator in ("（约", "（", "，"):
+        if separator in rest:
+            rest = rest.split(separator, 1)[0]
+    return redact_source_url(rest.strip()) if rest.strip() else ""
 
 
 def _windows_job_api() -> Any | None:
@@ -659,7 +681,7 @@ def build_voice_install_confirm_copy(
     parts.append(desc)
     if norm == "xhigh":
         parts.append(
-            "请确认已阅读并知晓上述《bilibili 模型使用许可协议》与能力边界；"
+            "请确认已阅读并知晓上述《bilibili 模型使用许可协议》与使用说明；"
             "下一步可选择镜像/自定义源或指定本地离线目录导入，失败或取消均会保留旧有安装。"
         )
     else:
@@ -731,6 +753,9 @@ class VoiceEngineInstallWorker(QThread):
         self._current_file_total: int | None = None
         self._current_file_percent: int | None = None
         self._speed_bps: int | None = None
+        self._probing_done: int | None = None
+        self._probing_total: int | None = None
+        self._probing_detail = ""
         self._file_bytes: dict[str, int] = {}
         self._file_totals: dict[str, int] = {}
 
@@ -792,6 +817,9 @@ class VoiceEngineInstallWorker(QThread):
             "speed_bps": self._speed_bps,
             "selected_source": self._selected_source_text,
             "actual_source": self._actual_source_text,
+            "probing_done": self._probing_done,
+            "probing_total": self._probing_total,
+            "probing_detail": self._probing_detail,
             "busy": True,
         }
         values.update(updates)
@@ -849,8 +877,6 @@ class VoiceEngineInstallWorker(QThread):
                 ("tts_cosyvoice3_runtime_sha256", "OPENVTS_COSYVOICE3_RUNTIME_SHA256"),
                 ("tts_cosyvoice3_ggml_url", "OPENVTS_COSYVOICE3_GGML_URL"),
                 ("tts_cosyvoice3_ggml_sha256", "OPENVTS_COSYVOICE3_GGML_SHA256"),
-                ("tts_moss_nano_base_url", "OPENVTS_MOSS_NANO_BASE_URL"),
-                ("tts_moss_nano_offline_dir", "OPENVTS_MOSS_NANO_OFFLINE_DIR"),
                 ("tts_indextts25_backend", "OPENVTS_INDEXTTS25_BACKEND"),
                 ("tts_indextts25_offline_dir", "OPENVTS_INDEXTTS25_OFFLINE_DIR"),
                 ("tts_indextts25_model_url", "OPENVTS_INDEXTTS25_MODEL_URL"),
@@ -869,8 +895,6 @@ class VoiceEngineInstallWorker(QThread):
             env.update(resolve_gpt_sovits_source_env(ac, env=env))
             if bool(getattr(ac, "tts_cosyvoice3_allow_http", False)):
                 env["OPENVTS_COSYVOICE3_ALLOW_HTTP"] = "1"
-            if bool(getattr(ac, "tts_moss_nano_allow_http", False)):
-                env["OPENVTS_MOSS_NANO_ALLOW_HTTP"] = "1"
             if bool(getattr(ac, "tts_indextts25_allow_http", False)):
                 env["OPENVTS_INDEXTTS25_ALLOW_HTTP"] = "1"
         if self._indextts25_offline_dir:
@@ -1018,29 +1042,9 @@ class VoiceEngineInstallWorker(QThread):
 
     @staticmethod
     def _blocked_status_dict(gate: dict[str, Any]) -> dict[str, Any]:
-        is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-        hint = (
-            str(gate.get("hint_zh") or "").strip()
-            or str(gate.get("repair_hint") or "").strip()
-            or str(gate.get("migration_hint") or "").strip()
-        )
-        if not hint:
-            hint = (
-                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                if is_private_py
-                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-            )
-        return {
-            "ready": False,
-            "blocked": True,
-            "blocked_reason": str(gate.get("blocked_reason") or ""),
-            "migration_hint": str(gate.get("migration_hint") or "").strip(),
-            "repair_hint": str(gate.get("repair_hint") or "").strip(),
-            "hint_zh": hint,
-            "reason_zh": hint,
-            "summary_zh": hint,
-            "path": str(gate.get("path") or ""),
-        }
+        status = voice_gate_blocked_status(gate)
+        status["detail_zh"] = voice_gate_tooltip(gate)
+        return status
 
     def _check_status(self) -> dict[str, Any]:
         gate = self._runtime_probe_gate()
@@ -1096,14 +1100,13 @@ class VoiceEngineInstallWorker(QThread):
                 check_python_deps=True,
             )
             return self._attach_guard_summary(status)
-        from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-
-        m_override = (
-            str(getattr(self._audio_config, "tts_moss_nano_model_dir", "") or "").strip()
-            or None
+        return self._attach_guard_summary(
+            {
+                "ready": False,
+                "removed": True,
+                "reason_zh": "旧版 MOSS-TTS-Nano 引擎已退役，请使用当前支持的四档语音引擎。",
+            }
         )
-        status = moss_nano_runtime_status(self._runtime_dir, model_dir_override=m_override)
-        return self._attach_guard_summary(status)
 
     def _build_command(self, script: Path, python_exe: str) -> list[str]:
         shell = "powershell.exe" if os.name == "nt" else "pwsh"
@@ -1155,7 +1158,7 @@ class VoiceEngineInstallWorker(QThread):
         tier_label = VOICE_TIER_NAMES_ZH.get(self._tier, "语音引擎")
         if code == 0:
             if self._tier == "xhigh" and status.get("ready") and status.get("status") == "pass":
-                return True, f"{tier_label}（IndexTTS 2.5 Q8_0 · audio.cpp CPU）已就绪！"
+                return True, f"{tier_label}已就绪！"
             if self._tier == "high":
                 if status.get("ready"):
                     be = str(status.get("ggml_backend") or "vulkan").upper()
@@ -1205,6 +1208,10 @@ class VoiceEngineInstallWorker(QThread):
         want_vulkan = bool(self._include_vulkan or src_cfg.backend == "vulkan")
 
         def _on_progress(label: str, received: int, total: int, src_display: str) -> None:
+            if label == STAGE_PROBING:
+                self._handle_probe_progress(received, total, src_display)
+                return
+            self._clear_probe_progress()
             self._current_file = label
             self._current_file_received = int(received)
             self._current_file_total = int(total) if total > 0 else None
@@ -1220,7 +1227,7 @@ class VoiceEngineInstallWorker(QThread):
 
         try:
             if src_cfg.offline_dir:
-                self.progress.emit(0, "正在从本地离线目录导入并校验 IndexTTS 2.5 Q8_0…")
+                self.progress.emit(0, "正在从本地离线目录导入并校验所需组件…")
                 self._actual_source_text = f"offline:{Path(src_cfg.offline_dir).name}"
                 self._emit_detail()
                 import_indextts25_from_local(
@@ -1233,7 +1240,7 @@ class VoiceEngineInstallWorker(QThread):
                     progress_callback=_on_progress,
                 )
             else:
-                self.progress.emit(0, "正在准备安装超高档语音（IndexTTS 2.5 Q8_0 + audio.cpp）…")
+                self.progress.emit(0, "正在准备安装超高档语音…")
                 install_indextts25_assets(
                     self._runtime_dir,
                     source_config=src_cfg,
@@ -1256,20 +1263,19 @@ class VoiceEngineInstallWorker(QThread):
             log_path: Path | None = None
             if ok:
                 self._sync_voice_env_manifest()
-                msg = "超高档语音（IndexTTS 2.5 Q8_0 · audio.cpp CPU）已就绪！"
+                msg = "超高档语音已就绪！当前使用电脑处理器运行。"
             elif overall == "unverified" or guard_status == "unverified":
                 reasons = [
                     _redact_install_error_text(r)
                     for r in (status.get("reasons") or ())
                     if str(r).strip()
                 ]
-                detail = "；".join(reasons[:2]) or "Vulkan 后端为未验证候选（仅 R9700 冒烟）。"
-                cpu_note = (
-                    "CPU 后端已就绪；" if bool(status.get("cpu_ready")) else ""
-                )
+                detail = "；".join(reasons[:2])
+                cpu_note = "电脑处理器模式已就绪；" if bool(status.get("cpu_ready")) else ""
                 msg = (
-                    f"{cpu_note}当前 Vulkan 后端状态为「未验证」（不可标为已就绪）：{detail}"
-                    " 稳定使用请切换回 CPU 后端。"
+                    f"{cpu_note}显卡加速模式尚未验证，暂不能算作就绪"
+                    + (f"：{detail}" if detail else "")
+                    + "。请切换回电脑处理器模式使用。"
                 )
                 log_path = _append_voice_install_failure_log(
                     self._lock_data_root(), tier=self._tier, message=msg
@@ -1286,9 +1292,9 @@ class VoiceEngineInstallWorker(QThread):
                     for a in (status.get("actions") or ())
                     if str(a).strip()
                 ]
-                detail = "；".join(reasons[:2]) or "存在降级告警。"
-                act = f" 建议：{'；'.join(actions[:2])}" if actions else ""
-                msg = f"超高档语音状态降级（未就绪）：{detail}{act}"
+                detail = "；".join(reasons[:2]) or "部分组件需要重新检查。"
+                act = f" 处理建议：{'；'.join(actions[:2])}" if actions else ""
+                msg = f"超高档语音需要修复，暂时还不能使用：{detail}{act}"
                 log_path = _append_voice_install_failure_log(
                     self._lock_data_root(), tier=self._tier, message=msg
                 )
@@ -1299,8 +1305,8 @@ class VoiceEngineInstallWorker(QThread):
                     for r in (status.get("reasons") or ())
                     if str(r).strip()
                 ]
-                detail = "；".join(reasons[:2]) or "安装后校验未通过。"
-                msg = f"超高档语音（IndexTTS 2.5 Q8_0）未就绪：{detail}（已保留旧有安装，如有）"
+                detail = "；".join(reasons[:2]) or "安装后检查未通过。"
+                msg = f"超高档语音尚未就绪：{detail}（已保留原有安装，如有）"
                 log_path = _append_voice_install_failure_log(
                     self._lock_data_root(), tier=self._tier, message=msg
                 )
@@ -1325,7 +1331,7 @@ class VoiceEngineInstallWorker(QThread):
             log_path = _append_voice_install_failure_log(
                 self._lock_data_root(), tier=self._tier, message=detail
             )
-            friendly = f"超高档语音（IndexTTS 2.5 Q8_0）安装失败，已保留原有安装（如有）：{detail}"
+            friendly = f"超高档语音安装失败，已保留原有安装（如有）：{detail}"
             friendly = _append_log_path_hint(friendly, log_path)
             self.completed.emit(
                 {
@@ -1385,8 +1391,58 @@ class VoiceEngineInstallWorker(QThread):
         self._current_file_total = None
         self._current_file_percent = None
         self._speed_bps = None
+        self._probing_done = None
+        self._probing_total = None
+        self._probing_detail = ""
         self._file_bytes.clear()
         self._file_totals.clear()
+
+    def _handle_probe_progress(self, done: Any, total: Any, detail: Any) -> None:
+        """Update user-visible probing state from the 4-arg progress callback."""
+        try:
+            done_i = max(0, int(done or 0))
+        except (TypeError, ValueError):
+            done_i = 0
+        try:
+            total_i = max(0, int(total or 0))
+        except (TypeError, ValueError):
+            total_i = 0
+        text = _redact_install_error_text(str(detail or "").strip())
+        if not text:
+            text = PROBING_STAGE_TITLE_ZH
+        summary_like = (
+            text.startswith("已选最快源：")
+            or text == PROBING_ALL_FAILED_ZH
+            or text.startswith("测速未获响应")
+        )
+        self._probing_done = done_i
+        self._probing_total = total_i if total_i > 0 else None
+        self._probing_detail = text
+        self._stage_percent = None
+        self._current_file = ""
+        self._current_file_received = None
+        self._current_file_total = None
+        self._current_file_percent = None
+        if summary_like:
+            self._stage_text = text
+            best = _extract_probe_best_source(text)
+            if best:
+                self._actual_source_text = best
+            self.progress.emit(-1, text)
+        else:
+            self._stage_text = PROBING_STAGE_TITLE_ZH
+            pct = (
+                int(min(100, round(done_i * 100.0 / total_i)))
+                if total_i > 0
+                else -1
+            )
+            self.progress.emit(pct, PROBING_STAGE_TITLE_ZH)
+        self._emit_detail()
+
+    def _clear_probe_progress(self) -> None:
+        self._probing_done = None
+        self._probing_total = None
+        self._probing_detail = ""
 
     def _handle_stdout_line(self, line: str) -> bool:
         stripped = str(line or "").strip()
@@ -1553,7 +1609,7 @@ class VoiceEngineInstallWorker(QThread):
                 elif jp_unsupported:
                     msg = (
                         f"GPT-SoVITS v2ProPlus {tier_desc} 模型资产与依赖已具备，"
-                        "但当前版本（0.7.8）暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                        "但当前版本暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
                     )
                 else:
                     msg = str(
@@ -1597,6 +1653,27 @@ class VoiceEngineInstallWorker(QThread):
                 return
 
             def _on_install_progress(update: dict[str, Any]) -> None:
+                raw_stage = str(update.get("stage") or "").strip()
+                if raw_stage == STAGE_PROBING:
+                    detail = str(update.get("message_zh") or PROBING_STAGE_TITLE_ZH)
+                    done_val = update.get("probing_done")
+                    total_val = update.get("probing_total")
+                    if done_val is None or total_val is None:
+                        pct_raw = update.get("percent")
+                        if pct_raw is not None:
+                            done_val = int(round(float(pct_raw)))
+                            total_val = 100
+                        else:
+                            done_val, total_val = 0, 0
+                    self._handle_probe_progress(done_val, total_val, detail)
+                    if update.get("speed_bps") is not None:
+                        self._speed_bps = int(update["speed_bps"])
+                    actual_probe_src = str(update.get("source") or "").strip()
+                    if actual_probe_src and detail.startswith("已选最快源："):
+                        self._actual_source_text = actual_probe_src
+                    self._emit_detail()
+                    return
+                self._clear_probe_progress()
                 pct_raw = update.get("percent")
                 pct = int(round(float(pct_raw))) if pct_raw is not None else -1
                 if pct >= 0:
@@ -1712,7 +1789,7 @@ class VoiceEngineInstallWorker(QThread):
             elif jp_unsupported:
                 msg = (
                     f"GPT-SoVITS v2ProPlus {tier_desc} 模型资产与依赖已具备，"
-                    "但当前版本（0.7.8）暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                    "但当前版本暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
                 )
             else:
                 msg = str(
@@ -1752,78 +1829,6 @@ class VoiceEngineInstallWorker(QThread):
                 }
             )
 
-    def _install_moss_nano(self) -> None:
-        from openvts_live.storage.moss_nano_assets import (
-            MossNanoSourceConfig,
-            install_moss_nano_assets,
-        )
-
-        env_overrides = self._source_env_for_child(os.environ)
-        src_cfg = MossNanoSourceConfig.from_env(
-            mirror_mode=self._mirror_mode,
-            base_url=(
-                env_overrides.get("OPENVTS_MOSS_NANO_BASE_URL", "")
-                or env_overrides.get("HF_ENDPOINT", "")
-            ),
-            offline_dir=env_overrides.get("OPENVTS_MOSS_NANO_OFFLINE_DIR", ""),
-            allow_insecure_http=env_overrides.get("OPENVTS_MOSS_NANO_ALLOW_HTTP", "") == "1",
-        )
-
-        def _on_progress(event: dict[str, Any]) -> None:
-            pct = int(min(100, round(float(event.get("percent") or 0.0))))
-            fname = str(event.get("file") or "")
-            self._current_file = fname
-            self._current_file_received = int(event.get("bytes_done") or 0)
-            self._current_file_total = int(event.get("bytes_total") or 0) or None
-            self._stage_percent = pct
-            self._stage_text = f"正在下载并校验 {fname}…" if fname else "正在安装 MOSS-TTS-Nano…"
-            self.progress.emit(pct, self._stage_text)
-            self._emit_detail()
-
-        try:
-            self.progress.emit(0, "正在准备安装 MOSS-TTS-Nano（FP32 ONNX）…")
-            status = install_moss_nano_assets(
-                self._runtime_dir,
-                source_config=src_cfg,
-                cancel_event=self._cancel_event,
-                progress_cb=_on_progress,
-            )
-            ok = bool(status.get("ready"))
-            ep_has_cuda = bool((status.get("ep") or {}).get("has_cuda"))
-            if ok and self._tier == "medium" and not ep_has_cuda:
-                msg = "中档语音（MOSS-TTS-Nano FP32）已就绪（当前无 CUDA，将使用 CPU 兼容模式）。"
-            elif ok:
-                msg = "MOSS-TTS-Nano FP32 语音引擎已就绪！"
-            else:
-                msg = _redact_install_error_text(
-                    status.get("reason_zh") or "MOSS-TTS-Nano 安装未完成。"
-                )
-            if ok:
-                self._sync_voice_env_manifest()
-            self.completed.emit(
-                {
-                    "success": ok,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": msg,
-                    "status": status,
-                }
-            )
-        except InterruptedError:
-            self._emit_cancelled()
-        except Exception as exc:
-            detail = _redact_install_error_text(getattr(exc, "user_message", "") or exc)
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": f"MOSS-TTS-Nano 安装失败：{detail}",
-                    "raw_error": detail,
-                    "status": self._check_status(),
-                }
-            )
-
     def _install_cosyvoice3(self) -> None:
         from openvts_live.storage.cosyvoice3_assets import (
             CosyVoice3CancelledError,
@@ -1838,6 +1843,10 @@ class VoiceEngineInstallWorker(QThread):
         )
 
         def _on_progress(label: str, received: int, total: int, src_display: str) -> None:
+            if label == STAGE_PROBING:
+                self._handle_probe_progress(received, total, src_display)
+                return
+            self._clear_probe_progress()
             self._current_file = label
             self._current_file_received = int(received)
             self._current_file_total = int(total) if total > 0 else None
@@ -1902,7 +1911,7 @@ class VoiceEngineInstallWorker(QThread):
             elif c3_ready and bool(status.get("jp_unsupported")):
                 msg = (
                     "高档语音（CosyVoice3 量化版）模型资产已具备，"
-                    "但当前版本（0.7.8）暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                    "但当前版本暂不支持日语（JP）语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
                 )
             elif c3_ready and guard_status in ("degraded", "unverified"):
                 detail = "；".join(guard_reasons[:2]) or "运行后端校验未通过。"
@@ -2268,7 +2277,7 @@ class VoiceInstallProgressDialog(QDialog):
             offline_row.setSpacing(8)
             self.offline_dir_edit = QLineEdit(self)
             self.offline_dir_edit.setPlaceholderText(
-                "本地离线目录（可选：含 index-tts2_5-q8_0.gguf 与 audio.cpp 压缩包，留空则在线下载）"
+                "本地离线目录（可选，留空则在线下载）"
             )
             self.offline_dir_edit.setText(self._indextts25_offline_dir)
             offline_row.addWidget(self.offline_dir_edit, 1)
@@ -2286,7 +2295,7 @@ class VoiceInstallProgressDialog(QDialog):
             root.addWidget(self.license_notice_label)
 
             self.license_ack_checkbox = QCheckBox(
-                "我已阅读并知晓上述《bilibili 模型使用许可协议》条款、能力边界与失败保旧说明",
+                "我已阅读并知晓上述《bilibili 模型使用许可协议》、使用说明与失败保留原有安装的说明",
                 self,
             )
             self.license_ack_checkbox.setChecked(self._license_acknowledged)
@@ -2313,13 +2322,13 @@ class VoiceInstallProgressDialog(QDialog):
         )
         if self._tier == "high":
             self.tier_dep_hint_label.setText(
-                "依赖区分：本步骤仅安装高档 CosyVoice3 自身组件（约 0.9 GB，支持断点续传，仅支持中/英文）；"
+                "依赖区分：本步骤仅安装高档语音组件（约 0.9 GB，支持断点续传，仅支持中/英文）；"
                 "中/英文定稿 24 kHz 参考音与单条 WAV 可直接使用。多轨/内置音色捏声需另装标准档 GPT-SoVITS。"
             )
             self.tier_dep_hint_label.setVisible(True)
         elif self._tier == "xhigh":
             self.tier_dep_hint_label.setText(
-                "依赖区分：本步骤仅安装超高档 IndexTTS 2.5 与 audio.cpp（约 3.5 GB，支持断点续传，默认 CPU 已实测）；"
+                "依赖区分：本步骤仅安装超高档语音组件（约 3.5 GB，支持断点续传）；"
                 "定稿/单条参考音可直接使用。多轨/内置音色捏声需另装标准档 GPT-SoVITS。"
             )
             self.tier_dep_hint_label.setVisible(True)
@@ -2347,6 +2356,12 @@ class VoiceInstallProgressDialog(QDialog):
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         root.addWidget(self.status_label)
+
+        self.probe_detail_label = QLabel("", self)
+        self.probe_detail_label.setWordWrap(True)
+        self.probe_detail_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.probe_detail_label.setVisible(False)
+        root.addWidget(self.probe_detail_label)
 
         self.package_label = QLabel("整包进度：等待开始", self)
         self.package_label.setWordWrap(True)
@@ -2488,7 +2503,7 @@ class VoiceInstallProgressDialog(QDialog):
             return
         actions = [str(a).strip() for a in (diag.get("actions") or ()) if str(a).strip()]
         if actions:
-            self.private_deps_hint_label.setText("私有依赖修复建议：" + "；".join(actions[:2]))
+            self.private_deps_hint_label.setText("如果仍无法使用，可参考：" + "；".join(actions[:2]))
             self.private_deps_hint_label.setVisible(True)
         else:
             self.private_deps_hint_label.setVisible(False)
@@ -2595,7 +2610,7 @@ class VoiceInstallProgressDialog(QDialog):
             if not self.license_ack_checkbox.isChecked():
                 self.status_label.setStyleSheet("color: #b45309; font-size: 12px;")
                 self.status_label.setText(
-                    "请先勾选确认知晓《bilibili 模型使用许可协议》与能力边界后再开始下载或导入。"
+                    "请先勾选确认知晓《bilibili 模型使用许可协议》与使用说明后再开始下载或导入。"
                 )
                 self._started = False
                 self._finished = was_retry
@@ -2648,6 +2663,8 @@ class VoiceInstallProgressDialog(QDialog):
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         self.status_label.setToolTip("")
         self.status_label.setText("正在准备安装环境，请稍候…")
+        self.probe_detail_label.setText("")
+        self.probe_detail_label.setVisible(False)
         self.source_selected_label.setText(f"选用来源：{selection.selected_display()}")
         self.source_actual_label.setText("实际来源：等待下载器报告…")
         self.package_label.setText("整包进度：正在准备…")
@@ -2772,7 +2789,7 @@ class VoiceInstallProgressDialog(QDialog):
         if pct >= 0:
             self._set_progress_value(pct)
         if message:
-            self.status_label.setText(message)
+            self.status_label.setText(friendly_install_stage_text(message))
             parsed_legacy = re.match(
                 r"^正在下载 (?P<file>.+?)：(?P<received>\d+(?:\.\d+)?)"
                 r"(?: / (?P<total>\d+(?:\.\d+)?))?\s*MB（(?P<speed>[^）]+)）$",
@@ -2831,12 +2848,86 @@ class VoiceInstallProgressDialog(QDialog):
             self.source_actual_label.setText(
                 f"实际来源：{redact_source_url(snapshot.actual_source)}"
             )
-        if snapshot.stage:
-            self.status_label.setText(snapshot.stage)
+        raw_stage_key = str(snapshot.stage or "").strip().lower()
+        probe_stage_event = raw_stage_key == STAGE_PROBING or raw_stage_key.startswith(
+            "probing_sources"
+        )
+        friendly_stage = friendly_install_stage_text(snapshot.stage) if snapshot.stage else ""
+        detail_text = _redact_install_error_text(str(snapshot.probing_detail or "").strip())
+        stage_is_probe_detail = friendly_stage.startswith("正在测速（")
+        if stage_is_probe_detail and not detail_text:
+            detail_text = friendly_stage
+        if not detail_text and any(
+            marker in friendly_stage
+            for marker in ("正在测速", "已选最快源：", "测速未获响应")
+        ):
+            detail_text = friendly_stage
+        is_probe_summary = (
+            detail_text.startswith("已选最快源：")
+            or detail_text.startswith("测速未获响应")
+            or friendly_stage.startswith("已选最快源：")
+            or friendly_stage.startswith("测速未获响应")
+        )
+        probe_signal_stage = (
+            probe_stage_event
+            or "正在测速" in friendly_stage
+            or friendly_stage.startswith("已选最快源：")
+            or friendly_stage.startswith("测速未获响应")
+        )
+        normal_stage = any(
+            marker in friendly_stage
+            for marker in ("正在下载", "正在安装", "正在校验", "正在解压", "正在启用", "正在检查")
+        )
+        is_probing = probe_signal_stage or (bool(detail_text) and not normal_stage)
+        if is_probing:
+            if stage_is_probe_detail:
+                status_display = PROBING_STAGE_TITLE_ZH
+            elif is_probe_summary and detail_text and (
+                probe_stage_event or not friendly_stage or "正在测速" in friendly_stage
+            ):
+                status_display = detail_text
+            elif probe_stage_event:
+                status_display = PROBING_STAGE_TITLE_ZH
+            else:
+                status_display = friendly_stage or PROBING_STAGE_TITLE_ZH
+            if status_display:
+                self.status_label.setText(status_display)
+            self.probe_detail_label.setText(
+                detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
+            )
+            self.probe_detail_label.setVisible(True)
+        elif friendly_stage:
+            self.status_label.setText(friendly_stage)
+            current_probe_text = self.probe_detail_label.text()
+            if current_probe_text.startswith("正在测速") or current_probe_text == (
+                PROBING_STAGE_TITLE_ZH
+            ):
+                self.probe_detail_label.setVisible(False)
         package_done = snapshot.package_downloaded_bytes
         package_total = snapshot.package_total_bytes
         if not update_progress_bar:
             package_text = ""
+        elif is_probing:
+            if is_probe_summary:
+                self._set_progress_value(0)
+                package_text = detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
+            elif (
+                snapshot.probing_total is not None
+                and int(snapshot.probing_total) > 0
+                and snapshot.probing_done is not None
+            ):
+                total_probe = int(snapshot.probing_total)
+                done_probe = max(0, min(total_probe, int(snapshot.probing_done)))
+                self.progress_bar.setRange(0, total_probe)
+                self.progress_bar.setValue(done_probe)
+                self.progress_bar.setTextVisible(True)
+                package_text = (
+                    detail_text
+                    or f"{PROBING_STAGE_TITLE_ZH}（{done_probe}/{total_probe}）"
+                )
+            else:
+                self.progress_bar.setRange(0, 0)
+                package_text = detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
         elif package_total is not None and package_total > 0 and package_done is not None:
             pct = max(0, min(100, int(round(package_done * 100 / package_total))))
             self._set_progress_value(pct)
@@ -3030,11 +3121,11 @@ class VoiceInstallProgressDialog(QDialog):
             worker.completed.disconnect(self._on_completed)
         if hasattr(worker, "request_cancel"):
             worker.request_cancel()
-        if hasattr(worker, "isRunning") and worker.isRunning():
-            worker.wait(1500)
-            if worker.isRunning() and isinstance(worker, VoiceEngineInstallWorker):
+        with contextlib.suppress(RuntimeError, AttributeError):
+            if hasattr(worker, "isRunning") and worker.isRunning():
                 worker.setParent(None)
-                _ACTIVE_VOICE_INSTALL_WORKERS.add(worker)
+                if isinstance(worker, VoiceEngineInstallWorker):
+                    _ACTIVE_VOICE_INSTALL_WORKERS.add(worker)
 
     def reject(self) -> None:
         self._closed = True
@@ -3104,19 +3195,7 @@ def prompt_and_install_voice_engine(
         except Exception:
             gate = {"blocked": False}
         if gate.get("blocked"):
-            is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-            hint = (
-                str(gate.get("hint_zh") or "").strip()
-                or str(gate.get("repair_hint") or "").strip()
-                or str(gate.get("migration_hint") or "").strip()
-            )
-            if not hint:
-                hint = (
-                    "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                    if is_private_py
-                    else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-                )
-            return False, hint
+            return False, voice_gate_user_hint(gate)
     status = None
     if normalize_tts_tier(tier) == "xhigh":
         backend = (

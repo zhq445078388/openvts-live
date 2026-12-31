@@ -247,9 +247,7 @@ def _is_acronym(word: str) -> bool:
         return False
     if len(letters) <= 5 and all(ch.isupper() for ch in letters):
         return True
-    if word.upper() in ("OK", "OBS", "CPU", "GPU", "API", "RAM", "FPS", "AI", "TTS", "VTS", "USB", "WAV", "PCM", "HTTP", "URL", "UI", "ID"):
-        return True
-    return False
+    return word.upper() in ("OK", "OBS", "CPU", "GPU", "API", "RAM", "FPS", "AI", "TTS", "VTS", "USB", "WAV", "PCM", "HTTP", "URL", "UI", "ID")
 
 
 def _rule_english_phones(word: str) -> tuple[str, ...]:

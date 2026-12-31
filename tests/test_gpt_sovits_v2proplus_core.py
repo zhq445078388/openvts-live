@@ -40,8 +40,8 @@ from openvts_live.models.config import AudioConfig
 from openvts_live.storage.gpt_sovits_assets import (
     DEFAULT_GPT_SOVITS_FILES,
     GPT_SOVITS_ENGINE_FAMILY,
-    GptSovitsSourceConfig,
     REQUIRED_LEAN_CODE_FILES,
+    GptSovitsSourceConfig,
     compute_gpt_sovits_ge_model_version,
     gpt_sovits_runtime_status,
     read_gpt_sovits_ready_stamp,
@@ -364,7 +364,7 @@ def test_weight_verification_detects_tampering_and_supports_custom_overrides(tmp
     for spec in DEFAULT_GPT_SOVITS_FILES:
         target = weights_dir / spec.rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = f"stub-payload-{spec.rel_path}".encode("utf-8")
+        payload = f"stub-payload-{spec.rel_path}".encode()
         target.write_bytes(payload)
         size_overrides[spec.rel_path] = len(payload)
         sha_overrides[spec.rel_path] = hashlib.sha256(payload).hexdigest()

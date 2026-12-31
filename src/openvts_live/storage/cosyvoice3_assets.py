@@ -24,12 +24,10 @@ Design rules:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
 import shutil
-import struct
 import tempfile
 import threading
 import uuid
@@ -43,6 +41,33 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from openvts_live.storage._io_utils import (
+    DEFAULT_COPY_BUFFER_BYTES as _COPY_BUFFER_BYTES,
+)
+from openvts_live.storage._io_utils import (
+    MAX_GGUF_KEY_BYTES as _MAX_GGUF_KEY_BYTES,
+)
+from openvts_live.storage._io_utils import (
+    atomic_write_json as _io_atomic_write_json,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_string as _io_read_gguf_string,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_u32 as _io_read_gguf_u32,
+)
+from openvts_live.storage._io_utils import (
+    read_gguf_u64 as _io_read_gguf_u64,
+)
+from openvts_live.storage._io_utils import (
+    resolve_relative_under_root as _resolve_relative_under_root,
+)
+from openvts_live.storage._io_utils import (
+    sha256_file as _io_sha256_file,
+)
+from openvts_live.storage._io_utils import (
+    skip_or_read_gguf_value as _io_skip_or_read_gguf_value,
+)
 from openvts_live.storage.download_sources import (
     normalize_mirror_mode,
     redact_source_url,
@@ -551,13 +576,13 @@ def _rewrite_source_urls(
 
 
 def _sha256_file(path: Path, cancel_event: threading.Event | None = None) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(_CHUNK_BYTES), b""):
-            if cancel_event is not None and cancel_event.is_set():
-                raise CosyVoice3CancelledError("已取消文件校验。")
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _io_sha256_file(
+        path,
+        chunk_bytes=_CHUNK_BYTES,
+        cancel_event=cancel_event,
+        cancel_error_cls=CosyVoice3CancelledError,
+        cancel_message="已取消文件校验。",
+    )
 
 
 def _verify_size_and_sha256(
@@ -577,16 +602,17 @@ def _verify_size_and_sha256(
         raise CosyVoice3ValidationError(
             f"文件大小不一致（{path.name}）：期望 {expected_size} B，实际 {actual_size} B。"
         )
-    actual_sha = _sha256_file(path, cancel_event=cancel_event)
     expected_clean = str(expected_sha256 or "").strip().lower()
-    if verify_hashes and expected_clean:
-        if not _HEX64_RE.fullmatch(expected_clean):
-            raise CosyVoice3ValidationError(f"配置的 SHA-256 格式无效：{path.name}")
-        if actual_sha != expected_clean:
-            raise CosyVoice3ValidationError(
-                f"文件 SHA-256 校验失败（{path.name}）：期望 {expected_clean[:12]}…，"
-                f"实际 {actual_sha[:12]}…。"
-            )
+    if expected_clean and not _HEX64_RE.fullmatch(expected_clean):
+        raise CosyVoice3ValidationError(f"配置的 SHA-256 格式无效：{path.name}")
+    if not verify_hashes and not expected_clean:
+        return actual_size, ""
+    actual_sha = _sha256_file(path, cancel_event=cancel_event)
+    if expected_clean and actual_sha != expected_clean:
+        raise CosyVoice3ValidationError(
+            f"文件 SHA-256 校验失败（{path.name}）：期望 {expected_clean[:12]}…，"
+            f"实际 {actual_sha[:12]}…。"
+        )
     return actual_size, actual_sha
 
 
@@ -594,88 +620,42 @@ def _verify_size_and_sha256(
 # Pure-Python GGUF v3 header & token audit (zero gguf-py / torch dependency)
 # ---------------------------------------------------------------------------
 
-_GGUF_SCALAR_SIZES: dict[int, int] = {
-    0: 1,  # UINT8
-    1: 1,  # INT8
-    2: 2,  # UINT16
-    3: 2,  # INT16
-    4: 4,  # UINT32
-    5: 4,  # INT32
-    6: 4,  # FLOAT32
-    7: 1,  # BOOL
-    10: 8,  # UINT64
-    11: 8,  # INT64
-    12: 8,  # FLOAT64
-}
-
-
 def _read_u32(fh: Any) -> int:
-    buf = fh.read(4)
-    if len(buf) != 4:
-        raise CosyVoice3ValidationError("GGUF 头部被截断。")
-    return int(struct.unpack("<I", buf)[0])
+    return _io_read_gguf_u32(fh, error_cls=CosyVoice3ValidationError)
 
 
 def _read_u64(fh: Any) -> int:
-    buf = fh.read(8)
-    if len(buf) != 8:
-        raise CosyVoice3ValidationError("GGUF 头部被截断。")
-    return int(struct.unpack("<Q", buf)[0])
+    return _io_read_gguf_u64(fh, error_cls=CosyVoice3ValidationError)
 
 
-def _read_gguf_string(fh: Any) -> str:
-    length = _read_u64(fh)
-    if length > 64 * 1024 * 1024:
-        raise CosyVoice3ValidationError("GGUF 字符串长度越界。")
-    raw = fh.read(length)
-    if len(raw) != length:
-        raise CosyVoice3ValidationError("GGUF 字符串内容被截断。")
-    return raw.decode("utf-8", errors="replace")
+def _read_gguf_string(
+    fh: Any,
+    *,
+    max_len: int = 64 * 1024 * 1024,
+    file_size: int | None = None,
+) -> str:
+    return _io_read_gguf_string(
+        fh, max_len=max_len, file_size=file_size, error_cls=CosyVoice3ValidationError
+    )
 
 
-def _skip_gguf_value(fh: Any, vtype: int, *, collect_tokens: bool = False) -> Any:
-    if vtype == 8:  # STRING
-        return _read_gguf_string(fh)
-    if vtype in _GGUF_SCALAR_SIZES:
-        size = _GGUF_SCALAR_SIZES[vtype]
-        raw = fh.read(size)
-        if len(raw) != size:
-            raise CosyVoice3ValidationError("GGUF 标量值被截断。")
-        if vtype == 4:
-            return int(struct.unpack("<I", raw)[0])
-        if vtype == 5:
-            return int(struct.unpack("<i", raw)[0])
-        if vtype == 7:
-            return bool(raw[0])
-        return None
-    if vtype == 9:  # ARRAY
-        elem_type = _read_u32(fh)
-        count = _read_u64(fh)
-        if count > 5_000_000:
-            raise CosyVoice3ValidationError("GGUF 数组元素数量异常。")
-        if elem_type in _GGUF_SCALAR_SIZES:
-            skip_bytes = _GGUF_SCALAR_SIZES[elem_type] * count
-            fh.seek(skip_bytes, os.SEEK_CUR)
-            return count
-        if elem_type == 8:
-            if collect_tokens:
-                found: set[str] = set()
-                targets = set(REQUIRED_SPECIAL_TOKENS)
-                for _ in range(count):
-                    token = _read_gguf_string(fh)
-                    if token in targets:
-                        found.add(token)
-                return {"count": count, "found_special": sorted(found)}
-            for _ in range(count):
-                length = _read_u64(fh)
-                if length > 64 * 1024 * 1024:
-                    raise CosyVoice3ValidationError("GGUF 字符串数组元素越界。")
-                fh.seek(length, os.SEEK_CUR)
-            return count
-        for _ in range(count):
-            _skip_gguf_value(fh, elem_type)
-        return count
-    raise CosyVoice3ValidationError(f"不支持的 GGUF 元数据类型：{vtype}")
+def _skip_gguf_value(
+    fh: Any,
+    vtype: int,
+    *,
+    collect_tokens: bool = False,
+    file_size: int | None = None,
+    _depth: int = 0,
+) -> Any:
+    return _io_skip_or_read_gguf_value(
+        fh,
+        vtype,
+        capture_str=True,
+        file_size=file_size,
+        collect_targets=frozenset(REQUIRED_SPECIAL_TOKENS) if collect_tokens else None,
+        error_cls=CosyVoice3ValidationError,
+        _depth=_depth,
+    )
 
 
 def inspect_cosyvoice3_gguf(
@@ -707,15 +687,15 @@ def inspect_cosyvoice3_gguf(
         if kv_count > 100_000 or tensor_count > 100_000:
             raise CosyVoice3ValidationError(f"GGUF 元数据计数异常：{file_path.name}")
         for _ in range(kv_count):
-            key = _read_gguf_string(fh)
+            key = _read_gguf_string(fh, max_len=_MAX_GGUF_KEY_BYTES, file_size=file_size)
             vtype = _read_u32(fh)
             if key == "tokenizer.vocab.tokens":
-                val = _skip_gguf_value(fh, vtype, collect_tokens=True)
+                val = _skip_gguf_value(fh, vtype, collect_tokens=True, file_size=file_size)
                 if isinstance(val, dict):
                     vocab_len = int(val["count"])
                     found_special.update(val["found_special"])
             else:
-                val = _skip_gguf_value(fh, vtype)
+                val = _skip_gguf_value(fh, vtype, file_size=file_size)
                 if key in (
                     "general.architecture",
                     "general.quantized_by",
@@ -814,7 +794,7 @@ def _safe_extract_zip(
                 out_path = (dest_resolved / basename).resolve()
                 out_path.relative_to(dest_resolved)
                 with zf.open(info, "r") as src, out_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    shutil.copyfileobj(src, dst, _COPY_BUFFER_BYTES)
                 extracted.append(basename)
     except zipfile.BadZipFile as exc:
         raise CosyVoice3ValidationError(f"压缩包损坏：{zip_path.name}") from exc
@@ -960,10 +940,7 @@ def select_discrete_backend_from_list(
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _io_atomic_write_json(path, payload)
 
 
 def read_cosyvoice3_ready_stamp(runtime_dir: str | Path | None) -> dict[str, Any] | None:
@@ -995,10 +972,7 @@ def resolve_cosyvoice3_asset_paths(runtime_dir: str | Path | None) -> dict[str, 
     stamp = read_cosyvoice3_ready_stamp(runtime_dir) or {}
 
     def _from_rel(key: str, default_rel: str) -> Path:
-        raw = str(stamp.get(key) or default_rel).replace("\\", "/").strip()
-        if not raw or raw.startswith("/") or ":" in raw or ".." in raw.split("/"):
-            raw = default_rel
-        return (root / raw).resolve()
+        return _resolve_relative_under_root(root, stamp.get(key), default_rel)
 
     model_path = _from_rel("model_rel_path", DEFAULT_MODEL_FILENAME)
     tok_path = _from_rel("speech_tokenizer_rel_path", DEFAULT_SPEECH_TOKENIZER_FILENAME)
@@ -1017,11 +991,75 @@ def resolve_cosyvoice3_asset_paths(runtime_dir: str | Path | None) -> dict[str, 
     }
 
 
-def cosyvoice3_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
-    """Return structured, non-GPU readiness status for quantized CosyVoice3 (`high` tier)."""
+def _evaluate_cosyvoice3_hardware_compat(
+    backend: str,
+    *,
+    hardware_report: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Verify whether the current machine's GPU hardware can host ``backend``."""
+    be = str(backend or "vulkan").strip().lower()
+    if be == "cpu":
+        return True, ""
+    try:
+        from openvts_live.storage.hardware import probe_hardware
+
+        hw = dict(hardware_report) if isinstance(hardware_report, Mapping) else probe_hardware()
+    except Exception:
+        return True, ""
+
+    best_gpu = hw.get("best_gpu")
+    adapters = [
+        a
+        for a in (hw.get("adapters") or [])
+        if isinstance(a, Mapping) and not a.get("is_virtual_filtered")
+    ]
+    vendors: set[str] = set()
+    has_discrete = False
+    for a in adapters:
+        if a.get("is_discrete"):
+            has_discrete = True
+            v = str(a.get("vendor") or "").strip().upper()
+            if v:
+                vendors.add(v)
+    if isinstance(best_gpu, Mapping) and not best_gpu.get("is_virtual_filtered"):
+        v = str(best_gpu.get("vendor") or "").strip().upper()
+        if v and (best_gpu.get("is_discrete") or hw.get("gpu_supported")):
+            vendors.add(v)
+        if best_gpu.get("is_discrete") or hw.get("gpu_supported"):
+            has_discrete = True
+    gpu_supported = bool(hw.get("gpu_supported", False))
+
+    if be == "cuda":
+        if "NVIDIA" in vendors:
+            return True, ""
+        return (
+            False,
+            "已安装的 CosyVoice3 CUDA 运行时需要 NVIDIA 显卡，当前机器未检测到可用 NVIDIA GPU（不可按 CUDA 就绪报告）",
+        )
+    if be == "vulkan":
+        if has_discrete or gpu_supported:
+            return True, ""
+        return (
+            False,
+            "已安装的 CosyVoice3 Vulkan GPU 运行时需要独立显卡，当前机器为纯 CPU 环境（不可按 Vulkan GPU 就绪报告）",
+        )
+    return True, ""
+
+
+def cosyvoice3_runtime_status(
+    runtime_dir: str | Path | None,
+    *,
+    hardware_report: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return structured readiness status for quantized CosyVoice3 (`high` tier)."""
     if not runtime_dir:
         return {
             "ready": False,
+            "files_ready": False,
+            "gpu_backend_compatible": False,
+            "gpu_backend_ready": False,
+            "gpu_incompat_reason": "",
+            "active_backend": "none",
             "engine_family": COSYVOICE3_ENGINE_FAMILY,
             "model_ready": False,
             "frontend_ready": False,
@@ -1073,16 +1111,29 @@ def cosyvoice3_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
         missing.extend(str(m) for m in rt_check.get("missing", ()))
     incompatible_notes.extend(str(x) for x in rt_check.get("incompatible", ()))
 
-    ready = bool(model_ok and frontend_ok and runtime_ok and stamp_ok and not incompatible_notes)
+    files_ready = bool(
+        model_ok and frontend_ok and runtime_ok and stamp_ok and not incompatible_notes
+    )
+    hw_ok, hw_reason = _evaluate_cosyvoice3_hardware_compat(
+        declared_backend, hardware_report=hardware_report
+    )
+    ready = bool(files_ready and hw_ok)
     if ready:
         summary_zh = f"高档语音引擎（CosyVoice3 量化版 · {declared_backend.upper()}）已就绪"
     elif incompatible_notes:
         summary_zh = incompatible_notes[0]
+    elif files_ready and not hw_ok:
+        summary_zh = hw_reason
     else:
         summary_zh = "高档语音引擎（CosyVoice3 量化版）尚未安装"
 
     return {
         "ready": ready,
+        "files_ready": files_ready,
+        "gpu_backend_compatible": hw_ok,
+        "gpu_backend_ready": bool(ready and declared_backend != "cpu"),
+        "gpu_incompat_reason": hw_reason,
+        "active_backend": declared_backend if ready else ("cpu" if files_ready else "none"),
         "engine_family": COSYVOICE3_ENGINE_FAMILY,
         "runtime_dir": str(Path(runtime_dir).expanduser()),
         "cosyvoice3_dir": str(paths["root"]),
@@ -1140,6 +1191,9 @@ def _download_with_progress(
     allow_insecure_http: bool = False,
     extra_space_bytes: int = 0,
     validate_file: Callable[[Path], None] | None = None,
+    session_cache: dict[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
 ) -> tuple[str, int, str]:
     from openvts_live.storage.resumable_download import (
         ResumableDownloadCancelled,
@@ -1164,6 +1218,9 @@ def _download_with_progress(
             client_factory=client_factory,
             extra_space_bytes=extra_space_bytes,
             validate_file=validate_file,
+            session_cache=session_cache,
+            speedtest_cache_key=speedtest_cache_key,
+            preferred_urls=preferred_urls,
         )
     except ResumableDownloadCancelled as exc:
         raise CosyVoice3CancelledError(str(exc), user_message=str(exc)) from exc
@@ -1423,6 +1480,7 @@ def install_cosyvoice3_assets(
     never damaged on failure or cancellation.
     """
     cfg = source_config or CosyVoice3SourceConfig.from_env_and_mapping()
+    speedtest_cache: dict[str, Any] = {}
     if cancel_event is not None and cancel_event.is_set():
         raise CosyVoice3CancelledError("安装已取消。")
     if cfg.offline_dir and Path(cfg.offline_dir).is_dir():
@@ -1614,6 +1672,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=inspect_cosyvoice3_gguf,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(model_urls[0],) if cfg.hf_endpoint and model_urls else None,
             )
             gguf_audit = inspect_cosyvoice3_gguf(model_cache)
             shutil.copy2(model_cache, model_dst)
@@ -1642,6 +1703,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=validate_onnx_file,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(tok_urls[0],) if cfg.hf_endpoint and tok_urls else None,
             )
             shutil.copy2(tok_cache, tok_dst)
         used_sources["speech_tokenizer"] = src_used
@@ -1669,6 +1733,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=validate_onnx_file,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(cam_urls[0],) if cfg.hf_endpoint and cam_urls else None,
             )
             shutil.copy2(cam_cache, cam_dst)
         used_sources["campplus"] = src_used
@@ -1697,6 +1764,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 extra_space_bytes=int(cfg.runtime_size_bytes or 0) * 2,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_github",
+                preferred_urls=(rt_urls[0],) if cfg.github_mirror and rt_urls else None,
             )
             used_sources["runtime"] = src_used
 
@@ -1713,6 +1783,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 extra_space_bytes=int(cfg.ggml_size_bytes or 0) * 2,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_github",
+                preferred_urls=(ggml_urls[0],) if cfg.github_mirror and ggml_urls else None,
             )
             used_sources["ggml"] = src_used
 

@@ -25,9 +25,9 @@ from openvts_live.models.assets import (
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
 from openvts_live.tts.voice_features import compute_recipe_digest
+from openvts_live.ui.widgets import voice_picker as vp
 
 QWEN_ENGINE_FAMILY = "qwen3_tts"  # legacy preset test fixture key
-from openvts_live.ui.widgets import voice_picker as vp
 
 
 def _qapp() -> QApplication:

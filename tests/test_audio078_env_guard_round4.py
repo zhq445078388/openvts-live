@@ -52,11 +52,19 @@ def _load_launcher_module() -> Any:
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -76,6 +84,7 @@ def test_g1_source_mode_preserves_ready_and_not_ready_behavior(
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     monkeypatch.setattr(launcher, "is_env_maintenance_needed", lambda *_a, **_k: False)
     monkeypatch.setattr(launcher, "missing_required_modules", lambda *_a, **_k: [])
+    monkeypatch.setattr(launcher, "incompatible_runtime_dependencies", lambda *_a, **_k: [])
 
     gate = launcher._packaged_interpreter_gate()
     assert gate["enforced"] is False
@@ -113,6 +122,7 @@ def test_g1_packaged_missing_runtime_lite_blocks_check_and_probe_ready(
     monkeypatch.setattr(launcher, "PORTABLE_DIR", pkg_root / "runtime" / "python")
     monkeypatch.setattr(launcher, "is_env_maintenance_needed", lambda *_a, **_k: False)
     monkeypatch.setattr(launcher, "missing_required_modules", lambda *_a, **_k: [])
+    monkeypatch.setattr(launcher, "incompatible_runtime_dependencies", lambda *_a, **_k: [])
 
     gate = launcher._packaged_interpreter_gate()
     assert gate["enforced"] is True
@@ -154,6 +164,7 @@ def test_g1_packaged_external_python_and_unsafe_reparse_blocked(
     monkeypatch.setattr(launcher, "PORTABLE_DIR", pkg_root / "runtime" / "python")
     monkeypatch.setattr(launcher, "is_env_maintenance_needed", lambda *_a, **_k: False)
     monkeypatch.setattr(launcher, "missing_required_modules", lambda *_a, **_k: [])
+    monkeypatch.setattr(launcher, "incompatible_runtime_dependencies", lambda *_a, **_k: [])
 
     # 1. Running with external Python even though runtime/python exists
     monkeypatch.setattr(launcher, "_is_portable_interpreter", lambda: False)
@@ -204,6 +215,7 @@ def test_g1_packaged_valid_private_interpreter_passes_and_candidates_not_require
     monkeypatch.setattr(launcher, "_is_portable_interpreter", lambda: True)
     monkeypatch.setattr(launcher, "is_env_maintenance_needed", lambda *_a, **_k: False)
     monkeypatch.setattr(launcher, "missing_required_modules", lambda *_a, **_k: [])
+    monkeypatch.setattr(launcher, "incompatible_runtime_dependencies", lambda *_a, **_k: [])
 
     gate = launcher._packaged_interpreter_gate()
     assert gate["ok"] is True
@@ -245,10 +257,6 @@ def test_g2_manifest_and_check_emit_install_root_base_for_private_python(
     rt_dir.mkdir(parents=True)
     _make_private_python(install_root)
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -340,10 +348,6 @@ def test_g2_legacy_manifest_without_relative_base_remains_valid(
     manifest_file = deps_dir / veg.VOICE_DEPENDENCY_MANIFEST_NAME
     manifest_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -400,8 +404,6 @@ def test_g3_check_voice_environment_blocks_existing_external_runtime_without_pro
         pytest.fail("Read-only check must NOT probe external runtime path")
 
     monkeypatch.setattr(veg, "check_tier_readiness", _forbid)
-    monkeypatch.setattr(veg, "_safe_call_moss_status", _forbid)
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", _forbid)
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", _forbid)
     monkeypatch.setattr(veg, "_safe_call_indextts25_status", _forbid)
     monkeypatch.setattr(veg, "probe_python_runtime", _forbid)
@@ -601,13 +603,6 @@ def test_g3_preflight_and_model_readiness_block_external_runtime_and_allow_inter
         "voicelab_runtime_status",
         lambda _rt, **_k: {"ready": False, "summary_zh": "尚未安装"},
     )
-    monkeypatch.setattr(
-        "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-        lambda _rt, **_k: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        },
-    )
     from openvts_live.storage import gpt_sovits_assets
 
     monkeypatch.setattr(
@@ -630,15 +625,6 @@ def test_g3_preflight_and_model_readiness_block_external_runtime_and_allow_inter
             "python_exe": "python.exe",
         },
     )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda _rt, audio_config=None: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        },
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}

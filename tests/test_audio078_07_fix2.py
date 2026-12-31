@@ -14,7 +14,6 @@ All tests run purely on CPU/mocks/tmp_path without starting a GUI or loading rea
 from __future__ import annotations
 
 import ast
-import re
 import sys
 import threading
 import types
@@ -152,7 +151,10 @@ def _build_fake_melo_model(*, with_language_attr: bool, language: str = "ZH_MIX_
 def test_fix2_melo_zh_passes_model_language_zh_mix_en_and_keeps_question_intact(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine, split_text_for_voicemixer
+    from openvts_live.tts.voicemixer_engine import (
+        OpenVoiceMixerTTSEngine,
+        split_text_for_voicemixer,
+    )
 
     monkeypatch.delitem(sys.modules, "voicelab", raising=False)
     eng = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")

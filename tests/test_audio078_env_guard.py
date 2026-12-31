@@ -85,11 +85,19 @@ def _write_pe_with_exports(path: Path, machine: int, exports: list[str]) -> Path
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 def _patch_all_tier_statuses(
@@ -108,12 +116,6 @@ def _patch_all_tier_statuses(
         "python_exe": "",
         "reason_zh": "GPT-SoVITS v2ProPlus missing",
     }
-    default_moss = {
-        "ready": False,
-        "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        "reason_zh": "MOSS missing",
-    }
-    default_vl = {"ready": False, "summary_zh": "OpenVoice missing"}
     default_c3 = {
         "ready": False,
         "runtime_ready": False,
@@ -136,16 +138,6 @@ def _patch_all_tier_statuses(
         lambda runtime_dir, audio_config=None: dict(
             gpt_sovits if gpt_sovits is not None else default_gsv
         ),
-    )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda runtime_dir, audio_config=None: dict(moss if moss is not None else default_moss),
-    )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_voicelab_status",
-        lambda runtime_dir: dict(voicelab if voicelab is not None else default_vl),
     )
     monkeypatch.setattr(
         veg,
@@ -373,9 +365,38 @@ def test_evaluate_cosyvoice3_backend_gpu_vs_cpu() -> None:
 def test_tier_independence_and_fallback_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     data_dir = tmp_path / "app" / "data"
 
     # Low/medium GPT-SoVITS v2ProPlus ready + high missing => low/medium pass, high missing.
+    # Provide a valid GPU torch wheel stub + matching AMD hardware report so medium GPU check
+    # passes deterministically regardless of host GPU.
+    torch_ver_py = (
+        tmp_path
+        / "app"
+        / "runtime"
+        / "python"
+        / "Lib"
+        / "site-packages"
+        / "torch"
+        / "version.py"
+    )
+    torch_ver_py.parent.mkdir(parents=True, exist_ok=True)
+    torch_ver_py.write_text(
+        "__version__ = '2.11.0+rocm10.0.0'\ncuda = None\nhip = '10.0.0'\n",
+        encoding="utf-8",
+    )
+    amd_hw = {
+        "gpu_supported": True,
+        "gpu_support_reason": "",
+        "best_gpu": {"vendor": "AMD", "is_discrete": True, "is_virtual_filtered": False},
+        "adapters": [{"vendor": "AMD", "is_discrete": True, "is_virtual_filtered": False}],
+    }
     _patch_all_tier_statuses(
         monkeypatch,
         gpt_sovits={
@@ -386,12 +407,13 @@ def test_tier_independence_and_fallback_rules(
         },
     )
     low = veg.check_tier_readiness("low", data_dir)
-    medium = veg.check_tier_readiness("medium", data_dir)
+    medium = veg.check_tier_readiness("medium", data_dir, hardware_report=amd_hw)
     high = veg.check_tier_readiness("high", data_dir)
     assert low["status"] == veg.STATUS_PASS
     assert low["engine"] == "gpt_sovits_v2proplus"
     assert medium["status"] == veg.STATUS_PASS
     assert medium["engine"] == "gpt_sovits_v2proplus"
+    assert medium["backend"] == "rocm"
     assert high["status"] == veg.STATUS_MISSING
 
     # GPT-SoVITS missing + legacy MOSS/OpenVoice ready => low/medium stay missing (no silent fallback).

@@ -38,11 +38,12 @@ from openvts_live.llm.sniffer import (
 )
 from openvts_live.logging_setup import get_logger
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig, LLMProtocol
-from openvts_live.storage.model_downloader import get_voice_model_readiness
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.playback import list_output_devices
 from openvts_live.ui.theme import MUTED_TEXT_STYLE, SUBTITLE_TEXT_STYLE, TITLE_TEXT_STYLE, make_card
+from openvts_live.ui.voice_copy import voice_gate_user_hint
+from openvts_live.ui.voice_readiness import get_ui_voice_model_readiness
 
 logger = get_logger("ui.preflight_panel")
 
@@ -245,13 +246,13 @@ _TTS_TIER_DESC_ZH: dict[str, str] = {
     "low": "纯 CPU，无需独显",
     "medium": "显卡加速，回复更快",
     "high": "原生情感（模型就绪时）",
-    "xhigh": "本地 IndexTTS 2.5 Q8_0（向量情绪 · 分段输出 · CPU 已实测）",
+    "xhigh": "本地情绪语音（支持情绪向量与分段输出，默认使用 CPU）",
 }
 _TTS_TIER_SIZE_HINT_ZH: dict[str, str] = {
     "low": "标准档 GPT-SoVITS（CPU FP32，也是多轨捏声前置）",
     "medium": "中档 GPT-SoVITS（GPU FP32 加速）",
     "high": "首次需联网下载约 0.9 GB（含独立 GGML 组件，支持断点续传）",
-    "xhigh": "确认 bilibili 许可后下载约 3.5 GB 或离线导入（支持断点续传；多轨捏声另需标准档 GPT-SoVITS）",
+    "xhigh": "确认模型许可后可下载约 3.5 GB 或离线导入（支持断点续传；多轨捏声另需标准档 GPT-SoVITS）",
 }
 _TTS_TIER_PLAIN_HINT_ZH: dict[str, str] = {
     "low": "安装后即可开口说话",
@@ -517,10 +518,10 @@ class _PreflightWorker(QThread):
         self._hardware_report = (
             hardware_report if isinstance(hardware_report, Mapping) else None
         )
-        self._cancelled = False
+        self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
-        self._cancelled = True
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
@@ -529,15 +530,22 @@ class _PreflightWorker(QThread):
                     self._repo,
                     vts_ready=self._vts_ready,
                     hardware_report=self._hardware_report,
+                    cancel_event=self._cancel_event,
                 )
             else:
                 snapshot = collect_preflight_snapshot(
-                    self._repo, vts_ready=self._vts_ready
+                    self._repo,
+                    vts_ready=self._vts_ready,
+                    cancel_event=self._cancel_event,
                 )
+            if self._cancel_event.is_set() or bool(snapshot.get("cancelled")):
+                return
         except Exception as exc:
+            if self._cancel_event.is_set():
+                return
             logger.warning("Preflight check failed: %s", exc)
             snapshot = {"error": str(exc) or type(exc).__name__}
-        # Always emit (even on failure/cancel) so the UI never stays stuck on 「检查中…」.
+        # Emit failures too so the UI never stays stuck on 「检查中…」.
         self.snapshot_ready.emit(self._gen, snapshot)
 
 
@@ -733,10 +741,19 @@ def collect_preflight_snapshot(
     *,
     vts_ready: bool,
     hardware_report: Mapping[str, Any] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run all local preflight probes (safe to call from a background thread)."""
     from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
 
+    def _cancelled() -> bool:
+        return bool(cancel_event is not None and cancel_event.is_set())
+
+    def _cancelled_result() -> dict[str, Any]:
+        return {"cancelled": True}
+
+    if _cancelled():
+        return _cancelled_result()
     cfg = repo.load_config()
     llm_state, llm_reason, llm_checked_at = get_llm_probe_info(repo, cfg)
     data_root = _resolve_guard_data_dir(
@@ -761,21 +778,27 @@ def collect_preflight_snapshot(
     except Exception:
         logger.debug("Voice runtime dir resolution failed in preflight", exc_info=True)
 
+    if _cancelled():
+        return _cancelled_result()
     if rt_blocked:
-        readiness = get_voice_model_readiness(
+        readiness = get_ui_voice_model_readiness(
             cfg.audio.tts_runtime_dir,
             cfg.audio.stt_models_dir,
             probe_tts=False,
         )
     else:
-        readiness = get_voice_model_readiness(
+        readiness = get_ui_voice_model_readiness(
             cfg.audio.tts_runtime_dir,
             cfg.audio.stt_models_dir,
             audio_config=cfg.audio,
         )
+    if _cancelled():
+        return _cancelled_result()
     hw_report: Mapping[str, Any] = (
         hardware_report if isinstance(hardware_report, Mapping) else probe_hardware()
     )
+    if _cancelled():
+        return _cancelled_result()
     raw_tier = str(cfg.audio.tts_tier or "low").strip().lower()
     try:
         effective_tier, _dg, _rsn = resolve_allowed_tts_tier(
@@ -830,12 +853,12 @@ def collect_preflight_snapshot(
         if rt_blocked:
             tts_tier_ready = False
             if not tts_tier_reason:
-                tts_tier_reason = str(rt_meta.get("migration_hint") or "外部语音运行目录已阻断")
+                tts_tier_reason = str(rt_meta.get("migration_hint") or voice_gate_user_hint(None))
     except Exception:
         logger.debug("Voice environment guard evaluation failed in preflight", exc_info=True)
         if rt_blocked:
             tts_tier_ready = False
-            tts_tier_reason = str(rt_meta.get("migration_hint") or "外部语音运行目录已阻断")
+            tts_tier_reason = str(rt_meta.get("migration_hint") or voice_gate_user_hint(None))
             voice_guard_summary = {
                 "status": "unverified",
                 "tier": effective_tier,
@@ -847,11 +870,17 @@ def collect_preflight_snapshot(
                 "blocked": True,
                 "migration_hint": tts_tier_reason,
             }
+    if _cancelled():
+        return _cancelled_result()
     try:
         in_devices = list_input_devices()
     except Exception:
         in_devices = []
+    if _cancelled():
+        return _cancelled_result()
     vc_names = detect_virtual_cable_devices()
+    if _cancelled():
+        return _cancelled_result()
     return {
         "llm_state": llm_state,
         "llm_reason": llm_reason,
@@ -1080,6 +1109,7 @@ class PreflightCheckPanel(QWidget):
     install_all_voice_requested = Signal()
     llm_quick_config_submitted = Signal(str, str)
     llm_probe_finished = Signal(bool, str)
+    snapshot_applied = Signal(int, bool)
 
     def __init__(
         self,
@@ -1439,8 +1469,7 @@ class PreflightCheckPanel(QWidget):
             worker.finished.disconnect(self._on_llm_ping_worker_finished)
         with contextlib.suppress(RuntimeError):
             if worker.isRunning():
-                if not worker.wait(500):
-                    _ACTIVE_PREFLIGHT_WORKERS.add(worker)
+                _ACTIVE_PREFLIGHT_WORKERS.add(worker)
             else:
                 _ACTIVE_PREFLIGHT_WORKERS.discard(worker)
 
@@ -1537,7 +1566,7 @@ class PreflightCheckPanel(QWidget):
         with contextlib.suppress(RuntimeError, TypeError):
             worker.snapshot_ready.disconnect(self._on_worker_snapshot)
         with contextlib.suppress(RuntimeError):
-            if worker.isRunning() and not worker.wait(500):
+            if worker.isRunning():
                 _ACTIVE_PREFLIGHT_WORKERS.add(worker)
 
     def shutdown_worker(self) -> None:
@@ -1626,7 +1655,7 @@ class PreflightCheckPanel(QWidget):
             self.summary_label.setText("检查没完成，请稍后再试")
 
     def _on_worker_snapshot(self, gen: int, snapshot: object) -> None:
-        if gen != self._recheck_gen:
+        if getattr(self, "_closed", False) or gen != self._recheck_gen:
             return
         self._worker = None
         self.recheck_btn.setEnabled(True)
@@ -1693,6 +1722,7 @@ class PreflightCheckPanel(QWidget):
             self.install_all_voice_banner.setVisible(False)
             self._last_results = results
             self.summary_label.setText(notice)
+            self.snapshot_applied.emit(self._recheck_gen, False)
             return dict(results)
         results: dict[str, str] = {}
 
@@ -1763,41 +1793,49 @@ class PreflightCheckPanel(QWidget):
             from openvts_live.storage.indextts25_assets import INDEXTTS25_LICENSE_NOTICE_ZH
 
             xhigh_extra_lines = [
-                "能力边界：CPU 中文已实测（单条约 20–30 秒，22050 Hz）；Vulkan 仅 R9700 冒烟（其他未验证）；EN/JP 未单独实测；分段输出，不支持原生笑声/吸气。",
+                "使用说明：默认使用 CPU 运行（未启用显卡加速），中文单条约 20–30 秒，"
+                "输出 22050 Hz；目前仅支持中文/英文，分段输出，不支持原生笑声/吸气。",
                 INDEXTTS25_LICENSE_NOTICE_ZH,
             ]
             if guard_actions:
-                xhigh_extra_lines.append("修复建议：" + "；".join(guard_actions[:2]))
+                xhigh_extra_lines.append("处理建议：" + "；".join(guard_actions[:2]))
             tts_tip = f"{tts_tip}\n" + "\n".join(xhigh_extra_lines)
             if tts_ready and guard_status == "pass":
+                backend = str(guard_dict.get("backend") or "").strip().lower()
+                run_note = (
+                    "当前使用 Vulkan 显卡加速，分段输出；使用前需确认模型许可"
+                    if backend == "vulkan"
+                    else "当前使用 CPU 运行，未启用显卡加速；分段输出；使用前需确认模型许可"
+                )
                 tts_detail = (
-                    f"{tts_detail}（CPU 可用，分段输出；Vulkan 未验证；受 bilibili 模型许可约束）"
+                    f"{tts_detail}（{run_note}）"
                 )
             elif guard_status in ("unverified", "degraded"):
-                reason_text = "；".join(guard_reasons[:2]) or tier_reason or "状态未验证或降级"
-                action_text_hint = (
-                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
-                )
-                tts_detail = f"超高档（IndexTTS 2.5 Q8_0）：{reason_text}{action_text_hint}"
+                tts_detail = "当前「超高档」还没有准备好，点右侧按钮检查或修复。"
+                details = list(guard_reasons[:2])
+                if tier_reason and tier_reason not in details:
+                    details.insert(0, tier_reason)
+                if details:
+                    tts_tip = f"{tts_tip}\n诊断详情：" + "；".join(details)
             elif tier_reason:
-                action_text_hint = (
-                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
-                )
-                tts_detail = f"超高档（IndexTTS 2.5 Q8_0）：{tier_reason}{action_text_hint}"
+                tts_detail = "当前「超高档」尚未安装，点右侧按钮下载或导入。"
+                tts_tip = f"{tts_tip}\n诊断详情：{tier_reason}"
         elif effective_tier == "high":
             if tts_ready:
                 tts_tip = f"{tts_tip}\n前置说明：中/英文定稿或单参考音直用；多轨捏声另需标准档。"
             elif guard_status == "degraded" and guard_reasons:
-                action_text_hint = (
-                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
+                tts_detail = f"{tts_detail} · 还需要检查或修复，点右侧按钮查看。"
+                tip_detail = "；".join(guard_reasons[:2])
+                tip_action = (
+                    f"\n处理建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
                 )
-                tts_detail = f"{tts_detail} · {'；'.join(guard_reasons[:1])}{action_text_hint}"
+                tts_tip = f"{tts_tip}\n诊断详情：{tip_detail}{tip_action}"
             else:
                 tts_tip = f"{tts_tip}\n前置说明：支持断点续传；多轨捏声另需标准档 GPT-SoVITS。"
         if guard_status == "degraded" and (guard_jp_unsupported or not guard_lang_supported):
             tier_short_zh = TTS_TIER_SHORT_ZH[_normalize_tier_key(effective_tier)]
             tts_detail = (
-                f"当前「{tier_short_zh}」模型资产已具备，但当前版本（0.7.8）暂不支持日语（JP）语音合成，"
+                f"当前「{tier_short_zh}」模型资产已具备，但当前版本暂不支持日语（JP）语音合成，"
                 "请将输出语言切换为中文（ZH）或英语（EN）。"
             )
         self._rows["tts"].detail_label.setToolTip(tts_tip)
@@ -1930,9 +1968,11 @@ class PreflightCheckPanel(QWidget):
 
         self._last_results = results
         self._update_summary_label()
+        self.snapshot_applied.emit(self._recheck_gen, is_preflight_required_ready(results))
         return dict(results)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
         self.shutdown_worker()
         super().closeEvent(event)
 

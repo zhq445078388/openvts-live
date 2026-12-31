@@ -37,6 +37,17 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
+from openvts_live.storage.download_sources import (
+    STAGE_PROBING,
+    install_http_log_redaction_filter,
+)
+from openvts_live.storage.source_speedtest import (
+    SpeedtestCancelled,
+    probe_client_factory_for_client,
+    race_and_rank_sources,
+    record_source_failure,
+)
+
 logger = logging.getLogger(__name__)
 
 GITHUB_RELEASE_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
@@ -357,13 +368,12 @@ def voicelab_runtime_status(
         pass
 
     from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
-    from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
     from openvts_live.tts.cosyvoice_engine import is_cosyvoice_runtime_ready
 
     cosy3_status = cosyvoice3_runtime_status(root)
     cosy3_ready = bool(cosy3_status.get("ready"))
-    moss_status = moss_nano_runtime_status(root)
-    moss_ready = bool(moss_status.get("ready"))
+    moss_status: dict[str, Any] = {"ready": False, "removed": True}
+    moss_ready = False
     legacy_cosy2_ready, cosy_src_ok, cosy_model_ok = is_cosyvoice_runtime_ready(root)
 
     if cosy3_ready:
@@ -422,9 +432,7 @@ def get_voice_model_readiness(
         )
         gsv_ready = bool(gsv_status.get("ready"))
         vl_ready = False
-        from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-
-        moss_ready = bool(moss_nano_runtime_status(tts_path).get("ready"))
+        moss_ready = False
         tts_ready = gsv_ready
     else:
         gsv_status = {"ready": False}
@@ -691,12 +699,32 @@ def _github_release_url(bundle: ModelBundle) -> str:
     return f"{GITHUB_RELEASE_BASE}/{bundle.github_tag}/{bundle.github_filename}"
 
 
+def _hf_source_probe_url(bundle: ModelBundle, repo: str) -> str:
+    revision = bundle.hf_revision or "main"
+    for rel_path, _digest in bundle.hf_pinned_sha256:
+        clean = str(rel_path or "").strip("/")
+        if clean:
+            return f"{HF_MIRROR_BASE}/{repo}/resolve/{revision}/{quote(clean, safe='/')}"
+    return f"{HF_MIRROR_BASE}/api/models/{repo}/tree/{revision}?recursive=true"
+
+
+def _source_probe_url(bundle: ModelBundle, source: _Source) -> str:
+    if source.kind == "hf_mirror":
+        return _hf_source_probe_url(bundle, source.url)
+    return source.url
+
+
 def _build_source_candidates(
     bundle: ModelBundle,
     mirror_mode: str | None,
     *,
-    client: httpx.Client,
+    client: httpx.Client | None,
     probe_fn: Callable[[str], float | None] | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_callback: ProgressCallback | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
+    session_cache: dict[str, Any] | None = None,
+    cache_key: str | None = None,
 ) -> list[_Source]:
     """Return ordered download sources honoring mirror mode and HTTPS guard."""
     github_url = _github_release_url(bundle)
@@ -737,14 +765,81 @@ def _build_source_candidates(
         return global_order
     if mode == "cn":
         return cn_order
-    probe = probe_fn or (lambda target: _probe_download_speed(client, target))
+    if probe_fn is not None:
+        # Backward-compatible injectable single-probe contract used by legacy tests.
+        try:
+            speed = probe_fn(github_url)
+        except Exception:
+            speed = None
+        if speed is not None and speed >= _AUTO_FAST_THRESHOLD_BPS:
+            return global_order
+        return auto_cn_order
+
+    base_sources = list(auto_cn_order)
+    if explicit_prefixes:
+        # User-configured custom GitHub mirror keeps top priority (no reordering).
+        return base_sources
+    probe_urls: list[str] = []
+    sources_by_probe_url: dict[str, list[_Source]] = {}
+    for source in base_sources:
+        probe_url = _source_probe_url(bundle, source)
+        if not probe_url:
+            continue
+        if probe_url not in sources_by_probe_url:
+            probe_urls.append(probe_url)
+            sources_by_probe_url[probe_url] = []
+        sources_by_probe_url[probe_url].append(source)
+    if len(probe_urls) < 2:
+        return base_sources
+
+    def _on_probe_event(event: dict[str, Any]) -> None:
+        event_name = str(event.get("event") or "")
+        if event_name not in ("start", "source_done", "complete", "cache_hit"):
+            return
+        done = int(event.get("done") or 0)
+        total = int(event.get("total") or 0)
+        if progress_callback is not None:
+            with contextlib.suppress(Exception):
+                progress_callback(
+                    bundle.bundle_id,
+                    bundle.label_zh,
+                    done,
+                    total,
+                    STAGE_PROBING,
+                )
+        if progress_detail_callback is not None:
+            detail = dict(event)
+            detail["bundle_id"] = bundle.bundle_id
+            detail["label_zh"] = bundle.label_zh
+            detail["stage"] = STAGE_PROBING
+            with contextlib.suppress(Exception):
+                progress_detail_callback(detail)
+
+    probe_client_factory = probe_client_factory_for_client(client)
+    key = cache_key or f"model_downloader:{bundle.bundle_id}"
     try:
-        speed = probe(github_url)
-    except Exception:
-        speed = None
-    if speed is not None and speed >= _AUTO_FAST_THRESHOLD_BPS:
-        return global_order
-    return auto_cn_order
+        summary = race_and_rank_sources(
+            probe_urls,
+            cancel_event=cancel_event,
+            allow_insecure_http=False,
+            session_cache=session_cache,
+            cache_key=key,
+            progress_callback=_on_probe_event,
+            client_factory=probe_client_factory,
+        )
+    except SpeedtestCancelled as exc:
+        raise ModelDownloadCancelled("已取消测速下载源。") from exc
+    if not summary.ordered_urls:
+        return base_sources
+    ordered_sources: list[_Source] = []
+    for probe_url in summary.ordered_urls:
+        for source in sources_by_probe_url.get(probe_url, ()):
+            if source not in ordered_sources:
+                ordered_sources.append(source)
+    for source in base_sources:
+        if source not in ordered_sources:
+            ordered_sources.append(source)
+    return ordered_sources
 
 
 def _download_single_range_once(
@@ -1671,6 +1766,8 @@ def _install_bundle(
     client: httpx.Client,
     probe_fn: Callable[[str], float | None] | None,
     max_workers: int,
+    session_cache: dict[str, Any] | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
 
@@ -1693,12 +1790,18 @@ def _install_bundle(
     downloads_dir = target_dir / DOWNLOAD_DIR_NAME
     downloads_dir.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
+    bundle_cache_key = f"model_downloader:{bundle.bundle_id}"
     try:
         sources = _build_source_candidates(
             bundle,
             mirror_mode,
             client=client,
             probe_fn=probe_fn,
+            cancel_event=cancel_event,
+            progress_callback=progress_callback,
+            progress_detail_callback=progress_detail_callback,
+            session_cache=session_cache,
+            cache_key=bundle_cache_key,
         )
         for source in sources:
             if cancel_event is not None and cancel_event.is_set():
@@ -1749,6 +1852,11 @@ def _install_bundle(
                     source.label,
                     safe,
                 )
+                record_source_failure(
+                    session_cache,
+                    bundle_cache_key,
+                    _source_probe_url(bundle, source),
+                )
                 _unlink_partial_files(downloads_dir)
                 continue
         raise ModelDownloadError("；".join(errors) or "所有下载地址都失败了。")
@@ -1782,6 +1890,7 @@ def download_missing_voice_models(
     force: bool = False,
     cancel_event: threading.Event | None = None,
     progress_callback: ProgressCallback | None = None,
+    progress_detail_callback: Callable[[dict[str, Any]], None] | None = None,
     client: httpx.Client | None = None,
     transport: httpx.BaseTransport | None = None,
     probe_fn: Callable[[str], float | None] | None = None,
@@ -1794,6 +1903,7 @@ def download_missing_voice_models(
     Returns a structured report with ``success``, ``downloaded``, ``skipped``,
     ``failed``, ``cancelled``, ``errors``, ``readiness`` and ``message_zh``.
     """
+    install_http_log_redaction_filter()
     selected = _select_bundles(only)
     normalized_only = (only or "all").strip().lower()
     if normalized_only in ("both",):
@@ -1855,6 +1965,7 @@ def download_missing_voice_models(
     except Exception:
         op_token = None
     try:
+        session_cache: dict[str, Any] = {}
         for bundle in to_download:
             if cancel_event is not None and cancel_event.is_set():
                 report["cancelled"] = True
@@ -1867,9 +1978,11 @@ def download_missing_voice_models(
                     mirror_mode=mirror_mode,
                     cancel_event=cancel_event,
                     progress_callback=progress_callback,
+                    progress_detail_callback=progress_detail_callback,
                     client=http_client,
                     probe_fn=probe_fn,
                     max_workers=max_workers,
+                    session_cache=session_cache,
                 )
                 report["downloaded"].append(bundle.bundle_id)
             except ModelDownloadCancelled:

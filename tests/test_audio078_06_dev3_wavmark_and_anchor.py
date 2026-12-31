@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import io
-import json
 import sys
 import types
 import wave
 from pathlib import Path
 from typing import Any
 
-import httpx
 import numpy as np
 import pytest
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,8 +11,7 @@ from typing import Any
 import pytest
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QEventLoop, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 import openvts_live.ui.widgets.model_adapter_page as page_mod
@@ -248,15 +248,39 @@ def test_p2_10_reconnect_and_save_and_return_signals(tmp_path: Path) -> None:
     adapter.close()
 
 
-def _wait_until(predicate: Any, *, timeout_ms: int = 2000, step_ms: int = 25) -> bool:
-    import time
+def _pump_qt_events(duration_ms: int = 120, step_ms: int = 10) -> None:
+    """Pump Qt events for a fixed wall-clock window without QTest.qWait."""
+    app = QApplication.instance()
+    if app is None:
+        time.sleep(duration_ms / 1000.0)
+        return
+    deadline = time.monotonic() + duration_ms / 1000.0
+    while True:
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(step_ms / 1000.0, remaining))
 
+
+def _wait_until(predicate: Any, *, timeout_ms: int = 5000, step_ms: int = 10) -> bool:
+    """Poll a predicate while pumping events (processEvents + sleep), not QTest.qWait.
+
+    Qt 6.12 QTest.qWait flushes QEvent::DeferredDelete on every iteration; the
+    suite's accumulated deferred-delete backlog can consume the whole deadline
+    before a 100ms debounce QTimer gets to fire.
+    """
+    app = QApplication.instance()
     deadline = time.monotonic() + timeout_ms / 1000.0
-    while time.monotonic() < deadline:
+    while True:
+        if app is not None:
+            app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents)
         if predicate():
             return True
-        QTest.qWait(step_ms)
-    return bool(predicate())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(step_ms / 1000.0, remaining))
 
 
 def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
@@ -266,6 +290,7 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     pushes: list[tuple[float, float]] = []
 
     adapter = ModelAdapterPage(repo, live_preview_callback=lambda e, m: pushes.append((e, m)))
+    adapter.show()
     adapter.face_override_check.setChecked(True)
     # Rapid slider/spin updates coalesce into a single debounced push
     adapter.eye_open_slider.setValue(60)
@@ -276,7 +301,7 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     assert pushes == []
 
     assert _wait_until(lambda: bool(pushes))
-    QTest.qWait(120)
+    _pump_qt_events(120)
     assert pushes == [(pytest.approx(0.55), pytest.approx(1.30))]
 
     # Disconnected VTSController fallback is a safe no-op
@@ -301,9 +326,10 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     adapter.set_vts_controller(online_ctrl)
     adapter.mouth_scale_spin.setValue(1.50)
     assert _wait_until(lambda: bool(ctrl_pushes))
-    QTest.qWait(120)
+    _pump_qt_events(120)
     assert ctrl_pushes == [(pytest.approx(0.80), pytest.approx(1.50))]
     adapter.close()
+    adapter.deleteLater()
 
 
 @pytest.mark.asyncio

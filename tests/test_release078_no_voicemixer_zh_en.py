@@ -633,39 +633,56 @@ def test_settings_dialog_and_preflight_four_tiers_reject_legacy_jp_offscreen(
         cosyvoice3_assets,
         gpt_sovits_assets,
         indextts25_assets,
+    )
+    from openvts_live.storage import (
         voice_env_guard as veg,
     )
     from openvts_live.storage.repository import AssetRepository
     from openvts_live.ui.widgets import preflight_panel as pp_mod
     from openvts_live.ui.widgets import settings_dialog as sd_mod
 
-    gsv_ok = lambda *_a, **_kw: {
-        "ready": True,
-        "weights_ready": True,
-        "code_ready": True,
-        "reason_zh": "GPT-SoVITS v2ProPlus 已就绪",
-    }
-    c3_ok = lambda *_a, **_kw: {
-        "ready": True,
-        "ggml_backend": "vulkan",
-        "has_vulkan_dll": True,
-        "summary_zh": "CosyVoice3 量化版已就绪",
-    }
-    idx_ok = lambda rt, **_kw: {
-        "ready": True,
-        "status": "pass",
-        "backend": "cpu",
-        "root_dir": str(Path(rt or ".") / "indextts25"),
-        "summary_zh": "IndexTTS 2.5 Q8_0 已就绪",
-    }
-    deps_ok = lambda *_a, **_kw: {"status": "pass", "missing": []}
+    def gsv_ok(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "weights_ready": True,
+            "code_ready": True,
+            "reason_zh": "GPT-SoVITS v2ProPlus 已就绪",
+        }
+
+    def c3_ok(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "ggml_backend": "vulkan",
+            "has_vulkan_dll": True,
+            "summary_zh": "CosyVoice3 量化版已就绪",
+        }
+
+    def idx_ok(rt: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "status": "pass",
+            "backend": "cpu",
+            "root_dir": str(Path(rt or ".") / "indextts25"),
+            "summary_zh": "IndexTTS 2.5 Q8_0 已就绪",
+        }
+    def deps_ok(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"status": "pass", "missing": []}
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
 
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     monkeypatch.setattr(gpt_sovits_assets, "gpt_sovits_runtime_status", gsv_ok)
     monkeypatch.setattr(cosyvoice3_assets, "cosyvoice3_runtime_status", c3_ok)
     monkeypatch.setattr(indextts25_assets, "indextts25_runtime_status", idx_ok)
@@ -695,6 +712,7 @@ def test_settings_dialog_and_preflight_four_tiers_reject_legacy_jp_offscreen(
         for raw_lang in ("ZH", "EN", "JP", "ja-JP"):
             install_root = tmp_path / f"ui_{tier}_{raw_lang.replace('-', '_')}"
             install_valid_private_python(install_root)
+            install_fake_gpu_torch_for_host(install_root)
             data_dir = install_root / "data"
             (data_dir / "tts_runtime" / "indextts25").mkdir(parents=True, exist_ok=True)
             (data_dir / "config.yaml").write_text(
@@ -765,6 +783,8 @@ def test_qt_jp_rejection_button_routing_four_tiers_and_zh_en_install_offscreen(
         cosyvoice3_assets,
         gpt_sovits_assets,
         indextts25_assets,
+    )
+    from openvts_live.storage import (
         voice_env_guard as veg,
     )
     from openvts_live.storage.repository import AssetRepository
@@ -802,7 +822,8 @@ def test_qt_jp_rejection_button_routing_four_tiers_and_zh_en_install_offscreen(
             "summary_zh": "IndexTTS 2.5 Q8_0 已就绪" if ok else "IndexTTS 2.5 Q8_0 尚未安装",
         }
 
-    deps_ok = lambda *_a, **_kw: {"status": "pass", "missing": []}
+    def deps_ok(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"status": "pass", "missing": []}
 
     try:
         from tests._voice_private_python import install_valid_private_python
@@ -879,8 +900,12 @@ def test_qt_jp_rejection_button_routing_four_tiers_and_zh_en_install_offscreen(
             )
             install_emits: list[str] = []
             settings_emits: list[str] = []
-            panel.install_tts_requested.connect(lambda: install_emits.append("install_tts"))
-            panel.open_settings_requested.connect(lambda tab: settings_emits.append(str(tab)))
+            panel.install_tts_requested.connect(
+                lambda _ie=install_emits: _ie.append("install_tts")
+            )
+            panel.open_settings_requested.connect(
+                lambda tab, _se=settings_emits: _se.append(str(tab))
+            )
             try:
                 panel._apply_snapshot(
                     {
@@ -921,7 +946,7 @@ def test_qt_jp_rejection_button_routing_four_tiers_and_zh_en_install_offscreen(
                     "_hardware_report": hw_report,
                     "_voice_runtime_probe_gate": lambda self, _a: {"blocked": False},
                     "_is_tier_runtime_ready": lambda self, _t, _a: (False, "unsupported"),
-                    "_voice_data_dir": lambda self: data_dir,
+                    "_voice_data_dir": lambda self, _dd=data_dir: _dd,
                 },
             )()
             res = win_mod.OpenVTSMainWindow._prompt_direct_tts_install(dummy_win, parent=None, tier=tier)
@@ -973,8 +998,12 @@ def test_qt_jp_rejection_button_routing_four_tiers_and_zh_en_install_offscreen(
             )
             install_emits = []
             settings_emits = []
-            panel.install_tts_requested.connect(lambda: install_emits.append("install_tts"))
-            panel.open_settings_requested.connect(lambda tab: settings_emits.append(str(tab)))
+            panel.install_tts_requested.connect(
+                lambda _ie=install_emits: _ie.append("install_tts")
+            )
+            panel.open_settings_requested.connect(
+                lambda tab, _se=settings_emits: _se.append(str(tab))
+            )
             try:
                 panel._apply_snapshot(
                     {
@@ -1037,6 +1066,8 @@ def test_qt_unsaved_jp_to_zh_en_passes_audio_config_copy_to_install_dialog_offsc
         cosyvoice3_assets,
         gpt_sovits_assets,
         indextts25_assets,
+    )
+    from openvts_live.storage import (
         voice_env_guard as veg,
     )
     from openvts_live.storage.repository import AssetRepository
@@ -1067,7 +1098,8 @@ def test_qt_unsaved_jp_to_zh_en_passes_audio_config_copy_to_install_dialog_offsc
             "summary_zh": "IndexTTS 2.5 Q8_0 尚未安装",
         }
 
-    deps_ok = lambda *_a, **_kw: {"status": "pass", "missing": []}
+    def deps_ok(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"status": "pass", "missing": []}
 
     try:
         from tests._voice_private_python import install_valid_private_python
@@ -1186,6 +1218,10 @@ def test_qt_unsaved_jp_to_zh_en_passes_audio_config_copy_to_install_dialog_offsc
                 dlg.deleteLater()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows .NET Framework csc.exe / WinForms launcher harness only",
+)
 def test_native_launcher_manager_voice_status_and_checkonly_routing(tmp_path: Path) -> None:
     """Verify OpenVTSLauncher.cs generic badge, CheckOnly unsupported_language conclusion, and 4-tier routing."""
     import importlib.util

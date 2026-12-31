@@ -517,7 +517,6 @@ def test_three_format_full_and_config_only_export_import_to_empty_dir(tmp_path: 
 
 
 def test_cosyvoice3_host_hooks_persist_hit_rebuild_and_stale_guard(tmp_path: Path) -> None:
-    import httpx
 
     from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
     from openvts_live.tts.denoise import DENOISE_ALGO_VERSION

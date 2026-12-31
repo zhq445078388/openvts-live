@@ -1669,7 +1669,7 @@ class PresetWizardWidget(QWidget):
             ]
             unique_voice_name = self._unique_import_name(
                 raw_pack.name,
-                [item.name for item in self.repo.list_voice_packs()],
+                [item.name for item in self.repo.list_voice_pack_summaries()],
             )
             from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
 

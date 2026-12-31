@@ -15,6 +15,7 @@ Cancellation contract (ABI 0.8.0 ``audiocpp.h``):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import os
 import queue
@@ -503,6 +504,7 @@ def main(argv: list[str] | None = None) -> int:
                             err_msg = "cancelled between segments"
                             break
 
+                    t_seg = time.monotonic()
                     req_ptr = lib.audiocpp_request_create()
                     res_ptr = ctypes.c_void_p()
                     try:
@@ -554,7 +556,6 @@ def main(argv: list[str] | None = None) -> int:
                         sp = active_session[0]
                         if not sp:
                             raise RuntimeError("audiocpp session handle is NULL")
-                        t_seg = time.monotonic()
                         st = int(lib.audiocpp_session_run(sp, req_ptr, ctypes.byref(res_ptr)))
                         t_seg_end = time.monotonic()
 
@@ -563,9 +564,9 @@ def main(argv: list[str] | None = None) -> int:
                             rc_final = st
                             err_msg = last_err() or "cancelled"
                             session_dirty[0] = True
-                            # Recreate immediately so the next request sees a warm session
-                            # (unless defer_recreate is explicitly requested).
-                            if not bool(msg.get("defer_recreate", False)):
+                            # Defer session recreation by default so done(cancelled=True)
+                            # returns immediately; next synth lazily recreates when dirty.
+                            if bool(msg.get("eager_recreate", False)):
                                 with session_lock:
                                     recreate_s += recreate_session_locked()
                             break
@@ -682,10 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         lib.audiocpp_model_free(model)
         lib.audiocpp_registry_free(reg)
         lib.audiocpp_log_set(_LOG_CB(0), None)
-        try:
+        with contextlib.suppress(Exception):
             write_ipc_frame(out_stream, out_lock, {"type": "bye"})
-        except Exception:
-            pass
     return 0
 
 

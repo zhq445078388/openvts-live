@@ -143,7 +143,7 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     eng_med = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
     assert isinstance(eng_med, GptSovitsV2ProPlusEngine)
     assert eng_med.requested_device == "gpu"
-    assert eng_med.precision == "fp32"
+    assert eng_med.precision == "fp16"
 
     cfg.audio.tts_tier = "high"
     eng = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
@@ -463,30 +463,6 @@ async def test_orchestrator_wires_tts_tier_and_refreshes_capabilities(tmp_path: 
         await tts_high.close()
 
 
-def test_voicelab_hf_endpoint_propagation_respects_user_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from openvts_live.tts.voicemixer_engine import _configure_voicelab_env
-
-    rt = tmp_path / "rt"
-    rt.mkdir()
-    (rt / ".voicelab_ready.json").write_text(
-        '{"ready": true, "hf_endpoint": "https://hf-mirror.com"}',
-        encoding="utf-8",
-    )
-
-    monkeypatch.delenv("HF_ENDPOINT", raising=False)
-    _configure_voicelab_env(rt)
-    import os
-
-    assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.com"
-
-    # Explicit user HF_ENDPOINT must never be overridden.
-    monkeypatch.setenv("HF_ENDPOINT", "https://custom.mirror.example")
-    _configure_voicelab_env(rt)
-    assert os.environ.get("HF_ENDPOINT") == "https://custom.mirror.example"
-
-
 def test_launch_app_set_tts_engine_tiers_and_bundle_selection(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -547,11 +523,11 @@ def test_resolve_console_python_exe_and_worker_normalizes_pythonw(
     from PySide6.QtWidgets import QApplication
 
     _ = QApplication.instance() or QApplication([])
-    captured: dict[str, Any] = {}
+    captured_cmds: list[list[str]] = []
 
     class _FakeProc:
         def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
-            captured["cmd"] = list(cmd)
+            captured_cmds.append(list(cmd))
             self.stdout = iter([])
 
         def poll(self) -> int:
@@ -573,9 +549,13 @@ def test_resolve_console_python_exe_and_worker_normalizes_pythonw(
     results: list[object] = []
     worker.completed.connect(results.append)
     worker.run()
-    assert "cmd" in captured
-    py_idx = captured["cmd"].index("-PythonExe") + 1
-    assert Path(captured["cmd"][py_idx]) == py
+    # worker.run() also triggers GPT-SoVITS dependency status probing through
+    # subprocess.run (which calls Popen internally); locate the installer command
+    # explicitly instead of assuming it was the last Popen call.
+    worker_cmds = [cmd for cmd in captured_cmds if "-PythonExe" in cmd]
+    assert worker_cmds
+    py_idx = worker_cmds[0].index("-PythonExe") + 1
+    assert Path(worker_cmds[0][py_idx]) == py
     assert results and isinstance(results[0], dict)
 
 

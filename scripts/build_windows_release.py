@@ -96,7 +96,7 @@ RELEASE_ROOT_ITEMS: tuple[str, ...] = (
     "skills",
     "runtime",
 )
-RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku", "moss-nano")
+RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku")
 REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "openvts_live",
     "PySide6",
@@ -113,8 +113,6 @@ REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "sherpa_onnx",
     "soundfile",
     "aiohttp",
-    "onnxruntime",
-    "sentencepiece",
     "PySide6.QtSvg",
     "openvts_live.ui.window",
     "openvts_live.mcp_server.server",
@@ -1172,7 +1170,6 @@ def stage_release(
     icon_path: Path,
     trim: bool = True,
     soxr_dir: Path | None = None,
-    moss_directml_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Stage <output>/NakaLive/ with strictly 4 root items (NakaLive.exe, data, skills, runtime)."""
     dist_dir.mkdir(parents=True, exist_ok=True)
@@ -1287,33 +1284,6 @@ def stage_release(
             "license": "LGPL-2.1-or-later",
         }
         print(f"[stage] bundled private soxr.dll ({staged_deps_info['soxr']['dll_bytes']} B)")
-
-    if moss_directml_dir is not None and moss_directml_dir.is_dir():
-        dst_dml = runtime_dir / "deps" / "moss_directml"
-        ort_src = moss_directml_dir / "onnxruntime"
-        if not (ort_src / "capi" / "DirectML.dll").is_file():
-            raise RuntimeError(
-                f"--moss-directml-dir missing onnxruntime/capi/DirectML.dll: {moss_directml_dir}"
-            )
-        dst_dml.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(
-            ort_src,
-            dst_dml / "onnxruntime",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-            dirs_exist_ok=True,
-        )
-        for dist_info in moss_directml_dir.glob("onnxruntime_directml-*.dist-info"):
-            if dist_info.is_dir():
-                shutil.copytree(dist_info, dst_dml / dist_info.name, dirs_exist_ok=True)
-        staged_deps_info["moss_directml"] = {
-            "directml_dll_sha256": sha256_file(dst_dml / "onnxruntime" / "capi" / "DirectML.dll"),
-            "size_bytes": directory_size_bytes(dst_dml),
-            "license": "MIT",
-        }
-        print(
-            "[stage] bundled isolated moss_directml "
-            f"({staged_deps_info['moss_directml']['size_bytes'] / 1048576:.1f} MB)"
-        )
 
     trim_stats: dict[str, Any] = {}
     if trim:
@@ -2170,7 +2140,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-gui-smoke", action="store_true", help="Skip the live GUI smoke launch"
     )
     parser.add_argument("--soxr-dir", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--moss-directml-dir", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--no-trim", action="store_true", help=argparse.SUPPRESS)
     return parser
 

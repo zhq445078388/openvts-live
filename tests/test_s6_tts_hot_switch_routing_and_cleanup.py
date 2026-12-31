@@ -3,15 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
-import tempfile
-import threading
 import time
 import wave
-from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np

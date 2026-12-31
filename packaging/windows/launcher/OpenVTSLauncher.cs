@@ -2102,6 +2102,11 @@ namespace OpenVTS.Launcher
 
         public static ModelStatusResult RunModelStatus(AppLayout layout, string mirrorMode)
         {
+            return RunModelStatus(layout, mirrorMode, true);
+        }
+
+        public static ModelStatusResult RunModelStatus(AppLayout layout, string mirrorMode, bool includeSizes)
+        {
             ModelStatusResult status = new ModelStatusResult();
             if (!File.Exists(layout.PythonConsoleExe) || !File.Exists(layout.LaunchAppPath))
             {
@@ -2112,6 +2117,7 @@ namespace OpenVTS.Launcher
             {
                 layout.LaunchAppPath, "--model-status", "--data-dir", layout.DataDir
             };
+            if (!includeSizes) args.Add("--no-sizes");
             ProcessStartInfo psi = CreateConsolePsi(layout, args, mirrorMode);
             ChildResult result = RunCapture(psi, 25000);
             string json = JsonLite.FindJsonLine(result.StdOut);
@@ -2634,7 +2640,7 @@ namespace OpenVTS.Launcher
             SetStatus("正在检查语音模型...", "检查本地模型状态", -1);
             StartWorker(delegate()
             {
-                ModelStatusResult status = ChildCommands.RunModelStatus(layout, mirrorMode);
+                ModelStatusResult status = ChildCommands.RunModelStatus(layout, mirrorMode, false);
                 InvokeSafe(delegate()
                 {
                     if (state != 0 || IsDisposed) return;
@@ -4218,7 +4224,7 @@ namespace OpenVTS.Launcher
         {
             Thread thread = new Thread(delegate()
             {
-                ModelStatusResult status = ChildCommands.RunModelStatus(layout, mirrorMode);
+                ModelStatusResult status = ChildCommands.RunModelStatus(layout, mirrorMode, false);
                 InvokeSafe(delegate()
                 {
                     UpdateModelLabels(status);

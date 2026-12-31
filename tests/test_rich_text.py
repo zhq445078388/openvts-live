@@ -869,9 +869,8 @@ async def test_route_aware_native_emotion_and_style_capabilities(
     from types import SimpleNamespace
 
     from openvts_live.tts import rich_text as rt_mod
-    from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
     from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine, SynthesizedAudio
+    from openvts_live.tts.voicemixer_engine import SynthesizedAudio
 
     dsp_styles: list[str] = []
     real_apply = rt_mod.apply_extended_speech_style
@@ -974,29 +973,6 @@ async def test_route_aware_native_emotion_and_style_capabilities(
         assert spy_clone.calls[1]["pitch_shift"] == 0.0
     finally:
         idx_eng.close()
-
-    # 3. CosyVoiceTTSEngine missing-weights fallback and JP -> NOT native, DSP must run
-    cosy_missing = CosyVoiceTTSEngine(runtime_dir=tmp_path / "missing_rt", language="ZH")
-    monkeypatch.setattr(cosy_missing, "is_real_model_ready", lambda: False)
-    assert cosy_missing.supports_native_emotion_for() is False
-    assert cosy_missing.supports_native_speaking_style_for("whisper") is False
-    dsp_styles.clear()
-    spy_cosy_fb = _RecordingSynth(cosy_missing)
-    await rt_mod.synthesize_rich_text_segments_async(spy_cosy_fb, segs)
-    assert "whisper" in dsp_styles
-    assert all(c["speaking_style"] is None for c in spy_cosy_fb.calls)
-    assert spy_cosy_fb.calls[1]["speed"] != 1.0 or spy_cosy_fb.calls[1]["pitch_shift"] != 0.0
-
-    cosy_jp = CosyVoiceTTSEngine(runtime_dir=tmp_path / "jp_rt", language="JP")
-    monkeypatch.setattr(cosy_jp, "is_real_model_ready", lambda: True)
-    assert cosy_jp.supports_native_emotion_for() is False
-    assert cosy_jp.supports_native_speaking_style_for("breathy") is False
-    dsp_styles.clear()
-    spy_cosy_jp = _RecordingSynth(cosy_jp)
-    await rt_mod.synthesize_rich_text_segments_async(spy_cosy_jp, segs)
-    assert "whisper" in dsp_styles
-    assert all(c["speaking_style"] is None for c in spy_cosy_jp.calls)
-    assert spy_cosy_jp.calls[1]["speed"] != 1.0 or spy_cosy_jp.calls[1]["pitch_shift"] != 0.0
 
     # 4. GptSovitsV2ProPlusEngine (0.7.8 low/medium) -> NOT native, emotion prosody & DSP must run
     from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine

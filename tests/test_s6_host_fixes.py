@@ -36,12 +36,12 @@ from openvts_live.tts.voice_features import (
     compute_model_fingerprint,
     save_frozen_feature_atomic,
 )
-
-# Legacy engine_family key retained read-only for backward compatibility.
-QWEN_ENGINE_FAMILY = "qwen3_tts"
 from openvts_live.ui.widgets import asset_dialogs as ad
 from openvts_live.ui.widgets import voice_picker as vp
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
+
+# Legacy engine_family key retained read-only for backward compatibility.
+QWEN_ENGINE_FAMILY = "qwen3_tts"
 
 
 def _qapp() -> QApplication:

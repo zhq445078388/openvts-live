@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import uuid
@@ -30,6 +32,12 @@ CUSTOM_SOURCE_ENV: dict[str, str] = {
     "github": "OPENVTS_GITHUB_MIRROR",
     "hf": "HF_ENDPOINT",
 }
+STAGE_PROBING = "probing_sources"
+PROBING_STAGE_TITLE_ZH = "正在测速下载源，挑选最快线路…"
+PROBING_ALL_FAILED_ZH = "测速未获响应，正在按备选顺序尝试下载…"
+_FRIENDLY_SOURCE_HOSTS: dict[str, str] = {
+    "codeload.github.com": "github.com",
+}
 OFFICIAL_PYPI_INDEX = "https://pypi.org/simple"
 CN_PYPI_MIRRORS: tuple[str, ...] = (
     "https://pypi.tuna.tsinghua.edu.cn/simple",
@@ -49,6 +57,7 @@ _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret|sig|signature|"
     r"sessdata|password|passwd|proxy|credential)=)[^&#\s]+"
 )
+_LOG_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _UNSAFE_SOURCE_RE = re.compile(r"[=\s\x00-\x1f\x7f]")
 
 
@@ -147,6 +156,73 @@ def redact_source_url(value: str | None) -> str:
     clean = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}", r"\1 ***", clean)
     clean = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{6,}", "***", clean)
     return clean[:320]
+
+
+def _redact_log_text(value: str) -> str:
+    redacted = _LOG_URL_RE.sub(lambda match: redact_source_url(match.group(0)), value)
+    return redact_source_url(redacted)
+
+
+def _redact_log_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_log_text(value)
+    if isinstance(value, tuple):
+        return tuple(_redact_log_value(item) for item in value)
+    if isinstance(value, list):
+        return [_redact_log_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_log_value(item) for key, item in value.items()}
+    module = type(value).__module__ or ""
+    if module.startswith(("httpx", "httpcore")):
+        return _redact_log_text(str(value))
+    return value
+
+
+class _UrlRedactionFilter(logging.Filter):
+    """Strip credentials and query secrets from HTTP client log records."""
+
+    _openvts_url_redaction_filter = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        with contextlib.suppress(Exception):
+            record.msg = _redact_log_value(record.msg)
+            if record.args:
+                record.args = _redact_log_value(record.args)
+        return True
+
+
+def install_http_log_redaction_filter() -> None:
+    """Install one idempotent redaction filter on HTTP client loggers."""
+    names = {"httpx", "httpcore", "httpcore.connection", "httpcore.http11"}
+    for name, candidate in list(logging.Logger.manager.loggerDict.items()):
+        if name.startswith(("httpx", "httpcore")) and isinstance(candidate, logging.Logger):
+            names.add(name)
+    filter_obj = _UrlRedactionFilter()
+    for name in names:
+        logger = logging.getLogger(name)
+        if not any(
+            getattr(existing, "_openvts_url_redaction_filter", False)
+            for existing in logger.filters
+        ):
+            logger.addFilter(filter_obj)
+
+
+def friendly_source_display_name(url: str | None, label: str = "") -> str:
+    """Return a credential-free short source name suitable for user-facing progress."""
+    clean_label = str(label or "").strip()
+    if clean_label:
+        return redact_source_url(clean_label)
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        host = str(parts.hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        host = ""
+    if not host:
+        return redact_source_url(raw) or "下载源"
+    return _FRIENDLY_SOURCE_HOSTS.get(host, host)[:120]
 
 
 def extract_redacted_sources(text: str | None) -> str:
@@ -380,6 +456,9 @@ class InstallProgressSnapshot:
     speed_bps: int | None = None
     selected_source: str = ""
     actual_source: str = ""
+    probing_done: int | None = None
+    probing_total: int | None = None
+    probing_detail: str = ""
     busy: bool = False
 
 
@@ -405,6 +484,37 @@ def format_speed_amount(speed_bps: int | float | None) -> str:
     if speed >= 1024:
         return f"{speed / 1024:.0f} KB/s"
     return f"{int(round(speed))} B/s"
+
+
+def format_probe_source_message(
+    done: int,
+    total: int,
+    display_name: str,
+    bytes_per_sec: float | int | None = None,
+    *,
+    reachable: bool = True,
+) -> str:
+    """Build the user-facing per-source speedtest progress line (never exposes secrets)."""
+    name = redact_source_url(str(display_name or "下载源"))
+    count = f"{max(0, int(done))}/{max(0, int(total))}"
+    speed = format_speed_amount(bytes_per_sec) if reachable else ""
+    if reachable and speed:
+        return f"正在测速（{count}）：{name} {speed}"
+    if reachable:
+        return f"正在测速（{count}）：{name}"
+    return f"正在测速（{count}）：{name} 无响应"
+
+
+def format_probe_best_message(
+    display_name: str,
+    bytes_per_sec: float | int | None = None,
+) -> str:
+    """Build the plain-Chinese summary shown once the fastest source is chosen."""
+    name = redact_source_url(str(display_name or "下载源"))
+    speed = format_speed_amount(bytes_per_sec)
+    if speed:
+        return f"已选最快源：{name}（约 {speed}），开始下载…"
+    return f"已选最快源：{name}，开始下载…"
 
 
 def sanitize_file_label(name: str | None) -> str:
@@ -516,13 +626,20 @@ __all__ = [
     "MIRROR_LABELS",
     "MIRROR_MODES",
     "OFFICIAL_PYPI_INDEX",
+    "PROBING_ALL_FAILED_ZH",
+    "PROBING_STAGE_TITLE_ZH",
     "SOURCE_MODES",
+    "STAGE_PROBING",
     "SourceEndpoint",
     "derive_data_root",
     "existing_custom_sources",
     "extract_redacted_sources",
     "format_bytes_amount",
+    "format_probe_best_message",
+    "format_probe_source_message",
     "format_speed_amount",
+    "friendly_source_display_name",
+    "install_http_log_redaction_filter",
     "launcher_prefs_path",
     "normalize_mirror_mode",
     "parse_download_progress_fields",

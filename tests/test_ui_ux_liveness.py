@@ -264,7 +264,8 @@ def test_u2_u7_settings_tabs_and_single_download_routing(
     assert "GPU" in dlg.tts_tier_combo.itemText(1)
     assert "即将推出" not in dlg.tts_tier_combo.itemText(1)
     assert tier_model.item(2).isEnabled() is True
-    assert "CosyVoice3" in dlg.tts_tier_combo.itemText(2)
+    assert "高档" in dlg.tts_tier_combo.itemText(2)
+    assert "CosyVoice3" in (tier_model.item(2).toolTip() or "")
     assert "即将推出" not in dlg.tts_tier_combo.itemText(2)
     dlg.close()
 
@@ -593,6 +594,12 @@ def test_u5_preflight_panel_checks_and_dismiss(tmp_path: Path) -> None:
     assert VTS_AUTH_GUIDE in panel._rows["vts"].detail_label.text()
 
     _write_voicelab_ready(tmp_path / "tts_runtime")
+    try:
+        from tests._voice_private_python import install_fake_gpu_torch_for_host
+    except ImportError:
+        from _voice_private_python import install_fake_gpu_torch_for_host
+
+    install_fake_gpu_torch_for_host(tmp_path)
     with patch(
         "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
         return_value={"ready": True, "weights_ready": True, "code_ready": True},
@@ -1646,11 +1653,13 @@ def test_fix3_p2_3_preflight_worker_error_recovers_with_notice(tmp_path: Path) -
     real_collect = pf_mod.collect_preflight_snapshot
     calls = {"n": 0}
 
-    def _flaky_collect(repo_arg: AssetRepository, *, vts_ready: bool) -> dict[str, object]:
+    def _flaky_collect(
+        repo_arg: AssetRepository, *, vts_ready: bool, **kwargs: object
+    ) -> dict[str, object]:
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("config unreadable")
-        return real_collect(repo_arg, vts_ready=vts_ready)
+        return real_collect(repo_arg, vts_ready=vts_ready, **kwargs)
 
     with patch.object(pf_mod, "collect_preflight_snapshot", _flaky_collect):
         panel = PreflightCheckPanel(repo, async_check=True)

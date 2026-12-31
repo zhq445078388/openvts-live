@@ -961,11 +961,13 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     dlg.show()
     for _ in range(5):
         app.processEvents()
+    assert dlg.wait_for_voice_environment_refresh(3000) is True
     settings_panel = dlg.voice_pack_panel
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：未下载"
-    assert "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）" in dlg.voicelab_status_badge.text()
+    assert "说话声音 · 标准档语音：" in dlg.voicelab_status_badge.text()
+    assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.toolTip()
     assert settings_panel.action_btn.isHidden() is False
     assert settings_panel.action_btn.text() == "下载听音识别"
     assert (
@@ -1019,9 +1021,8 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：已就绪"
-    assert dlg.voicelab_status_badge.text() == (
-        "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）：已就绪"
-    )
+    assert dlg.voicelab_status_badge.text() == "说话声音 · 标准档语音：已就绪"
+    assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.toolTip()
     assert settings_panel.action_btn.isHidden() is True
     assert (
         settings_panel.badges_widget.width()

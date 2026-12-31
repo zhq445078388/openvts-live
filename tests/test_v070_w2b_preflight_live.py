@@ -67,6 +67,15 @@ def _make_repo(tmp_path: Path) -> AssetRepository:
     return repo
 
 
+def _install_ready_torch(install_root: Path) -> None:
+    try:
+        from tests._voice_private_python import install_fake_gpu_torch_for_host
+    except ImportError:
+        from _voice_private_python import install_fake_gpu_torch_for_host
+
+    install_fake_gpu_torch_for_host(install_root)
+
+
 def _write_stt_ready(stt_dir: Path) -> None:
     stt_dir.mkdir(parents=True, exist_ok=True)
     (stt_dir / "model.int8.onnx").write_bytes(b"m")
@@ -167,6 +176,7 @@ def test_voice_pack_panel_tier_aware_readiness_and_wording(tmp_path: Path) -> No
 def test_preflight_direct_install_and_combined_voice_banner(tmp_path: Path) -> None:
     _app()
     repo = _make_repo(tmp_path)
+    _install_ready_torch(tmp_path)
 
     panel = PreflightCheckPanel(repo, async_check=False)
     tts_clicks: list[bool] = []
@@ -323,6 +333,7 @@ def test_preflight_llm_ping_worker_daemon_cancel_no_qthread_abort(
 def test_preflight_dialog_buttons_and_all_required_ready(tmp_path: Path) -> None:
     _app()
     repo = _make_repo(tmp_path)
+    _install_ready_torch(tmp_path)
     _configure_llm(repo)
     cfg = repo.load_config()
     record_llm_probe_result(

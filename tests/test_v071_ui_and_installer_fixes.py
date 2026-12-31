@@ -126,11 +126,18 @@ def _app() -> QApplication:
 
 def _make_repo(tmp_path: Path, *, tts_tier: str = "low") -> AssetRepository:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     repo = AssetRepository(base_dir=tmp_path / "data")
     ensure_builtin_assets(repo)
     cfg = repo.load_config()
@@ -402,13 +409,25 @@ def test_preflight_llm_handoff_opens_settings_without_mutating_config(
 # ---------------------------------------------------------------------------
 
 
-def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
+def test_tts_tier_runtime_ready_matches_tier_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
 
+    patch_gpu_hardware(monkeypatch, vendor="NVIDIA")
     install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"
     rt_dir.mkdir(parents=True, exist_ok=True)
     cfg = SimpleNamespace(
@@ -421,10 +440,6 @@ def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
         patch(
             "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
             return_value={"ready": False, "weights_ready": False, "code_ready": False},
-        ),
-        patch(
-            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-            return_value={"ready": True, "ep": {"has_cuda": False}},
         ),
         patch(
             "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
@@ -468,10 +483,6 @@ def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
     ):
         assert tts_tier_runtime_ready("medium", cfg)[0] is True
     with (
-        patch(
-            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-            return_value={"ready": False, "ep": {"has_cuda": False}},
-        ),
         patch(
             "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
             return_value={"ready": True},

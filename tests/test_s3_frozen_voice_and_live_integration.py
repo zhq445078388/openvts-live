@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import threading
 import time
 import zipfile
 from pathlib import Path
@@ -37,22 +36,18 @@ from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.storage_policy import USER_DATA_DIRS
 from openvts_live.tts import reference_import as ref_import
 from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
-from openvts_live.tts.engine import ENGINE_NAME_FALLBACK, SynthesizedAudio
+from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
-from openvts_live.tts.progress import TTSProgressEvent
 from openvts_live.tts.service import TTSService
 from openvts_live.tts.voice_features import (
     compute_model_fingerprint,
     compute_recipe_digest,
-    frozen_feature_path,
-    frozen_features_dir,
     save_frozen_feature_atomic,
 )
+from openvts_live.ui.widgets import voice_picker as vp
 
 # Legacy engine_family key retained read-only for backward compatibility.
 QWEN_ENGINE_FAMILY = "qwen3_tts"
-from openvts_live.ui.widgets import voice_picker as vp
-from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
 
 def _qapp() -> QApplication:

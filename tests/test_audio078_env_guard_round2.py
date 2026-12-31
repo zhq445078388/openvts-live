@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from openvts_live.storage import moss_nano_assets, storage_policy
+from openvts_live.storage import storage_policy
 from openvts_live.storage import voice_env_guard as veg
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,11 +26,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 def _make_pe_with_exports(machine: int, exports: list[str]) -> bytes:
@@ -509,7 +517,7 @@ def test_r5_resolve_voice_runtime_dir_and_no_autocreate_external_missing(
 # ---------------------------------------------------------------------------
 
 
-def test_r6_moss_nano_slot_activation_and_honest_repair(
+def test_r6_generic_slot_activation_and_honest_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install_root = tmp_path / "app"
@@ -517,13 +525,10 @@ def test_r6_moss_nano_slot_activation_and_honest_repair(
     rt_dir = data_dir / "tts_runtime"
     rt_dir.mkdir(parents=True)
 
-    # Without active slot, moss_nano_root_dir falls back to legacy <rt>/moss_nano.
-    assert moss_nano_assets.moss_nano_root_dir(rt_dir) == rt_dir / "moss_nano"
-
-    # Activate a real slot under <rt>/deps/moss_tts_nano/<arch>-<backend>-<fp>/.
+    comp_id = "moss_tts_nano"
     slot_dir = veg.resolve_runtime_component_slot(
         rt_dir,
-        moss_nano_assets.MOSS_NANO_COMPONENT_ID,
+        comp_id,
         version="test-v1",
         arch="x64",
         backend="cpu",
@@ -538,7 +543,7 @@ def test_r6_moss_nano_slot_activation_and_honest_repair(
     )
     veg.activate_component_slot(
         rt_dir,
-        moss_nano_assets.MOSS_NANO_COMPONENT_ID,
+        comp_id,
         slot_dir,
         fingerprint=fp,
         arch="x64",
@@ -547,11 +552,10 @@ def test_r6_moss_nano_slot_activation_and_honest_repair(
         metadata={"payload_files": ["model.onnx"]},
     )
 
-    assert moss_nano_assets.moss_nano_root_dir(rt_dir) == payload
+    assert veg.locate_active_component_slot(rt_dir, comp_id) is not None
     discovered = veg.discover_runtime_dep_slots(rt_dir)
     assert any(
-        entry["component_id"] == moss_nano_assets.MOSS_NANO_COMPONENT_ID
-        and entry["relative_path"].endswith("payload")
+        entry["component_id"] == comp_id and entry["relative_path"].endswith("payload")
         for entry in discovered
     )
 
@@ -567,18 +571,6 @@ def test_r6_moss_nano_slot_activation_and_honest_repair(
             "python_exe": "python.exe",
         },
     )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda _rt, audio_config=None: {
-            "ready": True,
-            "ep": {
-                "has_cuda": True,
-                "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
-            },
-        },
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -588,38 +580,6 @@ def test_r6_moss_nano_slot_activation_and_honest_repair(
     assert rep_pass["environment_repaired"] is True
     assert rep_pass["repaired"] is True
     assert rep_pass["status"] == veg.STATUS_PASS
-
-
-def test_r6_moss_nano_real_import_uses_deps_slot_and_reuses_same_fingerprint(
-    tmp_path: Path,
-) -> None:
-    rt = tmp_path / "app" / "data" / "tts_runtime"
-    src = tmp_path / "moss_src"
-    (src / moss_nano_assets.MOSS_NANO_TTS_DIRNAME).mkdir(parents=True)
-    payload = b"moss-meta-v1"
-    (src / moss_nano_assets.MOSS_NANO_TTS_DIRNAME / "meta.json").write_bytes(payload)
-    import hashlib
-
-    sha = hashlib.sha256(payload).hexdigest()
-    specs = (
-        moss_nano_assets.MossNanoFileSpec(
-            subdir=moss_nano_assets.MOSS_NANO_TTS_DIRNAME,
-            filename="meta.json",
-            repo_id="repo/tts",
-            revision="rev1",
-            size_bytes=len(payload),
-            sha256=sha,
-            required_for_live=True,
-            required_for_encode=False,
-        ),
-    )
-    first = moss_nano_assets.import_moss_nano_from_local(src, rt, file_specs=specs)
-    second = moss_nano_assets.import_moss_nano_from_local(src, rt, file_specs=specs)
-    assert first["model_dir"] == second["model_dir"]
-    model_rel = Path(first["model_dir"]).as_posix()
-    assert "/deps/" in model_rel and moss_nano_assets.MOSS_NANO_COMPONENT_ID in model_rel
-    assert first["slot"] is not None
-    assert moss_nano_assets.moss_nano_runtime_status(rt)["model_dir"] == first["model_dir"]
 
 
 # ---------------------------------------------------------------------------
@@ -719,10 +679,6 @@ def test_r8_repair_refreshes_stale_stamps_and_release_trims_scripts(
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}

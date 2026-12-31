@@ -207,7 +207,7 @@ class AudioConfig(BaseModel):
     tts_device: str = "auto"
     tts_cosyvoice_fp16: bool | None = None
     tts_cosyvoice3_backend: Literal["vulkan", "cpu", "cuda"] = "vulkan"
-    tts_cosyvoice3_chunk_tokens: int = Field(default=50, ge=0, le=200)
+    tts_cosyvoice3_chunk_tokens: int = Field(default=20, ge=0, le=200)
     tts_cosyvoice3_offline_dir: str = ""
     tts_cosyvoice3_model_url: str = ""
     tts_cosyvoice3_model_sha256: str = ""

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,14 +29,13 @@ from openvts_live.models.config import AppConfig
 from openvts_live.storage.builtins import ensure_builtin_assets
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.engine import ENGINE_NAME_FALLBACK, SynthesizedAudio
-from openvts_live.tts.gpu_runtime import GLOBAL_TTS_ENGINE_LOCK, TorchGPURuntime
-from openvts_live.tts.progress import TTSProgressEvent, device_fallback_warning
+from openvts_live.tts.gpu_runtime import TorchGPURuntime
+from openvts_live.tts.progress import TTSProgressEvent
 from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 from openvts_live.ui.widgets import voice_picker as vp_mod
 from openvts_live.ui.widgets.voice_picker import (
     VoiceMixerDialog,
     VoicePickerWidget,
-    _build_preview_engine_cache_key,
     _format_preview_device_label,
 )
 
@@ -1038,7 +1035,6 @@ def test_cpu_fallback_warning_in_success_message_and_dialog_failure_redaction(
 def test_standard_synthetic_disk_cache_survives_engine_restart(
     tmp_path: Path,
 ) -> None:
-    from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
     from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
     # 0.7.8: legacy vendor/voice-mixer OpenVoiceEngine is retired; stub must not import it.

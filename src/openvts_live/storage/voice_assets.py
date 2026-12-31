@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import wave
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -288,8 +289,40 @@ def is_valid_effective_wav(path: str | Path) -> bool:
         return False
 
 
+_MEDIA_VERIFY_CACHE_LOCK = threading.Lock()
+_MEDIA_VERIFY_CACHE: dict[tuple[Any, ...], bool] = {}
+_MEDIA_VERIFY_CACHE_MAX = 512
+
+
+def clear_bundle_media_cache() -> None:
+    """Clear the in-memory bundle media stat verification cache."""
+    with _MEDIA_VERIFY_CACHE_LOCK:
+        _MEDIA_VERIFY_CACHE.clear()
+
+
+def _media_stat_cache_key(
+    rel_key: str,
+    expected_sha: str,
+    st: os.stat_result,
+    *,
+    effective_wav_check: bool = False,
+) -> tuple[Any, ...]:
+    return (
+        os.path.normcase(rel_key),
+        expected_sha,
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(getattr(st, "st_dev", 0)),
+        int(getattr(st, "st_ino", 0)),
+        effective_wav_check,
+    )
+
+
 def verify_effective_denoised_media(
-    bundle_dir: str | Path, entry: Mapping[str, Any]
+    bundle_dir: str | Path,
+    entry: Mapping[str, Any],
+    *,
+    use_stat_cache: bool = False,
 ) -> Path | None:
     """Return the verified path only if ``entry`` is a denoised 24 kHz mono PCM16 WAV."""
     if not isinstance(entry, Mapping):
@@ -298,8 +331,31 @@ def verify_effective_denoised_media(
         return None
     if not bool(entry.get("denoise_applied", False)):
         return None
-    verified = verify_bundle_media(bundle_dir, entry)
-    if verified is None or not is_valid_effective_wav(verified):
+    verified = verify_bundle_media(bundle_dir, entry, use_stat_cache=use_stat_cache)
+    if verified is None:
+        return None
+    if use_stat_cache:
+        try:
+            st = verified.stat()
+            wkey = _media_stat_cache_key(
+                str(entry.get("rel_path") or verified.name),
+                str(entry.get("sha256") or entry.get("blob_id") or "").strip().lower(),
+                st,
+                effective_wav_check=True,
+            )
+            with _MEDIA_VERIFY_CACHE_LOCK:
+                if _MEDIA_VERIFY_CACHE.get(wkey) is True:
+                    return verified
+        except OSError:
+            return None
+        ok = is_valid_effective_wav(verified)
+        if ok:
+            with _MEDIA_VERIFY_CACHE_LOCK:
+                if len(_MEDIA_VERIFY_CACHE) >= _MEDIA_VERIFY_CACHE_MAX:
+                    _MEDIA_VERIFY_CACHE.clear()
+                _MEDIA_VERIFY_CACHE[wkey] = True
+        return verified if ok else None
+    if not is_valid_effective_wav(verified):
         return None
     return verified
 
@@ -469,7 +525,12 @@ def store_bundle_media_atomic(
     )
 
 
-def verify_bundle_media(bundle_dir: str | Path, entry: Mapping[str, Any]) -> Path | None:
+def verify_bundle_media(
+    bundle_dir: str | Path,
+    entry: Mapping[str, Any],
+    *,
+    use_stat_cache: bool = False,
+) -> Path | None:
     """Return the verified path for one ``managed_media`` entry inside ``bundle_dir``."""
     if not isinstance(entry, Mapping):
         return None
@@ -493,10 +554,24 @@ def verify_bundle_media(bundle_dir: str | Path, entry: Mapping[str, Any]) -> Pat
     expected_sha = str(entry.get("sha256") or blob_id).strip().lower()
     expected_size = entry.get("size_bytes")
     try:
-        if expected_size is not None and int(expected_size) != path.stat().st_size:
+        st = path.stat()
+        if expected_size is not None and int(expected_size) != st.st_size:
             return None
+        ckey: tuple[Any, ...] | None = None
+        if use_stat_cache:
+            ckey = _media_stat_cache_key(
+                str(rel).replace("\\", "/"), expected_sha, st, effective_wav_check=False
+            )
+            with _MEDIA_VERIFY_CACHE_LOCK:
+                if _MEDIA_VERIFY_CACHE.get(ckey) is True:
+                    return path
         if _sha256_file(path) != expected_sha:
             return None
+        if ckey is not None:
+            with _MEDIA_VERIFY_CACHE_LOCK:
+                if len(_MEDIA_VERIFY_CACHE) >= _MEDIA_VERIFY_CACHE_MAX:
+                    _MEDIA_VERIFY_CACHE.clear()
+                _MEDIA_VERIFY_CACHE[ckey] = True
     except (OSError, ValueError, TypeError):
         return None
     return path

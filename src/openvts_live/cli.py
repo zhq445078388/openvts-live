@@ -415,12 +415,14 @@ def run_doctor(
     priv_py_status = str((voice_env_info.get("private_python") or {}).get("status") or "unverified")
     overall_status = str(voice_env_info.get("overall_status") or "unverified")
     active_tier_status = overall_status
+    active_tier_backend = ""
     if active_tier is not None and str(active_tier).strip():
         tiers_map = voice_env_info.get("tiers")
         if isinstance(tiers_map, dict):
             tier_entry = tiers_map.get(str(active_tier).strip().lower())
             if isinstance(tier_entry, dict) and tier_entry.get("status"):
                 active_tier_status = str(tier_entry["status"])
+                active_tier_backend = str(tier_entry.get("backend") or "")
 
     private_py_pass = priv_py_status == STATUS_PASS
     effective_gate_ready = bool(
@@ -453,6 +455,8 @@ def run_doctor(
     tts_info["private_python_status"] = priv_py_status
     tts_info["effective_gate_status"] = effective_gate_status
     tts_info["effective_gate_ready"] = effective_gate_ready
+    tts_info["active_tier_backend"] = active_tier_backend
+    tts_info["ready_tiers"] = list(voice_env_info.get("ready_tiers") or [])
     if rt_blocked:
         tts_info["ready"] = False
         blocked_msg = (
@@ -641,8 +645,17 @@ def run_download_models(
     )
 
     callback = progress
+    detail_callback: Any | None = None
     if callback is None and not json_output:
         state: dict[str, Any] = {"last": ""}
+
+        def _emit_line(line: str) -> None:
+            if line == state["last"]:
+                return
+            state["last"] = line
+            sys.stderr.write(line + "\n")
+            with contextlib.suppress(Exception):
+                sys.stderr.flush()
 
         def _stderr_progress(
             bundle_id: str,
@@ -652,6 +665,11 @@ def run_download_models(
             stage: str,
         ) -> None:
             del bundle_id
+            from openvts_live.storage.download_sources import (
+                PROBING_STAGE_TITLE_ZH,
+                STAGE_PROBING,
+            )
+
             if stage == "downloading":
                 if total > 0:
                     pct = int(min(100, max(0, done * 100 // total)))
@@ -661,6 +679,12 @@ def run_download_models(
                     )
                 else:
                     line = f"正在下载{label_zh}… 已下载 {done / (1024 * 1024):.0f} MB"
+            elif stage == STAGE_PROBING:
+                line = (
+                    f"{PROBING_STAGE_TITLE_ZH}（{done}/{total}）"
+                    if total > 0 and done > 0
+                    else PROBING_STAGE_TITLE_ZH
+                )
             elif stage == "extracting":
                 line = f"正在解压{label_zh}…"
             elif stage == "verifying":
@@ -671,22 +695,34 @@ def run_download_models(
                 line = f"{label_zh}已就绪"
             else:
                 return
-            if line == state["last"]:
+            _emit_line(line)
+
+        def _stderr_probe_detail(event: object) -> None:
+            if not isinstance(event, dict):
                 return
-            state["last"] = line
-            sys.stderr.write(line + "\n")
-            with contextlib.suppress(Exception):
-                sys.stderr.flush()
+            from openvts_live.storage.download_sources import STAGE_PROBING
+
+            if str(event.get("stage") or "") != STAGE_PROBING:
+                return
+            message = str(event.get("message_zh") or "").strip()
+            if message:
+                _emit_line(message)
 
         callback = _stderr_progress
+        detail_callback = _stderr_probe_detail
 
+    download_kwargs: dict[str, Any] = {
+        "tts_dir": resolved_tts,
+        "stt_dir": resolved_stt,
+        "only": only,
+        "mirror_mode": mirror,
+        "force": bool(force),
+        "progress_callback": callback,
+    }
+    if detail_callback is not None:
+        download_kwargs["progress_detail_callback"] = detail_callback
     return download_missing_voice_models(
-        tts_dir=resolved_tts,
-        stt_dir=resolved_stt,
-        only=only,
-        mirror_mode=mirror,
-        force=bool(force),
-        progress_callback=callback,
+        **download_kwargs,
     )
 
 

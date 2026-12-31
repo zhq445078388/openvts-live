@@ -5493,7 +5493,7 @@ def test_reclaim_report_fields_and_wording_distinguish_all_partial_none_and_erro
     monkeypatch.setattr(
         storage_migration,
         "_delete_manifest_files",
-        lambda _src, man, _allowed: {"freed_bytes": 0, "removed_files": 0, "failed": sorted(man.keys())},
+        lambda _src, man, _allowed, verified_cache=None: {"freed_bytes": 0, "removed_files": 0, "failed": sorted(man.keys())},
     )
     reclaim_err0 = storage_migration._reclaim_trusted_legacy_after_migration(
         ctx_err0["report"], ctx_err0["paths"], ctx_err0["trusted"], None
@@ -5513,7 +5513,7 @@ def test_reclaim_report_fields_and_wording_distinguish_all_partial_none_and_erro
     monkeypatch.setattr(
         storage_migration,
         "_delete_manifest_files",
-        lambda _src, man, _allowed: {
+        lambda _src, man, _allowed, verified_cache=None: {
             "freed_bytes": 18,
             "removed_files": 1,
             "failed": ["other_locked.bin"],

@@ -324,21 +324,11 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
 
         from unittest.mock import patch
 
-        moss_state = {
-            "ready": True,
-            "encode_ready": True,
-            "deps": {"ok": True, "missing": []},
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        }
         c3_state = {"ready": False, "ggml_backend": "vulkan"}
         with (
             patch(
                 "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
                 return_value={"ready": True, "weights_ready": True, "code_ready": True},
-            ),
-            patch(
-                "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-                side_effect=lambda *_a, **_kw: dict(moss_state),
             ),
             patch(
                 "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
@@ -349,7 +339,7 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
             _select("low")
             dlg._refresh_voicelab_status()
             assert "标准档语音" in dlg.voicelab_status_badge.text()
-            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.text()
+            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.toolTip()
             assert "已就绪" in dlg.voicelab_status_badge.text()
             assert "说话声音" in dlg.voicelab_status_badge.text()
             assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
@@ -357,14 +347,15 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
             # medium: GPT-SoVITS v2ProPlus GPU FP32 ready -> green
             _select("medium")
             assert "中档语音" in dlg.voicelab_status_badge.text()
-            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.text()
+            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.toolTip()
             assert "已就绪" in dlg.voicelab_status_badge.text()
             assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
 
             # high: OV2 bridge ready but CV3 missing -> NOT green!
             _select("high")
             assert "尚未安装" in dlg.voicelab_status_badge.text()
-            assert "CosyVoice3 量化版" in dlg.voicelab_status_badge.text()
+            assert "CosyVoice3" in dlg.voicelab_status_badge.toolTip()
+            assert "量化版" in dlg.voicelab_status_badge.toolTip()
             assert dlg.voicelab_status_badge.styleSheet() == MISSING_BADGE_STYLE
             assert dlg.voicelab_install_btn.text() == "安装高档语音"
 
@@ -375,7 +366,8 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
             vl_state["cosyvoice3_status"] = dict(c3_state)
             vl_state["gpu_available"] = True
             dlg._refresh_voicelab_status()
-            assert "高档语音（CosyVoice3 量化版" in dlg.voicelab_status_badge.text()
+            assert "高档语音" in dlg.voicelab_status_badge.text()
+            assert "CosyVoice3" in dlg.voicelab_status_badge.toolTip()
             assert "已就绪" in dlg.voicelab_status_badge.text()
             assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
 
@@ -420,7 +412,8 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
         # xhigh: ready -> green
         idx_state.update({"ready": True, "status": "pass"})
         dlg._refresh_voicelab_status()
-        assert "超高档语音（IndexTTS 2.5 Q8_0" in dlg.voicelab_status_badge.text()
+        assert "超高档语音" in dlg.voicelab_status_badge.text()
+        assert "IndexTTS 2.5 Q8_0" in dlg.voicelab_status_badge.toolTip()
         assert "已就绪" in dlg.voicelab_status_badge.text()
         assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
     finally:

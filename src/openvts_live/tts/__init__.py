@@ -27,7 +27,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_tts_capabilities": ("openvts_live.tts.capabilities", "get_tts_capabilities"),
     "normalize_tts_tier": ("openvts_live.tts.capabilities", "normalize_tts_tier"),
     "ENGINE_NAME_COSYVOICE2": ("openvts_live.tts.cosyvoice_engine", "ENGINE_NAME_COSYVOICE2"),
-    "CosyVoiceTTSEngine": ("openvts_live.tts.cosyvoice_engine", "CosyVoiceTTSEngine"),
     "build_cosyvoice_instruction": (
         "openvts_live.tts.cosyvoice_prosody",
         "build_cosyvoice_instruction",
@@ -209,7 +208,6 @@ if TYPE_CHECKING:  # noqa: F401
     from openvts_live.tts.capabilities import get_tts_capabilities as get_tts_capabilities
     from openvts_live.tts.capabilities import normalize_tts_tier as normalize_tts_tier
     from openvts_live.tts.cosyvoice_engine import ENGINE_NAME_COSYVOICE2 as ENGINE_NAME_COSYVOICE2
-    from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine as CosyVoiceTTSEngine
     from openvts_live.tts.cosyvoice_prosody import (
         build_cosyvoice_instruction as build_cosyvoice_instruction,
     )

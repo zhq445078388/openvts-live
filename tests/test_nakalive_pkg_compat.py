@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -37,6 +39,131 @@ def _load_builder() -> ModuleType:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _encode_powershell_command(command: str) -> str:
+    """Encode a command as UTF-16LE base64 so non-ASCII paths survive CP1252 consoles."""
+    return base64.b64encode(command.encode("utf-16le")).decode("ascii")
+
+
+_UNICODE_SHELL_LINK_CREATE_PS = r"""
+$ErrorActionPreference = 'Stop'
+if (-not ('OpenVtsLive.TestShellLink' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace OpenVtsLive
+{
+    [ComImport]
+    [Guid("00021401-0000-0000-C000-000000000046")]
+    [ClassInterface(ClassInterfaceType.None)]
+    public class TestShellLinkCom
+    {
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("000214F9-0000-0000-C000-000000000046")]
+    public interface ITestShellLinkW
+    {
+        void GetPath(IntPtr pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription(IntPtr pszName, int cchMaxName);
+        void SetDescription(IntPtr pszName);
+        void GetWorkingDirectory(IntPtr pszDir, int cchMaxPath);
+        void SetWorkingDirectory(IntPtr pszDir);
+        void GetArguments(IntPtr pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation(IntPtr pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+        void Resolve(IntPtr hwnd, int fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [ComImport]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("0000010b-0000-0000-C000-000000000046")]
+    public interface ITestPersistFile
+    {
+        void GetClassID(out Guid pClassID);
+        [PreserveSig]
+        int IsDirty();
+        void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+        void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+    }
+
+    public static class TestShellLink
+    {
+        public static void Create(string path, string targetPath, string arguments)
+        {
+            object comObject = null;
+            try
+            {
+                comObject = new TestShellLinkCom();
+                ITestShellLinkW link = (ITestShellLinkW)comObject;
+                link.SetPath(targetPath ?? string.Empty);
+                link.SetArguments(arguments ?? string.Empty);
+                ITestPersistFile file = (ITestPersistFile)comObject;
+                file.Save(path, true);
+            }
+            finally
+            {
+                if (comObject != null)
+                {
+                    try { Marshal.FinalReleaseComObject(comObject); } catch (Exception) { }
+                }
+            }
+        }
+    }
+}
+'@
+}
+[OpenVtsLive.TestShellLink]::Create(
+    $env:OPENVTS_TEST_LNK_PATH,
+    $env:OPENVTS_TEST_LNK_TARGET,
+    $env:OPENVTS_TEST_LNK_ARGS
+)
+"""
+
+
+def _create_windows_shortcut(
+    ps_exe: str,
+    lnk_path: Path,
+    target_exe: Path,
+    lnk_args: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Create a .lnk via Unicode IShellLinkW/IPersistFile (never ANSI WScript.Shell)."""
+    lnk_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["OPENVTS_TEST_LNK_PATH"] = str(lnk_path)
+    env["OPENVTS_TEST_LNK_TARGET"] = str(target_exe)
+    env["OPENVTS_TEST_LNK_ARGS"] = str(lnk_args)
+    return subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            _encode_powershell_command(_UNICODE_SHELL_LINK_CREATE_PS),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
 
 
 def _snapshot_hashes(base: Path, rel_paths: list[str]) -> dict[str, str]:
@@ -131,14 +258,12 @@ def test_nsi_single_identity_and_uninstall_first_contract() -> None:
         assert "中之姬" not in wl
     # Confirmation MUST occur BEFORE StopRunningOpenVTS in MainSection
     main_sec = text[text.index('Section "MainSection" SEC01'):]
-    assert main_sec.index("-UninstallLegacyRecoverOnly") < main_sec.index("${If} $LegacyFound == 1")
-    # Target uninstaller & shortcut common preflight guards run BEFORE legacy confirmation & non-legacy merge (covering fresh/upgrade/reinstall)
-    assert "-UninstallLegacyVerifyTargetUninstallerOnly" in main_sec
-    assert "-UninstallLegacyVerifyShortcutsOnly" in main_sec
-    assert main_sec.index("-UninstallLegacyRecoverOnly") < main_sec.index("-UninstallLegacyVerifyTargetUninstallerOnly")
-    assert main_sec.index("-UninstallLegacyVerifyTargetUninstallerOnly") < main_sec.index("-UninstallLegacyVerifyShortcutsOnly")
-    assert main_sec.index("-UninstallLegacyVerifyShortcutsOnly") < main_sec.index("IDYES ovts_leg_confirmed")
-    assert main_sec.index("-UninstallLegacyVerifyShortcutsOnly") < main_sec.index("OpenVtsUpgradePayload")
+    # Consolidated -InstallPreflight runs legacy recover, target uninstaller & shortcut guards
+    # BEFORE legacy confirmation & non-legacy merge (covering fresh/upgrade/reinstall).
+    assert "-InstallPreflight" in main_sec
+    assert main_sec.index("-InstallPreflight") < main_sec.index("IDYES ovts_leg_confirmed")
+    assert main_sec.index("-InstallPreflight") < main_sec.index("OpenVtsUpgradePayload")
+    assert main_sec.index("-InstallPreflight") < main_sec.index("StopRunningOpenVTS")
     # ZERO blind Delete/RMDir of .lnk shortcuts anywhere in OpenVTS-Live.nsi!
     assert 'Delete "$DESKTOP\\OpenVTS-Live.lnk"' not in text
     assert 'Delete "$DESKTOP\\NakaLive.lnk"' not in text
@@ -835,7 +960,7 @@ def test_full_to_lite_swap_and_reinstall_preserve_data_weights_and_part_files(
     for rel in protected_rels:
         fp = inst / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_bytes(f"KEEP-{rel}".encode("utf-8"))
+        fp.write_bytes(f"KEEP-{rel}".encode())
     before = _snapshot_hashes(inst, protected_rels)
 
     (src_lite / "runtime" / "app").mkdir(parents=True)
@@ -1186,10 +1311,8 @@ def test_safety_fix_2_partial_uninstall_late_commit_spaced_reg_and_corrupt_guard
             assert winreg.QueryValueEx(k, "TestSentinel")[0] == "KEEP-ME"
     finally:
         for sub in (uk_sub, ak_sub, sk_sub, f"{base_reg}\\Uninstall", f"{base_reg}\\App Paths", f"{base_reg}\\Software", base_reg):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
 
     # S5: Corrupt / forged persistent state guards -> ALL MUST abort with exit 18!
     corrupt_idx = tmp_path / "txn_corrupt.json"
@@ -1276,7 +1399,15 @@ def test_safety_fix_3_idempotent_cleanup_handoff_target_rollback_and_v077_manife
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_command(cmd),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60,
         )
 
@@ -1378,22 +1509,13 @@ def test_safety_fix_3_idempotent_cleanup_handoff_target_rollback_and_v077_manife
     old_sm_lnk = old_sm_dir / "OpenVTS-Live.lnk"
 
     def _mk_lnk_t3(lnk_path: Path, target_exe: Path, lnk_args: str = "") -> None:
-        sc_cmd = (
-            f"$w=New-Object -ComObject WScript.Shell; "
-            f"$s=$w.CreateShortcut('{lnk_path}'); "
-            f"$s.TargetPath='{target_exe}'; "
-            f"$s.Arguments='{lnk_args}'; "
-            "$s.Save()"
-        )
-        lr = _run_ps_cmd(sc_cmd)
+        lr = _create_windows_shortcut(ps_exe, lnk_path, target_exe, lnk_args)
         assert lr.returncode == 0, lr.stdout + "\n" + lr.stderr
 
     def _delete_test_reg_tree() -> None:
         for sub in (old_uk, old_ak, old_sk, new_uk, new_ak, f"{base_reg}\\Uninstall", f"{base_reg}\\App Paths", f"{base_reg}\\Software", base_reg):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
 
     base_env_t3 = {
         "OPENVTS_LEGACY_UNINST_KEY": f"HKCU:\\{old_uk}",
@@ -1450,14 +1572,7 @@ def test_safety_fix_3_idempotent_cleanup_handoff_target_rollback_and_v077_manife
 
         # Simulate NSIS partial writes: delete legacy lnk, write REAL COM NakaLive shortcuts, uninst.exe, HKCU keys
         def _mk_lnk(lnk_path: Path, target_exe: Path, lnk_args: str = "") -> None:
-            sc_cmd = (
-                f"$w=New-Object -ComObject WScript.Shell; "
-                f"$s=$w.CreateShortcut('{lnk_path}'); "
-                f"$s.TargetPath='{target_exe}'; "
-                f"$s.Arguments='{lnk_args}'; "
-                "$s.Save()"
-            )
-            lr = _run_ps_cmd(sc_cmd)
+            lr = _create_windows_shortcut(ps_exe, lnk_path, target_exe, lnk_args)
             assert lr.returncode == 0, lr.stdout + "\n" + lr.stderr
 
         old_desk_lnk.unlink()
@@ -1732,20 +1847,20 @@ def test_safety_fix_4_handoff_isolation_target_uninst_and_value_level_rollback(
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_command(cmd),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60,
         )
 
     def _mk_lnk(lnk_path: Path, target_exe: Path, lnk_args: str = "") -> None:
-        lnk_path.parent.mkdir(parents=True, exist_ok=True)
-        sc_cmd = (
-            f"$w=New-Object -ComObject WScript.Shell; "
-            f"$s=$w.CreateShortcut('{lnk_path}'); "
-            f"$s.TargetPath='{target_exe}'; "
-            f"$s.Arguments='{lnk_args}'; "
-            "$s.Save()"
-        )
-        r = _run_ps_cmd(sc_cmd)
+        r = _create_windows_shortcut(ps_exe, lnk_path, target_exe, lnk_args)
         assert r.returncode == 0, r.stdout + "\n" + r.stderr
 
     # 1. Dead uninst.exe manifest branch removed AND manifest still strictly rejects uninst.exe
@@ -2022,18 +2137,7 @@ def test_safety_fix_5_shortcut_ownership_preflight_install_and_uninstall(
         )
 
     def _mk_lnk(lnk_path: Path, target_exe: Path, lnk_args: str = "") -> None:
-        lnk_path.parent.mkdir(parents=True, exist_ok=True)
-        sc_cmd = (
-            f"$w=New-Object -ComObject WScript.Shell; "
-            f"$s=$w.CreateShortcut('{lnk_path}'); "
-            f"$s.TargetPath='{target_exe}'; "
-            f"$s.Arguments='{lnk_args}'; "
-            "$s.Save()"
-        )
-        r = subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", sc_cmd],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
-        )
+        r = _create_windows_shortcut(ps_exe, lnk_path, target_exe, lnk_args)
         assert r.returncode == 0, r.stdout + "\n" + r.stderr
 
     def _reset_dirs(desk: Path, prog: Path) -> None:
@@ -2153,6 +2257,76 @@ def test_safety_fix_5_shortcut_ownership_preflight_install_and_uninstall(
     assert (prog / "NakaLive" / "卸载 NakaLive.lnk").is_file()
     assert (prog / "NakaLive").is_dir()
     assert (desk / "OpenVTS-Live.lnk").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Unicode shell link readback regression")
+def test_get_nakalive_shortcut_info_unicode_paths_and_missing_target(tmp_path: Path) -> None:
+    ps_exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not ps_exe:
+        pytest.skip("PowerShell missing")
+
+    cn_dir = tmp_path / "中文 目录" / "NakaLive"
+    missing_dir = cn_dir / "尚未创建的子目录 中文"
+    manage_lnk = cn_dir / "NakaLive 更新与环境管理.lnk"
+    uninst_lnk = cn_dir / "卸载 NakaLive.lnk"
+    manage_target = missing_dir / "NakaLive.exe"
+    uninst_target = missing_dir / "uninst.exe"
+
+    r1 = _create_windows_shortcut(ps_exe, manage_lnk, manage_target, "--manage")
+    assert r1.returncode == 0, r1.stdout + "\n" + r1.stderr
+    r2 = _create_windows_shortcut(ps_exe, uninst_lnk, uninst_target, "")
+    assert r2.returncode == 0, r2.stdout + "\n" + r2.stderr
+    assert not manage_target.exists()
+    assert not uninst_target.exists()
+
+    out_file = tmp_path / "shortcut_readback.json"
+    ps_cmd = "\n".join(
+        [
+            ". $env:OPENVTS_TEST_STORAGE_PS1",
+            "$m = Get-NakaLiveShortcutInfo -Path $env:OPENVTS_TEST_LNK_MANAGE",
+            "$u = Get-NakaLiveShortcutInfo -Path $env:OPENVTS_TEST_LNK_UNINST",
+            "$payload = @{",
+            "    manage = @{ exists = [bool]$m.exists; target = [string]$m.target; args = [string]$m.args }",
+            "    uninst = @{ exists = [bool]$u.exists; target = [string]$u.target; args = [string]$u.args }",
+            "}",
+            "$json = $payload | ConvertTo-Json -Compress",
+            "[System.IO.File]::WriteAllText($env:OPENVTS_TEST_LNK_OUT, $json, (New-Object System.Text.UTF8Encoding($false)))",
+        ]
+    )
+    env = dict(os.environ)
+    env["OPENVTS_TEST_STORAGE_PS1"] = str(STORAGE_PS1)
+    env["OPENVTS_TEST_LNK_MANAGE"] = str(manage_lnk)
+    env["OPENVTS_TEST_LNK_UNINST"] = str(uninst_lnk)
+    env["OPENVTS_TEST_LNK_OUT"] = str(out_file)
+    r = subprocess.run(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            _encode_powershell_command(ps_cmd),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+    assert r.returncode == 0, r.stdout + "\n" + r.stderr
+    loaded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert loaded["manage"] == {
+        "exists": True,
+        "target": str(manage_target),
+        "args": "--manage",
+    }
+    assert loaded["uninst"] == {
+        "exists": True,
+        "target": str(uninst_target),
+        "args": "",
+    }
 
 
 def _extract_nsi_legacy_uninst_env_block(nsi_text: str) -> str:
@@ -2319,7 +2493,5 @@ def test_nsis_quoted_legacy_uninst_str_reaches_x86_powershell(tmp_path: Path) ->
         )
     finally:
         for sub in (reg_subkey, reg_parent):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass

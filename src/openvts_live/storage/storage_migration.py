@@ -423,9 +423,10 @@ def _copy_file_verified(src: Path, dst: Path, expected_size: int) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     written = 0
+    buf_size = 4 * 1024 * 1024
     with src.open("rb") as reader, dst.open("wb") as writer:
         while True:
-            chunk = reader.read(1024 * 1024)
+            chunk = reader.read(buf_size)
             if not chunk:
                 break
             writer.write(chunk)
@@ -2001,6 +2002,7 @@ def adopt_legacy_config_if_fresh(
     *,
     app_root: str | Path | None = None,
     registry_candidates: list[dict[str, str]] | None = None,
+    trusted_roots: list[dict[str, str]] | None = None,
 ) -> dict[str, Any] | None:
     """Adopt the previous install's config on a fresh install location (atomic + backup)."""
     paths = resolve_storage_paths(data_dir, app_root=app_root)
@@ -2011,9 +2013,12 @@ def adopt_legacy_config_if_fresh(
     if config_path.is_file():
         with contextlib.suppress(OSError):
             current_text = config_path.read_text(encoding="utf-8")
-    for root_index, root in enumerate(
-        discover_trusted_legacy_roots(paths, registry_candidates=registry_candidates)
-    ):
+    roots = (
+        trusted_roots
+        if trusted_roots is not None
+        else discover_trusted_legacy_roots(paths, registry_candidates=registry_candidates)
+    )
+    for root_index, root in enumerate(roots):
         legacy_cfg = Path(root["data_dir"]) / "config.yaml"
         if not legacy_cfg.is_file() or is_reparse_or_symlink(legacy_cfg):
             continue
@@ -2091,6 +2096,8 @@ def plan_storage_migration(
     app_root: str | Path | None = None,
     legacy_system_temp: str | Path | None = None,
     registry_candidates: list[dict[str, str]] | None = None,
+    trusted_roots: list[dict[str, str]] | None = None,
+    include_sizes: bool = True,
 ) -> dict[str, Any]:
     """Inspect config/legacy/trusted-installer/shared-cache paths without writing anything."""
     del legacy_system_temp
@@ -2101,9 +2108,10 @@ def plan_storage_migration(
     dests = _managed_destinations(paths)
     items: list[dict[str, Any]] = []
     config_migrate_sources: set[str] = set()
-    trusted_roots = discover_trusted_legacy_roots(
-        paths, registry_candidates=registry_candidates
-    )
+    if trusted_roots is None:
+        trusted_roots = discover_trusted_legacy_roots(
+            paths, registry_candidates=registry_candidates
+        )
     trusted_data_paths = [Path(root["data_dir"]) for root in trusted_roots]
 
     raw_data_dir = _extract_config_value(parsed, "data_dir")
@@ -2308,7 +2316,7 @@ def plan_storage_migration(
                     "source": str(source),
                     "dest": str(dests[kind]),
                     "ownership": "legacy_readonly",
-                    "bytes": safe_tree_size(source),
+                    "bytes": safe_tree_size(source) if include_sizes else 0,
                     "reason": (
                         f"从受信任旧安装目录只读导入（来源：{root['source']}）；"
                         "校验通过后可按清单回收已校验旧副本"
@@ -2389,6 +2397,7 @@ def migration_blockers(
     app_root: str | Path | None = None,
     paths: StoragePaths | None = None,
     registry_candidates: list[dict[str, str]] | None = None,
+    trusted_roots: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     """Return unresolved external legacy config paths that must block installs/startup."""
     paths = paths or resolve_storage_paths(data_dir, app_root=app_root)
@@ -2398,9 +2407,10 @@ def migration_blockers(
     if report is None:
         report = read_storage_state(paths.state_path).get("migration") or {}
     items = list(report.get("items") or [])
-    trusted_roots = discover_trusted_legacy_roots(
-        paths, registry_candidates=registry_candidates
-    )
+    if trusted_roots is None:
+        trusted_roots = discover_trusted_legacy_roots(
+            paths, registry_candidates=registry_candidates
+        )
     trusted_data_dirs = [Path(root["data_dir"]) for root in trusted_roots]
     blockers: list[dict[str, str]] = []
     for key in ("tts_runtime_dir", "stt_models_dir"):
@@ -2489,12 +2499,14 @@ def _attach_blockers(
     paths: StoragePaths,
     *,
     registry_candidates: list[dict[str, str]] | None = None,
+    trusted_roots: list[dict[str, str]] | None = None,
 ) -> None:
     blockers = migration_blockers(
         paths.data_dir,
         report,
         paths=paths,
         registry_candidates=registry_candidates,
+        trusted_roots=trusted_roots,
     )
     report["blockers"] = blockers
     report["blocked"] = bool(blockers)
@@ -2875,6 +2887,7 @@ def _source_manifest_unchanged(
     exclude_rel: set[str] | None = None,
     allow_hf_links: bool = False,
     base_python: Path | None = None,
+    verified_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     try:
         if base_python is not None:
@@ -2905,13 +2918,20 @@ def _source_manifest_unchanged(
         item = file_map.get(rel)
         if item is None:
             return False, [], f"来源文件集合已变化，保留原件：{rel}"
-        if int(item["size"]) != int(meta.get("size", -1)) or int(item["mtime_ns"]) != int(
-            meta.get("mtime_ns", -1)
-        ):
+        size_val = int(item["size"])
+        mtime_val = int(item["mtime_ns"])
+        if size_val != int(meta.get("size", -1)) or mtime_val != int(meta.get("mtime_ns", -1)):
             return False, [], f"来源文件已修改，保留原件：{item['rel']}"
+        expected_sha = str(meta.get("sha256", ""))
+        cache_key = (_norm(item["path"]), size_val, mtime_val)
+        if verified_cache is not None and verified_cache.get(cache_key) == expected_sha:
+            continue
         try:
-            if _sha256_file(item["path"]) != str(meta.get("sha256", "")):
+            actual_sha = _sha256_file(item["path"])
+            if actual_sha != expected_sha:
                 return False, [], f"来源文件哈希已变化，保留原件：{item['rel']}"
+            if verified_cache is not None:
+                verified_cache[cache_key] = actual_sha
         except OSError as exc:
             return False, [], f"来源校验失败：{item['rel']}（{exc}）"
     return True, files, ""
@@ -2921,6 +2941,8 @@ def _delete_manifest_files(
     source_dir: Path,
     manifest: dict[str, dict[str, Any]],
     allowed_root: Path,
+    *,
+    verified_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> dict[str, Any]:
     freed = 0
     removed = 0
@@ -2962,11 +2984,17 @@ def _delete_manifest_files(
         try:
             stat_result = path.stat()
             size = int(stat_result.st_size)
-            if (
-                size != int(meta.get("size", -1))
-                or int(stat_result.st_mtime_ns) != int(meta.get("mtime_ns", -1))
-                or _sha256_file(path) != str(meta.get("sha256", ""))
-            ):
+            mtime_val = int(stat_result.st_mtime_ns)
+            expected_sha = str(meta.get("sha256", ""))
+            if size != int(meta.get("size", -1)) or mtime_val != int(meta.get("mtime_ns", -1)):
+                failed.append(rel)
+                continue
+            cache_key = (_norm(path), size, mtime_val)
+            sha_ok = (
+                verified_cache is not None
+                and verified_cache.get(cache_key) == expected_sha
+            )
+            if not sha_ok and _sha256_file(path) != expected_sha:
                 failed.append(rel)
                 continue
             path.unlink()
@@ -3133,6 +3161,11 @@ def _reclaim_old_program_files(legacy_root: Path, current_install_root: Path) ->
         base = legacy_root / dirname
         if not base.exists():
             continue
+        if file_manifest is None:
+            result["kept"].append(
+                f"旧版本缺少逐文件构建清单，完整保留旧程序目录：{dirname}"
+            )
+            continue
         if find_reparse_ancestor(base) is not None:
             result["kept"].append(f"旧程序目录含链接，保留：{dirname}")
             return result
@@ -3144,11 +3177,6 @@ def _reclaim_old_program_files(legacy_root: Path, current_install_root: Path) ->
         if listing["links"]:
             result["kept"].append(f"旧程序目录含链接，保留：{dirname}")
             return result
-        if file_manifest is None:
-            result["kept"].append(
-                f"旧版本缺少逐文件构建清单，完整保留旧程序目录：{dirname}"
-            )
-            continue
         manifest_rels = {
             rel for rel in file_manifest if rel == dirname or rel.startswith(dirname + "/")
         }
@@ -3558,12 +3586,14 @@ def _reclaim_trusted_legacy_after_migration(
                 block_root_reclaim = True
                 continue
             exclude_rel = None
+            in_lock_verified: dict[tuple[str, int, int], str] = {}
             unchanged, _files, source_reason = _source_manifest_unchanged(
                 source,
                 manifest,
                 exclude_rel=exclude_rel,
                 allow_hf_links=kind == "tts_runtime",
                 base_python=base_python_path,
+                verified_cache=in_lock_verified,
             )
             if not unchanged:
                 _keep("item", str(source), source_reason)
@@ -3595,7 +3625,7 @@ def _reclaim_trusted_legacy_after_migration(
                 entry["preserved_user_files"] = sorted(preserved_user_files)[:50]
             if delete_manifest or not materialized_paths:
                 reclaim_plans.append(
-                    (entry, source, delete_manifest, bool(materialized_paths))
+                    (entry, source, delete_manifest, bool(materialized_paths), in_lock_verified)
                 )
             else:
                 src_exists = source.exists()
@@ -3621,9 +3651,14 @@ def _reclaim_trusted_legacy_after_migration(
             )
             continue
 
-        for entry, source, delete_manifest, had_links in reclaim_plans:
+        for entry, source, delete_manifest, had_links, in_lock_verified in reclaim_plans:
             if delete_manifest:
-                outcome = _delete_manifest_files(source, delete_manifest, source)
+                outcome = _delete_manifest_files(
+                    source,
+                    delete_manifest,
+                    source,
+                    verified_cache=in_lock_verified,
+                )
             else:
                 outcome = {"freed_bytes": 0, "removed_files": 0, "failed": []}
             dirs_removed = _prune_empty_dirs(source) if outcome["removed_files"] else 0
@@ -3861,12 +3896,16 @@ def migrate_storage(
         if staging_cleanup.get("freed_bytes"):
             report["staging_cleanup"] = staging_cleanup
 
+        trusted_roots = discover_trusted_legacy_roots(
+            paths, registry_candidates=registry_candidates
+        )
         adopted: dict[str, Any] | None = None
         try:
             adopted = adopt_legacy_config_if_fresh(
                 paths.data_dir,
                 app_root=paths.install_root,
                 registry_candidates=registry_candidates,
+                trusted_roots=trusted_roots,
             )
         except Exception:
             adopted = None
@@ -3892,6 +3931,7 @@ def migrate_storage(
             paths.data_dir,
             app_root=paths.install_root,
             registry_candidates=registry_candidates,
+            trusted_roots=trusted_roots,
         )
         planned = [item for item in plan.get("items", []) if item.get("action") != "keep_custom"]
         custom_items = [
@@ -3932,7 +3972,12 @@ def migrate_storage(
                         }
                     )
                 report["summary"] = _summarize(report["items"])
-                _attach_blockers(report, paths, registry_candidates=registry_candidates)
+                _attach_blockers(
+                    report,
+                    paths,
+                    registry_candidates=registry_candidates,
+                    trusted_roots=trusted_roots,
+                )
                 report["finished_at"] = utc_now_iso()
                 with contextlib.suppress(OSError):
                     write_storage_state(paths.state_path, "migration", report)
@@ -4046,7 +4091,12 @@ def migrate_storage(
                             entry["reason"] = config_error
                     report["status"] = "partial"
 
-            _attach_blockers(report, paths, registry_candidates=registry_candidates)
+            _attach_blockers(
+                report,
+                paths,
+                registry_candidates=registry_candidates,
+                trusted_roots=trusted_roots,
+            )
             reclaim_report = _reclaim_trusted_legacy_after_migration(
                 report,
                 paths,
@@ -4110,7 +4160,12 @@ def migrate_storage(
                     report["message_zh"] = (
                         f"{report['message_zh']}；{note}" if report["message_zh"] else note
                     )
-        _attach_blockers(report, paths, registry_candidates=registry_candidates)
+        _attach_blockers(
+            report,
+            paths,
+            registry_candidates=registry_candidates,
+            trusted_roots=trusted_roots,
+        )
         report["finished_at"] = utc_now_iso()
         report["summary"] = _summarize(report["items"])
         if report.get("reclaim"):

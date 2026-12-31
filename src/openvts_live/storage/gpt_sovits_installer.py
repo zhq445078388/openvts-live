@@ -27,37 +27,37 @@ Pure-Python (zero PySide6, zero host ``torch`` import) installer that prepares
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
 
+from openvts_live.storage._io_utils import (
+    sha256_file as _io_sha256_file,
+)
 from openvts_live.storage.download_sources import (
+    PROBING_STAGE_TITLE_ZH,
+    STAGE_PROBING,
     DownloadSourceSelection,
+    install_http_log_redaction_filter,
     redact_source_url,
     select_pypi_indexes,
 )
 from openvts_live.storage.gpt_sovits_assets import (
     DEFAULT_GPT_SOVITS_FILES,
-    GPT_SOVITS_CODE_ARCHIVE_SHA256,
-    GPT_SOVITS_CODE_ARCHIVE_SIZE,
     GPT_SOVITS_CODE_SUBDIR,
     GPT_SOVITS_CODE_UPSTREAM_COMMIT,
-    GPT_SOVITS_ENGINE_FAMILY,
     GPT_SOVITS_PYDEPS_SUBDIR,
     GPT_SOVITS_READY_STAMP_NAME,
     GPT_SOVITS_WEIGHTS_SUBDIR,
@@ -91,7 +91,12 @@ from openvts_live.storage.model_downloader import (
     _probe_remote_file,
     _validate_relative_path,
     _validate_response_redirect,
-    _verify_file_sha256,
+)
+from openvts_live.storage.source_speedtest import (
+    SpeedtestCancelled,
+    probe_client_factory_for_client,
+    race_and_rank_sources,
+    record_source_failure,
 )
 
 GPT_SOVITS_INSTALL_LOCK_NAME = ".gpt_sovits_install.lock"
@@ -304,6 +309,8 @@ def _emit_progress(
     speed_bps: int | None = None,
     source: str = "",
     message_zh: str = "",
+    probing_done: int | None = None,
+    probing_total: int | None = None,
 ) -> None:
     if progress_cb is None:
         return
@@ -321,6 +328,10 @@ def _emit_progress(
         payload["bytes_total"] = max(0, int(bytes_total))
     if speed_bps is not None:
         payload["speed_bps"] = max(0, int(speed_bps))
+    if probing_done is not None:
+        payload["probing_done"] = max(0, int(probing_done))
+    if probing_total is not None:
+        payload["probing_total"] = max(0, int(probing_total))
     with contextlib.suppress(Exception):
         progress_cb(payload)
 
@@ -498,6 +509,7 @@ def _validate_gsv_redirect(
 
 
 def _create_http_client(*, allow_insecure_http: bool = False) -> httpx.Client:
+    install_http_log_redaction_filter()
     event_hooks: dict[str, list[Any]] = {}
     if not allow_insecure_http:
         event_hooks["response"] = [
@@ -509,6 +521,54 @@ def _create_http_client(*, allow_insecure_http: bool = False) -> httpx.Client:
         headers={"User-Agent": "OpenVTS-Live-GSV-Installer/1.0"},
         event_hooks=event_hooks,
     )
+
+
+def _make_progress_chunk_handler(
+    progress_cb: ProgressEventCallback | None,
+    *,
+    display_label: str,
+    redacted: str,
+    started: float,
+    known_total: list[int],
+    chunk_progress: dict[Any, int],
+    prog_lock: threading.Lock,
+    last_emit: list[float],
+) -> Callable[[Any, int], None]:
+    """Bind per-attempt progress state explicitly (avoids B023 loop closure capture)."""
+
+    def _on_chunk(key: Any, absolute_bytes: int) -> None:
+        val = int(absolute_bytes)
+        if val <= 0:
+            return
+        with prog_lock:
+            prev = chunk_progress.get(key, 0)
+            if val <= prev:
+                return
+            chunk_progress[key] = val
+            done = sum(chunk_progress.values())
+            tot = known_total[0]
+            if tot > 0:
+                done = min(done, tot)
+            now = time.monotonic()
+            if now - last_emit[0] < 0.15 and (tot <= 0 or done < tot):
+                return
+            last_emit[0] = now
+        elapsed = max(1e-3, time.monotonic() - started)
+        speed = int(done / elapsed)
+        pct = (done * 100.0 / tot) if tot > 0 else None
+        _emit_progress(
+            progress_cb,
+            stage="downloading",
+            percent=pct,
+            file=display_label,
+            bytes_done=done,
+            bytes_total=tot if tot > 0 else None,
+            speed_bps=speed,
+            source=redacted,
+            message_zh=f"正在下载 {display_label}…",
+        )
+
+    return _on_chunk
 
 
 def download_file_resumable(
@@ -524,6 +584,13 @@ def download_file_resumable(
     client: httpx.Client | None = None,
     max_workers: int = MAX_DOWNLOAD_WORKERS,
     retries_per_source: int = 2,
+    session_cache: dict[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
+    speedtest_connect_timeout: float = 3.0,
+    speedtest_read_timeout: float = 4.5,
+    speedtest_total_timeout: float = 7.0,
+    speedtest_sample_bytes: int = 128 * 1024,
 ) -> dict[str, Any]:
     """Download one file with persistent ``.part`` resume, mirror failover, and SHA-256 verification.
 
@@ -534,7 +601,12 @@ def download_file_resumable(
     - On size or SHA-256 mismatch, deletes the corrupted ``.part`` and tries the
       next candidate mirror URL; never overwrites an existing valid ``dest_path``.
     """
-    url_list = [str(u).strip() for u in urls if str(u).strip()]
+    install_http_log_redaction_filter()
+    url_list: list[str] = []
+    for candidate in urls:
+        value = str(candidate).strip()
+        if value and value not in url_list:
+            url_list.append(value)
     if not url_list:
         raise GptSovitsInstallError(f"没有可用的下载地址：{label or dest_path.name}")
 
@@ -547,9 +619,73 @@ def download_file_resumable(
 
     owns_client = client is None
     active_client = client or _create_http_client(allow_insecure_http=allow_insecure_http)
+    effective_cache_key = str(speedtest_cache_key or "").strip()
     errors: list[str] = []
 
+    def _emit_probe_event(event: dict[str, Any]) -> None:
+        event_name = str(event.get("event") or "")
+        if event_name not in ("start", "source_done", "complete"):
+            return
+        total = int(event.get("total") or 0)
+        done = int(event.get("done") or 0)
+        percent: float | None = None
+        if event_name == "source_done" and total > 0:
+            percent = min(100.0, max(0.0, done * 100.0 / total))
+        elif event_name == "complete":
+            percent = 100.0
+        speed_bps: int | None = None
+        if event_name == "complete" and event.get("best_speed_bps"):
+            speed_bps = int(event["best_speed_bps"])
+        _emit_progress(
+            progress_cb,
+            stage=STAGE_PROBING,
+            percent=percent,
+            speed_bps=speed_bps,
+            source=(str(event.get("best_source") or "") if event_name == "complete" else ""),
+            message_zh=str(event.get("message_zh") or PROBING_STAGE_TITLE_ZH),
+            probing_done=done,
+            probing_total=total,
+        )
+
+    probe_completed = False
     try:
+        if len(url_list) >= 2:
+            probe_client_factory = probe_client_factory_for_client(client)
+            try:
+                summary = race_and_rank_sources(
+                    url_list,
+                    preferred_urls=preferred_urls,
+                    cancel_event=cancel_event,
+                    allow_insecure_http=allow_insecure_http,
+                    connect_timeout=speedtest_connect_timeout,
+                    read_timeout=speedtest_read_timeout,
+                    total_timeout=speedtest_total_timeout,
+                    sample_bytes=speedtest_sample_bytes,
+                    session_cache=session_cache,
+                    cache_key=speedtest_cache_key or None,
+                    progress_callback=_emit_probe_event,
+                    client_factory=probe_client_factory,
+                )
+                effective_cache_key = summary.effective_cache_key or effective_cache_key
+                if summary.ordered_urls:
+                    url_list = list(summary.ordered_urls)
+            except SpeedtestCancelled as exc:
+                raise GptSovitsInstallCancelled(
+                    "用户已取消测速下载源（已保留断点续传缓存）。"
+                ) from exc
+        probe_completed = True
+    finally:
+        if not probe_completed and owns_client:
+            with contextlib.suppress(Exception):
+                active_client.close()
+
+    try:
+        _emit_progress(
+            progress_cb,
+            stage="downloading",
+            file=display_label,
+            message_zh=f"正在下载 {display_label}…",
+        )
         for url in url_list:
             _check_cancelled(cancel_event)
             redacted = redact_source_url(url)
@@ -561,38 +697,16 @@ def download_file_resumable(
                 prog_lock = threading.Lock()
                 last_emit = [0.0]
                 known_total = [pinned_total or 0]
-
-                def _on_chunk(key: Any, absolute_bytes: int) -> None:
-                    val = int(absolute_bytes)
-                    if val <= 0:
-                        return
-                    with prog_lock:
-                        prev = chunk_progress.get(key, 0)
-                        if val <= prev:
-                            return
-                        chunk_progress[key] = val
-                        done = sum(chunk_progress.values())
-                        tot = known_total[0]
-                        if tot > 0:
-                            done = min(done, tot)
-                        now = time.monotonic()
-                        if now - last_emit[0] < 0.15 and (tot <= 0 or done < tot):
-                            return
-                        last_emit[0] = now
-                    elapsed = max(1e-3, time.monotonic() - started)
-                    speed = int(done / elapsed)
-                    pct = (done * 100.0 / tot) if tot > 0 else None
-                    _emit_progress(
-                        progress_cb,
-                        stage="downloading",
-                        percent=pct,
-                        file=display_label,
-                        bytes_done=done,
-                        bytes_total=tot if tot > 0 else None,
-                        speed_bps=speed,
-                        source=redacted,
-                        message_zh=f"正在下载 {display_label}…",
-                    )
+                _on_chunk = _make_progress_chunk_handler(
+                    progress_cb,
+                    display_label=display_label,
+                    redacted=redacted,
+                    started=started,
+                    known_total=known_total,
+                    chunk_progress=chunk_progress,
+                    prog_lock=prog_lock,
+                    last_emit=last_emit,
+                )
 
                 try:
                     # Reuse model_downloader's probe + parallel/sequential Range resume.
@@ -694,23 +808,22 @@ def download_file_resumable(
                         source=redacted,
                         message_zh=f"正在校验 {display_label}（SHA-256）…",
                     )
-                    actual_sha = sha256_file(part_path)
-                    if pinned_sha:
-                        try:
-                            _verify_file_sha256(
-                                part_path, pinned_sha, cancel_event=cancel_event
-                            )
-                        except ModelDownloadCancelled as exc:
-                            raise GptSovitsInstallCancelled(
-                                "用户已取消 GPT-SoVITS 校验（已保留断点续传缓存）。"
-                            ) from exc
-                        except ModelDownloadError as exc:
-                            with contextlib.suppress(OSError):
-                                part_path.unlink(missing_ok=True)
-                                state_path.unlink(missing_ok=True)
-                            raise GptSovitsInstallError(
-                                f"SHA-256 校验失败：{display_label}（期望 {pinned_sha[:16]}…，实际 {actual_sha[:16]}…）"
-                            ) from exc
+                    try:
+                        actual_sha = _io_sha256_file(
+                            part_path,
+                            cancel_event=cancel_event,
+                            cancel_error_cls=GptSovitsInstallCancelled,
+                            cancel_message="用户已取消 GPT-SoVITS 校验（已保留断点续传缓存）。",
+                        )
+                    except GptSovitsInstallCancelled:
+                        raise
+                    if pinned_sha and actual_sha != pinned_sha:
+                        with contextlib.suppress(OSError):
+                            part_path.unlink(missing_ok=True)
+                            state_path.unlink(missing_ok=True)
+                        raise GptSovitsInstallError(
+                            f"SHA-256 校验失败：{display_label}（期望 {pinned_sha[:16]}…，实际 {actual_sha[:16]}…）"
+                        )
 
                     _check_cancelled(cancel_event)
                     os.replace(part_path, dest_path)
@@ -739,6 +852,7 @@ def download_file_resumable(
                         break
                     if attempt + 1 < retries_per_source:
                         time.sleep(min(1.5, 0.4 * (attempt + 1)))
+            record_source_failure(session_cache, effective_cache_key or None, url)
 
         detail = "；".join(errors[-4:]) if errors else "未知网络错误"
         raise GptSovitsInstallError(f"下载 {display_label} 失败（已尝试所有可用源）：{detail}")
@@ -754,9 +868,7 @@ def _is_zip_symlink_or_special(info: zipfile.ZipInfo) -> bool:
         return False
     if unix_mode == stat.S_IFLNK:
         return True
-    if unix_mode not in (stat.S_IFREG, stat.S_IFDIR):
-        return True
-    return False
+    return unix_mode not in (stat.S_IFREG, stat.S_IFDIR)
 
 
 def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
@@ -900,18 +1012,30 @@ def safe_extract_lean_code_zip(
                 f"源码压缩包缺少必需的精简推理文件（共缺 {len(missing_code)} 个）：{', '.join(missing_code[:5])}"
             )
         if verify_file_hashes:
-            manifest_report = verify_lean_code_manifest(
-                staging_dir,
-                expected_files=expected_file_manifest or PINNED_LEAN_CODE_FILES,
-                verify_sha256=True,
-            )
-            if not manifest_report["ok"]:
-                bad_list = [
-                    f"{item['rel_path']}({item['reason']})"
-                    for item in manifest_report["corrupt"][:5]
-                ]
+            expected_map = dict(expected_file_manifest or PINNED_LEAN_CODE_FILES)
+            bad_items: list[str] = []
+            missing_items: list[str] = []
+            for rel_path, exp_entry in expected_map.items():
+                if isinstance(exp_entry, tuple):
+                    exp_size, exp_sha = int(exp_entry[0]), str(exp_entry[1]).strip().lower()
+                else:
+                    exp_size, exp_sha = None, str(exp_entry).strip().lower()
+                target_path = staging_dir.joinpath(*PurePosixPath(rel_path).parts)
+                if not target_path.is_file():
+                    missing_items.append(rel_path)
+                    continue
+                if exp_size is not None and target_path.stat().st_size != exp_size:
+                    bad_items.append(f"{rel_path}(size_mismatch)")
+                    continue
+                got_sha = extracted_digests.get(rel_path)
+                if not got_sha:
+                    got_sha = sha256_file(target_path)
+                    extracted_digests[rel_path] = got_sha
+                if exp_sha and got_sha.lower() != exp_sha:
+                    bad_items.append(f"{rel_path}(sha256_mismatch)")
+            if bad_items or missing_items:
                 raise GptSovitsInstallError(
-                    f"精简推理源码 42 文件逐文件校验失败：{', '.join(bad_list) or manifest_report['missing'][:5]}"
+                    f"精简推理源码 42 文件逐文件校验失败：{', '.join(bad_items[:5]) or missing_items[:5]}"
                 )
 
         _check_cancelled(cancel_event)
@@ -1002,6 +1126,8 @@ def install_gpt_sovits_weights(
     downloaded: list[str] = []
     reused: list[str] = []
     verified_map = dict(pre_check["verified"])
+    verified_digests: dict[str, str] = dict(pre_check["digests"])
+    speedtest_cache: dict[str, Any] = {}
 
     for spec in file_specs:
         _check_cancelled(cancel_event)
@@ -1018,7 +1144,7 @@ def install_gpt_sovits_weights(
         exp_size = source_config.expected_size(spec)
         exp_sha = source_config.expected_sha256(spec) if source_config.verify_sha256 else ""
 
-        download_file_resumable(
+        dl_info = download_file_resumable(
             urls,
             staged_dest,
             expected_size=exp_size,
@@ -1028,25 +1154,33 @@ def install_gpt_sovits_weights(
             progress_cb=progress_cb,
             label=spec.rel_path,
             client=client,
+            session_cache=speedtest_cache,
+            speedtest_cache_key="gpt_sovits_hf",
         )
         # Atomic commit only after full size + SHA-256 verification succeeded.
         os.replace(staged_dest, final_dest)
+        if dl_info.get("sha256"):
+            verified_digests[spec.rel_path] = str(dl_info["sha256"])
         downloaded.append(spec.rel_path)
 
+    # All newly downloaded files were SHA-256 verified before os.replace; re-verify
+    # size/existence only to avoid a redundant multi-GB hashing pass in the same call.
     post_check = verify_gpt_sovits_weights(
         weights_dir,
         source_config=source_config,
-        verify_sha256=True,
+        verify_sha256=False,
         file_specs=file_specs,
     )
     if not post_check["ok"]:
         raise GptSovitsInstallError(
             f"权重下载后复检失败：missing={post_check['missing']}, corrupt={post_check['corrupt']}"
         )
+    merged_digests = dict(post_check["digests"])
+    merged_digests.update(verified_digests)
     return {
         "ok": True,
         "weights_dir": str(weights_dir),
-        "digests": dict(post_check["digests"]),
+        "digests": merged_digests,
         "downloaded": downloaded,
         "reused": reused,
     }
@@ -1128,11 +1262,9 @@ def install_gpt_sovits_lean_code(
     zip_dest = downloads_dir / archive_name
 
     urls = source_config.resolve_code_archive_urls()
-    _emit_progress(
-        progress_cb,
-        stage="downloading",
-        file=archive_name,
-        message_zh="正在下载 GPT-SoVITS 精简推理源码…",
+    code_speedtest_cache: dict[str, Any] = {}
+    preferred_code_urls = (
+        (urls[0],) if source_config.github_mirror and urls else None
     )
     download_file_resumable(
         urls,
@@ -1145,6 +1277,9 @@ def install_gpt_sovits_lean_code(
         label=archive_name,
         client=client,
         max_workers=1,
+        session_cache=code_speedtest_cache,
+        speedtest_cache_key="gpt_sovits_github",
+        preferred_urls=preferred_code_urls,
     )
     _emit_progress(
         progress_cb,
@@ -1487,10 +1622,14 @@ def download_rocm_gfx1201_wheels(
     for spec in wheel_specs:
         _check_cancelled(cancel_event)
         dest = wheel_dir / spec.filename
-        if dest.is_file() and not dest.is_symlink():
-            if dest.stat().st_size == spec.size_bytes and sha256_file(dest) == spec.sha256:
-                local_paths.append(dest)
-                continue
+        if (
+            dest.is_file()
+            and not dest.is_symlink()
+            and dest.stat().st_size == spec.size_bytes
+            and sha256_file(dest) == spec.sha256
+        ):
+            local_paths.append(dest)
+            continue
         url = f"{base_url}/{spec.rel_url_path}"
         download_file_resumable(
             [url],
@@ -2035,7 +2174,7 @@ def install_gpt_sovits_assets(
         # 2. Download & verify all 6 pinned weights + BERT JSONs.
         _emit_progress(
             progress_cb,
-            stage="downloading",
+            stage="checking",
             percent=15.0,
             message_zh="正在准备 GPT-SoVITS v2ProPlus 权重文件…",
         )
@@ -2096,14 +2235,25 @@ def install_gpt_sovits_assets(
             percent=95.0,
             message_zh="正在执行最终完整性与依赖复检…",
         )
+        # Weights were already SHA-256 verified in step 2 (`weights_meta["digests"]`);
+        # avoid re-hashing ~1.11 GB again in the same install transaction.
+        weights_already_verified = bool(
+            isinstance(weights_meta, Mapping)
+            and weights_meta.get("ok")
+            and weights_meta.get("digests")
+        )
         final_status = gpt_sovits_runtime_status(
             runtime_dir,
             model_dir=model_dir,
             source_config=cfg,
-            verify_sha256=True,
+            verify_sha256=not weights_already_verified,
             check_python_deps=True,
             allow_host_fallback=allow_host_fallback,
         )
+        if weights_already_verified:
+            merged_w_digests = dict(final_status.get("weight_digests") or {})
+            merged_w_digests.update(dict(weights_meta.get("digests") or {}))
+            final_status["weight_digests"] = merged_w_digests
         if not final_status["ready"]:
             stale_stamp = Path(final_status["runtime_dir"]) / GPT_SOVITS_READY_STAMP_NAME
             if stale_stamp.is_file():

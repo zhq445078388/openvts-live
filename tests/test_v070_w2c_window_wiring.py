@@ -347,8 +347,36 @@ def test_p2_3_preflight_auto_skip_start_live_and_llm_quick_config(
     repo, win, _fake_tts = _make_window(tmp_path)
     try:
         # Auto-skip when all required items ready
-        monkeypatch.setattr(win, "_is_startup_preflight_all_ready", lambda: True)
-        assert win.maybe_show_first_run_preflight() is None
+        class _SnapshotSignal:
+            def __init__(self) -> None:
+                self._slots: list[Any] = []
+
+            def connect(self, slot: Any) -> None:
+                self._slots.append(slot)
+
+            def emit(self, *args: Any) -> None:
+                for slot in list(self._slots):
+                    slot(*args)
+
+        class _StartupDialog(QDialog):
+            def __init__(self, parent: Any) -> None:
+                super().__init__(parent)
+                self.panel = SimpleNamespace(snapshot_applied=_SnapshotSignal())
+                self.shown_count = 0
+
+            def show(self) -> None:
+                self.shown_count += 1
+                super().show()
+
+        orig_open = win.open_preflight_dialog
+        startup_dialog = _StartupDialog(win)
+        monkeypatch.setattr(
+            win, "open_preflight_dialog", lambda exec_dialog=False: startup_dialog
+        )
+        assert win.maybe_show_first_run_preflight() is startup_dialog
+        startup_dialog.panel.snapshot_applied.emit(1, True)
+        assert startup_dialog.shown_count == 0
+        monkeypatch.setattr(win, "open_preflight_dialog", orig_open)
 
         # Manual open still shows dialog
         dlg = win.open_preflight_dialog(exec_dialog=False)
@@ -383,10 +411,17 @@ def test_p2_3_preflight_auto_skip_start_live_and_llm_quick_config(
         win.close()
 
 
-def test_p1_2_startup_preflight_all_ready_uses_real_snapshot_keys(
+def test_p1_2_startup_preflight_runs_async_and_reuses_single_snapshot(
     qt_app, tmp_path: Path, monkeypatch
 ) -> None:
     del qt_app
+    import threading
+
+    from openvts_live.ui.widgets import preflight_panel as pp_mod
+
+    app = QApplication.instance()
+    assert app is not None
+    main_ident = threading.get_ident()
     _repo, win, _fake_tts = _make_window(tmp_path)
     try:
         real_snap = {
@@ -394,47 +429,58 @@ def test_p1_2_startup_preflight_all_ready_uses_real_snapshot_keys(
             "llm_reason": "",
             "llm_checked_at": "2026-12-26T00:00:00+00:00",
             "tts_ready": True,
+            "tts_tier_ready": True,
             "stt_ready": True,
             "vts_ready": True,
             "in_devices": [{"name": "Mic"}],
             "vc_names": [],
         }
+        call_idents: list[int] = []
+
+        def _snap(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            call_idents.append(threading.get_ident())
+            return dict(real_snap)
+
         monkeypatch.setattr(
-            win_mod,
+            pp_mod,
             "collect_preflight_snapshot",
-            lambda _repo, vts_ready=False: dict(real_snap),
+            _snap,
         )
-        monkeypatch.setattr(win, "_is_tier_runtime_ready", lambda _t, _a: (True, "已就绪"))
-        assert win._is_startup_preflight_all_ready() is True
-        assert win.maybe_show_first_run_preflight() is None
-
-        # Without any input device, startup preflight should show the dialog without
-        # prematurely calling dialog.all_required_ready() before async results arrive.
-        missing_mic = dict(real_snap, in_devices=[])
-        monkeypatch.setattr(
-            win_mod,
-            "collect_preflight_snapshot",
-            lambda _repo, vts_ready=False: dict(missing_mic),
-        )
-        assert win._is_startup_preflight_all_ready() is False
-        ready_calls: list[bool] = []
-        orig_open = win.open_preflight_dialog
-
-        def _wrapped_open(*, exec_dialog: bool = True):
-            d = orig_open(exec_dialog=exec_dialog)
-            monkeypatch.setattr(
-                d,
-                "all_required_ready",
-                lambda: (ready_calls.append(True), True)[1],
-            )
-            return d
-
-        monkeypatch.setattr(win, "open_preflight_dialog", _wrapped_open)
+        assert not hasattr(win, "_is_startup_preflight_all_ready")
         dlg = win.maybe_show_first_run_preflight()
         assert dlg is not None
-        assert ready_calls == []
-        dlg.close()
-        dlg.deleteLater()
+        assert dlg.isVisible() is False
+        assert dlg.panel.wait_for_recheck(3000) is True
+        for _ in range(10):
+            app.processEvents()
+        # The startup probe ran off the GUI thread exactly once.
+        assert len(call_idents) == 1
+        assert call_idents[0] != main_ident
+        assert win._open_preflight_dialog is None
+        assert win._startup_preflight_shown is False
+        assert win._startup_preflight_pending is None
+
+        # Without any input device, the dialog only shows after the async snapshot.
+        missing_mic = dict(real_snap, in_devices=[])
+        monkeypatch.setattr(
+            pp_mod,
+            "collect_preflight_snapshot",
+            lambda *_a, **_kw: (call_idents.append(threading.get_ident()), dict(missing_mic))[1],
+        )
+        dlg2 = win.maybe_show_first_run_preflight()
+        assert dlg2 is not None
+        assert dlg2.isVisible() is False
+        assert win._startup_preflight_shown is False
+        assert dlg2.panel.wait_for_recheck(3000) is True
+        for _ in range(10):
+            app.processEvents()
+        assert len(call_idents) == 2
+        assert call_idents[1] != main_ident
+        assert dlg2.isVisible() is True
+        assert win._startup_preflight_shown is True
+        assert win.maybe_show_first_run_preflight() is None
+        dlg2.close()
+        dlg2.deleteLater()
     finally:
         win.close()
 

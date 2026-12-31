@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import math
 import sys
-import threading
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +16,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from openvts_live.models.assets import VoicePack, VoiceTrack, VoiceTrackSourceType
 from openvts_live.tts.denoise import DENOISE_ALGO_VERSION, denoise
-from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
 from openvts_live.tts.pitch import (
     shift_pitch_formant_preserving,
     time_stretch_preserving_pitch,
@@ -36,10 +32,8 @@ from openvts_live.tts.voice_features import (
     FrozenFeatureCorruptError,
     FrozenFeatureIncompatibleError,
     FrozenFeatureMissingError,
-    FrozenVoiceRef,
     compute_model_fingerprint,
     compute_recipe_digest,
-    frozen_feature_path,
     gc_orphan_features,
     load_and_verify_frozen_feature,
     save_frozen_feature_atomic,

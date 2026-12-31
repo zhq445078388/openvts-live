@@ -516,53 +516,15 @@ Section "MainSection" SEC01
   ${EndIf}
   Call CheckInstallPathNoReparse
 
-  ; Step 0: ALWAYS check and recover any pending interrupted legacy upgrade transaction
-  ; BEFORE legacy detection, stopping any process, or running any install/upgrade merge!
-  ; Uses independent persistent index (%LOCALAPPDATA%\NakaLive\pending_legacy_upgrade.json)
-  ; plus fallback scan of parent($INSTDIR) and %LOCALAPPDATA%\Programs.
+  ; Step 0-2 (combined single PowerShell cold start):
+  ; 1) Recover any pending interrupted legacy upgrade transaction
+  ; 2) Verify target uninstaller ownership (reject third-party uninst.exe)
+  ; 3) Verify Desktop & Start Menu shortcut ownership
+  ; ALL run BEFORE stopping ANY process, uninstalling legacy, or overwriting files.
   ; NO /TIMEOUT= so an active rollback/recovery child process is NEVER killed mid-flight.
   InitPluginsDir
   File /oname=$PLUGINSDIR\storage_common.ps1 "${SOURCE_DIR}\runtime\app\storage_common.ps1"
   StrCpy $LegacyCommitNeeded 0
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyRecoverOnly'
-  Pop $LegacyUninstExit
-  Pop $R9
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
-  ${If} $LegacyUninstExit == 20
-    MessageBox MB_ICONINFORMATION|MB_OK "检测到上次旧版升级中断，已完整恢复旧版程序与全部数据并校验 SHA-256。$\r$\n$\r$\n$R9$\r$\n$\r$\n请重新运行安装程序继续升级。" /SD IDOK
-    SetErrorLevel 2
-    Abort
-  ${ElseIf} $LegacyUninstExit != 0
-    MessageBox MB_ICONSTOP|MB_OK "检测到未决或异常的旧版升级事务（代码 $LegacyUninstExit），已安全停止以避免覆盖或丢失数据：$\r$\n$R9" /SD IDOK
-    SetErrorLevel 2
-    Abort
-  ${EndIf}
-
-  ; Common preflight guard (fresh install, legacy upgrade, NakaLive upgrade, same-version reinstall):
-  ; Reject a third-party/foreign uninst.exe in $INSTDIR BEFORE stopping ANY process,
-  ; uninstalling legacy, or overwriting files!
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
-  ${If} $LegacyFound == 1
-    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
-  ${Else}
-    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyVerifyTargetUninstallerOnly'
-  Pop $LegacyUninstExit
-  Pop $R9
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
-  ${If} $LegacyUninstExit != 0
-    MessageBox MB_ICONSTOP|MB_OK "目标安装目录预检未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n未停止任何程序且未改动旧安装或任何文件。" /SD IDOK
-    SetErrorLevel 2
-    Abort
-  ${EndIf}
-
-  ; Common shortcut ownership preflight (fresh install, legacy upgrade, NakaLive upgrade, same-version reinstall):
-  ; Reject parent junctions, invalid/symlinked shortcuts, foreign targets, or custom arguments on
-  ; Desktop & Start Menu (main/manage/uninstall) for BOTH NakaLive and legacy OpenVTS-Live BEFORE
-  ; stopping ANY process, uninstalling legacy, or overwriting/deleting ANY shortcut!
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
   ${If} $IsUpgrade == 1
     System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "$ExistingInstDir")'
@@ -574,14 +536,18 @@ Section "MainSection" SEC01
   ${Else}
     System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
   ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyVerifyShortcutsOnly'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -InstallPreflight'
   Pop $LegacyUninstExit
   Pop $R9
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "")'
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
-  ${If} $LegacyUninstExit != 0
-    MessageBox MB_ICONSTOP|MB_OK "快捷方式归属预检未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n未停止任何程序、未卸载旧版且未改动任何快捷方式。" /SD IDOK
+  ${If} $LegacyUninstExit == 20
+    MessageBox MB_ICONINFORMATION|MB_OK "检测到上次旧版升级中断，已完整恢复旧版程序与全部数据并校验 SHA-256。$\r$\n$\r$\n$R9$\r$\n$\r$\n请重新运行安装程序继续升级。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${ElseIf} $LegacyUninstExit != 0
+    MessageBox MB_ICONSTOP|MB_OK "安装预检未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n未停止任何程序且未改动旧安装或任何文件。" /SD IDOK
     SetErrorLevel 2
     Abort
   ${EndIf}

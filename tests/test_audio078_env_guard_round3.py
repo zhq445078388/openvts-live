@@ -24,11 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 def _populate_private_nltk(rt_dir: Path) -> None:
@@ -103,6 +111,12 @@ def test_f1_probe_python_runtime_chinese_space_root_and_origin_enforcement(
 def test_f1_chinese_space_openvoice_fallback_stays_degraded_not_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     install_root = tmp_path / "中文 路径" / "OpenVTS"
     data_dir = install_root / "data"
     rt_dir = data_dir / "tts_runtime"
@@ -121,7 +135,6 @@ def test_f1_chinese_space_openvoice_fallback_stays_degraded_not_missing(
             "reason_zh": "GPT-SoVITS v2ProPlus missing",
         },
     )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": True})
     monkeypatch.setattr(
         veg,
         "_safe_call_cosyvoice3_status",
@@ -266,10 +279,6 @@ def test_f2_repair_allows_legal_internal_custom_runtime(
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -352,15 +361,6 @@ def test_f3_doctor_tts_not_ready_without_private_python_and_ready_when_gate_pass
         "voicelab_runtime_status",
         lambda _rt, verify_deps=True: {"ready": True, "summary_zh": "已就绪"},
     )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda _rt, audio_config=None: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        },
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": True})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     from openvts_live.storage import gpt_sovits_assets
 
@@ -478,10 +478,6 @@ def test_f4_custom_internal_runtime_uses_actual_relative_paths(
         version="v1",
     )
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -595,10 +591,6 @@ def test_f5_repair_cleans_stale_shims_and_direct_url_preserving_valid_files(
     editable_pth = site_packages / "__editable__.openvts_live-0.1.0.pth"
     editable_pth.write_text("C:\\OldRepo\\src\n", encoding="utf-8")
 
-    monkeypatch.setattr(
-        veg, "_safe_call_moss_status", lambda _rt, audio_config=None: {"ready": False}
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}

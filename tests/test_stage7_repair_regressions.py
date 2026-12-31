@@ -279,10 +279,22 @@ def test_item6_global_seed_zero_vs_42_distinct_in_preview_and_window_keys() -> N
 
 def test_item5_high_and_xhigh_missing_resources_raise_explicit_error(tmp_path: Path) -> None:
     """Item 5: missing high/xhigh with unavailable fallback must NOT silently yield 0 chunks."""
+    try:
+        from tests._voice_private_python import make_gpu_hardware_report
+    except ImportError:
+        from _voice_private_python import make_gpu_hardware_report
+
+    gpu_hw = make_gpu_hardware_report()
     empty = tmp_path / "empty_rt"
     empty.mkdir()
-    e_hi = create_tts_engine(AudioConfig(tts_tier="high", tts_runtime_dir=str(empty)))
-    e_xh = create_tts_engine(AudioConfig(tts_tier="xhigh", tts_runtime_dir=str(empty)))
+    e_hi = create_tts_engine(
+        AudioConfig(tts_tier="high", tts_runtime_dir=str(empty)),
+        hardware_report=gpu_hw,
+    )
+    e_xh = create_tts_engine(
+        AudioConfig(tts_tier="xhigh", tts_runtime_dir=str(empty)),
+        hardware_report=gpu_hw,
+    )
     try:
         with pytest.raises(RuntimeError, match="CosyVoice3.*备用引擎"):
             list(e_hi.synthesize_stream("测试"))
@@ -294,10 +306,22 @@ def test_item5_high_and_xhigh_missing_resources_raise_explicit_error(tmp_path: P
 
 
 def test_item5_fallback_synthesize_does_not_claim_success_when_empty(tmp_path: Path) -> None:
+    try:
+        from tests._voice_private_python import make_gpu_hardware_report
+    except ImportError:
+        from _voice_private_python import make_gpu_hardware_report
+
+    gpu_hw = make_gpu_hardware_report()
     empty = tmp_path / "empty_rt"
     empty.mkdir()
-    e_hi = create_tts_engine(AudioConfig(tts_tier="high", tts_runtime_dir=str(empty)))
-    e_xh = create_tts_engine(AudioConfig(tts_tier="xhigh", tts_runtime_dir=str(empty)))
+    e_hi = create_tts_engine(
+        AudioConfig(tts_tier="high", tts_runtime_dir=str(empty)),
+        hardware_report=gpu_hw,
+    )
+    e_xh = create_tts_engine(
+        AudioConfig(tts_tier="xhigh", tts_runtime_dir=str(empty)),
+        hardware_report=gpu_hw,
+    )
     try:
         res_hi = e_hi._fallback_synthesize(
             "测试", voice_profile=None, voice_id=None, speed=1.0, pitch_shift=0.0, emotion=None
@@ -387,9 +411,15 @@ def test_r2_item2_all_entrypoints_reject_stale_stamp_and_bare_python(
     from openvts_live.storage.gpt_sovits_assets import GPT_SOVITS_READY_STAMP_NAME
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     _app()
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
@@ -466,6 +496,7 @@ def test_r2_item2_all_entrypoints_reject_stale_stamp_and_bare_python(
         ok_rt = ok_data / "tts_runtime"
         ok_rt.mkdir(parents=True, exist_ok=True)
         ok_py = install_valid_private_python(ok_install)
+        install_fake_gpu_torch_for_host(ok_install)
         ok_wdir, ok_cdir = _create_fake_gpt_layout(ok_data / "iso")
         cfg_ok = AudioConfig(
             tts_tier="low",
@@ -643,9 +674,9 @@ def test_r2_item5_cv3_stream_error_paths_explicit_honest_and_no_replay(tmp_path:
         with (
             patch.object(cv3, "is_real_model_ready", return_value=True),
             patch.object(cv3, "_ensure_native_worker", side_effect=RuntimeError("boom-pre")),
+            pytest.raises(RuntimeError, match="boom-pre.*未能生成任何音频"),
         ):
-            with pytest.raises(RuntimeError, match="boom-pre.*未能生成任何音频"):
-                list(cv3.synthesize_stream("测试"))
+            list(cv3.synthesize_stream("测试"))
 
         # 2. Pre-first-chunk error + working fallback -> yields audio + honest warning
         fb_audio = SynthesizedAudio(
@@ -729,6 +760,7 @@ def test_r2_item5_cv3_stream_error_paths_explicit_honest_and_no_replay(tmp_path:
 
 def test_r3_item1_valid_a_to_valid_b_succeeds_first_pass_and_updates_stamp(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 3 Item 1: valid A -> valid B updates stamp on FIRST strict verify; fast rejects."""
     import venv
@@ -745,10 +777,20 @@ def test_r3_item1_valid_a_to_valid_b_succeeds_first_pass_and_updates_stamp(
     rt.mkdir(parents=True)
     # Build a real app-private Python positive case inside install_root/runtime/python
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+            patch_gpu_hardware,
+        )
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
 
     wdir, cdir = _create_fake_gpt_layout(tmp_path / "iso")
 

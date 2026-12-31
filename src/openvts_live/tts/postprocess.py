@@ -57,8 +57,10 @@ def _db(value: float) -> float:
 def _stats(audio: np.ndarray) -> dict[str, float]:
     if audio.size == 0:
         return {"rms_dbfs": -120.0, "peak_dbfs": -120.0}
-    rms = float(np.sqrt(np.mean(np.square(audio.astype(np.float64)))))
-    peak = float(np.max(np.abs(audio)))
+    flat = np.asarray(audio, dtype=np.float32).ravel()
+    # Single-pass float64 accumulation via dot product avoids allocating a full float64 copy.
+    rms = float(np.sqrt(float(np.dot(flat, flat)) / float(flat.size))) if flat.size else 0.0
+    peak = float(np.max(np.abs(flat)))
     return {"rms_dbfs": round(_db(rms), 2), "peak_dbfs": round(_db(peak), 2)}
 
 
@@ -204,11 +206,15 @@ def postprocess_audio(
     samples: np.ndarray,
     sample_rate: int,
     options: Mapping[str, Any] | None = None,
+    *,
+    collect_stats: bool = True,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Run the 5-stage pure-NumPy post-processing pipeline on ``samples``.
 
     Returns ``(processed_float32, stats_dict)`` preserving sample rate and
-    channel layout (1D mono or 2D ``(n_samples, channels)``).
+    channel layout (1D mono or 2D ``(n_samples, channels)``). Pass
+    ``collect_stats=False`` on latency-sensitive hot paths to skip extra
+    before/after RMS and peak scans.
     """
     if sample_rate <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate}")
@@ -226,7 +232,7 @@ def postprocess_audio(
     if not any(opts.values()):
         out = np.ascontiguousarray(arr, dtype=np.float32)
         duration = round(float(out.shape[0]) / float(sample_rate), 3)
-        stats_now = _stats(out)
+        stats_now = _stats(out) if collect_stats else {"rms_dbfs": None, "peak_dbfs": None}
         return out, {
             "options": opts,
             "applied": {name: False for name in STAGE_ORDER},
@@ -244,7 +250,7 @@ def postprocess_audio(
         }
 
     t_all = time.perf_counter()
-    before = _stats(arr)
+    before = _stats(arr) if collect_stats else {"rms_dbfs": None, "peak_dbfs": None}
     duration_before = round(float(arr.shape[0]) / float(sample_rate), 3)
 
     audio = arr
@@ -268,7 +274,7 @@ def postprocess_audio(
         )
 
     out = np.ascontiguousarray(audio, dtype=np.float32)
-    after = _stats(out)
+    after = _stats(out) if collect_stats else {"rms_dbfs": None, "peak_dbfs": None}
     duration_after = round(float(out.shape[0]) / float(sample_rate), 3)
     total_ms = round((time.perf_counter() - t_all) * 1000.0, 3)
 

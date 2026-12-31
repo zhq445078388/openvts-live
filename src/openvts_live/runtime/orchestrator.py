@@ -945,6 +945,9 @@ class LiveSessionOrchestrator:
         from openvts_live.tts.factory import create_tts_engine
 
         normalized = normalize_tts_tier(tier)
+        if hasattr(self, "invalidate_ack_cache"):
+            with contextlib.suppress(Exception):
+                self.invalidate_ack_cache(cancel_warmup=True)
         audio_cfg = getattr(self.config, "audio", None)
         if audio_cfg is not None:
             with contextlib.suppress(Exception):
@@ -962,8 +965,6 @@ class LiveSessionOrchestrator:
             anc_vec_saver = None
             ov2_vec_resolver = None
             ov2_vec_saver = None
-            moss_codes_resolver = None
-            moss_codes_saver = None
             gpt_ge_resolver = None
             gpt_ge_saver = None
             anchor_resolver = None
@@ -973,9 +974,6 @@ class LiveSessionOrchestrator:
                 )
                 anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
                     "cosyvoice3_anchor_prompt"
-                )
-                moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
-                    "moss_nano_prompt_codes"
                 )
                 ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
                     "openvoice_v2"
@@ -994,14 +992,16 @@ class LiveSessionOrchestrator:
                 anchor_vector_saver=anc_vec_saver,
                 ov2_vector_resolver=ov2_vec_resolver,
                 ov2_vector_saver=ov2_vec_saver,
-                moss_codes_resolver=moss_codes_resolver,
-                moss_codes_saver=moss_codes_saver,
                 gpt_ge_resolver=gpt_ge_resolver,
                 gpt_ge_saver=gpt_ge_saver,
             )
             if self.tts_service is not None:
                 if hasattr(self.tts_service, "replace_synthesizer"):
                     self.tts_service.replace_synthesizer(new_engine)
+                    join_fn = getattr(self.tts_service, "join_pending_disposes", None)
+                    if callable(join_fn):
+                        with contextlib.suppress(Exception):
+                            join_fn(timeout=5.0)
                 else:
                     old_engine = getattr(self.tts_service, "_synthesizer", None)
                     self.tts_service._synthesizer = new_engine
