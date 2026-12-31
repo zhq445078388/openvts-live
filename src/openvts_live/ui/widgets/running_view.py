@@ -24,7 +24,6 @@ from qfluentwidgets import InfoBar, InfoBarPosition, PrimaryPushButton, PushButt
 
 from openvts_live.models.assets import CharacterPreset
 from openvts_live.storage.indextts25_assets import indextts25_runtime_status
-from openvts_live.storage.model_downloader import get_voice_model_readiness
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.capabilities import get_tts_capabilities
 from openvts_live.tts.speech_style import SPEECH_STYLES, SpeechStyle, normalize_speech_style
@@ -35,6 +34,8 @@ from openvts_live.ui.theme import (
     TITLE_TEXT_STYLE,
     make_card,
 )
+from openvts_live.ui.voice_copy import voice_gate_tooltip
+from openvts_live.ui.voice_readiness import get_ui_voice_model_readiness
 from openvts_live.ui.widgets.avatar_mirror import AvatarMirrorWidget
 from openvts_live.ui.widgets.preflight_panel import (
     config_llm_signature,
@@ -190,12 +191,14 @@ class RunningViewWidget(QWidget):
         *,
         vts_controller: VTSController | None = None,
         tts_service: TTSService | None = None,
+        hardware_report: Any | None = None,
     ) -> None:
         super().__init__(parent)
         self.repo = repo
         self._preset: CharacterPreset | None = None
         self._vts_controller: VTSController | None = None
         self._tts_service: TTSService | None = None
+        self._hardware_report = hardware_report
         self._speech_style: SpeechStyle = "normal"
         self._style_buttons: dict[SpeechStyle, PushButton] = {}
         self._orchestrator_active = False
@@ -234,7 +237,9 @@ class RunningViewWidget(QWidget):
         self._paused_state_signal.connect(self._apply_ai_paused)
         self._model_changed_signal.connect(self._apply_model_changed)
         self._build_ui()
-        self._refresh_llm_and_voice_chips()
+        self._refresh_llm_and_voice_chips(
+            readiness=self.voice_pack_panel.readiness()
+        )
         if vts_controller is not None:
             self.set_vts_controller(vts_controller)
         if tts_service is not None:
@@ -915,7 +920,9 @@ class RunningViewWidget(QWidget):
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
         raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
-        eff_tier, _downgraded, _reason = resolve_allowed_tts_tier(raw_tier)
+        eff_tier, _downgraded, _reason = resolve_allowed_tts_tier(
+            raw_tier, hardware_report=self._hardware_report
+        )
         return eff_tier
 
     def _refresh_tts_tier_badge(self) -> None:
@@ -940,7 +947,12 @@ class RunningViewWidget(QWidget):
         self.tts_tier_badge.setText(label)
         self.tts_tier_badge.setToolTip(tooltip)
 
-    def _refresh_llm_and_voice_chips(self, cfg=None) -> None:
+    def _refresh_llm_and_voice_chips(
+        self,
+        cfg=None,
+        *,
+        readiness: dict[str, Any] | None = None,
+    ) -> None:
         if cfg is None:
             cfg = self.repo.load_config()
         data_dir = getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None)
@@ -963,21 +975,10 @@ class RunningViewWidget(QWidget):
         if gate.get("blocked"):
             self._tts_ready = False
             is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-            blocked_hint = (
-                str(gate.get("hint_zh") or "").strip()
-                or str(gate.get("repair_hint") or "").strip()
-                or str(gate.get("migration_hint") or "").strip()
-            )
-            if not blocked_hint:
-                blocked_hint = (
-                    "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                    if is_private_py
-                    else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-                )
             self.status_voice.set_state(
-                "说话声音：需修复环境" if is_private_py else "说话声音：需迁移",
+                "说话声音：需要修复环境" if is_private_py else "说话声音：需要迁移数据",
                 "warn",
-                tooltip=blocked_hint,
+                tooltip=voice_gate_tooltip(gate),
             )
         else:
             if self._effective_tts_tier(cfg) == "xhigh":
@@ -995,11 +996,12 @@ class RunningViewWidget(QWidget):
                     and str(idx_status.get("status") or "").strip().lower() == "pass"
                 )
             else:
-                readiness = get_voice_model_readiness(
-                    cfg.audio.tts_runtime_dir,
-                    cfg.audio.stt_models_dir,
-                    audio_config=cfg.audio,
-                )
+                if readiness is None:
+                    readiness = get_ui_voice_model_readiness(
+                        cfg.audio.tts_runtime_dir,
+                        cfg.audio.stt_models_dir,
+                        audio_config=cfg.audio,
+                    )
                 self._tts_ready = bool(readiness.get("tts_ready"))
             if self._tts_service is None:
                 self.status_voice.set_state(
@@ -1030,7 +1032,9 @@ class RunningViewWidget(QWidget):
             self.set_vts_connected(self._vts_controller.is_vts_ready)
         else:
             self.set_vts_connected(False)
-        self._refresh_llm_and_voice_chips(cfg)
+        self._refresh_llm_and_voice_chips(
+            cfg, readiness=self.voice_pack_panel.readiness()
+        )
 
         self.status_mcp.setVisible(False)
         self.mcp_endpoint_label.setVisible(bool(cfg.mcp.enabled))

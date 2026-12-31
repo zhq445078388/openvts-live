@@ -62,6 +62,8 @@ from openvts_live.storage.repository import (
     _unique_copy_name,
 )
 from openvts_live.ui.theme import APP_BRAND_NAME
+from openvts_live.ui.voice_copy import voice_gate_user_hint
+from openvts_live.ui.voice_readiness import get_ui_voice_model_readiness
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.asset_dialogs import (
     PersonaEditDialog,
@@ -85,13 +87,11 @@ from openvts_live.ui.widgets.model_adapter_page import ModelAdapterPage
 from openvts_live.ui.widgets.persona_editor import PersonaEditorWidget
 from openvts_live.ui.widgets.preflight_panel import (
     PreflightDialog,
-    collect_preflight_snapshot,
     config_llm_signature,
     drain_active_preflight_workers,
     get_llm_probe_info,
     is_llm_fields_configured,
     is_preflight_dismissed,
-    is_preflight_required_ready,
     populate_tts_tier_combo,
     record_llm_probe_result,
     tts_tier_runtime_ready,
@@ -835,6 +835,7 @@ class HomePresetsPage(QWidget):
             self,
             vts_controller=self._vts_controller,
             tts_service=self._tts_service,
+            hardware_report=self._hardware_report,
         )
         self.running_view.back_requested.connect(lambda: self.show_home(confirm=True))
         self.running_view.send_text_requested.connect(self._on_send_text)
@@ -1702,15 +1703,19 @@ class HomePresetsPage(QWidget):
         self._reload_worker = None
         if worker is None:
             return
-        with contextlib.suppress(RuntimeError, TypeError):
-            worker.completed.disconnect()
+        # Detach without blocking the GUI thread; stale completions are ignored below.
         with contextlib.suppress(RuntimeError):
-            if worker.isRunning() and not worker.wait(2000):
+            if worker.isRunning():
                 worker.setParent(None)
                 _ACTIVE_VOICE_RELOAD_WORKERS.add(worker)
 
     def _on_voice_reload_completed(self, orch: object, report: object) -> None:
         del report
+        worker = self.sender()
+        if worker is not None and self._reload_worker is worker:
+            self._reload_worker = None
+        if worker is not None and self._reload_worker is not None:
+            return
         if self._orchestrator is not orch:
             return
         self.running_view.refresh_status()
@@ -2720,6 +2725,8 @@ class OpenVTSMainWindow(FluentWindow):
         self._syncing_tts_tier = False
         self._open_settings_dialog: SettingsDialog | None = None
         self._open_preflight_dialog: PreflightDialog | None = None
+        self._startup_preflight_shown = False
+        self._startup_preflight_pending: PreflightDialog | None = None
         self._stt_install_in_progress = False
         self._active_stt_install_dialog: _SttInstallProgressDialog | None = None
 
@@ -2803,8 +2810,6 @@ class OpenVTSMainWindow(FluentWindow):
             )
         if self.vts_controller is not None:
             self.tts_service.set_lipsync_callback(self.vts_controller.set_lipsync_level_sync)
-        self._register_anchor_prewarm_listener()
-
         self.setWindowTitle(APP_BRAND_NAME)
         self.resize(1140, 740)
 
@@ -2966,55 +2971,6 @@ class OpenVTSMainWindow(FluentWindow):
         cfg.audio.speech_style = str(style_id or "")
         self.repo.save_config(cfg)
 
-    def _register_anchor_prewarm_listener(self) -> None:
-        """Subscribe to finalized-anchor events for installed MOSS Nano background prewarm."""
-        reg_fn = getattr(self.repo, "register_anchor_finalized_listener", None)
-        if not callable(reg_fn):
-            return
-
-        def _on_anchor_finalized(pack: Any, anchor_meta: dict[str, Any]) -> None:
-            import threading
-
-            from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-            from openvts_live.tts.moss_nano_engine import MossNanoTTSEngine
-
-            def _bg() -> None:
-                with contextlib.suppress(Exception):
-                    cfg = self.repo.load_config()
-                    if self._voice_runtime_probe_gate(cfg.audio).get("blocked"):
-                        return
-                    rt_dir = str(
-                        getattr(cfg.audio, "tts_runtime_dir", "./data/tts_runtime")
-                        or "./data/tts_runtime"
-                    )
-                    m_dir = (
-                        str(getattr(cfg.audio, "tts_moss_nano_model_dir", "") or "").strip()
-                        or None
-                    )
-                    st = moss_nano_runtime_status(rt_dir, model_dir_override=m_dir)
-                    if not st.get("encode_ready"):
-                        return
-                    resolver, saver = self.repo.make_anchor_vector_hooks(
-                        "moss_nano_prompt_codes"
-                    )
-                    tmp_eng = MossNanoTTSEngine(
-                        runtime_dir=rt_dir,
-                        model_dir=m_dir,
-                        device="cpu",
-                        icl_anchor_resolver=self.repo.resolve_icl_anchor_path,
-                        moss_codes_resolver=resolver,
-                        moss_codes_saver=saver,
-                    )
-                    tmp_eng.prewarm_anchor_prompt(pack, anchor_meta=anchor_meta)
-
-            threading.Thread(
-                target=_bg,
-                name="ovts-moss-anchor-prewarm",
-                daemon=True,
-            ).start()
-
-        reg_fn(_on_anchor_finalized)
-
     def _active_tier_ready_status(self) -> tuple[bool, str]:
         cfg = self.repo.load_config()
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
@@ -3026,16 +2982,17 @@ class OpenVTSMainWindow(FluentWindow):
         ready, _reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
         return ready, ("已就绪" if ready else "尚未安装")
 
-    def _refresh_voice_readiness_ui(self) -> None:
+    def _refresh_voice_readiness_ui(
+        self,
+        *,
+        refresh_running: bool = True,
+        recheck_preflight: bool = True,
+    ) -> None:
         rv = getattr(self.home_page, "running_view", None)
-        if rv is not None:
-            panel = getattr(rv, "voice_pack_panel", None)
-            if panel is not None and hasattr(panel, "refresh_state"):
-                panel.refresh_state()
-            if hasattr(rv, "refresh_status"):
-                rv.refresh_status()
+        if rv is not None and refresh_running and hasattr(rv, "refresh_status"):
+            rv.refresh_status()
         dlg = getattr(self, "_open_preflight_dialog", None)
-        if dlg is not None and _is_qt_alive(dlg):
+        if recheck_preflight and dlg is not None and _is_qt_alive(dlg):
             with contextlib.suppress(RuntimeError):
                 dlg.panel.recheck()
 
@@ -3072,19 +3029,8 @@ class OpenVTSMainWindow(FluentWindow):
     @staticmethod
     def _voice_gate_title_and_hint(gate: dict[str, Any]) -> tuple[str, str]:
         is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-        hint = (
-            str(gate.get("hint_zh") or "").strip()
-            or str(gate.get("repair_hint") or "").strip()
-            or str(gate.get("migration_hint") or "").strip()
-        )
-        if not hint:
-            hint = (
-                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                if is_private_py
-                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-            )
-        title = "语音环境需修复" if is_private_py else "语音运行目录需迁移"
-        return title, hint
+        title = "语音环境需要修复" if is_private_py else "语音数据目录需要迁移"
+        return title, voice_gate_user_hint(gate)
 
     def _prompt_direct_tts_install(
         self,
@@ -3164,8 +3110,6 @@ class OpenVTSMainWindow(FluentWindow):
         self._active_stt_install_dialog = None
 
     def _prompt_direct_stt_install(self, parent: QWidget | None = None) -> bool:
-        from openvts_live.storage.model_downloader import get_voice_model_readiness
-
         active_dlg = getattr(self, "_active_stt_install_dialog", None)
         if getattr(self, "_stt_install_in_progress", False):
             if active_dlg is not None and _is_qt_alive(active_dlg):
@@ -3184,13 +3128,13 @@ class OpenVTSMainWindow(FluentWindow):
         gate = self._voice_runtime_probe_gate(cfg.audio)
         probe_tts = not bool(gate.get("blocked"))
         readiness = (
-            get_voice_model_readiness(
+            get_ui_voice_model_readiness(
                 cfg.audio.tts_runtime_dir,
                 cfg.audio.stt_models_dir,
                 audio_config=cfg.audio,
             )
             if probe_tts
-            else get_voice_model_readiness(
+            else get_ui_voice_model_readiness(
                 cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir, probe_tts=False
             )
         )
@@ -3251,8 +3195,6 @@ class OpenVTSMainWindow(FluentWindow):
         return ok
 
     def _prompt_direct_all_voice_install(self, parent: QWidget | None = None) -> bool:
-        from openvts_live.storage.model_downloader import get_voice_model_readiness
-
         cfg = self.repo.load_config()
         gate = self._voice_runtime_probe_gate(cfg.audio)
         if gate.get("blocked"):
@@ -3276,7 +3218,7 @@ class OpenVTSMainWindow(FluentWindow):
             if not ok_all:
                 self._refresh_voice_readiness_ui()
                 return False
-        readiness = get_voice_model_readiness(
+        readiness = get_ui_voice_model_readiness(
             cfg.audio.tts_runtime_dir,
             cfg.audio.stt_models_dir,
             audio_config=cfg.audio,
@@ -3435,12 +3377,9 @@ class OpenVTSMainWindow(FluentWindow):
                     combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
                     combo.blockSignals(False)
-                    refresh_hint = getattr(dlg, "_refresh_tts_device_hint", None)
-                    refresh_status = getattr(dlg, "_refresh_voicelab_status", None)
-                    if callable(refresh_hint):
-                        refresh_hint()
-                    if callable(refresh_status):
-                        refresh_status()
+                    refresh_async = getattr(dlg, "schedule_voice_environment_refresh", None)
+                    if callable(refresh_async):
+                        refresh_async()
 
     def _is_tier_runtime_ready(self, tier: str, audio_cfg: Any) -> tuple[bool, str]:
         return tts_tier_runtime_ready(
@@ -3504,10 +3443,10 @@ class OpenVTSMainWindow(FluentWindow):
             self.repo.save_config(cfg)
             invalidate_cached_preview_engine()
             self._sync_main_tier_combos(eff_tier)
-            self._on_settings_saved(cfg)
-            if not self._is_headless_mode():
-                self.home_page.refresh_voice_pack_state(reload_models=True)
-            self._refresh_voice_readiness_ui()
+            self._on_settings_saved(
+                cfg, force_reload_voice_models=not self._is_headless_mode()
+            )
+            self._refresh_voice_readiness_ui(refresh_running=False)
             return eff_tier
         finally:
             self._syncing_tts_tier = False
@@ -3532,6 +3471,7 @@ class OpenVTSMainWindow(FluentWindow):
             vts_controller=self.vts_controller,
             initial_tab=tab,
             initial_focus=focus,
+            hardware_report=self._hardware_report,
         )
         self._open_settings_dialog = dialog
         dialog.config_saved.connect(self._on_settings_saved)
@@ -3684,44 +3624,42 @@ class OpenVTSMainWindow(FluentWindow):
             state, reason, checked_at = get_llm_probe_info(self.repo, cfg)
             rv.set_llm_status(state, reason, checked_at=checked_at)
 
-    def _is_startup_preflight_all_ready(self) -> bool:
-        try:
-            vts_ready = bool(self.vts_controller is not None and self.vts_controller.is_vts_ready)
-            snap = collect_preflight_snapshot(self.repo, vts_ready=vts_ready)
-            cfg = self.repo.load_config()
-            from openvts_live.storage.hardware import resolve_allowed_tts_tier
-
-            eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
-                str(cfg.audio.tts_tier or "low").strip().lower(),
-                hardware_report=self._hardware_report,
-            )
-            tts_ready, _ = self._is_tier_runtime_ready(
-                eff_tier,
-                cfg.audio,
-            )
-            statuses = {
-                "llm": "ok" if snap.get("llm_state") == "ok" else "error",
-                "tts": "ok" if tts_ready else "error",
-                "stt": "ok" if snap.get("stt_ready") else "error",
-                "vts": "ok" if snap.get("vts_ready") else "warn",
-                "mic": "ok" if snap.get("in_devices") else "warn",
-                "virtual_cable": "ok" if snap.get("vc_names") else "info",
-            }
-            return is_preflight_required_ready(statuses)
-        except Exception:
-            return False
-
     def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
         if getattr(self, "_startup_preflight_shown", False):
             return None
+        pending = getattr(self, "_startup_preflight_pending", None)
+        if pending is not None and _is_qt_alive(pending):
+            return None
         if is_preflight_dismissed(self.repo):
             return None
-        if self._is_startup_preflight_all_ready():
-            return None
-        self._startup_preflight_shown = True
         dialog = self.open_preflight_dialog(exec_dialog=False)
-        dialog.show()
+        panel = getattr(dialog, "panel", None)
+        snapshot_signal = getattr(panel, "snapshot_applied", None)
+        if snapshot_signal is None:
+            self._startup_preflight_shown = True
+            dialog.show()
+            return dialog
+        self._startup_preflight_pending = dialog
+        snapshot_signal.connect(
+            lambda _gen, ready, d=dialog: self._on_startup_preflight_snapshot(d, bool(ready))
+        )
         return dialog
+
+    def _on_startup_preflight_snapshot(
+        self, dialog: PreflightDialog, ready: bool
+    ) -> None:
+        if getattr(self, "_startup_preflight_pending", None) is dialog:
+            self._startup_preflight_pending = None
+        if not _is_qt_alive(dialog):
+            return
+        if ready:
+            if getattr(self, "_open_preflight_dialog", None) is dialog:
+                self._open_preflight_dialog = None
+            dialog.close()
+            dialog.deleteLater()
+            return
+        self._startup_preflight_shown = True
+        dialog.show()
 
     def _update_vts_client_endpoint(
         self,
@@ -3802,7 +3740,7 @@ class OpenVTSMainWindow(FluentWindow):
         if callable(set_tier_fn):
             set_tier_fn(norm)
         self.home_page.refresh_voice_pack_state(reload_models=True)
-        self._refresh_voice_readiness_ui()
+        self._refresh_voice_readiness_ui(refresh_running=False)
 
     async def reconnect_vts_async(self) -> Literal["connected", "connecting", "failed"]:
         ctrl = self.vts_controller
@@ -3978,9 +3916,17 @@ class OpenVTSMainWindow(FluentWindow):
         refresh_voice = getattr(self, "_refresh_voice_readiness_ui", None)
         if callable(refresh_voice):
             with contextlib.suppress(Exception):
-                refresh_voice()
+                try:
+                    refresh_voice(refresh_running=False)
+                except TypeError:
+                    refresh_voice()
 
-    def _on_settings_saved(self, cfg: object) -> None:
+    def _on_settings_saved(
+        self,
+        cfg: object,
+        *,
+        force_reload_voice_models: bool = False,
+    ) -> None:
         vts_cfg = getattr(cfg, "vts", None)
         profile = getattr(vts_cfg, "tracking_profile", None)
         if self.vts_controller is not None and profile in ("ios", "vbridger"):
@@ -4013,7 +3959,9 @@ class OpenVTSMainWindow(FluentWindow):
         if audio_cfg is not None and self.tts_service is not None:
             from openvts_live.storage.hardware import probe_hardware, resolve_allowed_tts_tier
 
-            hw_report = probe_hardware()
+            hw_report = getattr(self, "_hardware_report", None)
+            if not isinstance(hw_report, dict):
+                hw_report = probe_hardware()
             raw_tier = str(getattr(audio_cfg, "tts_tier", "low") or "low")
             eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
                 raw_tier, hardware_report=hw_report
@@ -4044,12 +3992,6 @@ class OpenVTSMainWindow(FluentWindow):
         self.home_page.on_config_updated(cfg)
         if hasattr(self.home_page, "_refresh_tts_tier_badge"):
             self.home_page._refresh_tts_tier_badge()
-        rv = getattr(self.home_page, "running_view", None)
-        if rv is not None:
-            panel = getattr(rv, "voice_pack_panel", None)
-            if panel is not None and hasattr(panel, "refresh_state"):
-                panel.refresh_state()
-            rv.refresh_status()
         orchestrator = getattr(self.home_page, "_orchestrator", None)
         orchestrator_active = orchestrator is not None
         if orchestrator_active and audio_cfg is not None:
@@ -4060,7 +4002,9 @@ class OpenVTSMainWindow(FluentWindow):
                 )
         if tts_dir_changed and not tts_engine_changed and not orchestrator_active:
             self._reload_tts_engine()
-        self.home_page.refresh_voice_pack_state(reload_models=tts_dir_changed)
+        self.home_page.refresh_voice_pack_state(
+            reload_models=bool(tts_dir_changed or force_reload_voice_models)
+        )
 
     def _on_settings_voice_pack_changed(self, ok: bool) -> None:
         if not ok:
@@ -4069,7 +4013,7 @@ class OpenVTSMainWindow(FluentWindow):
         if getattr(self.home_page, "_orchestrator", None) is None:
             self._reload_tts_engine()
         self.home_page.refresh_voice_pack_state()
-        self._refresh_voice_readiness_ui()
+        self._refresh_voice_readiness_ui(refresh_running=False)
 
     def _on_settings_llm_probe_changed(
         self, ok: bool, message: str, signature: str = ""
@@ -4089,33 +4033,51 @@ class OpenVTSMainWindow(FluentWindow):
         ):
             event.ignore()
             return
+        pending_startup = getattr(self, "_startup_preflight_pending", None)
+        self._startup_preflight_pending = None
+        if pending_startup is not None and _is_qt_alive(pending_startup):
+            with contextlib.suppress(Exception):
+                pending_startup.close()
+                pending_startup.deleteLater()
         self.home_page.stop_preset()
-        if drain_active_model_workers(wait_ms=1500):
+        deadline = time.monotonic() + 2.0
+
+        def _remaining_ms() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        if drain_active_model_workers(wait_ms=_remaining_ms()):
             logger.warning(
                 "Some voice pack download workers did not exit within the shutdown window."
             )
-        if drain_active_settings_workers(wait_ms=1500):
+        if drain_active_settings_workers(wait_ms=_remaining_ms()):
             logger.warning(
                 "Some settings workers did not exit within the shutdown window."
             )
-        if drain_active_preflight_workers(wait_ms=1500):
+        if drain_active_preflight_workers(wait_ms=_remaining_ms()):
             logger.warning(
                 "Some preflight workers did not exit within the shutdown window."
             )
         join_disposes = getattr(self.tts_service, "join_pending_disposes", None)
         if callable(join_disposes):
             with contextlib.suppress(Exception):
-                join_disposes(timeout=5.0)
+                join_disposes(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
         for t in list(getattr(self, "_engine_close_threads", ())):
             with contextlib.suppress(Exception):
-                t.join(timeout=1.0)
-        from openvts_live.ui.widgets.voice_picker import drain_active_preview_workers
+                t.join(timeout=min(0.3, max(0.0, deadline - time.monotonic())))
+        from openvts_live.ui.widgets.voice_picker import (
+            drain_active_preview_workers,
+            drain_cached_preview_engine_closes,
+        )
 
-        if drain_active_preview_workers(timeout_ms=3000):
+        if drain_active_preview_workers(timeout_ms=_remaining_ms()):
             logger.warning(
                 "Some voice preview workers did not exit within the shutdown window."
             )
-        if drain_active_voice_reload_workers(wait_ms=1500):
+        if drain_cached_preview_engine_closes(timeout_ms=_remaining_ms()):
+            logger.warning(
+                "Some preview engine close workers did not exit within the shutdown window."
+            )
+        if drain_active_voice_reload_workers(wait_ms=_remaining_ms()):
             logger.warning(
                 "Some voice model reload workers did not exit within the shutdown window."
             )
@@ -4135,20 +4097,9 @@ class OpenVTSMainWindow(FluentWindow):
 def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
     """Run legacy storage migration off the UI paint path with a responsive progress dialog."""
     try:
-        from openvts_live.storage.storage_migration import (
-            migrate_storage,
-            needs_migration,
-            plan_storage_migration,
-        )
+        from openvts_live.storage.storage_migration import migrate_storage
 
         legacy_temp = os.environ.get("OPENVTS_INHERITED_SYSTEM_TEMP") or None
-        plan = plan_storage_migration(
-            resolved_dir,
-            legacy_system_temp=legacy_temp,
-        )
-        if not needs_migration(plan):
-            # Still perform lightweight stale app-temp/staging cleanup on startup.
-            return migrate_storage(resolved_dir, progress=None, legacy_system_temp=legacy_temp)
         headless = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
         if headless:
             return migrate_storage(
@@ -4164,7 +4115,7 @@ def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
         dialog.setModal(False)
         dialog.resize(460, 150)
         layout = QVBoxLayout(dialog)
-        heading = QLabel("正在把旧版模型和缓存安全迁移到当前安装目录…", dialog)
+        heading = QLabel("正在把旧版模型和缓存安全整理到当前安装目录…", dialog)
         heading.setWordWrap(True)
         detail = QLabel("迁移前会校验文件，完成前不会删除旧文件。", dialog)
         detail.setWordWrap(True)
@@ -4174,7 +4125,6 @@ def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
         layout.addWidget(heading)
         layout.addWidget(detail)
         layout.addWidget(bar)
-        dialog.show()
         app = QApplication.instance()
 
         progress_queue: _queue.Queue[tuple[int, str]] = _queue.Queue()
@@ -4191,9 +4141,14 @@ def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
                 result_box["error"] = str(exc)
 
         worker = threading.Thread(target=_worker, name="openvts-storage-migration", daemon=True)
+        started_at = time.monotonic()
+        dialog_visible = False
         worker.start()
         last_pct = 0
         while worker.is_alive():
+            if not dialog_visible and time.monotonic() - started_at >= 0.15:
+                dialog.show()
+                dialog_visible = True
             if app is not None:
                 app.processEvents()
             while True:
@@ -4213,7 +4168,8 @@ def _run_startup_storage_migration(resolved_dir: Path) -> dict[str, Any] | None:
                 break
             bar.setValue(max(bar.value(), min(100, int(pct))))
             detail.setText(msg)
-        dialog.close()
+        if dialog_visible:
+            dialog.close()
         dialog.deleteLater()
         if app is not None:
             app.processEvents()
@@ -4270,7 +4226,7 @@ def _launch_desktop_app_impl(
     blocker_message = ""
     if migration_report and migration_report.get("blocked"):
         blocker_message = str(migration_report.get("blocker_message") or "")
-    if not blocker_message:
+    if not blocker_message and migration_report is None:
         with contextlib.suppress(Exception):
             from openvts_live.storage.storage_migration import migration_block_message
 

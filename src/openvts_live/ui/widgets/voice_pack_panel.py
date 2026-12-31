@@ -24,9 +24,10 @@ from qfluentwidgets import PrimaryPushButton, PushButton
 from openvts_live.logging_setup import get_logger
 from openvts_live.storage.model_downloader import (
     download_missing_voice_models,
-    get_voice_model_readiness,
 )
 from openvts_live.storage.repository import AssetRepository
+from openvts_live.ui.voice_copy import voice_gate_tooltip, voice_gate_user_hint
+from openvts_live.ui.voice_readiness import get_ui_voice_model_readiness
 
 logger = get_logger("ui.voice_pack_panel")
 
@@ -129,9 +130,11 @@ class _ModelDownloadWorker(QThread):
         except Exception as exc:
             logger.warning("Voice pack download worker failed: %s", exc)
             readiness = (
-                get_voice_model_readiness(self._tts_dir, self._stt_dir)
+                get_ui_voice_model_readiness(self._tts_dir, self._stt_dir)
                 if self._probe_tts
-                else get_voice_model_readiness(self._tts_dir, self._stt_dir, probe_tts=False)
+                else get_ui_voice_model_readiness(
+                    self._tts_dir, self._stt_dir, probe_tts=False
+                )
             )
             report = {
                 "success": False,
@@ -308,18 +311,7 @@ class VoicePackPanel(QWidget):
         gate: dict[str, Any],
     ) -> dict[str, Any]:
         annotated = dict(readiness)
-        is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-        hint = (
-            str(gate.get("hint_zh") or "").strip()
-            or str(gate.get("repair_hint") or "").strip()
-            or str(gate.get("migration_hint") or "").strip()
-        )
-        if not hint:
-            hint = (
-                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                if is_private_py
-                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-            )
+        hint = voice_gate_user_hint(gate)
         annotated["tts_ready"] = False
         annotated["all_ready"] = False
         annotated["tts_probe_blocked"] = True
@@ -327,11 +319,11 @@ class VoicePackPanel(QWidget):
         annotated["migration_hint"] = str(gate.get("migration_hint") or "").strip()
         annotated["repair_hint"] = str(gate.get("repair_hint") or "").strip()
         annotated["hint_zh"] = hint
+        annotated["detail_zh"] = voice_gate_tooltip(gate)
         annotated["tts_status_zh"] = (
-            "私有 Python 异常（需修复环境）" if is_private_py else "外部路径已拦截（需迁移）"
+            "需要修复环境" if str(gate.get("blocked_reason") or "").startswith("private_python_") else "需要迁移数据"
         )
-        if hint:
-            annotated["summary_zh"] = hint
+        annotated["summary_zh"] = hint
         return annotated
 
     def _has_install_tts_receivers(self) -> bool:
@@ -342,7 +334,7 @@ class VoicePackPanel(QWidget):
 
     def _resolve_tts_tier_readiness(self, readiness: dict[str, Any]) -> tuple[bool, str]:
         if readiness.get("tts_probe_blocked"):
-            return False, str(readiness.get("tts_status_zh") or "外部路径已拦截（需迁移）")
+            return False, str(readiness.get("tts_status_zh") or "需要迁移数据")
         tts_ready = bool(readiness.get("tts_ready"))
         default_status = "已就绪" if tts_ready else "尚未安装"
         tts_status_zh = str(readiness.get("tts_status_zh") or default_status)
@@ -399,12 +391,13 @@ class VoicePackPanel(QWidget):
             effective["tts_tier"] = self._tier_readiness_override[0]
         self._readiness = effective
 
+        blocked_main = (
+            str(effective.get("hint_zh") or "").strip()
+            if effective.get("tts_probe_blocked")
+            else ""
+        )
         blocked_hint = (
-            (
-                str(effective.get("hint_zh") or "").strip()
-                or str(effective.get("repair_hint") or "").strip()
-                or str(effective.get("migration_hint") or "").strip()
-            )
+            str(effective.get("detail_zh") or blocked_main).strip()
             if effective.get("tts_probe_blocked")
             else ""
         )
@@ -441,7 +434,7 @@ class VoicePackPanel(QWidget):
             self._action_installs_tts = use_direct
             self._action_opens_settings = not use_direct
             self._recommended_focus = "tts"
-            self.banner_label.setText(blocked_hint or BANNER_TTS_MISSING)
+            self.banner_label.setText(blocked_main or BANNER_TTS_MISSING)
             self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("安装说话声音")
@@ -463,7 +456,7 @@ class VoicePackPanel(QWidget):
         elif self._route_to_settings:
             self._action_opens_settings = True
             self._recommended_focus = "both"
-            self.banner_label.setText(blocked_hint or BANNER_BOTH_MISSING)
+            self.banner_label.setText(blocked_main or BANNER_BOTH_MISSING)
             self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("准备语音功能")
@@ -473,7 +466,7 @@ class VoicePackPanel(QWidget):
         else:
             self._action_opens_settings = False
             self._recommended_focus = "stt"
-            self.banner_label.setText(blocked_hint or BANNER_BOTH_MISSING)
+            self.banner_label.setText(blocked_main or BANNER_BOTH_MISSING)
             self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("下载听音识别")
@@ -497,11 +490,13 @@ class VoicePackPanel(QWidget):
         tts_dir, stt_dir = self._model_dirs()
         gate = self._runtime_probe_gate(tts_dir)
         if gate.get("blocked"):
-            readiness = get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
+            readiness = get_ui_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
             readiness = self._annotate_blocked_readiness(readiness, gate)
         else:
             audio_cfg = self.repo.load_config().audio
-            readiness = get_voice_model_readiness(tts_dir, stt_dir, audio_config=audio_cfg)
+            readiness = get_ui_voice_model_readiness(
+                tts_dir, stt_dir, audio_config=audio_cfg
+            )
         self._apply_readiness(readiness)
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -540,12 +535,8 @@ class VoicePackPanel(QWidget):
         self.progress_label.setVisible(True)
         self.progress_box.setVisible(True)
         if not self._show_badges:
-            banner_hint = (
-                str(gate.get("hint_zh") or "").strip()
-                or str(gate.get("repair_hint") or "").strip()
-                or str(gate.get("migration_hint") or "").strip()
-            )
-            self.banner_label.setText(banner_hint or BANNER_TEXT)
+            self.banner_label.setText(voice_gate_user_hint(gate) or BANNER_TEXT)
+            self.banner_label.setToolTip(voice_gate_tooltip(gate))
             self.banner_label.setVisible(True)
         self._update_spacer()
 
@@ -614,9 +605,11 @@ class VoicePackPanel(QWidget):
         if not readiness:
             audio_cfg = self.repo.load_config().audio
             readiness = (
-                get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
+                get_ui_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
                 if gate.get("blocked")
-                else get_voice_model_readiness(tts_dir, stt_dir, audio_config=audio_cfg)
+                else get_ui_voice_model_readiness(
+                    tts_dir, stt_dir, audio_config=audio_cfg
+                )
             )
         if gate.get("blocked"):
             readiness = self._annotate_blocked_readiness(readiness, gate)
@@ -662,7 +655,11 @@ class VoicePackPanel(QWidget):
             worker.request_cancel()
         with contextlib.suppress(RuntimeError):
             if worker.isRunning():
-                worker.wait(max(0, int(wait_ms)))
+                if wait_ms > 0:
+                    worker.wait(max(0, int(wait_ms)))
+                if worker.isRunning():
+                    worker.setParent(None)
+                    _ACTIVE_MODEL_WORKERS.add(worker)
 
 
 __all__ = [

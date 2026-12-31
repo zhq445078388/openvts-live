@@ -9,7 +9,7 @@ import os
 import re
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,14 @@ from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
     MUTED_TEXT_STYLE,
     make_card,
+)
+from openvts_live.ui.voice_copy import (
+    is_private_python_gate,
+    voice_gate_badge_label,
+    voice_gate_blocked_status,
+    voice_gate_technical_detail,
+    voice_gate_tooltip,
+    voice_gate_user_hint,
 )
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.agent_guide_card import AgentGuideCard
@@ -185,6 +193,7 @@ _ACTIVE_PING_WORKERS: set[_PingWorker] = set()
 _ACTIVE_VOICELAB_WORKERS: set[VoiceEngineInstallWorker] = _ACTIVE_VOICE_INSTALL_WORKERS
 _ACTIVE_AUDIO_WORKERS: set[_AudioDevicesWorker] = set()
 _ACTIVE_STORAGE_WORKERS: set[Any] = set()
+_ACTIVE_VOICE_ENV_WORKERS: set[_VoiceEnvStatusWorker] = set()
 
 
 def _resolve_bootstrap_voicelab_script() -> Path | None:
@@ -321,6 +330,216 @@ class _StorageWorker(QThread):
         self.succeeded.emit(result)
 
 
+def _default_probe_gate() -> dict[str, Any]:
+    return {
+        "blocked": False,
+        "blocked_reason": "",
+        "migration_hint": "",
+        "repair_hint": "",
+        "hint_zh": "",
+    }
+
+
+def _resolve_voice_probe_gate(
+    data_dir: str | Path | None,
+    audio_config: Any,
+    runtime_dir: str | None,
+) -> dict[str, Any]:
+    if not data_dir:
+        return _default_probe_gate()
+    try:
+        from openvts_live.storage.voice_env_guard import resolve_runtime_probe_gate
+
+        return resolve_runtime_probe_gate(
+            data_dir,
+            audio_config=audio_config,
+            runtime_dir=runtime_dir,
+        )
+    except Exception:
+        return _default_probe_gate()
+
+
+def _compute_voice_env_facts(
+    *,
+    data_dir: str | Path | None,
+    audio_config: Any,
+    runtime_dir: str | None,
+    tier: str,
+    check_python_deps: bool,
+    need_device_hint: bool = False,
+    hardware_report: Mapping[str, Any] | None = None,
+    check_tier_ready: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Collect voice-environment facts off the GUI thread (or for fast sync renders)."""
+
+    def _cancelled() -> bool:
+        return bool(cancel_event is not None and cancel_event.is_set())
+
+    target = str(runtime_dir or getattr(audio_config, "tts_runtime_dir", "") or "")
+    selected_tier = str(tier or "low").strip().lower()
+    facts: dict[str, Any] = {
+        "runtime_dir": target,
+        "tier": selected_tier,
+        "gate": _default_probe_gate(),
+        "blocked": False,
+        "gsv_st": None,
+        "c3_st": None,
+        "idx_status": None,
+        "gpu_rt": None,
+        "hardware_report": dict(hardware_report) if isinstance(hardware_report, Mapping) else None,
+        "tier_ready": None,
+        "cancelled": False,
+    }
+    if _cancelled():
+        facts["cancelled"] = True
+        return facts
+    gate = _resolve_voice_probe_gate(data_dir, audio_config, target)
+    facts["gate"] = gate
+    if gate.get("blocked"):
+        facts["blocked"] = True
+        return facts
+    if _cancelled():
+        facts["cancelled"] = True
+        return facts
+
+    if selected_tier == "xhigh":
+        req_backend = (
+            str(getattr(audio_config, "tts_indextts25_backend", "cpu") or "cpu")
+            .strip()
+            .lower()
+            or "cpu"
+        )
+        try:
+            idx_status = dict(indextts25_runtime_status(target, backend=req_backend))
+        except Exception:
+            idx_status = {"ready": False, "status": "missing"}
+        if _cancelled():
+            facts["cancelled"] = True
+            return facts
+        with contextlib.suppress(Exception):
+            idx_status["deps"] = diagnose_indextts25_private_deps(
+                target, backend=req_backend
+            )
+        facts["idx_status"] = idx_status
+    elif selected_tier == "high":
+        try:
+            from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
+
+            c3_st = dict(cosyvoice3_runtime_status(target))
+        except Exception:
+            c3_st = {"ready": False}
+        facts["c3_st"] = c3_st
+    else:
+        try:
+            from openvts_live.storage.gpt_sovits_assets import gpt_sovits_runtime_status
+
+            gsv_st = gpt_sovits_runtime_status(
+                target,
+                model_dir=getattr(audio_config, "tts_gpt_sovits_model_dir", None),
+                offline_dir=getattr(audio_config, "tts_gpt_sovits_offline_dir", None),
+                code_dir=getattr(audio_config, "tts_gpt_sovits_code_dir", None),
+                python_exe=getattr(audio_config, "tts_gpt_sovits_python_exe", None),
+                pydeps_dir=getattr(audio_config, "tts_gpt_sovits_pydeps_dir", None),
+                verify_sha256=False,
+                check_python_deps=check_python_deps,
+            )
+            gsv_st = dict(gsv_st)
+        except Exception:
+            gsv_st = {"ready": False}
+        facts["gsv_st"] = gsv_st
+
+    if _cancelled():
+        facts["cancelled"] = True
+        return facts
+    if need_device_hint and selected_tier in ("low", "medium"):
+        try:
+            from openvts_live.tts.gpu_runtime import detect_torch_gpu_runtime
+
+            facts["gpu_rt"] = detect_torch_gpu_runtime()
+        except Exception:
+            facts["gpu_rt"] = None
+    if need_device_hint and selected_tier in ("low", "medium"):
+        gpu_runtime = facts.get("gpu_rt")
+        if facts["hardware_report"] is None and not bool(getattr(gpu_runtime, "available", False)):
+            try:
+                from openvts_live.storage.hardware import probe_hardware
+
+                facts["hardware_report"] = probe_hardware()
+            except Exception:
+                facts["hardware_report"] = None
+    if check_tier_ready:
+        try:
+            from openvts_live.storage.voice_env_guard import evaluate_tier_with_guard
+
+            ready, reason, _report = evaluate_tier_with_guard(
+                selected_tier,
+                data_dir,
+                audio_config=audio_config,
+                runtime_dir=target or None,
+                deep=False,
+            )
+            facts["tier_ready"] = (bool(ready), str(reason or ""))
+        except Exception as exc:
+            facts["tier_ready"] = (False, str(exc))
+    if _cancelled():
+        facts["cancelled"] = True
+    return facts
+
+
+class _VoiceEnvStatusWorker(QThread):
+    """Background full voice-environment probe used by SettingsDialog."""
+
+    completed = Signal(int, object)
+
+    def __init__(
+        self,
+        request_id: int,
+        *,
+        data_dir: str | Path | None,
+        audio_config: Any,
+        runtime_dir: str | None,
+        tier: str,
+        hardware_report: Mapping[str, Any] | None = None,
+        check_tier_ready: bool = False,
+    ) -> None:
+        super().__init__(None)
+        self._request_id = int(request_id)
+        self._data_dir = data_dir
+        self._audio_config = audio_config
+        self._runtime_dir = runtime_dir
+        self._tier = tier
+        self._hardware_report = hardware_report
+        self._check_tier_ready = bool(check_tier_ready)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        try:
+            facts = _compute_voice_env_facts(
+                data_dir=self._data_dir,
+                audio_config=self._audio_config,
+                runtime_dir=self._runtime_dir,
+                tier=self._tier,
+                check_python_deps=True,
+                need_device_hint=True,
+                hardware_report=self._hardware_report,
+                check_tier_ready=self._check_tier_ready,
+                cancel_event=self._cancel_event,
+            )
+        except Exception as exc:
+            if self._cancel_event.is_set():
+                return
+            facts = {"error": str(exc) or type(exc).__name__, "cancelled": False}
+        if self._cancel_event.is_set() or bool(facts.get("cancelled")):
+            return
+        self.completed.emit(self._request_id, facts)
+
+
 def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
     """Cooperatively cancel and wait for in-flight SettingsDialog QThread workers."""
     import time as _time
@@ -332,6 +551,7 @@ def drain_active_settings_workers(*, wait_ms: int = 1500) -> int:
         _ACTIVE_VOICELAB_WORKERS,
         _ACTIVE_AUDIO_WORKERS,
         _ACTIVE_STORAGE_WORKERS,
+        _ACTIVE_VOICE_ENV_WORKERS,
     )
     workers: list[QThread] = []
     for pool in pools:
@@ -389,6 +609,7 @@ class SettingsDialog(QDialog):
         on_tier_persisted: Callable[[str], None] | None = None,
         initial_tab: str | int | None = None,
         initial_focus: str | None = None,
+        hardware_report: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(parent)
         install_global_wheel_guard()
@@ -401,6 +622,13 @@ class SettingsDialog(QDialog):
         self._ping_handler = ping_handler
         self._vts_controller = vts_controller
         self._on_tier_persisted = on_tier_persisted
+        self._hardware_report: dict[str, Any] | None = (
+            dict(hardware_report) if isinstance(hardware_report, Mapping) else None
+        )
+        self._voice_env_worker: _VoiceEnvStatusWorker | None = None
+        self._voice_env_seq = 0
+        self._last_voice_env_facts: dict[str, Any] | None = None
+        self._voice_env_closing = False
         self._ping_worker: _PingWorker | None = None
         self._save_after_ping = False
         self._close_after_save = True
@@ -512,7 +740,7 @@ class SettingsDialog(QDialog):
                     self.tts_language_combo.setFocus()
 
         _do_scroll()
-        QTimer.singleShot(0, _do_scroll)
+        QTimer.singleShot(0, self, _do_scroll)
 
         timer = QTimer(self)
         timer.setSingleShot(True)
@@ -1645,19 +1873,19 @@ class SettingsDialog(QDialog):
 
         self.gsv_offline_dir_edit = QLineEdit(self.gsv_advanced_group)
         self.gsv_offline_dir_edit.setPlaceholderText(
-            "留空则自动断点续传下载并校验（可填本地离线权重目录）"
+            "留空会自动下载并支持断点续传（也可填本地离线模型目录）"
         )
         gsv_adv_form.addRow("离线权重目录（可选）", self.gsv_offline_dir_edit)
 
         self.gsv_code_dir_edit = QLineEdit(self.gsv_advanced_group)
         self.gsv_code_dir_edit.setPlaceholderText(
-            "留空则自动获取精简推理源码（可填本地 repo/GPT_SoVITS 目录）"
+            "留空会自动准备所需源码（也可填本地推理源码目录）"
         )
         gsv_adv_form.addRow("精简源码目录（可选）", self.gsv_code_dir_edit)
 
         self.gsv_python_exe_edit = QLineEdit(self.gsv_advanced_group)
         self.gsv_python_exe_edit.setPlaceholderText(
-            "留空则使用私有隔离环境（可填自定义 python.exe 路径）"
+            "留空则使用软件内置的语音运行环境（也可填自定义 python.exe 路径）"
         )
         gsv_adv_form.addRow("自定义 Python（可选）", self.gsv_python_exe_edit)
 
@@ -1670,15 +1898,15 @@ class SettingsDialog(QDialog):
         tts_layout.addWidget(self.gsv_advanced_group)
 
         vl_license = QLabel(
-            "说明：当前版本支持四档中/英文语音（标准 CPU / 中档 GPU 使用 GPT-SoVITS v2ProPlus；"
-            "高档使用 CosyVoice3；超高档使用 IndexTTS 2.5）；日语（JP）在 0.7.8 暂不开放。"
-            "GPT-SoVITS v2ProPlus 权重支持自动断点续传下载并强制校验 SHA-256，也可配置本地离线目录；"
-            "发布包不随包打包或再分发权重。高档 CosyVoice3 可直用定稿 24 kHz 或单条 WAV 参考音。",
+            "说明：当前版本支持标准、中档、高档、超高档四档中文/英语语音，日语（JP）暂未开放。"
+            "首次使用某个档位时会按需下载所需组件（支持断点续传，也可使用本地目录），"
+            "软件安装包本身不包含语音模型权重。高档与超高档可直接使用已定稿的参考音或单条 WAV。",
             tts_card,
         )
         vl_license.setToolTip(
-            "GPT-SoVITS v2ProPlus 权重需按配置来源自行准备并核验 SHA-256；"
-            "0.7.8 已移除 OpenVoice V2 / voice-mixer，仅提供中/英文语音合成。"
+            "技术详情：标准/中档使用 GPT-SoVITS v2ProPlus（CPU / 显卡加速）；"
+            "高档使用 CosyVoice3-0.5B-2512 量化版；超高档使用 IndexTTS 2.5 Q8_0。"
+            "使用第三方模型前请确认对应许可。旧版声音组件已升级，已有声线会保留。"
         )
         vl_license.setWordWrap(True)
         vl_license.setStyleSheet(MUTED_TEXT_STYLE)
@@ -1970,7 +2198,6 @@ class SettingsDialog(QDialog):
 
             self.data_dir_edit.setText(str(self.repo.base_dir.resolve()))
             self._set_combo_data(self.log_level_combo, cfg.log_level)
-            self.voice_pack_panel.refresh_state()
 
             dm = cfg.danmaku
             self.dm_enabled_cb.setChecked(bool(dm.enabled))
@@ -1992,7 +2219,9 @@ class SettingsDialog(QDialog):
             self._set_danmaku_position_ui(str(getattr(dm, "danmaku_position", "top_right")))
             self._update_danmaku_visibility()
 
-            hw_report = self._apply_hardware_tier_gate()
+            hw_report = self._apply_hardware_tier_gate(
+                hardware_report=self._hardware_report
+            )
             raw_tier = str(getattr(cfg.audio, "tts_tier", "low") or "low").strip().lower()
             from openvts_live.storage.hardware import resolve_allowed_tts_tier
 
@@ -2018,7 +2247,6 @@ class SettingsDialog(QDialog):
                 else:
                     self.tts_tier_notice_label.clear()
                     self.tts_tier_notice_label.setVisible(False)
-            self._refresh_tts_device_hint()
             from openvts_live.tts.engine import is_unsupported_jp_language, normalize_tts_language
 
             raw_loaded_lang = str(getattr(cfg.audio, "tts_language", "ZH") or "ZH").strip()
@@ -2052,7 +2280,10 @@ class SettingsDialog(QDialog):
                 self.gsv_gpu_backend_combo,
                 str(getattr(cfg.audio, "tts_gpt_sovits_gpu_backend", "auto") or "auto").lower(),
             )
-            self._refresh_voicelab_status(cfg.audio.tts_runtime_dir)
+            self.schedule_voice_environment_refresh(
+                runtime_dir=cfg.audio.tts_runtime_dir,
+                render_placeholder=True,
+            )
             self._update_url_preview()
         finally:
             self._loading_ui = False
@@ -2082,8 +2313,13 @@ class SettingsDialog(QDialog):
     ) -> dict[str, Any]:
         from openvts_live.storage.hardware import probe_hardware
 
-        hw_report = hardware_report if hardware_report is not None else probe_hardware()
+        hw_report = (
+            hardware_report
+            if hardware_report is not None
+            else (self._hardware_report if self._hardware_report is not None else probe_hardware())
+        )
         self._last_hardware_report = hw_report
+        self._hardware_report = hw_report
         allowed_tiers = set(hw_report.get("allowed_tiers") or ("low",))
         restrictions = dict(hw_report.get("tier_restrictions") or {})
         tier_model = self.tts_tier_combo.model()
@@ -2132,8 +2368,12 @@ class SettingsDialog(QDialog):
             self.tts_tier_combo.blockSignals(True)
             self.tts_tier_combo.setCurrentIndex(idx)
             self.tts_tier_combo.blockSignals(False)
-        self._refresh_tts_device_hint()
         self._refresh_voicelab_status()
+        if str(tier or "").strip().lower() in ("high", "xhigh"):
+            self._refresh_tts_device_hint()
+        else:
+            self._set_device_hint_loading()
+        self.schedule_voice_environment_refresh()
 
     def _persist_installed_tier(self, tier: str) -> None:
         cfg = self.repo.load_config()
@@ -2142,7 +2382,6 @@ class SettingsDialog(QDialog):
         self._config.audio.tts_tier = tier  # type: ignore[assignment]
         self._prev_tts_tier = tier
         self.tts_tier_persisted.emit(tier)
-        self.voice_pack_changed.emit(True)
         if callable(self._on_tier_persisted):
             self._on_tier_persisted(tier)
 
@@ -2150,30 +2389,60 @@ class SettingsDialog(QDialog):
         if self._loading_ui:
             return
         self._refresh_voicelab_status()
-        self._refresh_tts_device_hint()
+        self.schedule_voice_environment_refresh()
 
     def _on_tts_tier_changed(self) -> None:
         if self._switching_tts_tier:
             return
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        self._refresh_tts_device_hint()
         status = self._refresh_voicelab_status()
-        if self._loading_ui or not self.isVisible():
+        if selected_tier in ("high", "xhigh"):
+            self._refresh_tts_device_hint()
+        else:
+            self._set_device_hint_loading()
+        if self._loading_ui:
+            return
+        if not self.isVisible():
+            self.schedule_voice_environment_refresh()
             return
         if selected_tier == self._prev_tts_tier:
+            self.schedule_voice_environment_refresh()
+            return
+        if bool(status.get("blocked")):
+            self._revert_tts_tier_combo(self._prev_tts_tier)
             return
         if bool(status.get("assets_ready")) and not bool(status.get("language_supported", True)):
             self._prev_tts_tier = selected_tier
+            self.schedule_voice_environment_refresh()
             return
-        ready, reason = self._is_tier_runtime_ready(selected_tier)
+        self.schedule_voice_environment_refresh(check_tier_ready=True)
+
+    def _finish_tier_switch_check(
+        self, selected_tier: str, facts: Mapping[str, Any], status: Mapping[str, Any]
+    ) -> None:
+        if self._switching_tts_tier or self._loading_ui or not self.isVisible():
+            return
+        tier = str(selected_tier or "low").strip().lower()
+        if tier != str(self.tts_tier_combo.currentData() or "low").strip().lower():
+            return
+        if tier == self._prev_tts_tier:
+            return
+        if bool(status.get("assets_ready")) and not bool(status.get("language_supported", True)):
+            self._prev_tts_tier = tier
+            return
+        tier_ready = facts.get("tier_ready")
+        if not isinstance(tier_ready, (tuple, list)) or len(tier_ready) < 2:
+            return
+        ready = bool(tier_ready[0])
+        reason = str(tier_ready[1] or "")
         if ready:
-            self._prev_tts_tier = selected_tier
+            self._prev_tts_tier = tier
             return
         self._switching_tts_tier = True
         try:
             ok, _msg = prompt_and_install_voice_engine(
                 self,
-                tier=selected_tier,
+                tier=tier,
                 runtime_dir=self._config.audio.tts_runtime_dir,
                 reason=reason,
                 audio_config=self._config.audio,
@@ -2183,9 +2452,9 @@ class SettingsDialog(QDialog):
                 from openvts_live.tts.gpu_runtime import invalidate_gpu_runtime_cache
 
                 invalidate_gpu_runtime_cache()
-                self._persist_installed_tier(selected_tier)
-                self._refresh_tts_device_hint()
+                self._persist_installed_tier(tier)
                 self._refresh_voicelab_status()
+                self.schedule_voice_environment_refresh()
             else:
                 self._revert_tts_tier_combo(self._prev_tts_tier)
         finally:
@@ -2226,117 +2495,115 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _gate_hint_and_kind(gate: dict[str, Any]) -> tuple[str, bool]:
-        is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
-        hint = (
-            str(gate.get("hint_zh") or "").strip()
-            or str(gate.get("repair_hint") or "").strip()
-            or str(gate.get("migration_hint") or "").strip()
-        )
-        if not hint:
-            hint = (
-                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
-                if is_private_py
-                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
-            )
-        return hint, is_private_py
+        return voice_gate_user_hint(gate), is_private_python_gate(gate)
 
-    def _refresh_tts_device_hint(self) -> None:
-        gate_fn = getattr(self, "_voice_runtime_probe_gate", None)
-        gate = (
-            gate_fn()
-            if callable(gate_fn)
-            else {"blocked": False, "migration_hint": "", "repair_hint": "", "hint_zh": ""}
-        )
-        if gate.get("blocked"):
-            hint, is_private_py = self._gate_hint_and_kind(gate)
-            prefix = (
-                "语音环境未就绪（私有 Python 异常）"
-                if is_private_py
-                else "语音运行目录未就绪（外部路径已拦截）"
+    def _refresh_tts_device_hint(
+        self, facts: Mapping[str, Any] | None = None
+    ) -> None:
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        if not isinstance(facts, Mapping):
+            data_dir: Any = None
+            data_dir_fn = getattr(self, "_voice_data_dir", None)
+            if callable(data_dir_fn):
+                with contextlib.suppress(Exception):
+                    data_dir = data_dir_fn()
+            facts = _compute_voice_env_facts(
+                data_dir=data_dir,
+                audio_config=self._config.audio,
+                runtime_dir=self._config.audio.tts_runtime_dir,
+                tier=selected_tier,
+                check_python_deps=False,
+                need_device_hint=True,
+                hardware_report=getattr(self, "_hardware_report", None),
             )
+        gate = facts.get("gate")
+        if not isinstance(gate, Mapping):
+            gate = _default_probe_gate()
+        if gate.get("blocked"):
             _set_hint(
                 self.tts_device_status_label,
-                f"{prefix}：{hint}",
-                hint,
+                voice_gate_user_hint(gate),
+                voice_gate_tooltip(gate),
             )
             return
-        from openvts_live.storage.hardware import probe_hardware
         from openvts_live.tts.gpu_runtime import (
-            detect_torch_gpu_runtime,
             format_gpu_backend_label,
             resolve_inference_device,
         )
 
-        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        gpu_rt = detect_torch_gpu_runtime()
+        gpu_rt = facts.get("gpu_rt")
+        if gpu_rt is None and selected_tier in ("low", "medium"):
+            from openvts_live.tts.gpu_runtime import TorchGPURuntime
+
+            gpu_rt = TorchGPURuntime(
+                available=False,
+                backend="cpu",
+                vendor="CPU",
+                device="cpu",
+                reason="当前使用 CPU 运行，未启用显卡加速。",
+            )
         if selected_tier == "xhigh":
-            req_backend = (
-                str(getattr(self._config.audio, "tts_indextts25_backend", "cpu") or "cpu")
-                .strip()
-                .lower()
-                or "cpu"
-            )
-            idx_status = indextts25_runtime_status(
-                self._config.audio.tts_runtime_dir,
-                backend=req_backend,
-            )
+            idx_status = dict(facts.get("idx_status") or {"ready": False, "status": "missing"})
             overall = str(idx_status.get("status") or "missing").strip().lower()
             reasons = [str(r) for r in (idx_status.get("reasons") or ()) if str(r).strip()]
             actions = [str(a) for a in (idx_status.get("actions") or ()) if str(a).strip()]
             tooltip = (
-                "超高档引擎：IndexTTS 2.5 Q8_0（audio.cpp · 22050 Hz · 分段输出 · 无原生笑声/吸气）。"
+                "超高档引擎：IndexTTS 2.5 Q8_0（22050 Hz · 分段输出 · 不支持原生笑声/吸气）。"
                 f"\n{INDEXTTS25_LICENSE_NOTICE_ZH}"
             )
             if overall == "pass" and idx_status.get("ready"):
                 _set_hint(
                     self.tts_device_status_label,
-                    "超高档语音（IndexTTS 2.5 Q8_0 · audio.cpp CPU）已就绪；"
-                    "CPU 中文已实测（单条约 20–30 秒），EN/JP 与非 R9700 Vulkan 未验证。",
+                    "超高档语音（IndexTTS 2.5）已就绪，当前使用电脑处理器运行（单条约 20–30 秒）。",
                     tooltip,
                 )
             elif overall == "unverified":
-                detail = "；".join(reasons[:2]) or "Vulkan 后端为未验证候选（仅 R9700 冒烟）。"
+                detail = "；".join(reasons[:2])
+                tip = f"{tooltip}\n诊断详情：{detail}" if detail else tooltip
                 _set_hint(
                     self.tts_device_status_label,
-                    f"超高档语音（IndexTTS 2.5 Q8_0）状态未验证：{detail}",
-                    tooltip,
+                    "超高档语音（IndexTTS 2.5）的显卡加速尚未验证，当前请使用 CPU 运行。",
+                    tip,
                 )
             elif overall == "degraded":
-                detail = "；".join(reasons[:2]) or "私有依赖存在降级告警。"
-                act = f" 建议：{'；'.join(actions[:1])}" if actions else ""
+                detail = "；".join(reasons[:2])
+                act = "；".join(actions[:1])
+                tip = "\n".join(
+                    part for part in (tooltip, f"诊断详情：{detail}" if detail else "", f"处理建议：{act}" if act else "") if part
+                )
                 _set_hint(
                     self.tts_device_status_label,
-                    f"超高档语音（IndexTTS 2.5 Q8_0）状态降级：{detail}{act}",
-                    tooltip,
+                    "超高档语音（IndexTTS 2.5）需要修复，请点下方按钮重新检查。",
+                    tip,
                 )
             else:
-                summary = str(idx_status.get("summary_zh") or "").strip()
                 _set_hint(
                     self.tts_device_status_label,
-                    summary
-                    or "超高档声音（IndexTTS 2.5 Q8_0）尚未安装；点下方按钮确认许可后可在线安装或离线导入。",
+                    "超高档语音（IndexTTS 2.5）尚未安装；点下方按钮确认许可后可在线安装或离线导入。",
                     tooltip,
                 )
             return
         if selected_tier == "high":
-            from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
-
-            c3_st = cosyvoice3_runtime_status(self._config.audio.tts_runtime_dir)
+            c3_st = dict(facts.get("c3_st") or {"ready": False})
             if c3_st.get("ready"):
                 be = str(c3_st.get("ggml_backend") or "vulkan").upper()
+                main_text = (
+                    "高档语音已就绪，当前使用电脑处理器运行（稍慢）。"
+                    if be == "CPU"
+                    else "高档语音已就绪，已启用显卡加速。"
+                )
                 _set_hint(
                     self.tts_device_status_label,
-                    f"高档语音（CosyVoice3-0.5B-2512 量化版）已就绪（后端：{be}）",
-                    "常驻 cosyvoice.dll 匿名管道（Vulkan 独显优先 / CPU 回退）；"
+                    main_text,
+                    f"CosyVoice3-0.5B-2512 量化版（{be} 后端，常驻原生推理进程，Vulkan 独显优先 / CPU 回退）；"
                     "中/英文定稿 24 kHz 参考音或单条 WAV 可直接使用；"
                     "多轨/内置音色捏声需另装标准档 GPT-SoVITS v2ProPlus。",
                 )
             else:
                 _set_hint(
                     self.tts_device_status_label,
-                    "高档语音（CosyVoice3-0.5B-2512 量化版）尚未安装；"
-                    "点击下方「安装高档语音」即可下载并独立配置（支持断点续传）。",
-                    "需 Q4_K_M GGUF + INT8 ONNX 前端 + 独立 GGML 1.x 组件（约 0.9 GB）；"
+                    "高档语音尚未安装；点击下方「安装高档语音」即可下载并配置（支持断点续传）。",
+                    "CosyVoice3-0.5B-2512 量化版，约 0.9 GB（Q4_K_M GGUF + INT8 ONNX 前端 + GGML 运行时）；"
                     "仅支持中/英文，多轨捏声另需标准档 GPT-SoVITS。",
                 )
             return
@@ -2413,7 +2680,11 @@ class SettingsDialog(QDialog):
 
         hw_gpu: dict[str, Any] | None = None
         try:
-            hw_report = probe_hardware()
+            hw_report = facts.get("hardware_report")
+            if not isinstance(hw_report, Mapping):
+                from openvts_live.storage.hardware import probe_hardware
+
+                hw_report = probe_hardware()
             cand = hw_report.get("best_gpu")
             if (
                 isinstance(cand, dict)
@@ -2462,37 +2733,178 @@ class SettingsDialog(QDialog):
                     "推理设备：CPU（低档默认）",
                 )
 
-    def _refresh_voicelab_status(self, runtime_dir: str | None = None) -> dict[str, Any]:
-        target = (
-            runtime_dir if runtime_dir is not None else self._config.audio.tts_runtime_dir
+    def _set_device_hint_loading(self) -> None:
+        _set_hint(
+            self.tts_device_status_label,
+            "正在检查显卡加速状态…",
+            "正在检查本机显卡与语音组件状态，请稍候…",
         )
+
+    def _stop_voice_env_worker(self) -> None:
+        worker = self._voice_env_worker
+        self._voice_env_worker = None
+        if worker is None:
+            return
+        worker.request_cancel()
+        with contextlib.suppress(RuntimeError, TypeError):
+            worker.completed.disconnect(self._on_voice_env_status_ready)
+        with contextlib.suppress(RuntimeError):
+            if worker.isRunning():
+                _ACTIVE_VOICE_ENV_WORKERS.add(worker)
+
+    def _on_voice_env_worker_finished(self) -> None:
+        worker = self.sender()
+        if isinstance(worker, _VoiceEnvStatusWorker) and self._voice_env_worker is worker:
+            self._voice_env_worker = None
+
+    def schedule_voice_environment_refresh(
+        self,
+        *,
+        runtime_dir: str | None = None,
+        render_placeholder: bool = False,
+        check_tier_ready: bool = False,
+    ) -> int:
+        """Kick off an off-thread full voice/GPU status refresh with versioned results."""
+        if bool(getattr(self, "_voice_env_closing", False)):
+            return int(getattr(self, "_voice_env_seq", 0))
+        self._stop_voice_env_worker()
+        self._voice_env_seq = int(getattr(self, "_voice_env_seq", 0)) + 1
+        request_id = self._voice_env_seq
+        if render_placeholder:
+            self.voicelab_status_badge.setText("说话声音 · 正在检查语音环境…")
+            self.voicelab_status_badge.setToolTip("正在检查语音环境，请稍候…")
+            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            self.voicelab_install_btn.setText("正在检查…")
+            self._set_device_hint_loading()
         selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
-        gate = self._voice_runtime_probe_gate(target)
+        audio_cfg = self._config.audio
+        if hasattr(audio_cfg, "model_copy"):
+            with contextlib.suppress(Exception):
+                audio_cfg = audio_cfg.model_copy(deep=True)
+        data_dir: Any = None
+        data_dir_fn = getattr(self, "_voice_data_dir", None)
+        if callable(data_dir_fn):
+            with contextlib.suppress(Exception):
+                data_dir = data_dir_fn()
+        worker = _VoiceEnvStatusWorker(
+            request_id,
+            data_dir=data_dir,
+            audio_config=audio_cfg,
+            runtime_dir=(runtime_dir if runtime_dir is not None else self._config.audio.tts_runtime_dir),
+            tier=selected_tier,
+            hardware_report=self._hardware_report,
+            check_tier_ready=bool(check_tier_ready),
+        )
+        _ACTIVE_VOICE_ENV_WORKERS.add(worker)
+        worker.finished.connect(lambda w=worker: _ACTIVE_VOICE_ENV_WORKERS.discard(w))
+        worker.finished.connect(self._on_voice_env_worker_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.completed.connect(self._on_voice_env_status_ready)
+        self._voice_env_worker = worker
+        worker.start()
+        return request_id
+
+    def _on_voice_env_status_ready(self, request_id: int, facts_obj: object) -> None:
+        worker = self.sender()
+        if isinstance(worker, _VoiceEnvStatusWorker) and self._voice_env_worker is worker:
+            self._voice_env_worker = None
+        if int(request_id) != int(self._voice_env_seq):
+            return
+        if not isinstance(facts_obj, Mapping):
+            return
+        facts = dict(facts_obj)
+        if facts.get("error"):
+            self.voicelab_status_badge.setText("说话声音 · 检查未完成")
+            self.voicelab_status_badge.setToolTip("检查语音环境时遇到问题，请点「重新检查 / 修复」重试。")
+            self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
+            _set_hint(
+                self.tts_device_status_label,
+                "检查语音环境时遇到问题，请点「重新检查 / 修复」重试。",
+                str(facts.get("error") or ""),
+            )
+            return
+        self._last_voice_env_facts = facts
+        try:
+            status = self._refresh_voicelab_status(facts=facts)
+            self._refresh_tts_device_hint(facts=facts)
+        except RuntimeError:
+            return
+        selected_tier = str(facts.get("tier") or "").strip().lower()
+        if facts.get("tier_ready") is not None and selected_tier:
+            self._finish_tier_switch_check(selected_tier, facts, status)
+
+    def wait_for_voice_environment_refresh(self, timeout_ms: int = 3000) -> bool:
+        """Process events until the in-flight voice environment probe finishes (tests)."""
+        import time as _time
+
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        deadline = _time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+        while _time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            worker = self._voice_env_worker
+            if worker is None:
+                if app is not None:
+                    app.processEvents()
+                return True
+            if not worker.isRunning():
+                if app is not None:
+                    app.processEvents()
+                if self._voice_env_worker is None:
+                    return True
+            _time.sleep(0.01)
+        return self._voice_env_worker is None
+
+    def _refresh_voicelab_status(
+        self,
+        runtime_dir: str | None = None,
+        *,
+        facts: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        selected_tier = str(self.tts_tier_combo.currentData() or "low").strip().lower()
+        if facts is None:
+            self._stop_voice_env_worker()
+            self._voice_env_seq += 1
+            data_dir: Any = None
+            data_dir_fn = getattr(self, "_voice_data_dir", None)
+            if callable(data_dir_fn):
+                with contextlib.suppress(Exception):
+                    data_dir = data_dir_fn()
+            facts = _compute_voice_env_facts(
+                data_dir=data_dir,
+                audio_config=self._config.audio,
+                runtime_dir=(runtime_dir if runtime_dir is not None else self._config.audio.tts_runtime_dir),
+                tier=selected_tier,
+                check_python_deps=False,
+                need_device_hint=False,
+                hardware_report=getattr(self, "_hardware_report", None),
+            )
+        target = (
+            runtime_dir
+            if runtime_dir is not None
+            else str(facts.get("runtime_dir") or self._config.audio.tts_runtime_dir)
+        )
+        gate_obj = facts.get("gate")
+        gate = dict(gate_obj) if isinstance(gate_obj, Mapping) else self._voice_runtime_probe_gate(target)
         if gate.get("blocked"):
-            hint, is_private_py = self._gate_hint_and_kind(gate)
+            is_private_py = is_private_python_gate(gate)
             tier_name = {
                 "low": "低档语音",
                 "medium": "中档语音",
                 "high": "高档语音",
                 "xhigh": "超高档语音",
             }.get(selected_tier, "语音引擎")
-            badge_suffix = "未就绪（需修复环境）" if is_private_py else "未就绪（需迁移）"
-            btn_label = "重新检查 / 修复环境" if is_private_py else "重新检查 / 迁移提示"
+            badge_suffix = voice_gate_badge_label(gate)
+            btn_label = "重新检查 / 修复环境" if is_private_py else "检查数据目录 / 迁移"
             self.voicelab_status_badge.setText(f"说话声音 · {tier_name}：{badge_suffix}")
-            self.voicelab_status_badge.setToolTip(hint)
+            self.voicelab_status_badge.setToolTip(voice_gate_tooltip(gate))
             self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
             self.voicelab_install_btn.setText(btn_label)
-            return {
-                "ready": False,
-                "blocked": True,
-                "blocked_reason": str(gate.get("blocked_reason") or ""),
-                "migration_hint": str(gate.get("migration_hint") or "").strip(),
-                "repair_hint": str(gate.get("repair_hint") or "").strip(),
-                "hint_zh": hint,
-                "reason_zh": hint,
-                "summary_zh": hint,
-                "path": str(gate.get("path") or ""),
-            }
+            blocked_status = voice_gate_blocked_status(gate)
+            blocked_status["detail_zh"] = voice_gate_technical_detail(gate)
+            return blocked_status
         from openvts_live.tts.engine import (
             SUPPORTED_TTS_LANGUAGES,
             UNSUPPORTED_JP_TTS_MESSAGE,
@@ -2526,21 +2938,15 @@ class SettingsDialog(QDialog):
         )
         self.voicelab_status_badge.setToolTip("")
         if selected_tier == "xhigh":
-            req_backend = (
-                str(getattr(ac, "tts_indextts25_backend", "cpu") or "cpu")
-                .strip()
-                .lower()
-                or "cpu"
-            )
-            try:
-                idx_status = dict(indextts25_runtime_status(target, backend=req_backend))
-                dep_diag = diagnose_indextts25_private_deps(target, backend=req_backend)
-                idx_status["deps"] = dep_diag
-            except Exception:
-                idx_status = {"ready": False, "status": "missing"}
+            idx_fact = facts.get("idx_status")
+            idx_status = dict(idx_fact) if isinstance(idx_fact, Mapping) else {"ready": False, "status": "missing"}
             overall = str(idx_status.get("status") or "missing").strip().lower()
             reasons = [str(r) for r in (idx_status.get("reasons") or ()) if str(r).strip()]
             xhigh_assets_ready = bool(overall == "pass" and idx_status.get("ready"))
+            xhigh_tooltip = (
+                "IndexTTS 2.5 Q8_0 · 本地 CPU 运行（分段输出，单条约 20–30 秒）；"
+                "仅支持中/英文；使用前请确认模型许可。"
+            )
             if xhigh_assets_ready and not language_supported:
                 badge_lang_suffix = (
                     "日语（JP）暂不支持"
@@ -2548,12 +2954,12 @@ class SettingsDialog(QDialog):
                     else f"语言（{tts_lang}）暂不支持"
                 )
                 tip = (
-                    "中/英文超高档模型资产已具备；0.7.8 暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
+                    "超高档语音已安装，但当前版本暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
                     if jp_unsupported
-                    else f"中/英文超高档模型资产已具备；{lang_error_zh}"
+                    else f"超高档语音已安装；{lang_error_zh}"
                 )
                 self.voicelab_status_badge.setText(
-                    f"说话声音 · 超高档语音（IndexTTS 2.5 Q8_0）：{badge_lang_suffix}"
+                    f"说话声音 · 超高档语音：{badge_lang_suffix}"
                 )
                 self.voicelab_status_badge.setToolTip(tip)
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
@@ -2561,38 +2967,40 @@ class SettingsDialog(QDialog):
                 idx_status["status"] = "unsupported_language"
                 idx_status["summary_zh"] = tip
             elif xhigh_assets_ready:
-                self.voicelab_status_badge.setText(
-                    "说话声音 · 超高档语音（IndexTTS 2.5 Q8_0 · CPU）：已就绪"
-                )
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：已就绪")
+                self.voicelab_status_badge.setToolTip(xhigh_tooltip)
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             elif overall == "unverified":
                 tip_parts = list(reasons)
                 if lang_error_zh:
                     tip_parts.append(lang_error_zh)
-                self.voicelab_status_badge.setText(
-                    "说话声音 · 超高档语音（IndexTTS 2.5 Q8_0）：未验证（Vulkan 候选）"
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：显卡加速未验证")
+                self.voicelab_status_badge.setToolTip(
+                    "当前建议使用 CPU 运行。" + ("；" + "；".join(tip_parts) if tip_parts else "")
                 )
-                self.voicelab_status_badge.setToolTip("；".join(tip_parts))
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             elif overall == "degraded":
                 tip_parts = list(reasons)
                 if lang_error_zh:
                     tip_parts.append(lang_error_zh)
-                self.voicelab_status_badge.setText(
-                    "说话声音 · 超高档语音（IndexTTS 2.5 Q8_0）：降级（需检查私有依赖）"
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：需要修复")
+                self.voicelab_status_badge.setToolTip(
+                    "请点「重新检查 / 修复」" + ("；" + "；".join(tip_parts) if tip_parts else "")
                 )
-                self.voicelab_status_badge.setToolTip("；".join(tip_parts))
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
-                hint = str(idx_status.get("summary_zh") or "尚未安装").strip()
                 tip_parts = list(reasons)
                 if lang_error_zh:
                     tip_parts.append(lang_error_zh)
-                self.voicelab_status_badge.setText(f"说话声音 · 超高档语音：{hint}")
-                self.voicelab_status_badge.setToolTip("；".join(tip_parts))
+                self.voicelab_status_badge.setText("说话声音 · 超高档语音：尚未安装")
+                self.voicelab_status_badge.setToolTip(
+                    "超高档语音（IndexTTS 2.5 Q8_0）尚未安装。"
+                    "点击下方按钮确认许可后，可在线安装或离线导入。"
+                    + ("；" + "；".join(tip_parts) if tip_parts else "")
+                )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_install_btn.setText("安装 / 导入超高档语音")
             idx_status["assets_ready"] = xhigh_assets_ready
@@ -2606,26 +3014,10 @@ class SettingsDialog(QDialog):
                 self.gsv_advanced_group.setVisible(False)
             return idx_status
 
-        from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
-        from openvts_live.storage.gpt_sovits_assets import gpt_sovits_runtime_status
-
-        try:
-            gsv_st = gpt_sovits_runtime_status(
-                target,
-                model_dir=getattr(ac, "tts_gpt_sovits_model_dir", None),
-                offline_dir=getattr(ac, "tts_gpt_sovits_offline_dir", None),
-                code_dir=getattr(ac, "tts_gpt_sovits_code_dir", None),
-                python_exe=getattr(ac, "tts_gpt_sovits_python_exe", None),
-                pydeps_dir=getattr(ac, "tts_gpt_sovits_pydeps_dir", None),
-                verify_sha256=False,
-                check_python_deps=True,
-            )
-        except Exception:
-            gsv_st = {"ready": False}
-        try:
-            c3_st = dict(cosyvoice3_runtime_status(target))
-        except Exception:
-            c3_st = {"ready": False}
+        gsv_fact = facts.get("gsv_st")
+        gsv_st = dict(gsv_fact) if isinstance(gsv_fact, Mapping) else {"ready": False}
+        c3_fact = facts.get("c3_st")
+        c3_st = dict(c3_fact) if isinstance(c3_fact, Mapping) else {"ready": False}
         gsv_ready = bool(gsv_st.get("ready"))
         gsv_be = str(getattr(ac, "tts_gpt_sovits_gpu_backend", "auto") or "auto").upper()
         cosy3_ready = bool(c3_st.get("ready"))
@@ -2637,9 +3029,10 @@ class SettingsDialog(QDialog):
             gsv_ret.setdefault("engine", "gpt_sovits_v2proplus")
             if not gsv_ready:
                 base_tip = str(gsv_st.get("reason_zh") or "").strip()
-                tip = f"{base_tip}；{lang_error_zh}" if (base_tip and lang_error_zh) else (base_tip or lang_error_zh)
+                detail = f"{base_tip}；{lang_error_zh}" if (base_tip and lang_error_zh) else (base_tip or lang_error_zh)
+                tip = "中档语音（GPT-SoVITS v2ProPlus）尚未就绪。" + (f"\n{detail}" if detail else "")
                 self.voicelab_status_badge.setText(
-                    "说话声音 · 中档语音（GPT-SoVITS v2ProPlus GPU FP32）：尚未就绪"
+                    "说话声音 · 中档语音：尚未就绪"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(tip)
@@ -2651,12 +3044,12 @@ class SettingsDialog(QDialog):
                     else f"语言（{tts_lang}）暂不支持"
                 )
                 tip = (
-                    "中/英文中档模型资产已具备；0.7.8 暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
+                    "中档语音已安装，但当前版本暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
                     if jp_unsupported
-                    else f"中/英文中档模型资产已具备；{lang_error_zh}"
+                    else f"中档语音已安装；{lang_error_zh}"
                 )
                 self.voicelab_status_badge.setText(
-                    f"说话声音 · 中档语音（GPT-SoVITS v2ProPlus）：{badge_lang_suffix}"
+                    f"说话声音 · 中档语音：{badge_lang_suffix}"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(tip)
@@ -2664,11 +3057,12 @@ class SettingsDialog(QDialog):
                 gsv_ret["status"] = "unsupported_language"
                 gsv_ret["summary_zh"] = tip
             else:
-                self.voicelab_status_badge.setText(
-                    f"说话声音 · 中档语音（GPT-SoVITS v2ProPlus · {gsv_be} FP32）：已就绪"
-                )
+                self.voicelab_status_badge.setText("说话声音 · 中档语音：已就绪")
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
-                self.voicelab_status_badge.setToolTip(str(gsv_st.get("reason_zh") or ""))
+                self.voicelab_status_badge.setToolTip(
+                    f"GPT-SoVITS v2ProPlus（{gsv_be}，实时显卡加速；不可用时回退 CPU）"
+                    + (f"\n{gsv_st.get('reason_zh')}" if str(gsv_st.get("reason_zh") or "").strip() else "")
+                )
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             gsv_ret["assets_ready"] = gsv_ready
             gsv_ret["dependency_ready"] = gsv_ready
@@ -2688,20 +3082,18 @@ class SettingsDialog(QDialog):
                     else f"语言（{tts_lang}）暂不支持"
                 )
                 high_summary_zh = (
-                    "中/英文高档模型资产已具备；0.7.8 暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
+                    "高档语音已安装，但当前版本暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
                     if jp_unsupported
-                    else f"中/英文高档模型资产已具备；{lang_error_zh}"
+                    else f"高档语音已安装；{lang_error_zh}"
                 )
                 self.voicelab_status_badge.setText(
-                    f"说话声音 · 高档语音（CosyVoice3 量化版）：{badge_lang_suffix}"
+                    f"说话声音 · 高档语音：{badge_lang_suffix}"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(high_summary_zh)
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             elif cosy3_ready:
-                self.voicelab_status_badge.setText(
-                    f"说话声音 · 高档语音（CosyVoice3 量化版 · {c3_be}）：已就绪"
-                )
+                self.voicelab_status_badge.setText("说话声音 · 高档语音：已就绪")
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
                 gsv_note = (
                     "多轨/内置音色捏声（GPT-SoVITS v2ProPlus）已就绪。"
@@ -2709,16 +3101,18 @@ class SettingsDialog(QDialog):
                     else "如需多轨/内置音色捏声，请另装标准档 GPT-SoVITS v2ProPlus。"
                 )
                 self.voicelab_status_badge.setToolTip(
+                    f"CosyVoice3-0.5B-2512 量化版（{c3_be} 后端）。"
                     f"中/英文定稿 24 kHz 参考音或单条 WAV 可直接使用。{gsv_note}"
                 )
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
                 base_tip = (
-                    "点击「安装高档语音」下载 CosyVoice3 量化版（约 0.9 GB，支持断点续传，仅支持中/英文）。"
+                    "点击「安装高档语音」下载约 0.9 GB 组件"
+                    "（CosyVoice3-0.5B-2512 量化版，支持断点续传，仅支持中/英文）。"
                 )
                 tip = f"{base_tip} {lang_error_zh}" if lang_error_zh else base_tip
                 self.voicelab_status_badge.setText(
-                    "说话声音 · 高档语音（CosyVoice3 量化版）：尚未安装"
+                    "说话声音 · 高档语音：尚未安装"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(tip)
@@ -2749,12 +3143,12 @@ class SettingsDialog(QDialog):
                     else f"语言（{tts_lang}）暂不支持"
                 )
                 tip = (
-                    "中/英文标准档模型资产已具备；0.7.8 暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
+                    "标准档语音已安装，但当前版本暂不开放日语（JP）语音合成，请将语言切换为中文（ZH）或英语（EN）。"
                     if jp_unsupported
-                    else f"中/英文标准档模型资产已具备；{lang_error_zh}"
+                    else f"标准档语音已安装；{lang_error_zh}"
                 )
                 self.voicelab_status_badge.setText(
-                    f"说话声音 · 标准档语音（GPT-SoVITS v2ProPlus）：{badge_lang_suffix}"
+                    f"说话声音 · 标准档语音：{badge_lang_suffix}"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(tip)
@@ -2762,17 +3156,19 @@ class SettingsDialog(QDialog):
                 gsv_ret["status"] = "unsupported_language"
                 gsv_ret["summary_zh"] = tip
             elif gsv_ready:
-                self.voicelab_status_badge.setText(
-                    "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）：已就绪"
-                )
+                self.voicelab_status_badge.setText("说话声音 · 标准档语音：已就绪")
                 self.voicelab_status_badge.setStyleSheet(READY_BADGE_STYLE)
-                self.voicelab_status_badge.setToolTip(str(gsv_st.get("reason_zh") or ""))
+                self.voicelab_status_badge.setToolTip(
+                    "GPT-SoVITS v2ProPlus（CPU 运行，约 20–30 秒一条）"
+                    + (f"\n{gsv_st.get('reason_zh')}" if str(gsv_st.get("reason_zh") or "").strip() else "")
+                )
                 self.voicelab_install_btn.setText("重新检查 / 修复")
             else:
                 base_tip = str(gsv_st.get("reason_zh") or "").strip()
-                tip = f"{base_tip}；{lang_error_zh}" if (base_tip and lang_error_zh) else (base_tip or lang_error_zh)
+                detail = f"{base_tip}；{lang_error_zh}" if (base_tip and lang_error_zh) else (base_tip or lang_error_zh)
+                tip = "标准档语音（GPT-SoVITS v2ProPlus）尚未就绪。" + (f"\n{detail}" if detail else "")
                 self.voicelab_status_badge.setText(
-                    "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）：尚未就绪"
+                    "说话声音 · 标准档语音：尚未就绪"
                 )
                 self.voicelab_status_badge.setStyleSheet(MISSING_BADGE_STYLE)
                 self.voicelab_status_badge.setToolTip(tip)
@@ -2792,8 +3188,9 @@ class SettingsDialog(QDialog):
         if gate.get("blocked"):
             hint, _is_private_py = self._gate_hint_and_kind(gate)
             self._refresh_voicelab_status()
-            self._refresh_tts_device_hint()
+            self.schedule_voice_environment_refresh()
             self.voicelab_progress_label.setText(hint)
+            self.voicelab_progress_label.setToolTip(voice_gate_tooltip(gate))
             self.voicelab_progress_label.setVisible(True)
             self.voicelab_progress_bar.setVisible(False)
             self.voicelab_cancel_btn.setVisible(False)
@@ -2815,7 +3212,7 @@ class SettingsDialog(QDialog):
                 if isinstance(status, dict)
                 else ""
             ) or (
-                "当前版本（0.7.8）暂不开放日语（JP）语音合成，"
+                "当前版本暂不开放日语（JP）语音合成，"
                 "请将上方「输出语言」切换为中文（ZH）或英语（EN）。"
             )
             self.voicelab_progress_label.setText(lang_msg)
@@ -2857,8 +3254,9 @@ class SettingsDialog(QDialog):
         if gate.get("blocked"):
             hint, _is_private_py = self._gate_hint_and_kind(gate)
             self._refresh_voicelab_status()
-            self._refresh_tts_device_hint()
+            self.schedule_voice_environment_refresh()
             self.voicelab_progress_label.setText(hint)
+            self.voicelab_progress_label.setToolTip(voice_gate_tooltip(gate))
             self.voicelab_progress_label.setVisible(True)
             self.voicelab_progress_bar.setVisible(False)
             self.voicelab_cancel_btn.setVisible(False)
@@ -2870,7 +3268,7 @@ class SettingsDialog(QDialog):
             or bool(pre_status.get("jp_unsupported", False))
         ):
             lang_msg = str(pre_status.get("language_error_zh") or "").strip() or (
-                "当前版本（0.7.8）暂不开放日语（JP）语音合成，"
+                "当前版本暂不开放日语（JP）语音合成，"
                 "请将上方「输出语言」切换为中文（ZH）或英语（EN）。"
             )
             self.voicelab_progress_label.setText(lang_msg)
@@ -2953,7 +3351,7 @@ class SettingsDialog(QDialog):
             self.voicelab_progress_label.setText(msg)
             self.voicelab_progress_label.setVisible(True)
         self._refresh_voicelab_status()
-        self._refresh_tts_device_hint()
+        self.schedule_voice_environment_refresh()
 
     def _on_voicelab_cancel_clicked(self) -> None:
         if self._voicelab_worker is not None:
@@ -3009,7 +3407,7 @@ class SettingsDialog(QDialog):
 
         invalidate_gpu_runtime_cache()
         self._refresh_voicelab_status()
-        self._refresh_tts_device_hint()
+        self.schedule_voice_environment_refresh()
         if data.get("success"):
             done_msg = str(data.get("message_zh") or "语音引擎已就绪，保存设置后立即生效。")
             self.voicelab_progress_label.setText(done_msg)
@@ -3048,8 +3446,7 @@ class SettingsDialog(QDialog):
             worker.progress.disconnect(self._on_voicelab_progress)
         with contextlib.suppress(RuntimeError, TypeError):
             worker.completed.disconnect(self._on_voicelab_completed)
-        if worker.isRunning():
-            worker.wait(800)
+        with contextlib.suppress(RuntimeError):
             if worker.isRunning():
                 worker.setParent(None)
                 _ACTIVE_VOICELAB_WORKERS.add(worker)
@@ -3209,8 +3606,7 @@ class SettingsDialog(QDialog):
         worker.request_cancel()
         with contextlib.suppress(RuntimeError, TypeError):
             worker.completed.disconnect(self._apply_ping_result)
-        if worker.isRunning():
-            worker.wait(500)
+        with contextlib.suppress(RuntimeError):
             if worker.isRunning():
                 worker.setParent(None)
                 _ACTIVE_PING_WORKERS.add(worker)
@@ -3249,11 +3645,13 @@ class SettingsDialog(QDialog):
     def done(self, result: int) -> None:
         if not self._confirm_close_during_install():
             return
+        self._voice_env_closing = True
         self._clear_section_highlight()
+        self._stop_voice_env_worker()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
         self._stop_audio_devices_worker()
-        self.voice_pack_panel.shutdown_worker()
+        self.voice_pack_panel.shutdown_worker(wait_ms=0)
         if result != int(QDialog.DialogCode.Accepted) and self._vts_controller is not None:
             clear_fn = getattr(self._vts_controller, "clear_attention_gaze", None)
             if callable(clear_fn):
@@ -3264,11 +3662,13 @@ class SettingsDialog(QDialog):
         if not self._confirm_close_during_install():
             event.ignore()
             return
+        self._voice_env_closing = True
         self._clear_section_highlight()
+        self._stop_voice_env_worker()
         self._stop_ping_worker()
         self._stop_voicelab_worker()
         self._stop_audio_devices_worker()
-        self.voice_pack_panel.shutdown_worker()
+        self.voice_pack_panel.shutdown_worker(wait_ms=0)
         if self._vts_controller is not None:
             clear_fn = getattr(self._vts_controller, "clear_attention_gaze", None)
             if callable(clear_fn):
