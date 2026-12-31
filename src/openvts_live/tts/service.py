@@ -1238,6 +1238,7 @@ class TTSService:
         loop = asyncio.get_running_loop()
         # Bounded handoff queue keeps backpressure tight without blocking the event loop.
         bridge_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=2)
+        space_evt = asyncio.Event()
         stop_evt = prepared.stream_stop_event
         gen_token = req.generation
 
@@ -1252,7 +1253,9 @@ class TTSService:
         def _push(kind: str, val: Any) -> bool:
             while not _is_cancelled():
                 fut = asyncio.run_coroutine_threadsafe(
-                    self._bounded_bridge_put(bridge_q, (kind, val), prepared),
+                    self._bounded_bridge_put(
+                        bridge_q, (kind, val), prepared, space_evt=space_evt
+                    ),
                     loop,
                 )
                 try:
@@ -1364,6 +1367,7 @@ class TTSService:
         try:
             while not _is_cancelled():
                 kind, val = await bridge_q.get()
+                space_evt.set()
                 if kind == "err":
                     raise val
                 if kind == "done":
@@ -1401,6 +1405,7 @@ class TTSService:
                 if val_final:
                     break
         finally:
+            space_evt.set()
             if _is_cancelled():
                 stop_evt.set()
             # Bounded serial cleanup so the next utterance does not race a winding-down stream.
@@ -1415,13 +1420,22 @@ class TTSService:
         bridge_q: asyncio.Queue[tuple[str, Any]],
         item: tuple[str, Any],
         prepared: _PreparedUtterance,
+        space_evt: asyncio.Event | None = None,
     ) -> bool:
         while not prepared.stop_event.is_set() and not self._closing:
+            if space_evt is not None:
+                space_evt.clear()
             try:
                 bridge_q.put_nowait(item)
                 return True
             except asyncio.QueueFull:
-                await asyncio.sleep(0.01)
+                if space_evt is not None:
+                    try:
+                        await asyncio.wait_for(space_evt.wait(), timeout=0.05)
+                    except TimeoutError:
+                        continue
+                else:
+                    await asyncio.sleep(0.01)
         return False
 
     async def _stream_chunk_to_queue(

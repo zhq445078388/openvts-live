@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
-import io
 import json
 import math
 import os
@@ -62,6 +61,93 @@ DEFAULT_CHUNK_LENGTH = 16
 DEFAULT_OVERLAP_LENGTH = 2
 DEFAULT_SOLA_SEARCH_LEN = 320
 DEFAULT_SEED = 42
+DEFAULT_SEMANTIC_HISTORY_WINDOW = 40
+_WEIGHT_VERIFY_CACHE_NAME = ".weights_verified_cache.json"
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_gsv_force_fp32() -> bool:
+    for key in ("OPENVTS_GSV_FORCE_FP32", "OPENVTS_GPT_SOVITS_FORCE_FP32"):
+        if str(os.environ.get(key) or "").strip().lower() in _TRUTHY_ENV:
+            return True
+    return False
+
+
+def _is_bad_audio_output(wav: np.ndarray, *, check_silence: bool = True) -> tuple[bool, str]:
+    """Detect NaN/Inf or abnormal all-silence output (for FP16 -> FP32 safety fallback)."""
+    if wav.size == 0:
+        return False, ""
+    if not np.all(np.isfinite(wav)):
+        return True, "nan_or_inf"
+    if check_silence and wav.size >= 1600 and float(np.max(np.abs(wav))) < 1e-5:
+        return True, "abnormal_silence"
+    return False, ""
+
+
+def _verify_weights_with_fast_cache(
+    weights_dir: Path,
+    *,
+    verify_sha256: bool = True,
+) -> dict[str, Any]:
+    """Verify pinned v2ProPlus weights with a portable relative-path (size, mtime_ns) fast cache."""
+    force_full = str(os.environ.get("OPENVTS_GSV_FORCE_FULL_SHA256") or "").strip().lower() in _TRUTHY_ENV
+    cache_path = weights_dir / _WEIGHT_VERIFY_CACHE_NAME
+
+    if verify_sha256 and not force_full and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            entries = cached.get("files") if isinstance(cached, dict) else None
+            if isinstance(entries, dict):
+                digests: dict[str, str] = {}
+                all_match = True
+                for rel_path, (exp_size, exp_sha) in PINNED_V2PROPLUS_WEIGHTS.items():
+                    fp = weights_dir / rel_path
+                    if not fp.is_file():
+                        all_match = False
+                        break
+                    st = fp.stat()
+                    rec = entries.get(rel_path)
+                    if (
+                        not isinstance(rec, dict)
+                        or int(st.st_size) != int(exp_size)
+                        or int(rec.get("size", -1)) != int(st.st_size)
+                        or int(rec.get("mtime_ns", -1)) != int(st.st_mtime_ns)
+                        or str(rec.get("sha256", "")).lower() != str(exp_sha).lower()
+                    ):
+                        all_match = False
+                        break
+                    digests[rel_path] = str(exp_sha).lower()
+                if all_match:
+                    fast_report = verify_gpt_sovits_weights(weights_dir, verify_sha256=False)
+                    if fast_report.get("ok"):
+                        fast_report["digests"] = digests
+                        fast_report["fast_cache_hit"] = True
+                        return fast_report
+        except Exception:
+            pass
+
+    report = verify_gpt_sovits_weights(weights_dir, verify_sha256=verify_sha256)
+    if report.get("ok") and verify_sha256:
+        # Persist strictly relative paths + (size, mtime_ns, sha256) for portable installs.
+        files_meta: dict[str, dict[str, Any]] = {}
+        for rel_path, (_exp_size, exp_sha) in PINNED_V2PROPLUS_WEIGHTS.items():
+            fp = weights_dir / rel_path
+            if fp.is_file():
+                with contextlib.suppress(OSError):
+                    st = fp.stat()
+                    files_meta[rel_path] = {
+                        "size": int(st.st_size),
+                        "mtime_ns": int(st.st_mtime_ns),
+                        "sha256": str((report.get("digests") or {}).get(rel_path) or exp_sha).lower(),
+                    }
+        with contextlib.suppress(OSError):
+            tmp_path = cache_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps({"schema": 1, "files": files_meta}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            tmp_path.replace(cache_path)
+    return report
 
 
 def validate_and_normalize_weights(weights: Sequence[float]) -> tuple[list[int], list[float]]:
@@ -131,7 +217,7 @@ def blend_ge_arrays(
     # Extract each active track once; sort terms by (weight, flat hash) for
     # order-independent float64 accumulation so A:B=1:2 == B:A=2:1 bit-identically.
     weighted_terms: list[tuple[float, bytes, np.ndarray]] = []
-    for pos, alpha in zip(active_pos, norm_w):
+    for pos, alpha in zip(active_pos, norm_w, strict=True):
         g64 = _extract_track(tracks[pos])
         g32 = np.ascontiguousarray(g64, dtype=np.float32)
         extracted_by_pos[pos] = g32
@@ -267,16 +353,20 @@ def probe_gpt_sovits_gpu_device(
     *,
     torch_module: Any | None = None,
     directml_module: Any | None = None,
+    force_fp32: bool | None = None,
 ) -> dict[str, Any]:
     """Run a real operator micro-probe (Conv1d + ConvTranspose1d + Linear + SDPA).
 
     Never claims GPU readiness solely from ``torch.cuda.is_available()`` or DXGI
-    enumeration. Returns an explicit audit dictionary; on any failure or CPU-only
+    enumeration. Returns an explicit audit dictionary; on NVIDIA CUDA and AMD
+    ROCm/HIP, probes FP16 first (unless ``force_fp32`` / ``OPENVTS_GSV_FORCE_FP32=1``)
+    and falls back cleanly to GPU FP32 if FP16 fails. On any failure or CPU-only
     request, returns ``actual_backend="cpu"``, ``actual_device="cpu"``,
     ``precision="fp32"`` (CPU FP16 is strictly forbidden).
     """
     req_dev = str(requested_device or "cpu").strip().lower()
     req_be = str(requested_backend or "auto").strip().lower()
+    eff_force_fp32 = _is_gsv_force_fp32() if force_fp32 is None else bool(force_fp32)
 
     if req_dev == "cpu" or req_be == "cpu":
         return {
@@ -286,6 +376,8 @@ def probe_gpt_sovits_gpu_device(
             "actual_device": "cpu",
             "actual_device_name": "CPU",
             "precision": "fp32",
+            "fp16_probe_passed": False,
+            "fp16_fallback_reason": "",
             "used_cpu_fallback": False,
             "fallback_reason": "",
             "probe_passed": True,
@@ -391,15 +483,42 @@ def probe_gpt_sovits_gpu_device(
             errors.append("torch-directml 未安装或无可用设备")
 
     for backend_name, dev_obj, dev_name in candidates:
-        sdpa_cfg = (
-            configure_rocm_sdpa_if_needed(torch_mod, dev_obj)
-            if backend_name == "rocm"
-            else {"applied": False, "sdpa_backend": "default", "gpu_arch": ""}
-        )
+        if backend_name == "rocm":
+            os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+            sdpa_cfg = configure_rocm_sdpa_if_needed(torch_mod, dev_obj)
+        else:
+            sdpa_cfg = {"applied": False, "sdpa_backend": "default", "gpu_arch": ""}
+
+        use_math_sdpa = bool(sdpa_cfg["applied"])
+        fp16_dtype = getattr(torch_mod, "float16", None)
+        fp16_err = ""
+        if backend_name in ("cuda", "rocm") and not eff_force_fp32 and fp16_dtype is not None:
+            fp16_ok, fp16_err = _run_op_probe(
+                dev_obj, fp16_dtype, use_math_sdpa=use_math_sdpa
+            )
+            if fp16_ok:
+                return {
+                    "requested_device": req_dev,
+                    "requested_backend": req_be,
+                    "actual_backend": backend_name,
+                    "actual_device": str(dev_obj),
+                    "actual_device_name": dev_name,
+                    "gpu_arch": str(sdpa_cfg.get("gpu_arch") or ""),
+                    "sdpa_backend": str(sdpa_cfg.get("sdpa_backend") or "default"),
+                    "precision": "fp16",
+                    "fp16_probe_passed": True,
+                    "fp16_fallback_reason": "",
+                    "used_cpu_fallback": False,
+                    "fallback_reason": "",
+                    "probe_passed": True,
+                    "cpu_mixed_ops_detected": False,
+                }
+
         ok, err = _run_op_probe(
-            dev_obj, torch_mod.float32, use_math_sdpa=bool(sdpa_cfg["applied"])
+            dev_obj, torch_mod.float32, use_math_sdpa=use_math_sdpa
         )
         if ok:
+            fp16_reason = "forced_fp32" if eff_force_fp32 else fp16_err
             return {
                 "requested_device": req_dev,
                 "requested_backend": req_be,
@@ -409,6 +528,8 @@ def probe_gpt_sovits_gpu_device(
                 "gpu_arch": str(sdpa_cfg.get("gpu_arch") or ""),
                 "sdpa_backend": str(sdpa_cfg.get("sdpa_backend") or "default"),
                 "precision": "fp32",
+                "fp16_probe_passed": False,
+                "fp16_fallback_reason": fp16_reason,
                 "used_cpu_fallback": False,
                 "fallback_reason": "",
                 "probe_passed": True,
@@ -424,6 +545,8 @@ def probe_gpt_sovits_gpu_device(
         "actual_device": "cpu",
         "actual_device_name": "CPU",
         "precision": "fp32",
+        "fp16_probe_passed": False,
+        "fp16_fallback_reason": "",
         "used_cpu_fallback": True,
         "fallback_reason": reason,
         "probe_passed": False,
@@ -487,6 +610,7 @@ class GptSovitsWorkerHolder:
         self.torch: Any = None
         self.torchaudio: Any = None
         self.device_obj: Any = "cpu"
+        self._sv_device: Any = "cpu"
         self.model_dtype: Any = None
         self.gpu_audit: dict[str, Any] = {}
         self.module_placement: dict[str, dict[str, str]] = {}
@@ -504,14 +628,19 @@ class GptSovitsWorkerHolder:
         self._spectrogram_torch: Any = None
         self._stem_ge_cache: OrderedDict[str, np.ndarray] = OrderedDict()
         self._max_stem_cache = 32
+        self._ge_npz_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._ge_tensor_cache: OrderedDict[str, Any] = OrderedDict()
+        self._max_ge_cache = 32
+        self._sola_window_cache: OrderedDict[tuple[int, str, str], tuple[Any, Any]] = OrderedDict()
+        self._max_sola_cache = 16
 
     def load(self) -> dict[str, Any]:
         t0 = time.perf_counter()
         _install_lean_import_shims(self.code_dir, self.pydeps_dir)
         _install_offline_socket_guard()
 
-        # 1. Verify all 4 weights BEFORE loading any checkpoint.
-        report = verify_gpt_sovits_weights(
+        # 1. Verify all 4 weights BEFORE loading any checkpoint (with portable fast-check cache).
+        report = _verify_weights_with_fast_cache(
             self.weights_dir, verify_sha256=self.verify_sha256
         )
         if not report["ok"]:
@@ -557,7 +686,13 @@ class GptSovitsWorkerHolder:
             if self.gpu_audit["actual_backend"] in ("cuda", "rocm")
             else self._resolve_directml_device()
         )
-        self.model_dtype = torch.float32
+        use_fp16 = (
+            self.gpu_audit.get("actual_backend") in ("cuda", "rocm")
+            and str(self.gpu_audit.get("precision") or "fp32").lower() == "fp16"
+        )
+        self.model_dtype = torch.float16 if use_fp16 else torch.float32
+        prec_tag = "fp16" if use_fp16 else "fp32"
+        dtype_name = "float16" if use_fp16 else "float32"
 
         # 3. Load BERT strictly offline.
         bert_dir = self.weights_dir / "chinese-roberta-wwm-ext-large"
@@ -567,7 +702,9 @@ class GptSovitsWorkerHolder:
             .to(device=self.device_obj, dtype=self.model_dtype)
             .eval()
         )
-        self.load_modes["bert_large"] = f"transformers local_files_only=True fp32 {self.gpu_audit['actual_device']}"
+        self.load_modes["bert_large"] = (
+            f"transformers local_files_only=True {prec_tag} {self.gpu_audit['actual_device']}"
+        )
 
         chinese2_mod = load_chinese2_no_g2pw(self.code_dir / "GPT_SoVITS")
         self.frontend = GptSovitsTextFrontend(
@@ -623,7 +760,7 @@ class GptSovitsWorkerHolder:
         vits_model.load_state_dict(dict_s2["weight"], strict=False)
         self.vits_model = vits_model.to(device=self.device_obj, dtype=self.model_dtype).eval()
 
-        # 6. Load ERes2NetV2 speaker encoder (always kept on CPU FP32 for deterministic fbank extraction).
+        # 6. Load ERes2NetV2 speaker encoder: prefer GPU FP32 when GPU is active, with CPU fallback.
         import kaldi as Kaldi
         from ERes2NetV2 import ERes2NetV2
 
@@ -632,7 +769,25 @@ class GptSovitsWorkerHolder:
         )
         sv_net = ERes2NetV2(baseWidth=24, scale=4, expansion=4)
         sv_net.load_state_dict(sv_state)
-        self.sv_net = sv_net.to(device=torch.device("cpu"), dtype=torch.float32).eval()
+        self._sv_device = torch.device("cpu")
+        if self.gpu_audit.get("actual_backend") in ("cuda", "rocm"):
+            try:
+                sv_gpu = sv_net.to(device=self.device_obj, dtype=torch.float32).eval()
+                with torch.no_grad():
+                    dummy_fb = torch.zeros((1, 64, 80), device=self.device_obj, dtype=torch.float32)
+                    sv_out = sv_gpu.forward3(dummy_fb)
+                    if not bool(torch.isfinite(sv_out).all().item()):
+                        raise RuntimeError("sv_net GPU probe produced NaN/Inf")
+                self.sv_net = sv_gpu
+                self._sv_device = self.device_obj
+            except Exception as sv_exc:
+                sys.stderr.write(
+                    f"[gsv-worker] sv_net GPU placement failed ({sv_exc}); falling back to CPU FP32\n"
+                )
+                self.sv_net = sv_net.to(device=torch.device("cpu"), dtype=torch.float32).eval()
+                self._sv_device = torch.device("cpu")
+        else:
+            self.sv_net = sv_net.to(device=torch.device("cpu"), dtype=torch.float32).eval()
 
         self._Kaldi = Kaldi
         self._commons = commons
@@ -641,18 +796,30 @@ class GptSovitsWorkerHolder:
         assert_no_forbidden_modules_loaded()
 
         self.module_placement = {
-            "bert": {"device": str(self.device_obj), "dtype": "float32"},
-            "t2s": {"device": str(self.device_obj), "dtype": "float32"},
-            "vits": {"device": str(self.device_obj), "dtype": "float32"},
-            "sv": {"device": "cpu", "dtype": "float32"},
+            "bert": {"device": str(self.device_obj), "dtype": dtype_name},
+            "t2s": {"device": str(self.device_obj), "dtype": dtype_name},
+            "vits": {"device": str(self.device_obj), "dtype": dtype_name},
+            "sv": {"device": str(self._sv_device), "dtype": "float32"},
         }
+
+        warmup_sec = 0.0
+        if (
+            self.gpu_audit.get("actual_backend") in ("cuda", "rocm")
+            and str(os.environ.get("OPENVTS_GSV_SKIP_WARMUP") or "").strip().lower() not in _TRUTHY_ENV
+        ):
+            warmup_sec = self._run_gpu_warmup()
+
         return {
             "type": "ready",
             "sample_rate": self.vits_sr,
             "load_sec": round(time.perf_counter() - t0, 3),
+            "warmup_sec": round(warmup_sec, 3),
             "actual_backend": self.gpu_audit["actual_backend"],
             "actual_device": self.gpu_audit["actual_device"],
             "actual_device_name": self.gpu_audit["actual_device_name"],
+            "precision": str(self.gpu_audit.get("precision") or "fp32"),
+            "fp16_probe_passed": bool(self.gpu_audit.get("fp16_probe_passed", False)),
+            "fp16_fallback_reason": str(self.gpu_audit.get("fp16_fallback_reason") or ""),
             "gpu_arch": str(self.gpu_audit.get("gpu_arch") or ""),
             "sdpa_backend": str(self.gpu_audit.get("sdpa_backend") or "default"),
             "used_cpu_fallback": bool(self.gpu_audit["used_cpu_fallback"]),
@@ -661,7 +828,73 @@ class GptSovitsWorkerHolder:
             "cpu_mixed_ops_detected": bool(self.gpu_audit.get("cpu_mixed_ops_detected", False)),
             "weight_digests": self.weight_digests,
             "load_modes": self.load_modes,
+            "supports_ge_cache": True,
         }
+
+    def _downgrade_to_fp32(self, reason: str) -> bool:
+        """Safely downgrade loaded GPU models from FP16 to FP32 on runtime numerical anomaly."""
+        torch = self.torch
+        if torch is None or self.model_dtype != getattr(torch, "float16", None):
+            return False
+        sys.stderr.write(
+            f"[gsv-worker] FP16 runtime anomaly ({reason}); downgrading GPU models to FP32.\n"
+        )
+        self.model_dtype = torch.float32
+        if self.frontend is not None:
+            if getattr(self.frontend, "bert_model", None) is not None:
+                self.frontend.bert_model = self.frontend.bert_model.to(
+                    device=self.device_obj, dtype=torch.float32
+                ).eval()
+            self.frontend.dtype = torch.float32
+        if self.t2s_model is not None:
+            self.t2s_model = self.t2s_model.to(device=self.device_obj, dtype=torch.float32).eval()
+        if self.vits_model is not None:
+            self.vits_model = self.vits_model.to(device=self.device_obj, dtype=torch.float32).eval()
+        self.gpu_audit["precision"] = "fp32"
+        self.gpu_audit["fp16_fallback_reason"] = str(reason)
+        for mod_key in ("bert", "t2s", "vits"):
+            if mod_key in self.module_placement:
+                self.module_placement[mod_key]["dtype"] = "float32"
+        self._ge_tensor_cache.clear()
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "empty_cache", None)):
+            with contextlib.suppress(Exception):
+                cuda_mod.empty_cache()
+        return True
+
+    def _run_gpu_warmup(self) -> float:
+        """Lightweight post-load GPU kernel/MIOpen/allocator warmup (never emits audio)."""
+        torch = self.torch
+        if torch is None or self.vits_model is None:
+            return 0.0
+        tw0 = time.perf_counter()
+        try:
+            with torch.no_grad():
+                dummy_codes = torch.zeros((1, 1, 8), device=self.device_obj, dtype=torch.long)
+                dummy_phones = torch.ones((1, 4), device=self.device_obj, dtype=torch.long)
+                dummy_ge = torch.zeros((1, 1024, 1), device=self.device_obj, dtype=self.model_dtype)
+                wav_warm = self._decode_whole_with_ge(
+                    dummy_codes,
+                    dummy_phones,
+                    dummy_ge,
+                    noise_scale=0.5,
+                    speed=1.0,
+                    seed=DEFAULT_SEED,
+                )
+                bad, bad_reason = _is_bad_audio_output(wav_warm, check_silence=False)
+                if bad and self.model_dtype == getattr(torch, "float16", None):
+                    self._downgrade_to_fp32(f"warmup_{bad_reason}")
+                del dummy_codes, dummy_phones, dummy_ge, wav_warm
+        except Exception as exc:
+            sys.stderr.write(f"[gsv-worker] GPU warmup warning (non-fatal): {exc}\n")
+            if self.model_dtype == getattr(torch, "float16", None):
+                self._downgrade_to_fp32(f"warmup_error:{type(exc).__name__}")
+        finally:
+            cuda_mod = getattr(torch, "cuda", None)
+            if cuda_mod is not None and callable(getattr(cuda_mod, "empty_cache", None)):
+                with contextlib.suppress(Exception):
+                    cuda_mod.empty_cache()
+        return time.perf_counter() - tw0
 
     def _resolve_directml_device(self) -> Any:
         import torch_directml  # type: ignore[import-not-found]
@@ -705,7 +938,7 @@ class GptSovitsWorkerHolder:
         with torch.no_grad():
             fbank = self._Kaldi.fbank(
                 wav16, num_mel_bins=80, sample_frequency=16000, dither=0
-            ).unsqueeze(0)
+            ).unsqueeze(0).to(device=self._sv_device, dtype=torch.float32)
             sv_raw = self.sv_net.forward3(fbank).to(device=self.device_obj, dtype=self.model_dtype)
             spec_dev = spec.to(device=self.device_obj, dtype=self.model_dtype)
             refer_lengths = torch.LongTensor([spec.size(2)]).to(self.device_obj)
@@ -758,10 +991,78 @@ class GptSovitsWorkerHolder:
         }
         return ge_mix, npz_bytes, meta
 
-    def _ge_tensor(self, ge_mix: np.ndarray) -> Any:
+    def resolve_ge_mix(
+        self,
+        *,
+        ge_cache_key: str = "",
+        payload: bytes = b"",
+        tracks: list[Any] | None = None,
+        weights: list[Any] | None = None,
+        recipe_digest: str = "",
+    ) -> tuple[np.ndarray, bool]:
+        """Resolve ge_mix from payload, in-memory worker cache, or raw tracks."""
+        cache_key = str(ge_cache_key or "").strip()
+        if payload:
+            ge_mix, _ge_meta = parse_and_validate_gpt_sovits_ge_npz(payload)
+            if cache_key:
+                self._ge_npz_cache[cache_key] = ge_mix
+                while len(self._ge_npz_cache) > 16:
+                    self._ge_npz_cache.pop(next(iter(self._ge_npz_cache)))
+            return ge_mix, False
+        if cache_key and cache_key in self._ge_npz_cache:
+            ge_mix = self._ge_npz_cache.pop(cache_key)
+            self._ge_npz_cache[cache_key] = ge_mix
+            return ge_mix, True
+        ge_mix, _npz, _meta = self.extract_and_blend_ge(
+            tracks=tracks or [],
+            weights=weights or [],
+            recipe_digest=recipe_digest or ("0" * 64),
+        )
+        if cache_key:
+            self._ge_npz_cache[cache_key] = ge_mix
+            while len(self._ge_npz_cache) > 16:
+                self._ge_npz_cache.pop(next(iter(self._ge_npz_cache)))
+        return ge_mix, False
+
+    def _ge_tensor(self, ge_mix: np.ndarray, *, cache_key: str = "") -> Any:
+        ck = str(cache_key or "").strip()
+        if ck:
+            full_key = f"{ck}:{self.device_obj}:{self.model_dtype}"
+            cached = self._ge_tensor_cache.get(full_key)
+            if cached is not None:
+                return cached
+            tensor = self.torch.from_numpy(np.ascontiguousarray(ge_mix, dtype=np.float32)).to(
+                device=self.device_obj, dtype=self.model_dtype
+            )
+            self._ge_tensor_cache[full_key] = tensor
+            while len(self._ge_tensor_cache) > 16:
+                self._ge_tensor_cache.pop(next(iter(self._ge_tensor_cache)))
+            return tensor
         return self.torch.from_numpy(np.ascontiguousarray(ge_mix, dtype=np.float32)).to(
             device=self.device_obj, dtype=self.model_dtype
         )
+
+    def _get_sola_buffers(self, eff_overlap: int, device: Any, dtype: Any) -> tuple[Any, Any]:
+        cache = getattr(self, "_sola_window_cache", None)
+        if cache is None:
+            cache = {}
+            self._sola_window_cache = cache
+        key = (int(eff_overlap), str(device), str(dtype))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        torch = self.torch
+        window = torch.hann_window(eff_overlap * 2, device=device, dtype=dtype)
+        ones = (
+            torch.ones((1, 1, eff_overlap), device=device, dtype=dtype)
+            if hasattr(torch, "ones")
+            else None
+        )
+        if ones is not None:
+            cache[key] = (window, ones)
+            while len(cache) > 16:
+                cache.pop(next(iter(cache)))
+        return window, ones
 
     def _decode_whole_with_ge(
         self,
@@ -784,12 +1085,13 @@ class GptSovitsWorkerHolder:
             quantized = F.interpolate(
                 quantized, size=int(quantized.shape[-1] * 2), mode="nearest"
             )
+            ge_512 = self.vits_model.ge_to512(ge.transpose(2, 1)).transpose(2, 1)
             _, mean, log_std, y_mask, _, _ = self.vits_model.enc_p(
                 quantized,
                 y_lengths,
                 text_ids,
                 text_lengths,
-                self.vits_model.ge_to512(ge.transpose(2, 1)).transpose(2, 1),
+                ge_512,
                 speed=float(speed),
             )
             noise = torch.randn(mean.shape, dtype=torch.float32, generator=noise_gen).to(
@@ -810,6 +1112,7 @@ class GptSovitsWorkerHolder:
         text_ids: Any,
         ge: Any,
         *,
+        ge_512: Any | None = None,
         noise_scale: float = 0.5,
         speed: float = 1.0,
         result_length: int | None = None,
@@ -831,12 +1134,14 @@ class GptSovitsWorkerHolder:
                     result_length *= 2
                 if padding_length is not None:
                     padding_length *= 2
+            if ge_512 is None:
+                ge_512 = self.vits_model.ge_to512(ge.transpose(2, 1)).transpose(2, 1)
             _, mean, log_std, y_mask, y_feat, y_mask_feat = self.vits_model.enc_p(
                 quantized,
                 y_lengths,
                 text_ids,
                 text_lengths,
-                self.vits_model.ge_to512(ge.transpose(2, 1)).transpose(2, 1),
+                ge_512,
                 speed=float(speed),
                 result_length=result_length,
                 overlap_frames=overlap_frames,
@@ -875,15 +1180,12 @@ class GptSovitsWorkerHolder:
                 continue
             w1 = first[-eff_overlap:]
             w2 = second[: eff_overlap + search_len]
+            window, ones = self._get_sola_buffers(eff_overlap, first.device, first.dtype)
             corr_norm = F.conv1d(w2.view(1, 1, -1), w1.view(1, 1, -1)).view(-1)
-            corr_den = (
-                F.conv1d(w2.view(1, 1, -1) ** 2, torch.ones_like(w1).view(1, 1, -1)).view(-1)
-                + 1e-8
-            )
+            corr_den = F.conv1d(w2.view(1, 1, -1) ** 2, ones).view(-1) + 1e-8
             best = int((corr_norm / corr_den.sqrt()).argmax().item())
             fragments[index] = first[:-eff_overlap]
             second_cut = second[best:].clone()
-            window = torch.hann_window(eff_overlap * 2, device=first.device, dtype=first.dtype)
             second_cut[:eff_overlap] = (
                 window[:eff_overlap] * second_cut[:eff_overlap]
                 + window[eff_overlap:] * w1
@@ -896,6 +1198,7 @@ class GptSovitsWorkerHolder:
         *,
         text: str,
         ge_mix: np.ndarray,
+        ge_cache_key: str = "",
         seed: int = DEFAULT_SEED,
         speed: float = 1.0,
         top_k: int = 15,
@@ -903,6 +1206,7 @@ class GptSovitsWorkerHolder:
         temperature: float = 1.0,
         repetition_penalty: float = 1.35,
         noise_scale: float = 0.5,
+        _fp32_retried: bool = False,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Generate a deterministic 32 kHz rawgain neutral anchor waveform (ref_free=True)."""
         assert self.frontend is not None
@@ -910,30 +1214,64 @@ class GptSovitsWorkerHolder:
         t0 = time.perf_counter()
         phone_ids, bert_feat, norm_text, fe_meta = self.frontend.build_inputs(text)
         _set_seed(torch, int(seed))
-        with torch.no_grad():
-            gen = self.t2s_model.infer_panel_naive(
+        try:
+            with torch.no_grad():
+                gen = self.t2s_model.infer_panel_naive(
+                    phone_ids.unsqueeze(0),
+                    torch.LongTensor([phone_ids.numel()]).to(self.device_obj),
+                    None,
+                    bert_feat.unsqueeze(0),
+                    top_k=int(top_k),
+                    top_p=float(top_p),
+                    temperature=float(temperature),
+                    early_stop_num=50 * 20,
+                    repetition_penalty=float(repetition_penalty),
+                    streaming_mode=False,
+                )
+                y, idx = next(gen)
+                codes = y[:, -idx:].unsqueeze(0) if y.dim() == 2 else y
+            ge_t = self._ge_tensor(ge_mix, cache_key=ge_cache_key)
+            wav32 = self._decode_whole_with_ge(
+                codes,
                 phone_ids.unsqueeze(0),
-                torch.LongTensor([phone_ids.numel()]).to(self.device_obj),
-                None,
-                bert_feat.unsqueeze(0),
-                top_k=int(top_k),
-                top_p=float(top_p),
-                temperature=float(temperature),
-                early_stop_num=50 * 20,
-                repetition_penalty=float(repetition_penalty),
-                streaming_mode=False,
+                ge_t,
+                noise_scale=float(noise_scale),
+                speed=speed,
+                seed=seed,
             )
-            y, idx = next(gen)
-            codes = y[:, -idx:].unsqueeze(0) if y.dim() == 2 else y
-        ge_t = self._ge_tensor(ge_mix)
-        wav32 = self._decode_whole_with_ge(
-            codes,
-            phone_ids.unsqueeze(0),
-            ge_t,
-            noise_scale=float(noise_scale),
-            speed=speed,
-            seed=seed,
-        )
+            bad, reason = _is_bad_audio_output(wav32)
+            if bad and self.precision == "fp16" and not _fp32_retried:
+                self._downgrade_to_fp32(f"anchor_{reason}")
+                return self.synthesize_anchor(
+                    text=text,
+                    ge_mix=ge_mix,
+                    ge_cache_key=ge_cache_key,
+                    seed=seed,
+                    speed=speed,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    noise_scale=noise_scale,
+                    _fp32_retried=True,
+                )
+        except Exception as exc:
+            if self.precision == "fp16" and not _fp32_retried:
+                self._downgrade_to_fp32(f"anchor_error:{type(exc).__name__}: {exc}")
+                return self.synthesize_anchor(
+                    text=text,
+                    ge_mix=ge_mix,
+                    ge_cache_key=ge_cache_key,
+                    seed=seed,
+                    speed=speed,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    noise_scale=noise_scale,
+                    _fp32_retried=True,
+                )
+            raise
         return wav32, {
             "sample_rate": self.vits_sr,
             "norm_text": norm_text,
@@ -945,6 +1283,7 @@ class GptSovitsWorkerHolder:
             "temperature": float(temperature),
             "repetition_penalty": float(repetition_penalty),
             "noise_scale": float(noise_scale),
+            "precision": self.precision,
             "actual_backend": self.gpu_audit["actual_backend"],
             "actual_device": self.gpu_audit["actual_device"],
             "actual_device_name": self.gpu_audit["actual_device_name"],
@@ -952,6 +1291,7 @@ class GptSovitsWorkerHolder:
             "sdpa_backend": str(self.gpu_audit.get("sdpa_backend") or "default"),
             "used_cpu_fallback": bool(self.gpu_audit["used_cpu_fallback"]),
             "fallback_reason": str(self.gpu_audit.get("fallback_reason") or ""),
+            "fp16_fallback_reason": str(self.gpu_audit.get("fp16_fallback_reason") or ""),
             **fe_meta,
         }
 
@@ -960,6 +1300,7 @@ class GptSovitsWorkerHolder:
         *,
         text: str,
         ge_mix: np.ndarray,
+        ge_cache_key: str = "",
         seed: int = DEFAULT_SEED,
         speed: float = 1.0,
         chunk_length: int = DEFAULT_CHUNK_LENGTH,
@@ -971,6 +1312,7 @@ class GptSovitsWorkerHolder:
         noise_scale: float = 0.5,
         cancel_check: Callable[[], bool],
         emit_chunk: Callable[[np.ndarray, dict[str, Any]], None],
+        _fp32_retried: bool = False,
     ) -> dict[str, Any]:
         """True intra-sentence streaming with 3-point cooperative cancellation."""
         assert self.frontend is not None
@@ -990,7 +1332,7 @@ class GptSovitsWorkerHolder:
             )
 
         _set_seed(torch, int(seed))
-        ge_t = self._ge_tensor(ge_mix)
+        ge_t = self._ge_tensor(ge_mix, cache_key=ge_cache_key)
         generator = self.t2s_model.infer_panel_naive(
             phone_ids.unsqueeze(0),
             torch.LongTensor([phone_ids.numel()]).to(self.device_obj),
@@ -1009,8 +1351,12 @@ class GptSovitsWorkerHolder:
             2 if self.vits_model.semantic_frame_rate == "25hz" else 1
         )
         overlap_size = math.ceil(int(overlap_length) * upsample_rate)
+        history_window = max(
+            DEFAULT_SEMANTIC_HISTORY_WINDOW,
+            int(chunk_length) + int(overlap_length) + 16,
+        )
         previous_tokens: list[Any] = []
-        last_audio_chunk = None
+        last_overlap_tail = None
         last_latent = None
         is_first_chunk = True
         total_tokens = 0
@@ -1019,120 +1365,178 @@ class GptSovitsWorkerHolder:
         noise_gen = torch.Generator(device="cpu")
         noise_gen.manual_seed(int(seed))
 
-        with torch.no_grad():
-            for semantic_tokens, is_final in generator:
-                # Cancellation checkpoint 2 (after each T2S chunk)
-                if cancel_check():
-                    cancelled = True
-                    with contextlib.suppress(Exception):
-                        generator.close()
-                    break
-                if semantic_tokens is None and last_audio_chunk is not None:
-                    tail = (
-                        last_audio_chunk[-overlap_size:]
-                        .detach()
-                        .cpu()
-                        .numpy()
-                        .astype(np.float32, copy=True)
-                        if overlap_size > 0
-                        else np.zeros((0,), dtype=np.float32)
-                    )
-                    last_audio_chunk = None
-                    if tail.size > 0 and not cancel_check():
-                        peak = float(np.max(np.abs(tail)))
-                        if peak > 1.0:
-                            tail = (tail / peak).astype(np.float32, copy=False)
-                        emit_chunk(
-                            tail,
-                            {
-                                "chunk_index": chunk_count,
-                                "tokens": 0,
-                                "is_final": True,
-                                "sample_rate": self.vits_sr,
-                                "elapsed_sec": round(time.perf_counter() - t0, 4),
-                            },
+        try:
+            with torch.no_grad():
+                ge_512 = self.vits_model.ge_to512(ge_t.transpose(2, 1)).transpose(2, 1)
+                for semantic_tokens, is_final in generator:
+                    # Cancellation checkpoint 2 (after each T2S chunk)
+                    if cancel_check():
+                        cancelled = True
+                        with contextlib.suppress(Exception):
+                            generator.close()
+                        break
+                    if semantic_tokens is None and last_overlap_tail is not None:
+                        tail = (
+                            last_overlap_tail
+                            .detach()
+                            .cpu()
+                            .numpy()
+                            .astype(np.float32, copy=True)
+                            if overlap_size > 0
+                            else np.zeros((0,), dtype=np.float32)
                         )
-                        chunk_count += 1
-                    break
-                if semantic_tokens is None:
-                    break
+                        last_overlap_tail = None
+                        if tail.size > 0 and not cancel_check():
+                            peak = float(np.max(np.abs(tail)))
+                            if peak > 1.0:
+                                tail = (tail / peak).astype(np.float32, copy=False)
+                            emit_chunk(
+                                tail,
+                                {
+                                    "chunk_index": chunk_count,
+                                    "tokens": 0,
+                                    "is_final": True,
+                                    "sample_rate": self.vits_sr,
+                                    "elapsed_sec": round(time.perf_counter() - t0, 4),
+                                },
+                            )
+                            chunk_count += 1
+                        break
+                    if semantic_tokens is None:
+                        break
 
-                previous_tokens.append(semantic_tokens)
-                accumulated = torch.cat(previous_tokens, dim=-1)
-                new_tokens = int(semantic_tokens.shape[-1])
-                total_tokens += new_tokens
-                overlap_len = int(overlap_length)
-                if not is_first_chunk and new_tokens < 10:
-                    overlap_len = int(overlap_length) + (10 - new_tokens)
-                result_length = new_tokens + overlap_len if not is_first_chunk else None
-                overlap_frames = None
-                if last_latent is not None:
-                    factor = 2 if self.vits_model.semantic_frame_rate == "25hz" else 1
-                    overlap_frames = last_latent[:, :, -overlap_len * factor :]
+                    previous_tokens.append(semantic_tokens)
+                    accumulated = torch.cat(previous_tokens, dim=-1)
+                    new_tokens = int(semantic_tokens.shape[-1])
+                    total_tokens += new_tokens
+                    overlap_len = int(overlap_length)
+                    if not is_first_chunk and new_tokens < 10:
+                        overlap_len = int(overlap_length) + (10 - new_tokens)
+                    keep_len = max(history_window, new_tokens + overlap_len)
+                    if int(accumulated.shape[-1]) > keep_len:
+                        accumulated = accumulated[..., -keep_len:]
+                    previous_tokens = [accumulated]
+                    result_length = new_tokens + overlap_len if not is_first_chunk else None
+                    overlap_frames = None
+                    if last_latent is not None:
+                        factor = 2 if self.vits_model.semantic_frame_rate == "25hz" else 1
+                        overlap_frames = last_latent[:, :, -overlap_len * factor :]
 
-                audio_tensor, latent, _ = self._decode_streaming_with_ge(
-                    accumulated.unsqueeze(0),
-                    phones,
-                    ge_t,
-                    noise_scale=float(noise_scale),
-                    speed=speed,
-                    result_length=result_length,
-                    overlap_frames=overlap_frames,
-                    padding_length=0,
-                    noise_gen=noise_gen,
-                )
-
-                # Cancellation checkpoint 3 (after VITS decode, before emitting frame)
-                if cancel_check():
-                    cancelled = True
-                    with contextlib.suppress(Exception):
-                        generator.close()
-                    break
-
-                audio_chunk = audio_tensor.detach()[0, 0, :]
-                if overlap_len > int(overlap_length):
-                    audio_chunk = audio_chunk[
-                        -int((int(overlap_length) + new_tokens) * upsample_rate) :
-                    ]
-                audio_out = audio_chunk
-                if is_first_chunk and not is_final:
-                    is_first_chunk = False
-                    audio_out = audio_out[:-overlap_size] if overlap_size > 0 else audio_out
-                    last_audio_chunk = audio_chunk
-                elif is_first_chunk and is_final:
-                    is_first_chunk = False
-                    last_audio_chunk = None
-                elif not is_first_chunk and not is_final:
-                    audio_out = self._sola_algorithm([last_audio_chunk, audio_out], overlap_size)
-                    start = max(0, int(last_audio_chunk.shape[0]) - overlap_size)
-                    audio_out = (
-                        audio_out[start:-overlap_size]
-                        if overlap_size > 0
-                        else audio_out[start:]
+                    audio_tensor, latent, _ = self._decode_streaming_with_ge(
+                        accumulated.unsqueeze(0),
+                        phones,
+                        ge_t,
+                        ge_512=ge_512,
+                        noise_scale=float(noise_scale),
+                        speed=speed,
+                        result_length=result_length,
+                        overlap_frames=overlap_frames,
+                        padding_length=0,
+                        noise_gen=noise_gen,
                     )
-                    last_audio_chunk = audio_chunk
-                elif not is_first_chunk and is_final:
-                    audio_out = self._sola_algorithm([last_audio_chunk, audio_out], overlap_size)
-                    start = max(0, int(last_audio_chunk.shape[0]) - overlap_size)
-                    audio_out = audio_out[start:]
-                    last_audio_chunk = None
-                last_latent = latent
 
-                pcm = audio_out.detach().cpu().numpy().astype(np.float32, copy=True)
-                peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
-                if peak > 1.0:
-                    pcm = (pcm / peak).astype(np.float32, copy=False)
-                emit_chunk(
-                    pcm,
-                    {
-                        "chunk_index": chunk_count,
-                        "tokens": new_tokens,
-                        "is_final": bool(is_final),
-                        "sample_rate": self.vits_sr,
-                        "elapsed_sec": round(time.perf_counter() - t0, 4),
-                    },
+                    # Cancellation checkpoint 3 (after VITS decode, before emitting frame)
+                    if cancel_check():
+                        cancelled = True
+                        with contextlib.suppress(Exception):
+                            generator.close()
+                        break
+
+                    audio_chunk = audio_tensor.detach()[0, 0, :]
+                    if overlap_len > int(overlap_length):
+                        audio_chunk = audio_chunk[
+                            -int((int(overlap_length) + new_tokens) * upsample_rate) :
+                        ]
+                    audio_out = audio_chunk
+                    if is_first_chunk and not is_final:
+                        is_first_chunk = False
+                        audio_out = audio_out[:-overlap_size] if overlap_size > 0 else audio_out
+                        last_overlap_tail = (
+                            audio_chunk[-overlap_size:] if overlap_size > 0 else audio_chunk[:0]
+                        )
+                    elif is_first_chunk and is_final:
+                        is_first_chunk = False
+                        last_overlap_tail = None
+                    elif not is_first_chunk and not is_final:
+                        audio_out = self._sola_algorithm(
+                            [last_overlap_tail, audio_out], overlap_size
+                        )
+                        audio_out = audio_out[:-overlap_size] if overlap_size > 0 else audio_out
+                        last_overlap_tail = (
+                            audio_chunk[-overlap_size:] if overlap_size > 0 else audio_chunk[:0]
+                        )
+                    elif not is_first_chunk and is_final:
+                        audio_out = self._sola_algorithm(
+                            [last_overlap_tail, audio_out], overlap_size
+                        )
+                        last_overlap_tail = None
+                    last_latent = latent
+
+                    pcm = audio_out.detach().cpu().numpy().astype(np.float32, copy=True)
+                    bad, reason = _is_bad_audio_output(pcm)
+                    if bad and self.precision == "fp16":
+                        if chunk_count == 0 and not _fp32_retried:
+                            with contextlib.suppress(Exception):
+                                generator.close()
+                            self._downgrade_to_fp32(f"stream_{reason}")
+                            return self.stream_synthesize(
+                                text=text,
+                                ge_mix=ge_mix,
+                                ge_cache_key=ge_cache_key,
+                                seed=seed,
+                                speed=speed,
+                                chunk_length=chunk_length,
+                                overlap_length=overlap_length,
+                                top_k=top_k,
+                                top_p=top_p,
+                                temperature=temperature,
+                                repetition_penalty=repetition_penalty,
+                                noise_scale=noise_scale,
+                                cancel_check=cancel_check,
+                                emit_chunk=emit_chunk,
+                                _fp32_retried=True,
+                            )
+                        self._downgrade_to_fp32(f"stream_late_{reason}")
+                        ge_t = self._ge_tensor(ge_mix, cache_key=ge_cache_key)
+                        ge_512 = self.vits_model.ge_to512(ge_t.transpose(2, 1)).transpose(2, 1)
+                        pcm = np.nan_to_num(pcm, nan=0.0, posinf=0.0, neginf=0.0)
+                    peak = float(np.max(np.abs(pcm))) if pcm.size else 0.0
+                    if peak > 1.0:
+                        pcm = (pcm / peak).astype(np.float32, copy=False)
+                    emit_chunk(
+                        pcm,
+                        {
+                            "chunk_index": chunk_count,
+                            "tokens": new_tokens,
+                            "is_final": bool(is_final),
+                            "sample_rate": self.vits_sr,
+                            "elapsed_sec": round(time.perf_counter() - t0, 4),
+                        },
+                    )
+                    chunk_count += 1
+        except Exception as exc:
+            if getattr(self, "precision", "fp32") == "fp16" and chunk_count == 0 and not _fp32_retried:
+                with contextlib.suppress(Exception):
+                    generator.close()
+                self._downgrade_to_fp32(f"stream_error:{type(exc).__name__}: {exc}")
+                return self.stream_synthesize(
+                    text=text,
+                    ge_mix=ge_mix,
+                    ge_cache_key=ge_cache_key,
+                    seed=seed,
+                    speed=speed,
+                    chunk_length=chunk_length,
+                    overlap_length=overlap_length,
+                    top_k=top_k,
+                    top_p=top_p,
+                    temperature=temperature,
+                    repetition_penalty=repetition_penalty,
+                    noise_scale=noise_scale,
+                    cancel_check=cancel_check,
+                    emit_chunk=emit_chunk,
+                    _fp32_retried=True,
                 )
-                chunk_count += 1
+            raise
 
         return self._done_summary(
             t0=t0,
@@ -1153,6 +1557,7 @@ class GptSovitsWorkerHolder:
         norm_text: str = "",
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        gpu_audit = getattr(self, "gpu_audit", None) or {}
         out = {
             "cancelled": bool(cancelled),
             "t2s_tokens": int(total_tokens),
@@ -1160,12 +1565,14 @@ class GptSovitsWorkerHolder:
             "sample_rate": int(self.vits_sr),
             "elapsed_sec": round(time.perf_counter() - t0, 4),
             "norm_text": norm_text,
-            "actual_backend": self.gpu_audit.get("actual_backend", "cpu"),
-            "actual_device": self.gpu_audit.get("actual_device", "cpu"),
-            "actual_device_name": self.gpu_audit.get("actual_device_name", "CPU"),
-            "used_cpu_fallback": bool(self.gpu_audit.get("used_cpu_fallback", False)),
-            "fallback_reason": str(self.gpu_audit.get("fallback_reason") or ""),
-            "module_placement": self.module_placement,
+            "precision": str(getattr(self, "precision", "fp32")),
+            "actual_backend": gpu_audit.get("actual_backend", "cpu"),
+            "actual_device": gpu_audit.get("actual_device", "cpu"),
+            "actual_device_name": gpu_audit.get("actual_device_name", "CPU"),
+            "used_cpu_fallback": bool(gpu_audit.get("used_cpu_fallback", False)),
+            "fallback_reason": str(gpu_audit.get("fallback_reason") or ""),
+            "fp16_fallback_reason": str(gpu_audit.get("fp16_fallback_reason") or ""),
+            "module_placement": getattr(self, "module_placement", {}),
         }
         if extra:
             out.update(extra)
@@ -1187,12 +1594,10 @@ def main(argv: list[str] | None = None) -> int:
     # and sys.stdout to stderr so library prints (e.g. chinese2.py "pypinyin结果",
     # jieba, transformers, MIOpen) can never corrupt the binary IPC stream.
     out_stream = sys.stdout.buffer
-    owns_out_stream = False
     try:
         raw_out_fd = os.dup(1)
         os.dup2(2, 1)
         out_stream = os.fdopen(raw_out_fd, "wb", buffering=0)
-        owns_out_stream = True
     except Exception:
         out_stream = sys.stdout.buffer
     sys.stdout = sys.stderr
@@ -1272,11 +1677,15 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         "type": "status",
                         "req_id": req_id,
+                        "precision": holder.precision,
                         "actual_backend": holder.gpu_audit.get("actual_backend", "cpu"),
                         "actual_device": holder.gpu_audit.get("actual_device", "cpu"),
                         "actual_device_name": holder.gpu_audit.get("actual_device_name", "CPU"),
                         "used_cpu_fallback": bool(holder.gpu_audit.get("used_cpu_fallback", False)),
                         "fallback_reason": str(holder.gpu_audit.get("fallback_reason") or ""),
+                        "fp16_fallback_reason": str(
+                            holder.gpu_audit.get("fp16_fallback_reason") or ""
+                        ),
                         "module_placement": holder.module_placement,
                         "sample_rate": holder.vits_sr,
                     },
@@ -1309,20 +1718,18 @@ def main(argv: list[str] | None = None) -> int:
                             "t2s_tokens": 0,
                             "chunk_count": 0,
                             "sample_rate": holder.vits_sr,
+                            "precision": holder.precision,
                         },
                     )
                     continue
-                if payload:
-                    ge_mix, _ge_meta = parse_and_validate_gpt_sovits_ge_npz(payload)
-                else:
-                    tracks = hdr.get("tracks") or []
-                    weights = hdr.get("weights") or []
-                    recipe_digest = str(hdr.get("recipe_digest") or ("0" * 64))
-                    ge_mix, _npz, _meta = holder.extract_and_blend_ge(
-                        tracks=tracks,
-                        weights=weights,
-                        recipe_digest=recipe_digest,
-                    )
+                ge_cache_key = str(hdr.get("ge_cache_key") or "").strip()
+                ge_mix, _ge_cache_hit = holder.resolve_ge_mix(
+                    ge_cache_key=ge_cache_key,
+                    payload=payload,
+                    tracks=hdr.get("tracks") or [],
+                    weights=hdr.get("weights") or [],
+                    recipe_digest=str(hdr.get("recipe_digest") or ("0" * 64)),
+                )
                 seed = int(hdr.get("seed", DEFAULT_SEED))
                 speed = float(hdr.get("speed", 1.0))
                 top_k = int(hdr.get("top_k", 15))
@@ -1335,6 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
                     wav32, meta = holder.synthesize_anchor(
                         text=text,
                         ge_mix=ge_mix,
+                        ge_cache_key=ge_cache_key,
                         seed=seed,
                         speed=speed,
                         top_k=top_k,
@@ -1353,17 +1761,22 @@ def main(argv: list[str] | None = None) -> int:
                     chunk_length = int(hdr.get("chunk_length", DEFAULT_CHUNK_LENGTH))
                     overlap_length = int(hdr.get("overlap_length", DEFAULT_OVERLAP_LENGTH))
 
-                    def _emit(pcm: np.ndarray, chunk_meta: dict[str, Any]) -> None:
+                    def _emit(
+                        pcm: np.ndarray,
+                        chunk_meta: dict[str, Any],
+                        rid: str = req_id,
+                    ) -> None:
                         write_ipc_frame(
                             out_stream,
                             out_lock,
-                            {"type": "chunk", "req_id": req_id, **chunk_meta},
+                            {"type": "chunk", "req_id": rid, **chunk_meta},
                             np.ascontiguousarray(pcm, dtype="<f4").tobytes(),
                         )
 
                     summary = holder.stream_synthesize(
                         text=text,
                         ge_mix=ge_mix,
+                        ge_cache_key=ge_cache_key,
                         seed=seed,
                         speed=speed,
                         chunk_length=chunk_length,

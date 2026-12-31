@@ -112,7 +112,29 @@ UNVERIFIED_RUNTIME_ITEMS: tuple[str, ...] = (
     "human_listening_emotion_intensity_and_laughter_breath",
     "q8_0_vs_q4_k_m_muffled_blind_test",
 )
-DEFAULT_COSYVOICE3_CHUNK_TOKENS = 50
+DEFAULT_COSYVOICE3_CHUNK_TOKENS = 20
+
+_PROBE_CACHE_LOCK = threading.Lock()
+_CLI_BACKENDS_CACHE: dict[tuple[str, int, int, str], list[dict[str, Any]]] = {}
+_VULKAN_GPU_CACHE: dict[str, tuple[str, str]] = {}
+
+
+def clear_cosyvoice3_probe_caches() -> None:
+    """Clear process-level CosyVoice3 CLI backend and vulkaninfo probe caches."""
+    with _PROBE_CACHE_LOCK:
+        _CLI_BACKENDS_CACHE.clear()
+        _VULKAN_GPU_CACHE.clear()
+
+
+def _read_worker_frame_bounded(
+    worker: Any, timeout: float | None
+) -> tuple[dict[str, Any], bytes] | None:
+    if timeout is None:
+        return worker.read_frame()
+    try:
+        return worker.read_frame(timeout=max(0.05, float(timeout)))
+    except TypeError:
+        return worker.read_frame()
 
 _COSYVOICE3_NATIVE_PARALINGUISTIC_TOKENS: dict[str, str] = {
     "laugh": "[laughter]",
@@ -857,6 +879,11 @@ class CosyVoice3TTSEngine:
 
     def _select_vulkan_gpu_index(self) -> tuple[str, str]:
         """Dynamically select discrete Vulkan GPU index (skipping Intel iGPU when dGPU exists)."""
+        with _PROBE_CACHE_LOCK:
+            cached = _VULKAN_GPU_CACHE.get("default")
+        if cached is not None:
+            return cached
+        result: tuple[str, str] = ("", "")
         try:
             proc = subprocess.run(
                 ["vulkaninfo", "--summary"],
@@ -889,10 +916,12 @@ class CosyVoice3TTSEngine:
                     devices.append((cur_idx, cur_name, cur_discrete))
                 discrete = [d for d in devices if d[2]]
                 if discrete:
-                    return str(discrete[0][0]), discrete[0][1]
+                    result = (str(discrete[0][0]), discrete[0][1])
         except Exception:
             pass
-        return "", ""
+        with _PROBE_CACHE_LOCK:
+            _VULKAN_GPU_CACHE["default"] = result
+        return result
 
     def _ensure_native_worker(self) -> Any:
         """Start (or reuse) the isolated zero-port ``cosyvoice.dll`` anonymous-pipe worker."""
@@ -1006,6 +1035,21 @@ class CosyVoice3TTSEngine:
         cli_exe = bin_dir / "cosyvoice-cli.exe"
         if not cli_exe.is_file():
             return [{"name": "CPU", "description": "CPU fallback"}]
+        cache_key: tuple[str, int, int, str] | None = None
+        try:
+            st = cli_exe.stat()
+            cache_key = (
+                str(cli_exe.resolve()),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                self._device_preference,
+            )
+            with _PROBE_CACHE_LOCK:
+                cached = _CLI_BACKENDS_CACHE.get(cache_key)
+            if cached is not None:
+                return [dict(item) for item in cached]
+        except OSError:
+            cache_key = None
         try:
             proc = subprocess.run(
                 [str(cli_exe), "--backend-path", str(bin_dir.resolve()), "--list-backends"],
@@ -1017,7 +1061,11 @@ class CosyVoice3TTSEngine:
                 check=False,
             )
             parsed = _parse_list_backends_output(proc.stdout)
-            return parsed or [{"name": "CPU", "description": "CPU fallback"}]
+            result = parsed or [{"name": "CPU", "description": "CPU fallback"}]
+            if cache_key is not None:
+                with _PROBE_CACHE_LOCK:
+                    _CLI_BACKENDS_CACHE[cache_key] = [dict(item) for item in result]
+            return result
         except Exception as exc:
             logger.warning("Failed to enumerate CosyVoice3 backends: %s", exc)
             return [{"name": "CPU", "description": "CPU fallback"}]
@@ -1480,8 +1528,21 @@ class CosyVoice3TTSEngine:
                             "save_prompt_gguf": str(save_tmp.resolve()),
                         }
                     )
+                    t_prewarm = time.monotonic()
                     while True:
-                        frame = worker.read_frame()
+                        rem = self.extract_timeout_sec - (time.monotonic() - t_prewarm)
+                        if rem <= 0:
+                            with self._server_lock:
+                                self._stop_server_locked()
+                            raise TimeoutError(
+                                f"CosyVoice3 定稿特征预计算超时（{self.extract_timeout_sec:g}s）"
+                            )
+                        try:
+                            frame = _read_worker_frame_bounded(worker, rem)
+                        except TimeoutError:
+                            with self._server_lock:
+                                self._stop_server_locked()
+                            raise
                         if frame is None:
                             raise RuntimeError("CosyVoice3 原生 DLL Worker 在预计算期间退出")
                         hdr, _payload = frame
@@ -1838,12 +1899,39 @@ class CosyVoice3TTSEngine:
                         "save_prompt_gguf": str(save_prompt_path.resolve()) if save_prompt_path else "",
                     }
                 )
+                last_frame_t = t_start
+                received_first = False
                 while True:
-                    frame = worker.read_frame()
+                    now_poll = time.monotonic()
+                    total_rem = self.total_timeout_sec - (now_poll - t_start)
+                    step_limit = (
+                        self.first_chunk_timeout_sec
+                        if not received_first
+                        else self.chunk_idle_timeout_sec
+                    )
+                    step_rem = step_limit - (now_poll - last_frame_t)
+                    rem = min(total_rem, step_rem)
+                    if rem <= 0:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise TimeoutError(
+                            f"CosyVoice3 流式读取超时（已等待 {now_poll - t_start:.1f}s）"
+                        )
+                    try:
+                        frame = _read_worker_frame_bounded(worker, rem)
+                    except TimeoutError:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise
                     if frame is None:
+                        with self._server_lock:
+                            self._stop_server_locked()
                         raise RuntimeError(
                             f"CosyVoice3 原生 DLL Worker 意外断开；stderr={worker.stderr_tail()}"
                         )
+                    last_frame_t = time.monotonic()
+                    if frame[0].get("type") == "chunk":
+                        received_first = True
                     hdr, payload = frame
                     ftype = hdr.get("type")
                     if ftype == "cancel_ack":
@@ -2183,12 +2271,39 @@ class CosyVoice3TTSEngine:
                         "save_prompt_gguf": str(save_prompt_path.resolve()) if save_prompt_path else "",
                     }
                 )
+                last_frame_t = t_start
+                received_first = False
                 while True:
-                    frame = worker.read_frame()
+                    now_poll = time.monotonic()
+                    total_rem = self.total_timeout_sec - (now_poll - t_start)
+                    step_limit = (
+                        self.first_chunk_timeout_sec
+                        if not received_first
+                        else self.chunk_idle_timeout_sec
+                    )
+                    step_rem = step_limit - (now_poll - last_frame_t)
+                    rem = min(total_rem, step_rem)
+                    if rem <= 0:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise TimeoutError(
+                            f"CosyVoice3 生成读取超时（已等待 {now_poll - t_start:.1f}s）"
+                        )
+                    try:
+                        frame = _read_worker_frame_bounded(worker, rem)
+                    except TimeoutError:
+                        with self._server_lock:
+                            self._stop_server_locked()
+                        raise
                     if frame is None:
+                        with self._server_lock:
+                            self._stop_server_locked()
                         raise RuntimeError(
                             f"CosyVoice3 原生 DLL Worker 意外断开；stderr={worker.stderr_tail()}"
                         )
+                    last_frame_t = time.monotonic()
+                    if frame[0].get("type") == "chunk":
+                        received_first = True
                     hdr, payload = frame
                     ftype = hdr.get("type")
                     if ftype == "cancel_ack":
