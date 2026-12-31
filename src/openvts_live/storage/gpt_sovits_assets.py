@@ -336,7 +336,9 @@ class GptSovitsSourceConfig:
         candidates: list[str] = []
         if self.base_url:
             _validate_source_url(self.base_url, allow_http=self.allow_insecure_http)
-            candidates.append(self.base_url.rstrip("/"))
+            # An explicit user base URL is authoritative; never silently add
+            # hardcoded public endpoints the user did not configure.
+            return (self.base_url.rstrip("/"),)
         mode = normalize_gpt_sovits_mirror_mode(self.mirror_mode)
         if mode == "cn":
             defaults = (DEFAULT_HF_MIRROR_URL, DEFAULT_HF_BASE_URL)

@@ -56,6 +56,7 @@ from openvts_live.models.assets import (
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
+from openvts_live.storage.download_sources import PROBING_STAGE_TITLE_ZH, STAGE_PROBING
 from openvts_live.storage.repository import (
     AssetRepository,
     BuiltinAssetError,
@@ -331,6 +332,7 @@ class _SttInstallProgressDialog(QDialog):
         if self._cancelling:
             return
         if stage == "downloading":
+            self.progress_bar.setRange(0, 100)
             if total > 0:
                 pct = int(min(100, max(0, done * 100 // total)))
                 self.progress_bar.setValue(pct)
@@ -340,6 +342,12 @@ class _SttInstallProgressDialog(QDialog):
                 )
             else:
                 self.status_label.setText(f"正在下载{label_zh}…")
+        elif stage == STAGE_PROBING:
+            self.progress_bar.setRange(0, 0)
+            if total > 0 and done > 0:
+                self.status_label.setText(f"{PROBING_STAGE_TITLE_ZH}（{done}/{total}）")
+            else:
+                self.status_label.setText(PROBING_STAGE_TITLE_ZH)
         elif stage == "extracting":
             self.status_label.setText(f"正在解压{label_zh}…")
         elif stage == "verifying":
@@ -347,6 +355,7 @@ class _SttInstallProgressDialog(QDialog):
         elif stage == "installing":
             self.status_label.setText(f"正在启用{label_zh}…")
         elif stage == "done":
+            self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
             self.status_label.setText(f"{label_zh}已就绪")
 

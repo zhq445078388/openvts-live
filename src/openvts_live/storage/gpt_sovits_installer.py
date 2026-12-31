@@ -47,6 +47,8 @@ from openvts_live.storage._io_utils import (
     sha256_file as _io_sha256_file,
 )
 from openvts_live.storage.download_sources import (
+    PROBING_STAGE_TITLE_ZH,
+    STAGE_PROBING,
     DownloadSourceSelection,
     redact_source_url,
     select_pypi_indexes,
@@ -88,6 +90,11 @@ from openvts_live.storage.model_downloader import (
     _probe_remote_file,
     _validate_relative_path,
     _validate_response_redirect,
+)
+from openvts_live.storage.source_speedtest import (
+    SpeedtestCancelled,
+    race_and_rank_sources,
+    record_source_failure,
 )
 
 GPT_SOVITS_INSTALL_LOCK_NAME = ".gpt_sovits_install.lock"
@@ -300,6 +307,8 @@ def _emit_progress(
     speed_bps: int | None = None,
     source: str = "",
     message_zh: str = "",
+    probing_done: int | None = None,
+    probing_total: int | None = None,
 ) -> None:
     if progress_cb is None:
         return
@@ -317,6 +326,10 @@ def _emit_progress(
         payload["bytes_total"] = max(0, int(bytes_total))
     if speed_bps is not None:
         payload["speed_bps"] = max(0, int(speed_bps))
+    if probing_done is not None:
+        payload["probing_done"] = max(0, int(probing_done))
+    if probing_total is not None:
+        payload["probing_total"] = max(0, int(probing_total))
     with contextlib.suppress(Exception):
         progress_cb(payload)
 
@@ -568,6 +581,13 @@ def download_file_resumable(
     client: httpx.Client | None = None,
     max_workers: int = MAX_DOWNLOAD_WORKERS,
     retries_per_source: int = 2,
+    session_cache: dict[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
+    speedtest_connect_timeout: float = 3.0,
+    speedtest_read_timeout: float = 4.5,
+    speedtest_total_timeout: float = 7.0,
+    speedtest_sample_bytes: int = 128 * 1024,
 ) -> dict[str, Any]:
     """Download one file with persistent ``.part`` resume, mirror failover, and SHA-256 verification.
 
@@ -578,7 +598,11 @@ def download_file_resumable(
     - On size or SHA-256 mismatch, deletes the corrupted ``.part`` and tries the
       next candidate mirror URL; never overwrites an existing valid ``dest_path``.
     """
-    url_list = [str(u).strip() for u in urls if str(u).strip()]
+    url_list: list[str] = []
+    for candidate in urls:
+        value = str(candidate).strip()
+        if value and value not in url_list:
+            url_list.append(value)
     if not url_list:
         raise GptSovitsInstallError(f"没有可用的下载地址：{label or dest_path.name}")
 
@@ -593,7 +617,63 @@ def download_file_resumable(
     active_client = client or _create_http_client(allow_insecure_http=allow_insecure_http)
     errors: list[str] = []
 
+    def _emit_probe_event(event: dict[str, Any]) -> None:
+        event_name = str(event.get("event") or "")
+        if event_name not in ("start", "source_done", "complete"):
+            return
+        total = int(event.get("total") or 0)
+        done = int(event.get("done") or 0)
+        percent: float | None = None
+        if event_name == "source_done" and total > 0:
+            percent = min(100.0, max(0.0, done * 100.0 / total))
+        elif event_name == "complete":
+            percent = 100.0
+        speed_bps: int | None = None
+        if event_name == "complete" and event.get("best_speed_bps"):
+            speed_bps = int(event["best_speed_bps"])
+        _emit_progress(
+            progress_cb,
+            stage=STAGE_PROBING,
+            percent=percent,
+            speed_bps=speed_bps,
+            source=(str(event.get("best_source") or "") if event_name == "complete" else ""),
+            message_zh=str(event.get("message_zh") or PROBING_STAGE_TITLE_ZH),
+            probing_done=done,
+            probing_total=total,
+        )
+
+    if len(url_list) >= 2:
+        probe_client_factory = (lambda: client) if client is not None else None
+        try:
+            summary = race_and_rank_sources(
+                url_list,
+                preferred_urls=preferred_urls,
+                cancel_event=cancel_event,
+                allow_insecure_http=allow_insecure_http,
+                connect_timeout=speedtest_connect_timeout,
+                read_timeout=speedtest_read_timeout,
+                total_timeout=speedtest_total_timeout,
+                sample_bytes=speedtest_sample_bytes,
+                session_cache=session_cache,
+                cache_key=speedtest_cache_key or None,
+                progress_callback=_emit_probe_event,
+                client_factory=probe_client_factory,
+                close_clients=client is None,
+            )
+            if summary.ordered_urls:
+                url_list = list(summary.ordered_urls)
+        except SpeedtestCancelled as exc:
+            raise GptSovitsInstallCancelled(
+                "用户已取消测速下载源（已保留断点续传缓存）。"
+            ) from exc
+
     try:
+        _emit_progress(
+            progress_cb,
+            stage="downloading",
+            file=display_label,
+            message_zh=f"正在下载 {display_label}…",
+        )
         for url in url_list:
             _check_cancelled(cancel_event)
             redacted = redact_source_url(url)
@@ -760,6 +840,7 @@ def download_file_resumable(
                         break
                     if attempt + 1 < retries_per_source:
                         time.sleep(min(1.5, 0.4 * (attempt + 1)))
+            record_source_failure(session_cache, speedtest_cache_key or None, url)
 
         detail = "；".join(errors[-4:]) if errors else "未知网络错误"
         raise GptSovitsInstallError(f"下载 {display_label} 失败（已尝试所有可用源）：{detail}")
@@ -1034,6 +1115,7 @@ def install_gpt_sovits_weights(
     reused: list[str] = []
     verified_map = dict(pre_check["verified"])
     verified_digests: dict[str, str] = dict(pre_check["digests"])
+    speedtest_cache: dict[str, Any] = {}
 
     for spec in file_specs:
         _check_cancelled(cancel_event)
@@ -1060,6 +1142,8 @@ def install_gpt_sovits_weights(
             progress_cb=progress_cb,
             label=spec.rel_path,
             client=client,
+            session_cache=speedtest_cache,
+            speedtest_cache_key="gpt_sovits_hf",
         )
         # Atomic commit only after full size + SHA-256 verification succeeded.
         os.replace(staged_dest, final_dest)
@@ -1166,11 +1250,9 @@ def install_gpt_sovits_lean_code(
     zip_dest = downloads_dir / archive_name
 
     urls = source_config.resolve_code_archive_urls()
-    _emit_progress(
-        progress_cb,
-        stage="downloading",
-        file=archive_name,
-        message_zh="正在下载 GPT-SoVITS 精简推理源码…",
+    code_speedtest_cache: dict[str, Any] = {}
+    preferred_code_urls = (
+        (urls[0],) if source_config.github_mirror and urls else None
     )
     download_file_resumable(
         urls,
@@ -1183,6 +1265,9 @@ def install_gpt_sovits_lean_code(
         label=archive_name,
         client=client,
         max_workers=1,
+        session_cache=code_speedtest_cache,
+        speedtest_cache_key="gpt_sovits_github",
+        preferred_urls=preferred_code_urls,
     )
     _emit_progress(
         progress_cb,
@@ -2077,7 +2162,7 @@ def install_gpt_sovits_assets(
         # 2. Download & verify all 6 pinned weights + BERT JSONs.
         _emit_progress(
             progress_cb,
-            stage="downloading",
+            stage="checking",
             percent=15.0,
             message_zh="正在准备 GPT-SoVITS v2ProPlus 权重文件…",
         )

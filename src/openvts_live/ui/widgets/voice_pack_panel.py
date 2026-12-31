@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import PrimaryPushButton, PushButton
 
 from openvts_live.logging_setup import get_logger
+from openvts_live.storage.download_sources import PROBING_STAGE_TITLE_ZH, STAGE_PROBING
 from openvts_live.storage.model_downloader import (
     download_missing_voice_models,
 )
@@ -573,6 +574,7 @@ class VoicePackPanel(QWidget):
     ) -> None:
         del bundle_id
         if stage == "downloading":
+            self.progress_bar.setRange(0, 100)
             if total > 0:
                 pct = int(min(100, max(0, done * 100 // total)))
                 self.progress_bar.setValue(pct)
@@ -582,6 +584,12 @@ class VoicePackPanel(QWidget):
                 )
             else:
                 self.progress_label.setText(f"正在下载{label_zh}…")
+        elif stage == STAGE_PROBING:
+            self.progress_bar.setRange(0, 0)
+            if total > 0 and done > 0:
+                self.progress_label.setText(f"{PROBING_STAGE_TITLE_ZH}（{done}/{total}）")
+            else:
+                self.progress_label.setText(PROBING_STAGE_TITLE_ZH)
         elif stage == "extracting":
             self.progress_label.setText(f"正在解压{label_zh}…")
         elif stage == "verifying":
@@ -589,6 +597,7 @@ class VoicePackPanel(QWidget):
         elif stage == "installing":
             self.progress_label.setText(f"正在启用{label_zh}…")
         elif stage == "done":
+            self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
             self.progress_label.setText(f"{label_zh}已就绪")
 

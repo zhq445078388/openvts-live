@@ -23,7 +23,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -39,10 +39,19 @@ from openvts_live.storage._io_utils import (
 from openvts_live.storage._io_utils import (
     sha256_file as _io_sha256_file,
 )
-from openvts_live.storage.download_sources import redact_source_url
+from openvts_live.storage.download_sources import (
+    PROBING_STAGE_TITLE_ZH,
+    STAGE_PROBING,
+    redact_source_url,
+)
 from openvts_live.storage.model_downloader import (
     _parse_content_range,
     _validate_response_redirect,
+)
+from openvts_live.storage.source_speedtest import (
+    SpeedtestCancelled,
+    race_and_rank_sources,
+    record_source_failure,
 )
 from openvts_live.storage.storage_policy import StorageError, ensure_storage_ready
 
@@ -355,6 +364,14 @@ def download_file_resumable(
     extra_space_bytes: int = 0,
     reserve_space_bytes: int = _MIN_FREE_RESERVE_BYTES,
     validate_file: Callable[[Path], None] | None = None,
+    probe_progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    session_cache: MutableMapping[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
+    speedtest_connect_timeout: float = 3.0,
+    speedtest_read_timeout: float = 4.5,
+    speedtest_total_timeout: float = 7.0,
+    speedtest_sample_bytes: int = 128 * 1024,
 ) -> tuple[str, int, str]:
     """Download ``urls`` to ``dest_path`` with persistent Range resume & integrity checks.
 
@@ -409,7 +426,11 @@ def download_file_resumable(
             with contextlib.suppress(OSError):
                 dest_path.unlink(missing_ok=True)
 
-    url_list = [str(u).strip() for u in urls if str(u).strip()]
+    url_list: list[str] = []
+    for candidate in urls:
+        value = str(candidate).strip()
+        if value and value not in url_list:
+            url_list.append(value)
     if not url_list:
         raise ResumableDownloadError(f"下载 {label} 失败：未配置可用来源。")
 
@@ -434,6 +455,60 @@ def download_file_resumable(
             purpose=f"下载 {label}",
             reserve_bytes=reserve_space_bytes,
         )
+
+    def _emit_probe_progress(event: dict[str, Any]) -> None:
+        if probe_progress_callback is not None:
+            with contextlib.suppress(Exception):
+                probe_progress_callback(event)
+        if progress_callback is None:
+            return
+        event_name = str(event.get("event") or "")
+        if event_name not in ("start", "source_done", "complete"):
+            return
+        done = int(event.get("done") or 0)
+        total = int(event.get("total") or 0)
+        message = str(event.get("message_zh") or "")
+        if event_name == "start" and not message:
+            message = PROBING_STAGE_TITLE_ZH
+        with contextlib.suppress(Exception):
+            progress_callback(STAGE_PROBING, done, total, message)
+
+    resume_preferred: list[str] = []
+    if part_path.is_file() and part_path.stat().st_size > 0:
+        preview_state = _read_state(state_path)
+        cross_mirror_safe = bool(
+            pinned_total
+            and expected_sha_clean
+            and _HEX64_RE.fullmatch(expected_sha_clean) is not None
+        )
+        if preview_state is not None and not cross_mirror_safe:
+            saved_url = str(preview_state.get("source_url") or "").strip()
+            if saved_url in url_list:
+                resume_preferred.append(saved_url)
+
+    if len(url_list) >= 2:
+        try:
+            summary = race_and_rank_sources(
+                url_list,
+                preferred_urls=tuple(resume_preferred)
+                + tuple(preferred_urls or ())
+                if resume_preferred or preferred_urls
+                else None,
+                cancel_event=cancel_event,
+                allow_insecure_http=allow_insecure_http,
+                connect_timeout=speedtest_connect_timeout,
+                read_timeout=speedtest_read_timeout,
+                total_timeout=speedtest_total_timeout,
+                sample_bytes=speedtest_sample_bytes,
+                session_cache=session_cache,
+                cache_key=speedtest_cache_key or None,
+                progress_callback=_emit_probe_progress,
+                client_factory=client_factory,
+            )
+            if summary.ordered_urls:
+                url_list = list(summary.ordered_urls)
+        except SpeedtestCancelled as exc:
+            raise ResumableDownloadCancelled("已取消测速下载源。") from exc
 
     last_err: Exception | None = None
     attempt_errors: list[str] = []
@@ -783,6 +858,7 @@ def download_file_resumable(
                 if not isinstance(exc, ResumableDownloadCorruptError):
                     all_corrupt = False
                 attempt_errors.append(f"{redacted}: {exc}")
+                record_source_failure(session_cache, speedtest_cache_key or None, url)
                 continue
 
     finally:

@@ -1191,6 +1191,9 @@ def _download_with_progress(
     allow_insecure_http: bool = False,
     extra_space_bytes: int = 0,
     validate_file: Callable[[Path], None] | None = None,
+    session_cache: dict[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
 ) -> tuple[str, int, str]:
     from openvts_live.storage.resumable_download import (
         ResumableDownloadCancelled,
@@ -1215,6 +1218,9 @@ def _download_with_progress(
             client_factory=client_factory,
             extra_space_bytes=extra_space_bytes,
             validate_file=validate_file,
+            session_cache=session_cache,
+            speedtest_cache_key=speedtest_cache_key,
+            preferred_urls=preferred_urls,
         )
     except ResumableDownloadCancelled as exc:
         raise CosyVoice3CancelledError(str(exc), user_message=str(exc)) from exc
@@ -1474,6 +1480,7 @@ def install_cosyvoice3_assets(
     never damaged on failure or cancellation.
     """
     cfg = source_config or CosyVoice3SourceConfig.from_env_and_mapping()
+    speedtest_cache: dict[str, Any] = {}
     if cancel_event is not None and cancel_event.is_set():
         raise CosyVoice3CancelledError("安装已取消。")
     if cfg.offline_dir and Path(cfg.offline_dir).is_dir():
@@ -1665,6 +1672,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=inspect_cosyvoice3_gguf,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(model_urls[0],) if cfg.hf_endpoint and model_urls else None,
             )
             gguf_audit = inspect_cosyvoice3_gguf(model_cache)
             shutil.copy2(model_cache, model_dst)
@@ -1693,6 +1703,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=validate_onnx_file,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(tok_urls[0],) if cfg.hf_endpoint and tok_urls else None,
             )
             shutil.copy2(tok_cache, tok_dst)
         used_sources["speech_tokenizer"] = src_used
@@ -1720,6 +1733,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 validate_file=validate_onnx_file,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_hf",
+                preferred_urls=(cam_urls[0],) if cfg.hf_endpoint and cam_urls else None,
             )
             shutil.copy2(cam_cache, cam_dst)
         used_sources["campplus"] = src_used
@@ -1748,6 +1764,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 extra_space_bytes=int(cfg.runtime_size_bytes or 0) * 2,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_github",
+                preferred_urls=(rt_urls[0],) if cfg.github_mirror and rt_urls else None,
             )
             used_sources["runtime"] = src_used
 
@@ -1764,6 +1783,9 @@ def install_cosyvoice3_assets(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 extra_space_bytes=int(cfg.ggml_size_bytes or 0) * 2,
+                session_cache=speedtest_cache,
+                speedtest_cache_key="cosyvoice3_github",
+                preferred_urls=(ggml_urls[0],) if cfg.github_mirror and ggml_urls else None,
             )
             used_sources["ggml"] = src_used
 

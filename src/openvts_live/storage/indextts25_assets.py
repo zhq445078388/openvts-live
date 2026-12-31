@@ -1480,6 +1480,9 @@ def _download_with_progress(
     allow_insecure_http: bool = False,
     extra_space_bytes: int = 0,
     validate_file: Callable[[Path], None] | None = None,
+    session_cache: dict[str, Any] | None = None,
+    speedtest_cache_key: str = "",
+    preferred_urls: Sequence[str] | None = None,
 ) -> tuple[str, int, str]:
     from openvts_live.storage.resumable_download import (
         ResumableDownloadCancelled,
@@ -1504,6 +1507,9 @@ def _download_with_progress(
             client_factory=client_factory,
             extra_space_bytes=extra_space_bytes,
             validate_file=validate_file,
+            session_cache=session_cache,
+            speedtest_cache_key=speedtest_cache_key,
+            preferred_urls=preferred_urls,
         )
     except ResumableDownloadCancelled as exc:
         raise Indextts25CancelledError(str(exc), user_message=str(exc)) from exc
@@ -1752,6 +1758,7 @@ def ensure_indextts25_private_soxr(
                 client_factory=client_factory,
                 allow_insecure_http=cfg.allow_insecure_http,
                 extra_space_bytes=int(cfg.soxr_size_bytes or 0) * 2,
+                preferred_urls=(soxr_urls[0],) if cfg.github_mirror and soxr_urls else None,
             )
             ext = _extract_soxr_from_zip(tmp_zip, dll_dir, lic_dir, cancel_event=cancel_event)
             chk = probe_audio_cpp_resampler(dll_dir)
@@ -1897,6 +1904,7 @@ def install_indextts25_assets(
         raise Indextts25CancelledError("安装已在开始前取消，旧有安装已保留。")
     root = indextts25_root_dir(runtime_dir)
     root.mkdir(parents=True, exist_ok=True)
+    speedtest_cache: dict[str, Any] = {}
 
     # Persistent download cache survives cancel / process restart for Range resume.
     dl_dir = root / ".downloads"
@@ -2020,6 +2028,9 @@ def install_indextts25_assets(
                     client_factory=client_factory,
                     allow_insecure_http=cfg.allow_insecure_http,
                     validate_file=lambda p: inspect_indextts25_gguf(p),
+                    session_cache=speedtest_cache,
+                    speedtest_cache_key="indextts25_hf",
+                    preferred_urls=(model_urls[0],) if cfg.hf_endpoint and model_urls else None,
                 )
                 shutil.copy2(model_cache, staged_model)
 
@@ -2095,6 +2106,9 @@ def install_indextts25_assets(
                     client_factory=client_factory,
                     allow_insecure_http=cfg.allow_insecure_http,
                     extra_space_bytes=int(cfg.cpu_runtime_size_bytes or 0) * 2,
+                    session_cache=speedtest_cache,
+                    speedtest_cache_key="indextts25_github",
+                    preferred_urls=(cpu_urls[0],) if cfg.github_mirror and cpu_urls else None,
                 )
                 _safe_extract_zip(cpu_cache, staged_cpu_dir, cancel_event=cancel_event)
 
@@ -2185,6 +2199,11 @@ def install_indextts25_assets(
                         client_factory=client_factory,
                         allow_insecure_http=cfg.allow_insecure_http,
                         extra_space_bytes=int(cfg.vulkan_runtime_size_bytes or 0) * 2,
+                        session_cache=speedtest_cache,
+                        speedtest_cache_key="indextts25_github",
+                        preferred_urls=(
+                            (vk_urls[0],) if cfg.github_mirror and vk_urls else None
+                        ),
                     )
                     _safe_extract_zip(vk_cache, staged_vk_dir, cancel_event=cancel_event)
 

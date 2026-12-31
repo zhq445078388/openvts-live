@@ -38,6 +38,9 @@ from openvts_live.storage.download_sources import (
     CUSTOM_SOURCE_LABELS,
     MIRROR_LABELS,
     MIRROR_MODES,
+    PROBING_ALL_FAILED_ZH,
+    PROBING_STAGE_TITLE_ZH,
+    STAGE_PROBING,
     DownloadSourceSelection,
     InstallProgressSnapshot,
     derive_data_root,
@@ -441,6 +444,12 @@ def friendly_install_stage_text(stage: str) -> str:
     if not text or _CJK_RE.search(text):
         return text
     low = text.lower()
+    if low == STAGE_PROBING or low.startswith("probing_sources") or low in (
+        "probing",
+        "speedtest",
+        "source speedtest",
+    ):
+        return PROBING_STAGE_TITLE_ZH
     if any(k in low for k in ("fail", "error", "retry", "timeout")):
         return INSTALL_RETRY_HINT_ZH
     if any(k in low for k in ("download", "model", "weight", "checkpoint", "mirror", "hf=")):
@@ -448,6 +457,18 @@ def friendly_install_stage_text(stage: str) -> str:
     if any(k in low for k in ("verify", "check", "validat", "smoke", "import test")):
         return "正在检查安装…"
     return "正在准备环境…"
+
+
+def _extract_probe_best_source(message: str) -> str:
+    text = str(message or "").strip()
+    prefix = "已选最快源："
+    if not text.startswith(prefix):
+        return ""
+    rest = text[len(prefix) :].strip()
+    for separator in ("（约", "（", "，"):
+        if separator in rest:
+            rest = rest.split(separator, 1)[0]
+    return redact_source_url(rest.strip()) if rest.strip() else ""
 
 
 def _windows_job_api() -> Any | None:
@@ -732,6 +753,9 @@ class VoiceEngineInstallWorker(QThread):
         self._current_file_total: int | None = None
         self._current_file_percent: int | None = None
         self._speed_bps: int | None = None
+        self._probing_done: int | None = None
+        self._probing_total: int | None = None
+        self._probing_detail = ""
         self._file_bytes: dict[str, int] = {}
         self._file_totals: dict[str, int] = {}
 
@@ -793,6 +817,9 @@ class VoiceEngineInstallWorker(QThread):
             "speed_bps": self._speed_bps,
             "selected_source": self._selected_source_text,
             "actual_source": self._actual_source_text,
+            "probing_done": self._probing_done,
+            "probing_total": self._probing_total,
+            "probing_detail": self._probing_detail,
             "busy": True,
         }
         values.update(updates)
@@ -1181,6 +1208,10 @@ class VoiceEngineInstallWorker(QThread):
         want_vulkan = bool(self._include_vulkan or src_cfg.backend == "vulkan")
 
         def _on_progress(label: str, received: int, total: int, src_display: str) -> None:
+            if label == STAGE_PROBING:
+                self._handle_probe_progress(received, total, src_display)
+                return
+            self._clear_probe_progress()
             self._current_file = label
             self._current_file_received = int(received)
             self._current_file_total = int(total) if total > 0 else None
@@ -1360,8 +1391,58 @@ class VoiceEngineInstallWorker(QThread):
         self._current_file_total = None
         self._current_file_percent = None
         self._speed_bps = None
+        self._probing_done = None
+        self._probing_total = None
+        self._probing_detail = ""
         self._file_bytes.clear()
         self._file_totals.clear()
+
+    def _handle_probe_progress(self, done: Any, total: Any, detail: Any) -> None:
+        """Update user-visible probing state from the 4-arg progress callback."""
+        try:
+            done_i = max(0, int(done or 0))
+        except (TypeError, ValueError):
+            done_i = 0
+        try:
+            total_i = max(0, int(total or 0))
+        except (TypeError, ValueError):
+            total_i = 0
+        text = _redact_install_error_text(str(detail or "").strip())
+        if not text:
+            text = PROBING_STAGE_TITLE_ZH
+        summary_like = (
+            text.startswith("已选最快源：")
+            or text == PROBING_ALL_FAILED_ZH
+            or text.startswith("测速未获响应")
+        )
+        self._probing_done = done_i
+        self._probing_total = total_i if total_i > 0 else None
+        self._probing_detail = text
+        self._stage_percent = None
+        self._current_file = ""
+        self._current_file_received = None
+        self._current_file_total = None
+        self._current_file_percent = None
+        if summary_like:
+            self._stage_text = text
+            best = _extract_probe_best_source(text)
+            if best:
+                self._actual_source_text = best
+            self.progress.emit(-1, text)
+        else:
+            self._stage_text = PROBING_STAGE_TITLE_ZH
+            pct = (
+                int(min(100, round(done_i * 100.0 / total_i)))
+                if total_i > 0
+                else -1
+            )
+            self.progress.emit(pct, PROBING_STAGE_TITLE_ZH)
+        self._emit_detail()
+
+    def _clear_probe_progress(self) -> None:
+        self._probing_done = None
+        self._probing_total = None
+        self._probing_detail = ""
 
     def _handle_stdout_line(self, line: str) -> bool:
         stripped = str(line or "").strip()
@@ -1572,6 +1653,27 @@ class VoiceEngineInstallWorker(QThread):
                 return
 
             def _on_install_progress(update: dict[str, Any]) -> None:
+                raw_stage = str(update.get("stage") or "").strip()
+                if raw_stage == STAGE_PROBING:
+                    detail = str(update.get("message_zh") or PROBING_STAGE_TITLE_ZH)
+                    done_val = update.get("probing_done")
+                    total_val = update.get("probing_total")
+                    if done_val is None or total_val is None:
+                        pct_raw = update.get("percent")
+                        if pct_raw is not None:
+                            done_val = int(round(float(pct_raw)))
+                            total_val = 100
+                        else:
+                            done_val, total_val = 0, 0
+                    self._handle_probe_progress(done_val, total_val, detail)
+                    if update.get("speed_bps") is not None:
+                        self._speed_bps = int(update["speed_bps"])
+                    actual_probe_src = str(update.get("source") or "").strip()
+                    if actual_probe_src and detail.startswith("已选最快源："):
+                        self._actual_source_text = actual_probe_src
+                    self._emit_detail()
+                    return
+                self._clear_probe_progress()
                 pct_raw = update.get("percent")
                 pct = int(round(float(pct_raw))) if pct_raw is not None else -1
                 if pct >= 0:
@@ -1741,6 +1843,10 @@ class VoiceEngineInstallWorker(QThread):
         )
 
         def _on_progress(label: str, received: int, total: int, src_display: str) -> None:
+            if label == STAGE_PROBING:
+                self._handle_probe_progress(received, total, src_display)
+                return
+            self._clear_probe_progress()
             self._current_file = label
             self._current_file_received = int(received)
             self._current_file_total = int(total) if total > 0 else None
@@ -2251,6 +2357,12 @@ class VoiceInstallProgressDialog(QDialog):
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         root.addWidget(self.status_label)
 
+        self.probe_detail_label = QLabel("", self)
+        self.probe_detail_label.setWordWrap(True)
+        self.probe_detail_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.probe_detail_label.setVisible(False)
+        root.addWidget(self.probe_detail_label)
+
         self.package_label = QLabel("整包进度：等待开始", self)
         self.package_label.setWordWrap(True)
         root.addWidget(self.package_label)
@@ -2551,6 +2663,8 @@ class VoiceInstallProgressDialog(QDialog):
         self.status_label.setStyleSheet(MUTED_TEXT_STYLE)
         self.status_label.setToolTip("")
         self.status_label.setText("正在准备安装环境，请稍候…")
+        self.probe_detail_label.setText("")
+        self.probe_detail_label.setVisible(False)
         self.source_selected_label.setText(f"选用来源：{selection.selected_display()}")
         self.source_actual_label.setText("实际来源：等待下载器报告…")
         self.package_label.setText("整包进度：正在准备…")
@@ -2675,7 +2789,7 @@ class VoiceInstallProgressDialog(QDialog):
         if pct >= 0:
             self._set_progress_value(pct)
         if message:
-            self.status_label.setText(message)
+            self.status_label.setText(friendly_install_stage_text(message))
             parsed_legacy = re.match(
                 r"^正在下载 (?P<file>.+?)：(?P<received>\d+(?:\.\d+)?)"
                 r"(?: / (?P<total>\d+(?:\.\d+)?))?\s*MB（(?P<speed>[^）]+)）$",
@@ -2734,12 +2848,86 @@ class VoiceInstallProgressDialog(QDialog):
             self.source_actual_label.setText(
                 f"实际来源：{redact_source_url(snapshot.actual_source)}"
             )
-        if snapshot.stage:
-            self.status_label.setText(snapshot.stage)
+        raw_stage_key = str(snapshot.stage or "").strip().lower()
+        probe_stage_event = raw_stage_key == STAGE_PROBING or raw_stage_key.startswith(
+            "probing_sources"
+        )
+        friendly_stage = friendly_install_stage_text(snapshot.stage) if snapshot.stage else ""
+        detail_text = _redact_install_error_text(str(snapshot.probing_detail or "").strip())
+        stage_is_probe_detail = friendly_stage.startswith("正在测速（")
+        if stage_is_probe_detail and not detail_text:
+            detail_text = friendly_stage
+        if not detail_text and any(
+            marker in friendly_stage
+            for marker in ("正在测速", "已选最快源：", "测速未获响应")
+        ):
+            detail_text = friendly_stage
+        is_probe_summary = (
+            detail_text.startswith("已选最快源：")
+            or detail_text.startswith("测速未获响应")
+            or friendly_stage.startswith("已选最快源：")
+            or friendly_stage.startswith("测速未获响应")
+        )
+        probe_signal_stage = (
+            probe_stage_event
+            or "正在测速" in friendly_stage
+            or friendly_stage.startswith("已选最快源：")
+            or friendly_stage.startswith("测速未获响应")
+        )
+        normal_stage = any(
+            marker in friendly_stage
+            for marker in ("正在下载", "正在安装", "正在校验", "正在解压", "正在启用", "正在检查")
+        )
+        is_probing = probe_signal_stage or (bool(detail_text) and not normal_stage)
+        if is_probing:
+            if stage_is_probe_detail:
+                status_display = PROBING_STAGE_TITLE_ZH
+            elif is_probe_summary and detail_text and (
+                probe_stage_event or not friendly_stage or "正在测速" in friendly_stage
+            ):
+                status_display = detail_text
+            elif probe_stage_event:
+                status_display = PROBING_STAGE_TITLE_ZH
+            else:
+                status_display = friendly_stage or PROBING_STAGE_TITLE_ZH
+            if status_display:
+                self.status_label.setText(status_display)
+            self.probe_detail_label.setText(
+                detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
+            )
+            self.probe_detail_label.setVisible(True)
+        elif friendly_stage:
+            self.status_label.setText(friendly_stage)
+            current_probe_text = self.probe_detail_label.text()
+            if current_probe_text.startswith("正在测速") or current_probe_text == (
+                PROBING_STAGE_TITLE_ZH
+            ):
+                self.probe_detail_label.setVisible(False)
         package_done = snapshot.package_downloaded_bytes
         package_total = snapshot.package_total_bytes
         if not update_progress_bar:
             package_text = ""
+        elif is_probing:
+            if is_probe_summary:
+                self._set_progress_value(0)
+                package_text = detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
+            elif (
+                snapshot.probing_total is not None
+                and int(snapshot.probing_total) > 0
+                and snapshot.probing_done is not None
+            ):
+                total_probe = int(snapshot.probing_total)
+                done_probe = max(0, min(total_probe, int(snapshot.probing_done)))
+                self.progress_bar.setRange(0, total_probe)
+                self.progress_bar.setValue(done_probe)
+                self.progress_bar.setTextVisible(True)
+                package_text = (
+                    detail_text
+                    or f"{PROBING_STAGE_TITLE_ZH}（{done_probe}/{total_probe}）"
+                )
+            else:
+                self.progress_bar.setRange(0, 0)
+                package_text = detail_text or friendly_stage or PROBING_STAGE_TITLE_ZH
         elif package_total is not None and package_total > 0 and package_done is not None:
             pct = max(0, min(100, int(round(package_done * 100 / package_total))))
             self._set_progress_value(pct)

@@ -656,6 +656,11 @@ def run_download_models(
             stage: str,
         ) -> None:
             del bundle_id
+            from openvts_live.storage.download_sources import (
+                PROBING_STAGE_TITLE_ZH,
+                STAGE_PROBING,
+            )
+
             if stage == "downloading":
                 if total > 0:
                     pct = int(min(100, max(0, done * 100 // total)))
@@ -665,6 +670,12 @@ def run_download_models(
                     )
                 else:
                     line = f"正在下载{label_zh}… 已下载 {done / (1024 * 1024):.0f} MB"
+            elif stage == STAGE_PROBING:
+                line = (
+                    f"{PROBING_STAGE_TITLE_ZH}（{done}/{total}）"
+                    if total > 0 and done > 0
+                    else PROBING_STAGE_TITLE_ZH
+                )
             elif stage == "extracting":
                 line = f"正在解压{label_zh}…"
             elif stage == "verifying":

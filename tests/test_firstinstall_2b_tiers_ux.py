@@ -235,7 +235,12 @@ def test_resumable_download_cross_mirror_resume_and_corrupt_cleanup(tmp_path: Pa
     assert src == m2
     assert sz == len(payload)
     assert sha == expected_sha
-    assert seen == [(m1, "bytes=32768-"), (m2, "bytes=32768-")]
+    # The unreachable mirror is eliminated by the quick concurrent source probe;
+    # the actual download resumes from the compatible partial on the reachable mirror.
+    probe_requests = [item for item in seen if item[1].startswith("bytes=0-")]
+    download_requests = [item for item in seen if not item[1].startswith("bytes=0-")]
+    assert sorted(url for url, _ in probe_requests) == sorted([m1, m2])
+    assert download_requests == [(m2, "bytes=32768-")]
 
     # Corrupt payload MUST delete .part and .state.json.
     dest2 = tmp_path / "dl" / "bad.gguf"
