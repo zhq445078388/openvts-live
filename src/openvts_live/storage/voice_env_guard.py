@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import importlib.machinery
 import json
 import os
 import platform
@@ -2797,8 +2798,6 @@ def _record_deep_probe(
 
 _TORCH_DIST_INFO_RE = re.compile(r"^torch-(.+)\.dist-info$", re.IGNORECASE)
 _TORCH_DIRECTML_DIST_RE = re.compile(r"^torch[-_]directml-.+\.dist-info$", re.IGNORECASE)
-_TORCH_EXT_MODULE_WIN_RE = re.compile(r"^torch(?:\.[^/\\.]+)?\.pyd$", re.IGNORECASE)
-_TORCH_EXT_MODULE_POSIX_RE = re.compile(r"^torch(?:\.[^/\\.]+)?\.so$")
 _TORCH_STATIC_READ_LIMIT = 64 * 1024
 _TORCH_RECORD_READ_LIMIT = 512 * 1024
 
@@ -2933,34 +2932,22 @@ def _inspect_torch_native_libs(search_dir: Path, dist_info: Path | None) -> str:
     return ""
 
 
-def _is_valid_torch_extension_filename(filename: str) -> bool:
-    """Return True only for platform-valid CPython extension filenames for ``torch``.
-
-    On Windows (``os.name == "nt"``), CPython's ``importlib.machinery.EXTENSION_SUFFIXES``
-    accepts only ``.pyd`` / ``.cp*-win_*.pyd`` and ignores ``.so`` files.
-    On POSIX platforms, only ``.so`` extension modules are accepted.
-    """
-    if os.name == "nt":
-        return bool(_TORCH_EXT_MODULE_WIN_RE.match(filename))
-    return bool(_TORCH_EXT_MODULE_POSIX_RE.match(filename))
-
-
 def _has_importable_torch_module(sdir: Path) -> bool:
-    """Return True if ``sdir`` provides a regular importable ``torch`` package or module."""
-    init_py = sdir / "torch" / "__init__.py"
-    if init_py.is_file() and _find_reparse_ancestor(init_py) is None:
-        return True
-    torch_py = sdir / "torch.py"
-    if torch_py.is_file() and _find_reparse_ancestor(torch_py) is None:
-        return True
+    """Return True if ``sdir`` provides a regular importable ``torch`` package or module.
+
+    Uses ``importlib.machinery.PathFinder.find_spec`` (pure metadata lookup, zero
+    ``import torch``) so extension ABI tags and suffixes match CPython's exact
+    ``EXTENSION_SUFFIXES`` rules (ignoring cross-platform ``torch.so`` on Windows and
+    cross-ABI ``torch.cp310-win_amd64.pyd`` on CPython 3.11) while excluding PEP 420
+    namespace-only directories (``spec.has_location`` is False / ``spec.origin`` is None).
+    """
     with contextlib.suppress(OSError):
-        for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
-            if (
-                entry.is_file()
-                and _is_valid_torch_extension_filename(entry.name)
-                and _find_reparse_ancestor(entry) is None
-            ):
-                return True
+        importlib.machinery.PathFinder.invalidate_caches()
+        spec = importlib.machinery.PathFinder.find_spec("torch", [str(sdir)])
+        if spec is None or not spec.has_location or not spec.origin:
+            return False
+        origin_path = Path(spec.origin)
+        return origin_path.is_file() and _find_reparse_ancestor(origin_path) is None
     return False
 
 
@@ -2968,10 +2955,10 @@ def _resolve_importable_torch_dir(search_dirs: Sequence[Path]) -> Path | None:
     """Locate the first search directory that actually provides an importable ``torch``.
 
     Mirrors Python's import precedence (PEP 420): regular packages (``torch/__init__.py``)
-    and single-file / platform-valid extension modules (``torch.py``, ``torch*.pyd`` on
-    Windows or ``torch*.so`` on POSIX) anywhere on ``sys.path`` take precedence over
-    namespace-only ``torch/version.py`` layouts, while orphan ``torch-*.dist-info``
-    directories without a ``torch`` package are ignored.
+    and single-file / ABI-compatible extension modules accepted by
+    ``importlib.machinery.PathFinder.find_spec`` anywhere on ``sys.path`` take precedence
+    over namespace-only ``torch/version.py`` layouts, while orphan ``torch-*.dist-info``
+    directories without an importable ``torch`` module are ignored.
     """
     for sdir in search_dirs:
         if _has_importable_torch_module(sdir):
