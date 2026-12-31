@@ -153,8 +153,10 @@ def test_preview_worker_reuses_shared_engine_without_closing_it(
         def synthesize(self, text: str, **kwargs: Any) -> SynthesizedAudio:
             del kwargs
             self.synth_calls += 1
+            t = np.arange(2205, dtype=np.float32) / 22050.0
+            wave = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
             return SynthesizedAudio(
-                samples=np.zeros(2205, dtype=np.float32),
+                samples=wave,
                 sample_rate=22050,
                 duration_sec=0.1,
                 voice_id="v1",
@@ -201,6 +203,64 @@ def test_preview_worker_reuses_shared_engine_without_closing_it(
     assert results and results[0][0] is True
     assert "shared-test" in results[0][1]
     assert vp_mod.drain_active_preview_workers(timeout_ms=500) == 0
+
+
+def test_preview_worker_rejects_silent_audio_without_opening_player(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative safety check: near-silent / all-zero audio must NEVER report success."""
+    from openvts_live.tts import playback as playback_mod
+    from openvts_live.ui.widgets import voice_picker as vp_mod
+
+    class _SilentSharedEngine:
+        def is_real_model_ready(self) -> bool:
+            return True
+
+        def synthesize(self, text: str, **kwargs: Any) -> SynthesizedAudio:
+            return SynthesizedAudio(
+                samples=np.zeros(2205, dtype=np.float32),
+                sample_rate=22050,
+                duration_sec=0.1,
+                voice_id="v1",
+                text=text,
+                engine_name="openvoice-v2-melo",
+            )
+
+        def close(self) -> None:
+            pass
+
+    class _MustNotPlay:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("AudioPlayer must NOT be created for silent audio")
+
+    monkeypatch.setattr(playback_mod, "AudioPlayer", _MustNotPlay)
+    pack = VoicePack(
+        id="v_silent",
+        name="Silent",
+        is_builtin=False,
+        gender=VoiceGender.FEMALE,
+        tracks=[
+            VoiceTrack(
+                index=0,
+                source_type=VoiceTrackSourceType.BUILTIN,
+                voice_id="zh_default",
+                weight=1.0,
+            )
+        ],
+    )
+    worker = vp_mod._VoicePreviewWorker(
+        pack,
+        models_dir=tmp_path,
+        headless=True,
+        shared_engine=_SilentSharedEngine(),
+    )
+    results: list[tuple[bool, str]] = []
+    worker.finished_preview.connect(lambda ok, msg: results.append((ok, msg)))
+    worker.run()
+
+    assert len(results) == 1
+    assert results[0][0] is False
+    assert "静音" in results[0][1]
 
 
 def test_crash_diagnostics_excepthook_redacts_once_with_none_streams(tmp_path: Path) -> None:
@@ -404,46 +464,43 @@ def test_configure_voicelab_env_sets_timeouts_and_syncs_hf_modules(
 
 
 def test_maybe_fallback_hf_endpoint_bidirectional(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_hf_constants = types.ModuleType("huggingface_hub.constants")
-    fake_hf_constants.ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hf_constants.HUGGINGFACE_CO_URL_TEMPLATE = (  # type: ignore[attr-defined]
-        "https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
+    del monkeypatch
+    from openvts_live.storage.cosyvoice3_assets import (
+        DEFAULT_MODEL_URL,
+        _HF_MIRROR_DEFAULT,
+        _rewrite_source_urls,
     )
-    fake_hf_api = types.ModuleType("huggingface_hub.hf_api")
-    fake_hf_api.ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hf_api.api = types.SimpleNamespace(endpoint="https://huggingface.co")  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", fake_hf_constants)
-    monkeypatch.setitem(sys.modules, "huggingface_hub.hf_api", fake_hf_api)
-    monkeypatch.setattr(vm_mod, "_AUTO_INJECTED_HF_ENDPOINT", None)
-    monkeypatch.setenv("HF_ENDPOINT", "https://huggingface.co")
 
-    engine = vm_mod.OpenVoiceMixerTTSEngine(backend_engine=object())
+    # 0.7.8: OpenVoiceMixerTTSEngine._maybe_fallback_hf_endpoint is retired.
+    engine = vm_mod.OpenVoiceMixerTTSEngine()
+    assert not hasattr(engine, "_maybe_fallback_hf_endpoint")
+    assert engine.is_real_model_ready() is False
 
-    # Official huggingface.co timeout -> hf-mirror.com
-    assert engine._maybe_fallback_hf_endpoint(TimeoutError("Read timed out to huggingface.co"))
-    assert os.environ["HF_ENDPOINT"] == "https://hf-mirror.com"
-    assert fake_hf_constants.ENDPOINT == "https://hf-mirror.com"  # type: ignore[attr-defined]
-    assert fake_hf_api.api.endpoint == "https://hf-mirror.com"  # type: ignore[attr-defined]
-
-    # Auto-injected hf-mirror.com 308/metadata error -> back to official huggingface.co
-    class FileMetadataError(RuntimeError):
-        pass
-
-    assert engine._maybe_fallback_hf_endpoint(FileMetadataError("308 redirect from hf-mirror.com"))
-    assert os.environ["HF_ENDPOINT"] == "https://huggingface.co"
-    assert fake_hf_constants.ENDPOINT == "https://huggingface.co"  # type: ignore[attr-defined]
-    assert fake_hf_api.api.endpoint == "https://huggingface.co"  # type: ignore[attr-defined]
+    # Active bidirectional HF mirror / official fallback is handled by _rewrite_source_urls.
+    base = DEFAULT_MODEL_URL
+    mirror_url = base.replace("huggingface.co", _HF_MIRROR_DEFAULT.split("://", 1)[1], 1)
+    auto_urls = _rewrite_source_urls(base, kind="hf", mirror_mode="auto")
+    assert auto_urls == [base, mirror_url]
+    cn_urls = _rewrite_source_urls(base, kind="hf", mirror_mode="cn")
+    assert cn_urls == [mirror_url, base]
+    custom_urls = _rewrite_source_urls(
+        base,
+        kind="hf",
+        mirror_mode="auto",
+        hf_endpoint=_HF_MIRROR_DEFAULT,
+    )
+    assert custom_urls == [mirror_url, base]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell AST parse check is Windows-only")
 def test_bootstrap_voicelab_ps1_ast_and_prewarm_step() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "bootstrap_voicelab.ps1"
-    content = script.read_text(encoding="utf-8")
-    assert "MeloTTS-Chinese" in content
-    assert "bert-base-multilingual-uncased" in content
-    assert "HF_HUB_ETAG_TIMEOUT" in content
-    assert "-not $hasPreExistingHfEndpoint -and $MirrorMode -ne 'global'" in content
+    content = script.read_text(encoding="utf-8-sig")
+    assert "removed = $true" in content
+    assert "OpenVoice V2" in content
+    assert "MeloTTS-Chinese" not in content
+    assert "bert-base-multilingual-uncased" not in content
 
     ps_cmd = (
         "$tokens = $null; $errors = $null; "

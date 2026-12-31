@@ -328,18 +328,15 @@ def test_reference_import_cancel_and_nonwav_uses_project_decoder(
     m4a.write_bytes(b"fake-m4a-bytes")
     transcode_calls: list[tuple[str, str, int]] = []
 
-    def fake_transcode(cls, source_path: Path, dest_wav: Path, target_sr: int = 24000) -> Path:
-        del cls
+    def fake_transcode(source_path: Path, dest_wav: Path, target_sr: int = 24000) -> Path:
         transcode_calls.append((Path(source_path).name, Path(dest_wav).suffix, int(target_sr)))
         _make_wav(dest_wav, sample_rate=24000, duration=0.1)
         return dest_wav
 
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
-
     monkeypatch.setattr(
-        OpenVoiceMixerTTSEngine,
-        "_transcode_audio_to_wav",
-        classmethod(fake_transcode),
+        ref_mod,
+        "transcode_audio_to_wav",
+        fake_transcode,
     )
 
     outputs = ref_mod.process_reference_track(

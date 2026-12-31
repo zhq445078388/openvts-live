@@ -222,10 +222,10 @@ def test_ensure_builtin_assets_creates_distinct_starter_presets_idempotently(
     assert energetic_voice.gender == VoiceGender.MALE
     assert [(t.voice_id, t.weight) for t in lively_voice.tracks] == [
         ("melo_zh_ZH", 0.7),
-        ("melo_jp_JP", 0.3),
+        ("melo_en_EN-Default", 0.3),
     ]
     assert [(t.voice_id, t.weight) for t in lazy_voice.tracks] == [
-        ("melo_jp_JP", 0.55),
+        ("melo_en_EN-US", 0.55),
         ("melo_zh_ZH", 0.45),
     ]
     assert [(t.voice_id, t.weight) for t in calm_voice.tracks] == [
@@ -425,7 +425,7 @@ def test_deep_copy_methods_and_preset_copy_options(tmp_path: Path) -> None:
     assert copied_voice.id != original_voice.id
     assert copied_voice.name == "小璃声线副本"
     assert copied_voice.is_builtin is False
-    assert [track.voice_id for track in copied_voice.tracks] == ["melo_zh_ZH", "melo_jp_JP"]
+    assert [track.voice_id for track in copied_voice.tracks] == ["melo_zh_ZH", "melo_en_EN-Default"]
     assert copied_voice.gender == original_voice.gender
     with pytest.raises(ValueError):
         repo.copy_voice_pack(original_voice.id, "小璃声线副本")
@@ -519,7 +519,7 @@ def test_preset_and_vault_export_parse_roundtrip(tmp_path: Path) -> None:
     assert parsed_preset["voice_pack"]["is_builtin"] is False
     assert [track["voice_id"] for track in parsed_preset["voice_pack"]["tracks"]] == [
         "melo_zh_ZH",
-        "melo_jp_JP",
+        "melo_en_EN-Default",
     ]
     assert parsed_preset["vault"]["name"] == "lively_girl_memory"
     assert len(parsed_preset["vault"]["facts"]) == 7
@@ -545,7 +545,7 @@ def test_preset_and_vault_export_parse_roundtrip(tmp_path: Path) -> None:
     parsed_voice = repo.parse_voice_pack_file(voice_path)
     assert parsed_voice.is_builtin is False
     assert parsed_voice.name == "小璃 · 活泼女声"
-    assert [track.voice_id for track in parsed_voice.tracks] == ["melo_zh_ZH", "melo_jp_JP"]
+    assert [track.voice_id for track in parsed_voice.tracks] == ["melo_zh_ZH", "melo_en_EN-Default"]
 
     bad_vault = tmp_path / "bad.vault.json"
     bad_vault.write_text("{\"schema_version\": 1, \"kind\": \"other\"}", encoding="utf-8")
@@ -746,7 +746,7 @@ def test_voice_wizard_step0_import_prefills_tracks(
     assert dialog.gender_combo.currentText() == "女声"
     assert "2 条音色轨道" in dialog.description_edit.toPlainText()
     tracks = dialog.mixer_panel.tracks()
-    assert [track.voice_id for track in tracks] == ["melo_zh_ZH", "melo_jp_JP"]
+    assert [track.voice_id for track in tracks] == ["melo_zh_ZH", "melo_en_EN-Default"]
     assert [round(track.weight, 4) for track in tracks] == [0.7, 0.3]
 
     dialog.name_edit.setText("小璃声线导入")
@@ -758,7 +758,7 @@ def test_voice_wizard_step0_import_prefills_tracks(
     assert saved.name == "小璃声线导入"
     assert saved.is_builtin is False
     assert saved.gender == VoiceGender.FEMALE
-    assert [track.voice_id for track in saved.tracks] == ["melo_zh_ZH", "melo_jp_JP"]
+    assert [track.voice_id for track in saved.tracks] == ["melo_zh_ZH", "melo_en_EN-Default"]
     assert [round(track.weight, 4) for track in saved.tracks] == [0.7, 0.3]
     dialog.close()
     page.close()
@@ -892,7 +892,7 @@ def test_detail_dialogs_export_all_four_types(
     voice_dialog.export_btn.click()
     raw_voice = json.loads(voice_export.read_text(encoding="utf-8"))
     assert raw_voice["id"] == BUILTIN_VOICE_LIVELY_FEMALE_ID
-    assert [track["voice_id"] for track in raw_voice["tracks"]] == ["melo_zh_ZH", "melo_jp_JP"]
+    assert [track["voice_id"] for track in raw_voice["tracks"]] == ["melo_zh_ZH", "melo_en_EN-Default"]
     voice_dialog.close()
 
     vault_export = tmp_path / "export.vault.json"
@@ -1044,7 +1044,7 @@ def test_builtin_dialogs_edit_and_confirmed_factory_reset(
     assert voice_reset.name_edit.text() == "小璃 · 活泼女声"
     assert [track.voice_id for track in voice_reset._tracks if track.voice_id] == [
         "melo_zh_ZH",
-        "melo_jp_JP",
+        "melo_en_EN-Default",
     ]
     assert voice_reset_events == [original_voice]
     voice_reset.close()

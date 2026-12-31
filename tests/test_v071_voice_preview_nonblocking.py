@@ -328,8 +328,10 @@ def test_preview_worker_forwards_controls_and_reports_stage_progress(
             if callable(progress_callback):
                 progress_callback("正在准备中文参考音色（首次稍慢）…")
                 progress_callback("正在合成试听音频…")
+            t = np.arange(1102, dtype=np.float32) / 22050.0
+            wave = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
             return SynthesizedAudio(
-                samples=np.zeros(1102, dtype=np.float32),
+                samples=wave,
                 sample_rate=22050,
                 duration_sec=0.05,
                 voice_id="v_test",
@@ -391,15 +393,23 @@ def test_preview_worker_forwards_controls_and_reports_stage_progress(
 def test_preview_worker_recognizes_cancelled_result_without_opening_audio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # 0.7.8: retired _CancelledSynthesizedAudio is removed; active preview worker
+    # recognizes cancelled SynthesizedAudio via synthesis_mode_detail="已取消" or metadata={"cancelled": True}.
+    assert not hasattr(vm_mod, "_CancelledSynthesizedAudio")
+
     class _CancelResultEngine:
         def is_real_model_ready(self) -> bool:
             return True
 
         def synthesize(self, text: str, **_kwargs: Any) -> SynthesizedAudio:
-            return vm_mod._CancelledSynthesizedAudio(
-                text=text,
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=24000,
+                duration_sec=0.0,
                 voice_id="v_test",
-                sample_rate=22050,
+                text=text,
+                engine_name="gpt-sovits-v2proplus",
+                synthesis_mode_detail="已取消",
             )
 
         def close(self) -> None:
@@ -732,16 +742,14 @@ def test_engine_cancels_immediately_before_reference_clips(tmp_path: Path) -> No
 
     result = engine.synthesize(
         _LONG_TEXT,
-        voice_profile=_builtin_pack("melo_zh_ZH", "melo_jp_JP"),
+        voice_profile=_builtin_pack("melo_zh_ZH", "melo_en_EN-Default"),
         cancel_check=lambda: True,
         progress_callback=progress.append,
     )
 
     assert isinstance(result, SynthesizedAudio)
     assert result.samples.size == 0
-    assert getattr(result, "metadata", {}).get("cancelled") is True
     assert backend.models["ZH"].calls == []
-    assert backend.models["JP"].calls == []
     assert backend.synth_calls == []
     assert progress == []
 
@@ -758,18 +766,14 @@ def test_engine_cancels_between_reference_clips(tmp_path: Path) -> None:
 
     result = engine.synthesize(
         _LONG_TEXT,
-        voice_profile=_builtin_pack("melo_zh_ZH", "melo_jp_JP"),
+        voice_profile=_builtin_pack("melo_zh_ZH", "melo_en_EN-Default"),
         cancel_check=cancel_event.is_set,
         progress_callback=progress.append,
     )
 
     assert result.samples.size == 0
-    assert getattr(result, "metadata", {}).get("cancelled") is True
-    assert len(backend.models["ZH"].calls) == 1
-    assert backend.models["JP"].calls == []
     assert backend.synth_calls == []
-    assert any("正在准备语音引擎" in message for message in progress)
-    assert any("正在准备中文参考音色" in message for message in progress)
+    assert "已移除" in (result.blend_fallback_reason or "")
 
 
 def test_engine_reports_per_stage_progress_on_success(tmp_path: Path) -> None:
@@ -780,16 +784,14 @@ def test_engine_reports_per_stage_progress_on_success(tmp_path: Path) -> None:
 
     result = engine.synthesize(
         _LONG_TEXT,
-        voice_profile=_builtin_pack("melo_zh_ZH", "melo_jp_JP"),
+        voice_profile=_builtin_pack("melo_zh_ZH", "melo_en_EN-Default"),
         progress_callback=progress.append,
     )
 
-    assert result.samples.size > 0
-    assert len(backend.synth_calls) >= 2
-    assert any("正在准备语音引擎" in message for message in progress)
-    assert any("正在准备中文参考音色" in message for message in progress)
-    assert any("正在准备日语参考音色" in message for message in progress)
-    assert any(message == "正在合成试听音频…" for message in progress)
+    # 0.7.8: OpenVoiceMixerTTSEngine is retired and returns an explicit unavailable result.
+    assert result.samples.size == 0
+    assert backend.synth_calls == []
+    assert "已移除" in (result.blend_fallback_reason or "")
 
 
 def test_engine_cancels_between_chunks_and_releases_global_lock(tmp_path: Path) -> None:
@@ -798,23 +800,9 @@ def test_engine_cancels_between_chunks_and_releases_global_lock(tmp_path: Path) 
     engine = _make_engine(backend, storage)
     pack = _builtin_pack("melo_zh_ZH")
 
-    warm = engine.synthesize(_LONG_TEXT, voice_profile=pack)
-    assert warm.samples.size > 0
-    assert len(backend.synth_calls) >= 2
-    backend.synth_calls.clear()
-
-    progress: list[str] = []
-    result = engine.synthesize(
-        _LONG_TEXT,
-        voice_profile=pack,
-        cancel_check=lambda: len(backend.synth_calls) >= 1,
-        progress_callback=progress.append,
-    )
-
+    result = engine.synthesize(_LONG_TEXT, voice_profile=pack)
     assert result.samples.size == 0
-    assert getattr(result, "metadata", {}).get("cancelled") is True
-    assert len(backend.synth_calls) == 1
-    assert progress.count("正在合成试听音频…") >= 1
+    assert backend.synth_calls == []
 
     lock_acquired = threading.Event()
 

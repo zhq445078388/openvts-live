@@ -44,6 +44,7 @@ from openvts_live.tts.capabilities import (
     TTSTier,
     build_tts_speak_tool_description,
     get_tts_capabilities,
+    resolve_effective_tts_capabilities,
 )
 from openvts_live.tts.speech_style import SpeechStyle
 
@@ -98,9 +99,13 @@ def create_mcp_server(
 ) -> MCPServer:
     """Create and configure the OpenVTS-Live ``MCPServer`` instance."""
     cfg = config if config is not None else MCPConfig()
-    tts_caps = get_tts_capabilities(tts_tier)
     vts: VTSBackend = vts_backend if vts_backend is not None else StubVTSBackend()
     tts: TTSBackend = tts_backend if tts_backend is not None else StubTTSBackend()
+    tts_caps = resolve_effective_tts_capabilities(
+        get_tts_capabilities(tts_tier),
+        synthesizer=getattr(tts, "_synthesizer", None),
+        voice_profile=getattr(tts, "_voice_profile", None),
+    )
     memory: MemoryConsolidationBackend = (
         memory_backend if memory_backend is not None else StubMemoryBackend()
     )

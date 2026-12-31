@@ -1,4 +1,4 @@
-"""MeloTTS built-in speaker catalog for OpenVoice V2 + MeloTTS sidecar and legacy ID mapping."""
+"""Built-in voice speaker catalog (ZH/EN) and legacy voice ID mapping."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Literal
 
 from openvts_live.models.assets import VoiceGender, VoicePack, VoiceTrack, VoiceTrackSourceType
 
-VoiceMixerLanguage = Literal["ZH", "JP", "EN"]
+VoiceMixerLanguage = Literal["ZH", "EN"]
 VoiceMixerGenderHint = Literal["female", "male", "neutral"]
 
 DEFAULT_VOICEMIXER_PRESET_ID = "melo_zh_ZH"
@@ -24,11 +24,12 @@ _LEGACY_ALIASES: frozenset[str] = frozenset(
         "default",
     }
 )
+LEGACY_UNSUPPORTED_JP_PRESET_IDS: frozenset[str] = frozenset({"melo_jp_JP"})
 
 
 @dataclass(frozen=True, slots=True)
 class VoiceMixerPreset:
-    """Metadata for a single built-in MeloTTS speaker exposed by the voice-mixer sidecar."""
+    """Metadata for a single built-in ZH/EN voice preset."""
 
     id: str
     name: str
@@ -48,15 +49,6 @@ VOICEMIXER_PRESETS: tuple[VoiceMixerPreset, ...] = (
         gender="female",
         description="自然清亮的中文默认声音",
         preview_text="你好，我是内置的中文声音。很高兴认识你。",
-    ),
-    VoiceMixerPreset(
-        id="melo_jp_JP",
-        name="默认日语女声",
-        language="JP",
-        speaker="JP",
-        gender="female",
-        description="自然柔和的日语默认声音",
-        preview_text="こんにちは。私は内蔵の日本語の声です。よろしくお願いします。",
     ),
     VoiceMixerPreset(
         id="melo_en_EN-Default",
@@ -110,21 +102,28 @@ VOICEMIXER_PRESET_IDS: frozenset[str] = frozenset(_PRESET_BY_ID.keys())
 
 
 def is_voicemixer_preset_id(voice_id: str | None) -> bool:
-    """Return ``True`` if ``voice_id`` is one of the 7 built-in MeloTTS presets."""
+    """Return ``True`` if ``voice_id`` is one of the supported ZH/EN built-in presets."""
     if not voice_id:
         return False
     return voice_id.strip() in _PRESET_BY_ID
 
 
+def is_unsupported_jp_preset_id(voice_id: str | None) -> bool:
+    """Return ``True`` if ``voice_id`` is a retired legacy Japanese built-in preset."""
+    if not voice_id:
+        return False
+    return voice_id.strip() in LEGACY_UNSUPPORTED_JP_PRESET_IDS
+
+
 def get_voicemixer_preset(voice_id: str | None) -> VoiceMixerPreset | None:
-    """Look up a built-in MeloTTS preset by ID."""
+    """Look up a built-in ZH/EN preset by ID."""
     if not voice_id:
         return None
     return _PRESET_BY_ID.get(voice_id.strip())
 
 
 def resolve_legacy_voice_id(voice_id: str | None) -> str:
-    """Map legacy Kokoro IDs/aliases (or unknown IDs) safely to a valid MeloTTS preset ID."""
+    """Map legacy Kokoro IDs/aliases (or unknown IDs) safely to a valid ZH/EN preset ID."""
     if not voice_id:
         return DEFAULT_VOICEMIXER_PRESET_ID
     cleaned = voice_id.strip()
@@ -140,14 +139,15 @@ def resolve_legacy_voice_id(voice_id: str | None) -> str:
 
 def filter_voicemixer_presets(
     *,
-    language: VoiceMixerLanguage | None = None,
+    language: VoiceMixerLanguage | str | None = None,
     query: str = "",
 ) -> list[VoiceMixerPreset]:
-    """Filter built-in MeloTTS presets by language and optional free-text query."""
+    """Filter built-in ZH/EN presets by language and optional free-text query."""
     needle = query.strip().lower()
+    lang_norm = str(language).strip().upper() if language is not None else None
     results: list[VoiceMixerPreset] = []
     for preset in VOICEMIXER_PRESETS:
-        if language is not None and preset.language != language:
+        if lang_norm is not None and preset.language != lang_norm:
             continue
         if needle:
             haystack = " ".join(
@@ -177,15 +177,15 @@ BUILTIN_VOICE_PACKS: tuple[VoicePack, ...] = (
     ),
     VoicePack(
         id=DEFAULT_MALE_VOICE_ID,
-        name="默认日语音色",
+        name="默认英文音色",
         is_builtin=True,
-        gender=VoiceGender.FEMALE,
-        description="默认日语声音",
+        gender=VoiceGender.MIXED,
+        description="默认英文声音",
         tracks=[
             VoiceTrack(
                 index=0,
                 source_type=VoiceTrackSourceType.BUILTIN,
-                voice_id="melo_jp_JP",
+                voice_id="melo_en_EN-Default",
                 weight=1.0,
             )
         ],
@@ -201,6 +201,7 @@ __all__ = [
     "DEFAULT_FEMALE_VOICE_ID",
     "DEFAULT_MALE_VOICE_ID",
     "DEFAULT_VOICEMIXER_PRESET_ID",
+    "LEGACY_UNSUPPORTED_JP_PRESET_IDS",
     "VOICEMIXER_PRESETS",
     "VOICEMIXER_PRESET_IDS",
     "VoiceMixerGenderHint",
@@ -208,6 +209,7 @@ __all__ = [
     "VoiceMixerPreset",
     "filter_voicemixer_presets",
     "get_voicemixer_preset",
+    "is_unsupported_jp_preset_id",
     "is_voicemixer_preset_id",
     "resolve_legacy_voice_id",
 ]

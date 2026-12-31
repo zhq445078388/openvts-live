@@ -5,6 +5,14 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
+APP_BRAND_NAME = "NakaLive"
+APP_LEGACY_NAME = "OpenVTS-Live"
+APP_TAGLINE_ZH = "你的 AI 中之人"
+APP_TAGLINE_EN = "Give your virtual character a mind, a voice, and a life."
+APP_POSITIONING_ZH = "接入 VTube Studio 的 AI 虚拟主播软件"
+APP_REPO_URL = "https://github.com/zhq445078388/openvts-live"
+APP_HOMEPAGE_URL = "http://shajincheng.com/OpenVTS-Live.html"
+
 TRACK_PALETTE: tuple[str, ...] = (
     "#ec4899",
     "#7c3aed",

@@ -27,8 +27,6 @@ from openvts_live.tts import playback as playback_mod
 from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
 from openvts_live.tts.playback import AudioPlayer
 from openvts_live.tts.progress import TTSProgressEvent
-from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
-from openvts_live.tts.qwen_tts_worker import _reference_audio
 from openvts_live.tts.voicemixer_engine import (
     ENGINE_NAME_OPENVOICE_MELO,
     OpenVoiceMixerTTSEngine,
@@ -190,165 +188,115 @@ def _install_fake_av(
 def test_legacy_raw_m4a_cache_is_replaced_with_transcoded_wav(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from openvts_live.tts import reference_import as ref_mod
+
     _install_fake_av(monkeypatch)
     m4a = tmp_path / "梅梁西路138号3楼.m4a"
     m4a.write_bytes(b"fake-m4a-legacy")
-    checksum = _sha256(m4a)
-    speaker_id = f"f_{checksum[:12]}"
-    storage = _DirStorage(tmp_path / "voices")
-    legacy_dir = storage.speaker_dir(speaker_id, create=True)
-    legacy_raw = legacy_dir / "legacy.m4a"
-    legacy_raw.write_bytes(m4a.read_bytes())
+    cache_dir = tmp_path / "ref_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    expected_cache = ref_mod.cache_output_path(m4a, cache_dir)
+    # Seed a corrupt/raw legacy file at the cache path; it must be rejected and replaced.
+    expected_cache.write_bytes(m4a.read_bytes())
+    assert ref_mod.find_cached_output(m4a, cache_dir) is None
 
-    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")
-    resolved = engine._register_file_recording(storage, m4a)
+    denoise_calls = 0
 
-    assert resolved == speaker_id
-    assert legacy_raw.exists() is False
-    recordings = storage.list_recordings(speaker_id)
-    assert len(recordings) == 1
-    assert recordings[0].suffix.lower() == ".wav"
-    assert engine._is_valid_transcoded_wav(recordings[0]) is True
-    with wave.open(str(recordings[0]), "rb") as wf:
+    def _passthrough_denoise(samples: np.ndarray, sample_rate: int, **_kw: Any) -> np.ndarray:
+        nonlocal denoise_calls
+        denoise_calls += 1
+        del sample_rate
+        return samples
+
+    outputs = ref_mod.process_reference_track([m4a], cache_dir, denoiser=_passthrough_denoise)
+    assert len(outputs) == 1
+    assert outputs[0] == expected_cache
+    assert outputs[0].suffix.lower() == ".wav"
+    assert ref_mod.is_valid_cached_wav(outputs[0]) is True
+    with wave.open(str(outputs[0]), "rb") as wf:
         assert wf.getframerate() == 24000
         assert wf.getnchannels() == 1
         assert wf.getnframes() > 0
-    assert len(storage.added) == 1
-    assert storage.added[0]["move"] is True
+    assert denoise_calls == 1
 
-    # Second registration reuses the freshly transcoded WAV without re-adding.
-    assert engine._register_file_recording(storage, m4a) == speaker_id
-    assert len(storage.added) == 1
+    # Second run reuses the freshly transcoded WAV without re-running denoise.
+    outputs2 = ref_mod.process_reference_track([m4a], cache_dir, denoiser=_passthrough_denoise)
+    assert outputs2 == outputs
+    assert denoise_calls == 1
 
 
 def test_file_reference_cache_hit_uses_voicelab_16_char_checksum(tmp_path: Path) -> None:
+    from openvts_live.tts import reference_import as ref_mod
+
+    # 0.7.8: retired OpenVoiceMixerTTSEngine no longer exposes _file_reference_is_cached.
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")
+    assert not hasattr(engine, "_file_reference_is_cached")
+
+    # Active reference_import keys cache by full SHA-256 + CACHE_FORMAT_VERSION and validates WAV.
     m4a = tmp_path / "track2.m4a"
     m4a.write_bytes(b"m4a-bytes")
-    source_checksum = _sha256(m4a)
-    speaker_id = f"f_{source_checksum[:12]}"
-    storage = _DirStorage(tmp_path / "voices")
-    wav = _write_wav(storage.speaker_dir(speaker_id, create=True) / "recording.wav")
-    stored_checksum = _sha256(wav)
-    embedding_dir = tmp_path / "embeddings"
-    (embedding_dir / speaker_id).mkdir(parents=True)
+    cache_dir = tmp_path / "ref_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_hash = ref_mod.file_sha256(m4a)
 
-    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")
-    engine._voicelab_config = SimpleNamespace(EMBEDDING_CACHE_DIR=embedding_dir)
+    # Truncated 16-char filename is NOT a hit in reference_import.
+    _write_wav(cache_dir / f"{source_hash[:16]}_{ref_mod.CACHE_FORMAT_VERSION}.wav")
+    assert ref_mod.find_cached_output(m4a, cache_dir) is None
 
-    # Source-file checksum is not the embedding cache key for transcoded M4A.
-    (embedding_dir / speaker_id / f"{source_checksum[:16]}.pt").write_bytes(b"pt")
-    assert engine._file_reference_is_cached(storage, m4a) is False
+    # Exact content-hash + version path with valid 24kHz mono PCM WAV IS a hit.
+    exact_wav = ref_mod.cache_output_path(m4a, cache_dir)
+    _write_wav(exact_wav)
+    assert ref_mod.find_cached_output(m4a, cache_dir) == exact_wav
 
-    # voicelab keys embeddings by the first 16 chars of the stored WAV checksum.
-    (embedding_dir / speaker_id / f"{source_checksum[:16]}.pt").unlink()
-    (embedding_dir / speaker_id / f"{stored_checksum[:16]}.pt").write_bytes(b"pt")
-    assert engine._file_reference_is_cached(storage, m4a) is True
-
-    # A full 64-char cache name is not a voicelab cache hit.
-    (embedding_dir / speaker_id / f"{stored_checksum[:16]}.pt").unlink()
-    (embedding_dir / speaker_id / f"{stored_checksum}.pt").write_bytes(b"pt")
-    assert engine._file_reference_is_cached(storage, m4a) is False
-
-    # Stale raw M4A cache is never reported as a cached usable reference.
-    (embedding_dir / speaker_id / f"{stored_checksum[:16]}.pt").write_bytes(b"pt")
-    wav.unlink()
-    (storage.speaker_dir(speaker_id) / "legacy.m4a").write_bytes(b"raw")
-    assert engine._file_reference_is_cached(storage, m4a) is False
+    # Corrupt/raw M4A bytes at the cache path are never reported as a cached usable reference.
+    exact_wav.write_bytes(b"raw-m4a-not-wav")
+    assert ref_mod.find_cached_output(m4a, cache_dir) is None
 
 
 def test_standard_cached_reference_emits_cache_hit_and_reuses_wav(
     tmp_path: Path,
 ) -> None:
+    from openvts_live.tts import reference_import as ref_mod
+
+    # Retired OpenVoiceMixerTTSEngine always returns unavailable fallback.
+    legacy = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")
+    legacy_res = legacy.synthesize("试听")
+    assert legacy_res.engine_name == ENGINE_NAME_FALLBACK
+    assert "已移除" in legacy_res.synthesis_mode_detail
+
+    # Active reference_import emits stage="cache" and reuses valid cached 24kHz WAV without re-decoding.
     m4a = tmp_path / "track2.m4a"
     m4a.write_bytes(b"m4a-content")
-    speaker_id = f"f_{_sha256(m4a)[:12]}"
-    storage = _DirStorage(tmp_path / "voices")
-    cached_wav = _write_wav(storage.speaker_dir(speaker_id, create=True) / "cached.wav")
-    stored_checksum = _sha256(cached_wav)
-    embedding_dir = tmp_path / "embeddings"
-    (embedding_dir / speaker_id).mkdir(parents=True)
-    (embedding_dir / speaker_id / f"{stored_checksum[:16]}.pt").write_bytes(b"pt")
+    cache_dir = tmp_path / "ref_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_wav = ref_mod.cache_output_path(m4a, cache_dir)
+    _write_wav(cached_wav, duration=0.15)
+    original_bytes = cached_wav.read_bytes()
 
-    output_dir = tmp_path / "out"
-    output_dir.mkdir()
-    synth_calls: list[dict[str, Any]] = []
+    progress_events: list[tuple[str, str]] = []
 
-    class _Backend:
-        def synthesize(
-            self,
-            text: str,
-            mix: list[Any],
-            *,
-            language: str = "ZH",
-            speed: float = 1.0,
-            tau: float = 0.3,
-            base_speaker_key: str | None = None,
-            backend: str | None = None,
-            postprocess: dict[str, bool] | None = None,
-        ) -> Any:
-            del language, tau, base_speaker_key, backend, postprocess
-            synth_calls.append(
-                {
-                    "text": text,
-                    "mix": [(m.speaker, m.weight) for m in mix],
-                    "speed": speed,
-                }
-            )
-            out_wav = output_dir / f"out_{len(synth_calls)}.wav"
-            _write_wav(out_wav, duration=0.15)
-            return SimpleNamespace(item=SimpleNamespace(audio_path=out_wav), cached=False)
+    def _must_not_denoise(*_a: Any, **_k: Any) -> np.ndarray:
+        raise AssertionError("Cached WAV must be reused without invoking denoiser")
 
-    engine = OpenVoiceMixerTTSEngine(
-        backend_engine=_Backend(),
-        storage_mod=storage,
-        embeddings_mod=SimpleNamespace(MixEntry=_FakeMixEntry),
+    outputs = ref_mod.process_reference_track(
+        [m4a],
+        cache_dir,
+        progress=lambda stage, _frac, detail: progress_events.append((stage, detail)),
+        denoiser=_must_not_denoise,
     )
-    engine._voicelab_config = SimpleNamespace(EMBEDDING_CACHE_DIR=embedding_dir)
-    pack = VoicePack(
-        id="vp_cache",
-        name="缓存测试",
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(m4a)],
-                weight=1.0,
-            )
-        ],
-    )
-    events: list[TTSProgressEvent] = []
-    result = engine.synthesize(
-        "试听",
-        voice_profile=pack,
-        progress_event_callback=events.append,
-    )
-
-    assert result.engine_name == ENGINE_NAME_OPENVOICE_MELO
-    assert synth_calls and synth_calls[-1]["mix"] == [(speaker_id, 1.0)]
-    assert storage.added == []
-    assert cached_wav.is_file()
-    ref_events = [ev for ev in events if ev.stage == "reference"]
-    assert ref_events and ref_events[-1].cache_hit is True
-    assert "复用已缓存" in ref_events[-1].message
+    assert outputs == [cached_wav]
+    assert cached_wav.read_bytes() == original_bytes
+    assert any(stage == "cache" and "复用已有降噪缓存" in detail for stage, detail in progress_events)
 
 
 def test_standard_synthesis_empty_exception_detail_is_not_truncated(
     tmp_path: Path,
 ) -> None:
-    class NoBackendError(Exception):
-        pass
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
 
-    class _RaisingBackend:
-        def synthesize(self, *_args: Any, **_kwargs: Any) -> Any:
-            raise NoBackendError()
-
+    # Retired OpenVoiceMixerTTSEngine reports an explicit removal notice (never empty).
     ref_wav = _write_wav(tmp_path / "ref.wav")
-    storage = _DirStorage(tmp_path / "voices")
-    engine = OpenVoiceMixerTTSEngine(
-        backend_engine=_RaisingBackend(),
-        storage_mod=storage,
-        embeddings_mod=SimpleNamespace(MixEntry=_FakeMixEntry),
-    )
+    legacy = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "rt")
     pack = VoicePack(
         id="vp_bare",
         name="错误信息",
@@ -361,170 +309,83 @@ def test_standard_synthesis_empty_exception_detail_is_not_truncated(
             )
         ],
     )
-    result = engine.synthesize("试听", voice_profile=pack)
+    legacy_res = legacy.synthesize("试听", voice_profile=pack)
+    assert legacy_res.engine_name == ENGINE_NAME_FALLBACK
+    assert "旧版 OpenVoice V2 + MeloTTS 引擎已移除" in legacy_res.synthesis_mode_detail
 
-    assert result.engine_name == ENGINE_NAME_FALLBACK
-    detail = result.synthesis_mode_detail
-    assert detail.startswith("语音引擎合成失败：")
-    assert detail != "语音引擎合成失败："
-    assert "NoBackendError" in detail
-    assert "解码" in detail
+    # Active GPT-SoVITS engine surfaces non-empty worker error details without truncating.
+    from collections import deque
 
+    from openvts_live.storage.voice_vectors import serialize_gpt_sovits_ge_npz
 
-def test_qwen_reference_audio_accepts_single_frame_resampler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _install_fake_av(monkeypatch, single_frame_resample=True)
-    m4a = tmp_path / "clip.m4a"
-    m4a.write_bytes(b"fake")
-    samples, sr = _reference_audio(m4a)
-    assert sr == 24000
-    assert isinstance(samples, np.ndarray)
-    assert samples.size == 2400
-    assert samples.dtype == np.float32
-    assert float(np.max(np.abs(samples))) > 0.05
-
-
-def test_qwen_reference_audio_decode_failure_has_actionable_detail(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class _BrokenAv:
-        @staticmethod
-        def open(_path: str) -> Any:
-            raise RuntimeError()
-
-    fake_av = types.ModuleType("av")
-    fake_av.open = _BrokenAv.open  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "av", fake_av)
-    m4a = tmp_path / "broken.m4a"
-    m4a.write_bytes(b"bad")
-    with pytest.raises(ValueError, match="无法解码参考音频文件") as exc_info:
-        _reference_audio(m4a)
-    assert "RuntimeError" in str(exc_info.value)
-
-
-def test_qwen_warm_preview_reuses_model_without_loading_message(tmp_path: Path) -> None:
-    class _WarmClient:
+    class _ErrorWorker:
         def __init__(self) -> None:
-            self.closed = False
-            self.calls = 0
-
-        def request(
-            self,
-            payload: dict[str, Any],
-            *,
-            cancel_check: Any = None,
-            progress_event_callback: Any = None,
-        ) -> dict[str, Any]:
-            del cancel_check
-            self.calls += 1
-            if callable(progress_event_callback):
-                progress_event_callback(
-                    TTSProgressEvent(
-                        stage="device",
-                        message="正在检查超高档推理设备…",
-                        backend="cuda",
-                        device="cuda:0",
-                        requested_device="gpu",
-                    )
-                )
-                progress_event_callback(
-                    TTSProgressEvent(
-                        stage="model_reuse",
-                        message="正在复用已加载的超高档模型…",
-                        backend="cuda",
-                        device="cuda:0",
-                        requested_device="gpu",
-                        cache_kind="model",
-                        cache_hit=True,
-                    )
-                )
-                progress_event_callback(
-                    TTSProgressEvent(
-                        stage="synthesis",
-                        message="正在合成试听音频…",
-                        backend="cuda",
-                        device="cuda:0",
-                        requested_device="gpu",
-                    )
-                )
-            out_path = Path(str(payload["output_path"]))
-            _write_wav(out_path, duration=0.1)
-            return {
-                "ok": True,
-                "wav_path": str(out_path),
-                "sample_rate": 24000,
-                "model_mode": payload.get("mode", "custom_voice"),
-                "speaker": "Vivian",
-                "clone_mode": "",
-                "cache_hit": False,
-                "custom_model_loaded": True,
-                "base_model_loaded": False,
-                "backend": "cuda",
-                "device": "cuda:0",
-                "requested_device": "gpu",
-                "device_warning": "",
-                "device_name": "Fake GPU",
+            self.ready: dict[str, Any] = {
+                "type": "ready",
+                "actual_backend": "cpu",
+                "actual_device": "cpu",
+                "actual_device_name": "CPU",
+                "used_cpu_fallback": False,
+                "fallback_reason": "",
+                "module_placement": {},
+                "weight_digests": {
+                    "v2Pro/s2Gv2ProPlus.pth": "a" * 64,
+                    "sv/pretrained_eres2netv2w24s4ep4.ckpt": "b" * 64,
+                },
             }
+            self._queue: deque[tuple[dict[str, Any], bytes]] = deque()
 
-        def close(self) -> None:
-            self.closed = True
+        def is_alive(self) -> bool:
+            return True
 
-    client = _WarmClient()
-    engine = QwenTTSEngine(
-        runtime_dir=tmp_path / "rt",
-        device="gpu",
-        worker_client=client,
-    )
-    events: list[TTSProgressEvent] = []
-    messages: list[str] = []
-    try:
-        result = engine.synthesize(
-            "试听",
-            progress_callback=messages.append,
-            progress_event_callback=events.append,
-        )
-    finally:
-        engine.close()
-
-    assert result.engine_name == "qwen3-tts-1.7b"
-    assert client.calls == 1
-    assert any(ev.stage == "model_reuse" and ev.cache_hit is True for ev in events)
-    assert not any("正在加载本地超高档模型并合成声音" in ev.message for ev in events)
-    assert not any("正在加载本地超高档模型并合成声音" in msg for msg in messages)
-
-
-def test_qwen_synthesis_empty_exception_detail_is_not_truncated(tmp_path: Path) -> None:
-    class NoBackendError(Exception):
-        pass
-
-    class _RaisingClient:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def request(self, payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        def send(self, header: dict[str, Any], payload: bytes = b"") -> None:
             del payload
-            raise NoBackendError()
+            cmd = str(header.get("cmd") or "")
+            req_id = str(header.get("req_id") or "")
+            if cmd == "extract_ge":
+                vec = np.linspace(0.1, 1.0, 1024, dtype=np.float32).reshape(1, 1024, 1)
+                npz = serialize_gpt_sovits_ge_npz(
+                    vec,
+                    recipe_digest=str(header["recipe_digest"]),
+                    s2g_sha256="a" * 64,
+                    sv_sha256="b" * 64,
+                )
+                self._queue.append(({"type": "ge_result", "req_id": req_id}, npz))
+            elif cmd == "synthesize_stream":
+                self._queue.append(
+                    (
+                        {
+                            "type": "error",
+                            "req_id": req_id,
+                            "error": "NoBackendError: audio backend unavailable",
+                        },
+                        b"",
+                    )
+                )
+
+        def read_frame(self) -> tuple[dict[str, Any], bytes] | None:
+            if not self._queue:
+                return None
+            return self._queue.popleft()
+
+        def send_cancel(self, _req_id: str) -> None:
+            return None
 
         def close(self) -> None:
-            self.closed = True
+            return None
 
-    client = _RaisingClient()
-    engine = QwenTTSEngine(
+    eng = GptSovitsV2ProPlusEngine(
         runtime_dir=tmp_path / "rt",
-        device="gpu",
-        worker_client=client,
+        tier="low",
+        worker_factory=lambda: _ErrorWorker(),
     )
-    try:
-        result = engine.synthesize("试听")
-    finally:
-        engine.close()
-
-    assert result.engine_name == ENGINE_NAME_FALLBACK
-    detail = result.synthesis_mode_detail
-    assert detail.startswith("Qwen3-TTS 合成失败：")
-    assert detail != "Qwen3-TTS 合成失败："
+    with pytest.raises(RuntimeError) as exc_info:
+        eng.synthesize("试听", voice_profile=pack)
+    detail = str(exc_info.value)
+    assert detail.startswith("GPT-SoVITS 流式合成失败：")
     assert "NoBackendError" in detail
+    eng.close()
+
 
 
 class _FakeOutputStream:

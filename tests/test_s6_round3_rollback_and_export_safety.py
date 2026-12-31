@@ -22,10 +22,11 @@ from openvts_live.models.assets import (
 from openvts_live.storage import voice_assets as va
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.voice_features import (
-    QWEN_ENGINE_FAMILY,
     compute_model_fingerprint,
     save_frozen_feature_atomic,
 )
+
+QWEN_ENGINE_FAMILY = "qwen3_tts"  # legacy preset test fixture key
 
 
 def _sha256(path: Path) -> str:

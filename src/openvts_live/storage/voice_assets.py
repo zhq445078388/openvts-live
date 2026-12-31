@@ -25,7 +25,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-VOICE_BUNDLE_SUBDIRS: tuple[str, ...] = ("originals", "effective", "features")
+VOICE_BUNDLE_SUBDIRS: tuple[str, ...] = ("originals", "effective", "anchors", "features", "vectors")
 MANAGED_MEDIA_DIR_PARTS: tuple[str, ...] = ("voices", "_media")
 PORTABLE_VOICEPACK_FORMAT_VERSION = 3
 MAX_PORTABLE_BUNDLE_BYTES = 64 * 1024 * 1024
@@ -95,6 +95,73 @@ def sanitize_track_summary(summary: str) -> str:
     return _ABS_PATH_RE.sub(lambda m: safe_basename(m.group(0)), raw)[:320]
 
 
+def sanitize_icl_anchor_meta(meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Validate and copy a finalized ICL anchor dict, stripping any host paths."""
+    if not isinstance(meta, Mapping):
+        return None
+    rel_raw = str(meta.get("rel_path") or "").replace("\\", "/").strip()
+    if not rel_raw:
+        return None
+    try:
+        rel_path = validate_archive_member_path(rel_raw, expected_prefix="anchors")
+    except ValueError:
+        return None
+    ref_text = str(meta.get("ref_text") or "").strip()
+    if not ref_text:
+        return None
+    sha256 = str(meta.get("sha256") or "").strip().lower()
+    if not _SAFE_BLOB_ID_RE.match(sha256):
+        return None
+    ext = safe_media_ext(str(meta.get("ext") or Path(rel_path).suffix or ".wav"))
+    out: dict[str, Any] = {
+        "schema_version": int(meta.get("schema_version", 1) or 1),
+        "anchor_kind": str(meta.get("anchor_kind") or "neutral_wav_and_text").strip()
+        or "neutral_wav_and_text",
+        "enabled": bool(meta.get("enabled", True)),
+        "rel_path": rel_path,
+        "sha256": sha256,
+        "ext": ext,
+        "ref_text": ref_text,
+        "ref_text_sha256": str(meta.get("ref_text_sha256") or "").strip().lower()
+        or _sha256_bytes(ref_text.encode("utf-8")),
+        "engine_family": str(meta.get("engine_family") or "indextts25_gguf").strip()
+        or "indextts25_gguf",
+        "stability_mode": str(meta.get("stability_mode") or "balanced").strip().lower()
+        or "balanced",
+        "confirmed_at": str(meta.get("confirmed_at") or "").strip(),
+    }
+    if meta.get("size_bytes") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            out["size_bytes"] = max(0, int(meta["size_bytes"]))
+    if meta.get("sample_rate") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            out["sample_rate"] = max(0, int(meta["sample_rate"]))
+    if meta.get("duration_sec") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            out["duration_sec"] = round(max(0.0, float(meta["duration_sec"])), 3)
+    fid = str(meta.get("feature_id") or "").strip().lower()
+    if fid:
+        out["feature_id"] = fid
+    digest = str(meta.get("source_recipe_digest") or "").strip().lower()
+    if digest:
+        out["source_recipe_digest"] = digest
+    anchor_recipe = str(meta.get("anchor_recipe_digest") or "").strip().lower()
+    if anchor_recipe:
+        out["anchor_recipe_digest"] = anchor_recipe
+    if meta.get("seed") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            out["seed"] = int(meta["seed"])
+    if meta.get("source_sample_rate") is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            ssr = int(meta["source_sample_rate"])
+            if ssr >= 8000:
+                out["source_sample_rate"] = ssr
+    resample_method = str(meta.get("resample_method") or "").strip()
+    if resample_method:
+        out["resample_method"] = resample_method[:80]
+    return out
+
+
 def sanitize_frozen_profile_meta(meta: Mapping[str, Any]) -> dict[str, Any]:
     """Copy a ``FrozenVoiceRef`` mapping while stripping any leaked host path."""
     cleaned: dict[str, Any] = {}
@@ -135,20 +202,88 @@ def has_declared_file_tracks(voice_profile: Any | None) -> bool:
     return False
 
 
+def validate_neutral_pcm_wav_bytes(wav_bytes: bytes) -> tuple[int, int, float]:
+    """Validate that ``wav_bytes`` is a complete, non-empty, mono PCM16 WAV.
+
+    Rejects non-WAV payloads, truncated headers/frames, wrong channel count or
+    sample width, invalid sample rate, and all-zero silent blobs before any
+    preset or bundle file is modified.
+
+    Returns ``(sample_rate, n_frames, duration_sec)``.
+    """
+    import io
+    import wave
+
+    import numpy as np
+
+    if not isinstance(wav_bytes, (bytes, bytearray)) or len(wav_bytes) < 44:
+        raise ValueError("定稿 ICL 音频不是有效的 WAV 文件（数据过短）。")
+    payload = bytes(wav_bytes)
+    if payload[:4] != b"RIFF" or payload[8:12] != b"WAVE":
+        raise ValueError("定稿 ICL 音频不是有效的 WAV 文件（缺少 RIFF/WAVE 头）。")
+    try:
+        with wave.open(io.BytesIO(payload), "rb") as wf:
+            channels = int(wf.getnchannels())
+            sampwidth = int(wf.getsampwidth())
+            sample_rate = int(wf.getframerate())
+            n_frames = int(wf.getnframes())
+            comp_type = str(wf.getcomptype() or "NONE")
+            if comp_type != "NONE":
+                raise ValueError(f"定稿 ICL 音频必须是未压缩 PCM WAV（当前：{comp_type}）。")
+            if channels != 1:
+                raise ValueError(f"定稿 ICL 音频必须是单声道 WAV（当前声道数：{channels}）。")
+            if sampwidth != 2:
+                raise ValueError(
+                    f"定稿 ICL 音频必须是 16-bit PCM WAV（当前位宽：{sampwidth * 8} bit）。"
+                )
+            if sample_rate < 8000:
+                raise ValueError(f"定稿 ICL 音频采样率无效（{sample_rate} Hz）。")
+            if n_frames <= 0:
+                raise ValueError("定稿 ICL 音频不包含任何有效采样帧。")
+            expected_bytes = n_frames * channels * sampwidth
+            raw = wf.readframes(n_frames)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"定稿 ICL 音频 WAV 结构损坏或已截断：{exc}") from exc
+
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"定稿 ICL 音频 WAV 数据已截断（期望 {expected_bytes} 字节，实际 {len(raw)} 字节）。"
+        )
+    pcm = np.frombuffer(raw, dtype="<i2")
+    if pcm.size != n_frames:
+        raise ValueError("定稿 ICL 音频采样数量不完整。")
+    if not np.any(pcm):
+        raise ValueError("定稿 ICL 音频全为静音，无法作为定稿锚点。")
+    duration_sec = float(n_frames) / float(sample_rate)
+    return sample_rate, n_frames, duration_sec
+
+
 def is_valid_effective_wav(path: str | Path) -> bool:
-    """Return True if ``path`` is a readable 24 kHz mono PCM16 WAV with non-empty frames."""
+    """Return True if ``path`` is a readable 24 kHz mono PCM16 WAV with intact frames."""
     try:
         target = Path(path)
         if not target.is_file() or target.is_symlink():
             return False
+        file_size = int(target.stat().st_size)
+        if file_size <= 44:
+            return False
         with wave.open(str(target), "rb") as handle:
-            return (
-                int(handle.getframerate()) == 24000
-                and int(handle.getnchannels()) == 1
-                and int(handle.getsampwidth()) == 2
-                and int(handle.getnframes()) > 0
-                and str(handle.getcomptype()) == "NONE"
-            )
+            nchannels = int(handle.getnchannels())
+            sampwidth = int(handle.getsampwidth())
+            framerate = int(handle.getframerate())
+            nframes = int(handle.getnframes())
+            comptype = str(handle.getcomptype())
+        expected_data_bytes = nframes * nchannels * sampwidth
+        return (
+            framerate == 24000
+            and nchannels == 1
+            and sampwidth == 2
+            and nframes > 0
+            and comptype == "NONE"
+            and file_size >= 44 + expected_data_bytes
+        )
     except Exception:
         return False
 
@@ -195,7 +330,11 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> Path:
 
 
 def _role_subdir(role: str) -> str:
-    return "effective" if role == "effective" else "originals"
+    if role == "effective":
+        return "effective"
+    if role == "anchor":
+        return "anchors"
+    return "originals"
 
 
 def bundle_rel_path(role: str, blob_id: str, ext: str) -> str:
@@ -214,6 +353,12 @@ def validate_archive_member_path(raw_path: str, *, expected_prefix: str = "") ->
     if raw.startswith("/") or ".." in raw.split("/"):
         raise ValueError(f"导出包包含越界文件路径：{raw_path!r}")
     parts = raw.split("/")
+    if len(parts) == 3 and parts[0] == "vectors":
+        if expected_prefix and expected_prefix != "vectors":
+            raise ValueError(f"导出包文件路径不在允许范围内：{raw_path!r}")
+        from openvts_live.storage.voice_vectors import validate_vector_rel_path
+
+        return validate_vector_rel_path(raw)
     if len(parts) != 2 or not parts[1]:
         raise ValueError(f"导出包文件路径层级无效：{raw_path!r}")
     prefix, name = parts[0], parts[1]
@@ -245,7 +390,7 @@ def store_bundle_media_bytes_atomic(
     slot_index: int | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Atomically store (or deduplicate-reuse) verified audio bytes inside ``bundle_dir``."""
-    if role not in ("original", "effective"):
+    if role not in ("original", "effective", "anchor"):
         raise ValueError(f"未知的音频角色：{role!r}")
     if not payload:
         raise ValueError("参考音频内容为空。")
@@ -450,6 +595,7 @@ def gc_orphan_bundle_files(
     bundle_dir: str | Path,
     referenced_rel_paths: Iterable[str],
     referenced_feature_ids: Iterable[str],
+    referenced_vector_rel_paths: Iterable[str] = (),
 ) -> list[Path]:
     """Remove unreferenced files inside one voice bundle's ``originals/effective/features``."""
     root = Path(bundle_dir)
@@ -458,7 +604,7 @@ def gc_orphan_bundle_files(
     keep_rels = {str(r).replace("\\", "/").lower() for r in referenced_rel_paths if r}
     keep_fids = {str(f).strip().lower() for f in referenced_feature_ids if f}
     removed: list[Path] = []
-    for sub in ("originals", "effective"):
+    for sub in ("originals", "effective", "anchors"):
         sub_dir = root / sub
         if not sub_dir.is_dir() or sub_dir.is_symlink():
             continue
@@ -484,6 +630,9 @@ def gc_orphan_bundle_files(
             with contextlib.suppress(OSError):
                 entry.unlink()
                 removed.append(entry)
+    from openvts_live.storage.voice_vectors import gc_orphan_vector_files
+
+    removed.extend(gc_orphan_vector_files(root, referenced_vector_rel_paths))
     return removed
 
 
@@ -529,11 +678,13 @@ __all__ = [
     "safe_basename",
     "safe_media_ext",
     "sanitize_frozen_profile_meta",
+    "sanitize_icl_anchor_meta",
     "sanitize_managed_media_entry",
     "sanitize_track_summary",
     "store_bundle_media_atomic",
     "store_bundle_media_bytes_atomic",
     "validate_archive_member_path",
+    "validate_neutral_pcm_wav_bytes",
     "verify_bundle_media",
     "verify_effective_denoised_media",
     "voice_bundle_dir",

@@ -28,10 +28,11 @@ ENHANCED_GPU_MIN_VRAM_MB = 6144
 ZIPVOICE_CPU_MIN_CORES = 4
 ZIPVOICE_CPU_MIN_RAM_MB = 8192
 
-# 4-tier hardware VRAM hard gates (DXGI reported MiB, 512 MB driver-reserve tolerance)
+# 4-tier hardware hard gates (DXGI reported MiB; xhigh uses CPU RAM baseline, no VRAM gate)
 TIER_MEDIUM_MIN_VRAM_MB = 3584
 TIER_HIGH_MIN_VRAM_MB = 4609
-TIER_XHIGH_MIN_VRAM_MB = 11264
+TIER_XHIGH_MIN_VRAM_MB = 0
+TIER_XHIGH_MIN_RAM_MB = 8192
 HARDWARE_TIER_GATE_OVERRIDE_ENV = "OPENVTS_IGNORE_HARDWARE_TIER_GATE"
 
 _SUPPORTED_AMD_ROCM_ARCHES = frozenset(
@@ -594,46 +595,47 @@ def _format_tier_recommendation(
             if vendor == "AMD"
             else ("NVIDIA CUDA" if vendor == "NVIDIA" else "GPU")
         )
-        if recommended_tier == "xhigh":
-            return (
-                f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
-                f"推荐使用超高档（Qwen3-TTS 1.7B · {backend} 加速，支持原生情绪与零样本克隆）；"
-                "也可随时切换中档（OpenVoice V2 + MeloTTS GPU）或低档纯 CPU 运行。"
-            )
+        xhigh_note = (
+            "如需高表现力可按需切换超高档（IndexTTS 2.5 Q8_0 · audio.cpp CPU 慢速基线，单句约 20–30 秒）。"
+            if mem_mb >= TIER_XHIGH_MIN_RAM_MB
+            else "超高档（IndexTTS 2.5 Q8_0）需至少 8 GB 系统内存。"
+        )
         if recommended_tier == "high":
             return (
                 f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
-                f"推荐使用高档（CosyVoice2-0.5B + OpenVoice V2 · 原生情感合成，"
-                f"支持中/英双语，{backend} 加速）；"
-                "超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+                "推荐使用高档（CosyVoice3-0.5B-2512 量化版 · 原生情感合成，"
+                f"支持中/英双语，定稿/单参考音直用，多轨捏声另需标准档 GPT-SoVITS，"
+                f"{backend} / Vulkan 加速）；{xhigh_note}"
             )
         if recommended_tier == "medium":
             return (
                 f"检测到支持的显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
-                f"推荐使用中档（OpenVoice V2 + MeloTTS · {backend} 加速，"
-                "支持中/英/日三语与多轨混音）；"
-                "高档需约 4.5 GB+ 显存，超高档需至少 11.0 GB 显存（标称 12 GB+）。"
+                f"推荐使用中档（GPT-SoVITS v2ProPlus · {backend} FP32 加速）；"
+                f"高档需约 4.5 GB+ 显存；{xhigh_note}"
             )
         return (
             f"检测到显卡 {gpu_name}（约 {vram_gb:.1f} GB 可用显存），"
-            "显存低于中档最低要求（3.5 GB），推荐使用默认低档（OpenVoice V2 + MeloTTS，纯 CPU）。"
+            f"显存低于中档最低要求（3.5 GB），推荐使用默认低档（纯 CPU）；{xhigh_note}"
         )
+    xhigh_cpu_note = (
+        "内存满足超高档（IndexTTS 2.5 Q8_0 · audio.cpp CPU 慢速基线，单句约 20–30 秒）要求，可按需启用。"
+        if mem_mb >= TIER_XHIGH_MIN_RAM_MB
+        else "超高档（IndexTTS 2.5 Q8_0）需至少 8 GB 系统内存。"
+    )
     if best_gpu is not None and gpu_support_reason:
         gpu_name = str(best_gpu.get("name") or "显卡")
         return (
             f"检测到 {gpu_name}，{gpu_support_reason}；"
-            f"推荐使用默认低档（OpenVoice V2 + MeloTTS，纯 CPU，"
-            f"{cores} 核 / {ram_gb:.0f} GB 内存）。"
+            f"推荐使用默认低档（纯 CPU，{cores} 核 / {ram_gb:.0f} GB 内存）；{xhigh_cpu_note}"
         )
     if cores >= ZIPVOICE_CPU_MIN_CORES and mem_mb >= ZIPVOICE_CPU_MIN_RAM_MB:
         return (
             f"当前设备为纯 CPU 环境（{cores} 核 / {ram_gb:.0f} GB 内存），"
-            "推荐使用默认低档（OpenVoice V2 + MeloTTS，支持中/英/日三语与最多 12 轨融合）；"
-            "有 RTX 20 系+ / AMD RDNA 3+ 显卡的机器可解锁更高档位。"
+            f"推荐使用默认低档（纯 CPU 实时响应）；{xhigh_cpu_note}"
         )
     return (
         f"当前设备配置偏轻量（{cores} 核 / {ram_gb:.0f} GB 内存），"
-        "推荐使用默认低档（OpenVoice V2 + MeloTTS，仅需 CPU 即可运行）。"
+        "推荐使用默认低档（仅需 CPU 即可运行）。"
     )
 
 
@@ -656,17 +658,19 @@ def evaluate_hardware_tts_tiers(
     effective_vram_mb = _effective_vram_mb_for_adapter(best_gpu)
     gate_overridden = is_hardware_tier_gate_overridden(ignore_gate)
 
+    allowed_list: list[str] = []
     if gate_overridden:
-        raw_allowed: tuple[str, ...] = _TIER_GATE_ORDER
-    elif not gpu_supported or effective_vram_mb < TIER_MEDIUM_MIN_VRAM_MB:
-        raw_allowed = ("low",)
-    elif effective_vram_mb < TIER_HIGH_MIN_VRAM_MB:
-        raw_allowed = ("low", "medium")
-    elif effective_vram_mb < TIER_XHIGH_MIN_VRAM_MB:
-        raw_allowed = ("low", "medium", "high")
+        allowed_list = list(_TIER_GATE_ORDER)
     else:
-        raw_allowed = ("low", "medium", "high", "xhigh")
+        allowed_list.append("low")
+        if gpu_supported and effective_vram_mb >= TIER_MEDIUM_MIN_VRAM_MB:
+            allowed_list.append("medium")
+        if gpu_supported and effective_vram_mb >= TIER_HIGH_MIN_VRAM_MB:
+            allowed_list.append("high")
+        if max(0, int(ram_mb)) >= TIER_XHIGH_MIN_RAM_MB:
+            allowed_list.append("xhigh")
 
+    raw_allowed: tuple[str, ...] = tuple(allowed_list)
     allowed_tiers = tuple(t for t in ordered_available if t in raw_allowed)
     if not allowed_tiers and "low" in ordered_available:
         allowed_tiers = ("low",)
@@ -674,16 +678,21 @@ def evaluate_hardware_tts_tiers(
 
     gpu_name = str(best_gpu.get("name") or "").strip() if best_gpu is not None else ""
     vram_gb = effective_vram_mb / 1024.0
+    ram_gb = max(0, int(ram_mb)) / 1024.0
     threshold_notes = {
         "medium": ("3.5 GB（标称 4 GB）", TIER_MEDIUM_MIN_VRAM_MB),
         "high": ("4.5 GB（标称 6 GB+）", TIER_HIGH_MIN_VRAM_MB),
-        "xhigh": ("11.0 GB（标称 12 GB+）", TIER_XHIGH_MIN_VRAM_MB),
     }
     tier_restrictions: dict[str, str] = {}
     for tier_key in ordered_available:
         if tier_key in allowed_tiers:
             continue
-        if not gpu_supported:
+        if tier_key == "xhigh":
+            tier_restrictions[tier_key] = (
+                f"当前系统内存（约 {ram_gb:.1f} GB）低于超高档 IndexTTS 2.5 Q8_0 "
+                "最低内存要求（需 ≥ 8 GB 内存，CPU 慢速基线）。"
+            )
+        elif not gpu_supported:
             tier_restrictions[tier_key] = gpu_support_reason
         else:
             label_req, _min_mb = threshold_notes.get(tier_key, ("更高显存", 0))
@@ -696,12 +705,16 @@ def evaluate_hardware_tts_tiers(
                 f"当前显卡 {dev_desc} 低于该档位最低显存要求（需 ≥ {label_req}）。"
             )
 
-    implemented_allowed = [
+    # Recommend the highest real-time capable implemented tier (never auto-recommend
+    # CPU-slow xhigh or unverified Vulkan acceleration as the default recommendation).
+    realtime_allowed = [
         t
         for t in allowed_tiers
-        if t in TTS_CAPABILITIES and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
+        if t != "xhigh"
+        and t in TTS_CAPABILITIES
+        and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
     ]
-    recommended_tier = implemented_allowed[-1] if implemented_allowed else "low"
+    recommended_tier = realtime_allowed[-1] if realtime_allowed else "low"
     recommendation_text = _format_tier_recommendation(
         best_gpu=best_gpu,
         cpu_cores=cpu_cores,
@@ -768,16 +781,17 @@ def resolve_allowed_tts_tier(
     if (overridden or req in allowed_tiers) and req_caps.implemented:
         return req, False, ""
 
-    def _highest_implemented(candidates: Sequence[str]) -> str:
+    def _highest_implemented_at_or_below(candidates: Sequence[str], ceiling: str) -> str:
+        ceil_idx = _TIER_GATE_ORDER.index(ceiling)
         valid = [
             t
-            for t in _TIER_GATE_ORDER
-            if t in candidates and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
+            for idx, t in enumerate(_TIER_GATE_ORDER)
+            if idx <= ceil_idx and t in candidates and TTS_CAPABILITIES[t].implemented  # type: ignore[index]
         ]
         return valid[-1] if valid else "low"
 
     if not overridden and req not in allowed_tiers:
-        effective = _highest_implemented(allowed_tiers)
+        effective = _highest_implemented_at_or_below(allowed_tiers, req)
         reason = restrictions.get(req) or "当前硬件不满足所选语音档位要求。"
         if not req_caps.implemented:
             reason = f"{reason}（且该档位暂未接入）"

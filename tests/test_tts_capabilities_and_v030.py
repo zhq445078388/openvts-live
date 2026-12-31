@@ -26,7 +26,7 @@ from openvts_live.tts.capabilities import (
     format_tts_prompt_guidance,
     get_tts_capabilities,
 )
-from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
+from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
 from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.factory import create_tts_engine
 from openvts_live.tts.service import TTSService
@@ -87,7 +87,7 @@ class _ChunkCountSynth:
 
 
 def test_version_is_075() -> None:
-    assert __version__ == "0.7.7"
+    assert __version__ == "0.7.8"
 
 
 def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
@@ -98,8 +98,8 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     assert low.implemented is True
     assert low.supports_native_emotion is False
     assert low.supports_inline_emotion_tag is False
-    assert low.supports_streaming is False
-    assert low.supported_languages == ("ZH", "EN", "JP")
+    assert low.supports_streaming is True
+    assert low.supported_languages == ("ZH", "EN")
 
     assert med.implemented is True
     assert med.supports_streaming is True
@@ -132,19 +132,23 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     cfg = AppConfig()
     cfg.audio.tts_runtime_dir = str(tmp_path / "rt")
     cfg.audio.tts_tier = "low"
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
     eng_low = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
-    assert isinstance(eng_low, OpenVoiceMixerTTSEngine)
+    assert isinstance(eng_low, GptSovitsV2ProPlusEngine)
     assert eng_low.requested_device == "cpu"
+    assert eng_low.precision == "fp32"
 
     cfg.audio.tts_tier = "medium"
     eng_med = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
-    assert isinstance(eng_med, OpenVoiceMixerTTSEngine)
+    assert isinstance(eng_med, GptSovitsV2ProPlusEngine)
     assert eng_med.requested_device == "gpu"
+    assert eng_med.precision == "fp32"
 
     cfg.audio.tts_tier = "high"
     eng = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
-    assert isinstance(eng, CosyVoiceTTSEngine)
-    assert eng.requested_device == "gpu"
+    assert isinstance(eng, CosyVoice3TTSEngine)
+    assert eng.requested_device == "vulkan"
     assert eng.language == "ZH"
 
 
@@ -155,20 +159,21 @@ async def test_live_agent_dynamic_schema_and_prompt_gating() -> None:
     reg_low = build_default_stage_tools(tts_backend=tts_low, tts_tier="low")
     speak_low = next(d for d in reg_low.list_definitions() if d.name == "tts_speak")
     assert "emotion" not in speak_low.parameters["properties"]
+    assert "emotion_intensity" not in speak_low.parameters["properties"]
     assert "<情绪=" not in speak_low.description
     assert "情绪=" not in speak_low.description
-    assert "emotion" not in speak_low.description.lower()
-    assert "ZH/EN/JP" in speak_low.description
+    # Updated truthful contract explicitly states lack of native emotion instead of hiding it.
+    assert "no native emotion/intensity" in speak_low.description.lower()
+    assert "ZH/EN" in speak_low.description
 
     llm_low = _RecordingLLM()
     agent_low = LiveAgent(llm_low, reg_low, tts_tier="low")  # type: ignore[arg-type]
     await agent_low.run_turn("你好", system_prompt="你是主播小璃。")
     sys_low = llm_low.seen_messages[0][0].content
-    assert "情绪=" not in sys_low
-    assert "<情绪=" not in sys_low
-    import re
-
-    assert re.search(r"\bemotion\b", sys_low.lower()) is None
+    assert "不支持原生情感合成" in sys_low
+    assert "仅退化为固定程序韵律" in sys_low
+    assert "不按强度缩放" in sys_low
+    assert "参数会被忽略" in sys_low
     assert "vts_set_emotion" in sys_low
 
     # Even if a caller passes emotion into low tier tool handler, it is dropped cleanly.
@@ -204,14 +209,33 @@ async def test_live_agent_dynamic_schema_and_prompt_gating() -> None:
 async def test_tts_service_respects_supports_streaming_flag() -> None:
     text = "第一句话有点长，中间带着停顿，然后接着说完第二句话！第三句话也来凑个热闹。"
 
+    from dataclasses import replace
+
+    from openvts_live.tts.playback import AudioPlayer
+
+    synth_nonstream = _ChunkCountSynth()
+    svc_nonstream = TTSService(
+        synth_nonstream, player=AudioPlayer(headless=True), realtime=False, tts_tier="low"
+    )
+    svc_nonstream._tts_capabilities = replace(
+        svc_nonstream._tts_capabilities, supports_streaming=False
+    )
+    await svc_nonstream.speak(text, wait_done=True)
+    await svc_nonstream.close()
+    assert len(synth_nonstream.texts) == 1
+
     synth_low = _ChunkCountSynth()
-    svc_low = TTSService(synth_low, realtime=False, tts_tier="low")
+    svc_low = TTSService(
+        synth_low, player=AudioPlayer(headless=True), realtime=False, tts_tier="low"
+    )
     await svc_low.speak(text, wait_done=True)
     await svc_low.close()
-    assert len(synth_low.texts) == 1
+    assert len(synth_low.texts) >= 2
 
     synth_high = _ChunkCountSynth()
-    svc_high = TTSService(synth_high, realtime=False, tts_tier="high")
+    svc_high = TTSService(
+        synth_high, player=AudioPlayer(headless=True), realtime=False, tts_tier="high"
+    )
     await svc_high.speak(text, wait_done=True)
     await svc_high.close()
     assert len(synth_high.texts) >= 2
@@ -260,14 +284,24 @@ def test_legacy_config_and_kokoro_voice_id_migration(tmp_path: Path) -> None:
 
 
 def test_engine_set_language_and_postprocess_options() -> None:
-    eng = OpenVoiceMixerTTSEngine(language="ZH")
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+    from openvts_live.tts.postprocess import normalize_postprocess_options
+
+    # 0.7.8: retired OpenVoiceMixerTTSEngine is unavailable and no longer manages postprocess.
+    legacy = OpenVoiceMixerTTSEngine(language="ZH")
+    assert legacy.is_real_model_ready() is False
+    assert not hasattr(legacy, "set_postprocess_options")
+
+    # Active GPT-SoVITS v2ProPlus engine supports ZH/EN, preserves legacy JP for explicit
+    # rejection, and rejects unsupported languages; postprocess options normalize cleanly.
+    eng = GptSovitsV2ProPlusEngine(language="ZH", postprocess_options={"fade": False})
     assert eng.set_language("EN") == "EN"
     assert eng.language == "EN"
     assert eng.set_language("jp") == "JP"
     assert eng.language == "JP"
     with pytest.raises(ValueError, match="Unsupported"):
         eng.set_language("FR")
-    opts = eng.set_postprocess_options({"fade": False})
+    opts = normalize_postprocess_options(eng.postprocess_options)
     assert opts["fade"] is False
     assert opts["limiter"] is True
 
@@ -282,11 +316,13 @@ def test_voicelab_runtime_status_and_ui_smoke(tmp_path: Path) -> None:
     (rt / "checkpoints" / "base_speakers" / "ses" / "zh.pth").write_bytes(b"se")
     (rt / "checkpoints" / "base_speakers" / "ses" / "en-default.pth").write_bytes(b"se")
     (rt / ".voicelab_ready.json").write_text('{"ready": true}', encoding="utf-8")
+    # 0.7.8: legacy OpenVoice V2 checkpoints/stamp never report ready=True.
     status = voicelab_runtime_status(rt)
-    assert status["ready"] is True
-    assert status["languages_ready"]["ZH"] is True
-    assert status["languages_ready"]["EN"] is True
-    assert status["languages_ready"]["JP"] is False
+    assert status["ready"] is False
+    assert status["removed"] is True
+    assert status["languages_ready"]["ZH"] is False
+    assert status["languages_ready"]["EN"] is False
+    assert "JP" not in status["languages_ready"]
 
     # UI smoke test with REAL ask_confirm signature (cancel_text kwarg!)
     pytest.importorskip("PySide6")
@@ -301,15 +337,16 @@ def test_voicelab_runtime_status_and_ui_smoke(tmp_path: Path) -> None:
 
     dlg = SettingsDialog(repo)
     assert dlg.tts_tier_combo.count() == 4
-    assert dlg.tts_language_combo.count() == 3
+    assert dlg.tts_language_combo.count() == 2
     assert len(dlg._postprocess_checks) == 5
     with patch("PySide6.QtWidgets.QMessageBox.exec", return_value=0):
         dlg._on_voicelab_install_clicked()
     dlg.close()
 
     mixer = VoiceMixerDialog(repo)
-    assert "OpenVoice V2 + MeloTTS" not in mixer.blend_tip_label.text()
-    assert "OpenVoice V2 + MeloTTS" in mixer.blend_tip_label.toolTip()
+    assert "GPT-SoVITS v2ProPlus" not in mixer.blend_tip_label.text()
+    assert "GPT-SoVITS v2ProPlus" in mixer.blend_tip_label.toolTip()
+    assert "OpenVoice V2 + MeloTTS" not in mixer.blend_tip_label.toolTip()
     assert "12 轨" in mixer.blend_tip_label.text()
     mixer.close()
     app.processEvents()
@@ -352,16 +389,16 @@ def test_packaged_layout_resolves_vendor_and_bootstrap_script(
     monkeypatch.setattr(rp, "__file__", str(fake_site_mod))
     monkeypatch.setattr(sys, "executable", str(fake_exe))
 
-    # Case 1: with OPENVTS_APP_ROOT
+    # Case 1: voice-mixer / bootstrap_voicelab resolvers are removed in 0.7.8
     monkeypatch.setenv("OPENVTS_APP_ROOT", str(tmp_path))
-    assert rp.resolve_vendor_voicemixer_dir() == (app_dir / "vendor" / "voice-mixer").resolve()
-    assert rp.resolve_bootstrap_voicelab_script() == bootstrap.resolve()
-    assert OpenVoiceMixerTTSEngine().vendor_dir == (app_dir / "vendor" / "voice-mixer").resolve()
+    assert not hasattr(rp, "resolve_vendor_voicemixer_dir")
+    assert not hasattr(rp, "resolve_bootstrap_voicelab_script")
+    assert OpenVoiceMixerTTSEngine().is_real_model_ready() is False
 
-    # Case 2: without OPENVTS_APP_ROOT, resolved purely from sys.executable layout
+    # Case 2: without OPENVTS_APP_ROOT, resolvers remain absent
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
-    assert rp.resolve_vendor_voicemixer_dir() == (app_dir / "vendor" / "voice-mixer").resolve()
-    assert rp.resolve_bootstrap_voicelab_script() == bootstrap.resolve()
+    assert not hasattr(rp, "resolve_vendor_voicemixer_dir")
+    assert not hasattr(rp, "resolve_bootstrap_voicelab_script")
 
 
 @pytest.mark.asyncio
@@ -544,14 +581,18 @@ def test_resolve_console_python_exe_and_worker_normalizes_pythonw(
 
 def test_bootstrap_voicelab_checkonly_normalizes_pythonw_live(tmp_path: Path) -> None:
     import json
+    import os
     import shutil
     import subprocess
 
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "bootstrap_voicelab.ps1"
-    ws_pyw = repo_root.parent / "workspace" / "python_embeded" / "pythonw.exe"
-    if not ws_pyw.is_file():
-        pytest.skip("workspace python_embeded/pythonw.exe not available")
+    pyw_raw = os.environ.get("OPENVTS_TEST_PYTHONW_EXE", "").strip()
+    ws_pyw = Path(pyw_raw) if pyw_raw else None
+    if ws_pyw is None or not ws_pyw.is_file() or ws_pyw.name.lower() != "pythonw.exe":
+        pytest.skip(
+            "set OPENVTS_TEST_PYTHONW_EXE to a local private pythonw.exe for live normalization check"
+        )
 
     shells = [s for s in ("powershell.exe", "pwsh") if shutil.which(s)]
     assert shells
@@ -576,11 +617,11 @@ def test_bootstrap_voicelab_checkonly_normalizes_pythonw_live(tmp_path: Path) ->
             errors="replace",
             timeout=30,
         )
-        assert res.returncode == 0, res.stdout + res.stderr
+        assert res.returncode == 1, res.stdout + res.stderr
         assert "null-valued expression" not in (res.stdout + res.stderr).lower()
         assert "不能对 Null" not in (res.stdout + res.stderr)
         payload = json.loads(res.stdout.strip().splitlines()[-1])
-        assert Path(payload["python_exe"]).name.lower() == "python.exe"
-        assert payload["python_version"] == "3.11.9"
+        assert payload["ready"] is False
+        assert payload["removed"] is True
 
 

@@ -33,10 +33,12 @@ from openvts_live.storage import voice_assets as va
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.service import TTSService
 from openvts_live.tts.voice_features import (
-    QWEN_ENGINE_FAMILY,
     compute_model_fingerprint,
     save_frozen_feature_atomic,
 )
+
+# Legacy engine_family key retained read-only for backward compatibility.
+QWEN_ENGINE_FAMILY = "qwen3_tts"
 from openvts_live.ui.widgets import asset_dialogs as ad
 from openvts_live.ui.widgets import voice_picker as vp
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
@@ -76,17 +78,14 @@ def _sha256(path: Path) -> str:
 
 def _xhigh_audio_cfg(tmp_path: Path) -> AudioConfig:
     runtime_dir = tmp_path / "runtime"
-    model_dir = runtime_dir / "qwen_base"
-    model_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
     return AudioConfig(
         tts_tier="xhigh",
         tts_runtime_dir=str(runtime_dir),
-        tts_qwen_model_mode="auto",
-        tts_qwen_base_model_id="stub/qwen-base",
     )
 
 
-def _seed_frozen_feature(repo: AssetRepository, *, model_id: str = "stub/qwen-base"):
+def _seed_frozen_feature(repo: AssetRepository, *, model_id: str = "legacy/model"):
     features_dir = repo.frozen_features_dir()
     model_fp = compute_model_fingerprint(model_id)
     ref, dest = save_frozen_feature_atomic(
@@ -102,14 +101,6 @@ def _seed_frozen_feature(repo: AssetRepository, *, model_id: str = "stub/qwen-ba
     return ref, dest
 
 
-def _fake_qwen_engine(model_id: str = "stub/qwen-base") -> Any:
-    return SimpleNamespace(
-        base_model_id=model_id,
-        _injected_client=object(),
-        model_mode="auto",
-    )
-
-
 # ---------------------------------------------------------------------------
 # Issue #2 (Host side): builtin switch clears stale frozen profile while
 # positive-weight FILES tracks with missing/empty paths keep valid features.
@@ -118,26 +109,13 @@ def _fake_qwen_engine(model_id: str = "stub/qwen-base") -> Any:
 
 def test_s6_issue2_builtin_switch_clears_frozen_and_keeps_missing_orig_file_track(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _qapp()
     repo = AssetRepository(tmp_path / "data")
     audio_cfg = _xhigh_audio_cfg(tmp_path)
     ref, feat_path = _seed_frozen_feature(repo)
-    stub_engine = _fake_qwen_engine()
 
-    # Patch runtime readiness so _inspect_frozen_voice_state takes the ready-model path.
-    monkeypatch.setattr(
-        "openvts_live.tts.qwen_tts_engine.qwen_tts_runtime_status",
-        lambda *_a, **_k: {"ready": True},
-    )
-    monkeypatch.setattr(
-        "openvts_live.storage.qwen_models.find_model",
-        lambda *_a, **_k: Path(audio_cfg.tts_runtime_dir) / "qwen_base",
-    )
-    monkeypatch.setattr(vp, "_is_matching_qwen_freeze_engine", lambda *_a, **_k: True)
-
-    # 1. Positive-weight FILES track with EMPTY file_paths + valid frozen feature -> already_frozen
+    # 1. IndexTTS 2.5 (xhigh) clones directly from reference audio -> not_applicable
     file_no_orig_pack = VoicePack(
         id="v_file_empty_paths",
         name="文件缺原件",
@@ -154,20 +132,11 @@ def test_s6_issue2_builtin_switch_clears_frozen_and_keeps_missing_orig_file_trac
         frozen_profiles={QWEN_ENGINE_FAMILY: ref.to_dict()},
     )
     assert va.has_declared_file_tracks(file_no_orig_pack) is True
-    state_keep = vp._inspect_frozen_voice_state(
-        repo, audio_cfg, file_no_orig_pack, shared_engine=stub_engine
-    )
-    assert state_keep["status"] == "already_frozen"
+    state_keep = vp._inspect_frozen_voice_state(repo, audio_cfg, file_no_orig_pack)
+    assert state_keep["status"] == "not_applicable"
+    assert state_keep.get("reason") == "direct_reference_clone"
 
-    # 2. Positive-weight FILES track with EMPTY file_paths + NO frozen feature
-    # -> unrecoverable_missing_files
-    file_empty_no_feat = file_no_orig_pack.model_copy(update={"frozen_profiles": {}})
-    state_missing = vp._inspect_frozen_voice_state(
-        repo, audio_cfg, file_empty_no_feat, shared_engine=stub_engine
-    )
-    assert state_missing["status"] == "unrecoverable_missing_files"
-
-    # 3. Pure builtin pack with leftover stale frozen_profiles -> not_applicable
+    # 2. Pure builtin pack with leftover stale frozen_profiles -> not_applicable
     stale_builtin = VoicePack(
         id="v_stale_builtin",
         name="陈旧内置",
@@ -182,9 +151,7 @@ def test_s6_issue2_builtin_switch_clears_frozen_and_keeps_missing_orig_file_trac
         frozen_profiles={QWEN_ENGINE_FAMILY: ref.to_dict()},
     )
     assert va.has_declared_file_tracks(stale_builtin) is False
-    state_builtin = vp._inspect_frozen_voice_state(
-        repo, audio_cfg, stale_builtin, shared_engine=stub_engine
-    )
+    state_builtin = vp._inspect_frozen_voice_state(repo, audio_cfg, stale_builtin)
     assert state_builtin["status"] == "not_applicable"
 
     # 4. In VoiceMixerDialog: file track -> builtin track clears frozen_profiles & stale bundle

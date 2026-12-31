@@ -101,6 +101,7 @@ class _ModelDownloadWorker(QThread):
         stt_dir: str,
         cancel_event: threading.Event,
         only: str = "all",
+        probe_tts: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -108,21 +109,30 @@ class _ModelDownloadWorker(QThread):
         self._stt_dir = stt_dir
         self._cancel_event = cancel_event
         self._only = str(only or "all")
+        self._probe_tts = bool(probe_tts)
 
     def request_cancel(self) -> None:
         self._cancel_event.set()
 
     def run(self) -> None:
         try:
-            report = download_missing_voice_models(
-                tts_dir=self._tts_dir,
-                stt_dir=self._stt_dir,
-                only=self._only,
-                cancel_event=self._cancel_event,
-                progress_callback=self._on_progress,
-            )
+            dl_kwargs: dict[str, Any] = {
+                "tts_dir": self._tts_dir,
+                "stt_dir": self._stt_dir,
+                "only": self._only,
+                "cancel_event": self._cancel_event,
+                "progress_callback": self._on_progress,
+            }
+            if not self._probe_tts:
+                dl_kwargs["probe_tts"] = False
+            report = download_missing_voice_models(**dl_kwargs)
         except Exception as exc:
             logger.warning("Voice pack download worker failed: %s", exc)
+            readiness = (
+                get_voice_model_readiness(self._tts_dir, self._stt_dir)
+                if self._probe_tts
+                else get_voice_model_readiness(self._tts_dir, self._stt_dir, probe_tts=False)
+            )
             report = {
                 "success": False,
                 "cancelled": self._cancel_event.is_set(),
@@ -130,7 +140,7 @@ class _ModelDownloadWorker(QThread):
                 "skipped": [],
                 "failed": [],
                 "errors": {},
-                "readiness": get_voice_model_readiness(self._tts_dir, self._stt_dir),
+                "readiness": readiness,
                 "message_zh": FRIENDLY_FAILURE_TEXT,
             }
         self.completed.emit(report)
@@ -269,6 +279,61 @@ class VoicePackPanel(QWidget):
         cfg = self.repo.load_config()
         return Path(cfg.audio.tts_runtime_dir), Path(cfg.audio.stt_models_dir)
 
+    def _runtime_probe_gate(self, tts_dir: str | Path | None = None) -> dict[str, Any]:
+        data_dir = getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None)
+        if not data_dir:
+            return {
+                "blocked": False,
+                "blocked_reason": "",
+                "migration_hint": "",
+                "repair_hint": "",
+                "hint_zh": "",
+            }
+        try:
+            from openvts_live.storage.voice_env_guard import resolve_runtime_probe_gate
+
+            return resolve_runtime_probe_gate(data_dir, runtime_dir=tts_dir)
+        except Exception:
+            return {
+                "blocked": False,
+                "blocked_reason": "",
+                "migration_hint": "",
+                "repair_hint": "",
+                "hint_zh": "",
+            }
+
+    @staticmethod
+    def _annotate_blocked_readiness(
+        readiness: dict[str, Any],
+        gate: dict[str, Any],
+    ) -> dict[str, Any]:
+        annotated = dict(readiness)
+        is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
+        hint = (
+            str(gate.get("hint_zh") or "").strip()
+            or str(gate.get("repair_hint") or "").strip()
+            or str(gate.get("migration_hint") or "").strip()
+        )
+        if not hint:
+            hint = (
+                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
+                if is_private_py
+                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
+            )
+        annotated["tts_ready"] = False
+        annotated["all_ready"] = False
+        annotated["tts_probe_blocked"] = True
+        annotated["tts_blocked_reason"] = str(gate.get("blocked_reason") or "")
+        annotated["migration_hint"] = str(gate.get("migration_hint") or "").strip()
+        annotated["repair_hint"] = str(gate.get("repair_hint") or "").strip()
+        annotated["hint_zh"] = hint
+        annotated["tts_status_zh"] = (
+            "私有 Python 异常（需修复环境）" if is_private_py else "外部路径已拦截（需迁移）"
+        )
+        if hint:
+            annotated["summary_zh"] = hint
+        return annotated
+
     def _has_install_tts_receivers(self) -> bool:
         try:
             return int(self.receivers(SIGNAL("install_tts_requested()"))) > 0
@@ -276,6 +341,8 @@ class VoicePackPanel(QWidget):
             return False
 
     def _resolve_tts_tier_readiness(self, readiness: dict[str, Any]) -> tuple[bool, str]:
+        if readiness.get("tts_probe_blocked"):
+            return False, str(readiness.get("tts_status_zh") or "外部路径已拦截（需迁移）")
         tts_ready = bool(readiness.get("tts_ready"))
         default_status = "已就绪" if tts_ready else "尚未安装"
         tts_status_zh = str(readiness.get("tts_status_zh") or default_status)
@@ -332,7 +399,17 @@ class VoicePackPanel(QWidget):
             effective["tts_tier"] = self._tier_readiness_override[0]
         self._readiness = effective
 
+        blocked_hint = (
+            (
+                str(effective.get("hint_zh") or "").strip()
+                or str(effective.get("repair_hint") or "").strip()
+                or str(effective.get("migration_hint") or "").strip()
+            )
+            if effective.get("tts_probe_blocked")
+            else ""
+        )
         self.voice_badge.setText(f"说话声音：{tts_status_zh}")
+        self.voice_badge.setToolTip(blocked_hint)
         self.hearing_badge.setText(f"听音识别：{readiness.get('stt_status_zh', '未下载')}")
         self.voice_badge.setStyleSheet(READY_BADGE_STYLE if tts_ready else MISSING_BADGE_STYLE)
         self.hearing_badge.setStyleSheet(READY_BADGE_STYLE if stt_ready else MISSING_BADGE_STYLE)
@@ -364,7 +441,8 @@ class VoicePackPanel(QWidget):
             self._action_installs_tts = use_direct
             self._action_opens_settings = not use_direct
             self._recommended_focus = "tts"
-            self.banner_label.setText(BANNER_TTS_MISSING)
+            self.banner_label.setText(blocked_hint or BANNER_TTS_MISSING)
+            self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("安装说话声音")
             self.action_btn.setToolTip(
@@ -376,6 +454,7 @@ class VoicePackPanel(QWidget):
             self._action_opens_settings = self._route_to_settings
             self._recommended_focus = "stt"
             self.banner_label.setText(BANNER_STT_MISSING)
+            self.banner_label.setToolTip("")
             self.banner_label.setVisible(True)
             self.action_btn.setText("下载听音识别")
             self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
@@ -384,7 +463,8 @@ class VoicePackPanel(QWidget):
         elif self._route_to_settings:
             self._action_opens_settings = True
             self._recommended_focus = "both"
-            self.banner_label.setText(BANNER_BOTH_MISSING)
+            self.banner_label.setText(blocked_hint or BANNER_BOTH_MISSING)
+            self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("准备语音功能")
             self.action_btn.setToolTip("打开设置，准备「说话声音」和「听音识别」两个组件。")
@@ -393,7 +473,8 @@ class VoicePackPanel(QWidget):
         else:
             self._action_opens_settings = False
             self._recommended_focus = "stt"
-            self.banner_label.setText(BANNER_BOTH_MISSING)
+            self.banner_label.setText(blocked_hint or BANNER_BOTH_MISSING)
+            self.banner_label.setToolTip(blocked_hint)
             self.banner_label.setVisible(True)
             self.action_btn.setText("下载听音识别")
             self.action_btn.setToolTip(STT_BUTTON_TOOLTIP)
@@ -414,7 +495,14 @@ class VoicePackPanel(QWidget):
         if self._downloading:
             return
         tts_dir, stt_dir = self._model_dirs()
-        self._apply_readiness(get_voice_model_readiness(tts_dir, stt_dir))
+        gate = self._runtime_probe_gate(tts_dir)
+        if gate.get("blocked"):
+            readiness = get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
+            readiness = self._annotate_blocked_readiness(readiness, gate)
+        else:
+            audio_cfg = self.repo.load_config().audio
+            readiness = get_voice_model_readiness(tts_dir, stt_dir, audio_config=audio_cfg)
+        self._apply_readiness(readiness)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -439,6 +527,7 @@ class VoicePackPanel(QWidget):
         if self._downloading:
             return
         tts_dir, stt_dir = self._model_dirs()
+        gate = self._runtime_probe_gate(tts_dir)
         cancel_event = threading.Event()
         self._downloading = True
         self.action_btn.setVisible(False)
@@ -451,7 +540,12 @@ class VoicePackPanel(QWidget):
         self.progress_label.setVisible(True)
         self.progress_box.setVisible(True)
         if not self._show_badges:
-            self.banner_label.setText(BANNER_TEXT)
+            banner_hint = (
+                str(gate.get("hint_zh") or "").strip()
+                or str(gate.get("repair_hint") or "").strip()
+                or str(gate.get("migration_hint") or "").strip()
+            )
+            self.banner_label.setText(banner_hint or BANNER_TEXT)
             self.banner_label.setVisible(True)
         self._update_spacer()
 
@@ -459,6 +553,7 @@ class VoicePackPanel(QWidget):
             tts_dir=str(tts_dir),
             stt_dir=str(stt_dir),
             cancel_event=cancel_event,
+            probe_tts=not bool(gate.get("blocked")),
             parent=None,
         )
         _ACTIVE_MODEL_WORKERS.add(worker)
@@ -513,10 +608,18 @@ class VoicePackPanel(QWidget):
         self.cancel_btn.setVisible(False)
         self.cancel_btn.setEnabled(True)
         self.progress_box.setVisible(False)
+        tts_dir, stt_dir = self._model_dirs()
+        gate = self._runtime_probe_gate(tts_dir)
         readiness = data.get("readiness") or {}
         if not readiness:
-            tts_dir, stt_dir = self._model_dirs()
-            readiness = get_voice_model_readiness(tts_dir, stt_dir)
+            audio_cfg = self.repo.load_config().audio
+            readiness = (
+                get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
+                if gate.get("blocked")
+                else get_voice_model_readiness(tts_dir, stt_dir, audio_config=audio_cfg)
+            )
+        if gate.get("blocked"):
+            readiness = self._annotate_blocked_readiness(readiness, gate)
         self._apply_readiness(readiness)
         if data.get("success"):
             self.progress_bar.setVisible(False)

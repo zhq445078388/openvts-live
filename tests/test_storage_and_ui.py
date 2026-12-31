@@ -42,16 +42,16 @@ def test_fresh_repository_starts_empty_with_builtin_voices(tmp_path: Path) -> No
 
     voices = repo.list_voice_packs()
     assert [v.id for v in voices] == [DEFAULT_FEMALE_VOICE_ID, DEFAULT_MALE_VOICE_ID]
-    assert [v.name for v in voices] == ["默认中文音色", "默认日语音色"]
+    assert [v.name for v in voices] == ["默认中文音色", "默认英文音色"]
     assert all(v.is_builtin for v in voices)
     assert list(repo.voices_dir.glob("*.json")) == []
 
 
 def test_voicemixer_catalog_exact_7_counts_and_filters() -> None:
-    assert len(VOICEMIXER_PRESETS) == 7
-    assert len({entry.id for entry in VOICEMIXER_PRESETS}) == 7
+    assert len(VOICEMIXER_PRESETS) == 6
+    assert len({entry.id for entry in VOICEMIXER_PRESETS}) == 6
     assert len(filter_voicemixer_presets(language="ZH")) == 1
-    assert len(filter_voicemixer_presets(language="JP")) == 1
+    assert len(filter_voicemixer_presets(language="JP")) == 0
     assert len(filter_voicemixer_presets(language="EN")) == 5
     assert len(filter_voicemixer_presets(query="EN-US")) == 1
 
@@ -363,8 +363,9 @@ def test_voice_mixer_and_track_voice_picker_dialog(qt_app, tmp_path: Path) -> No
     picker = TrackVoicePickerDialog()
     assert picker.tabs.tabText(0) == "内置音色"
     assert picker.tabs.tabText(1) == "来自文件"
-    assert picker.voice_list.count() == 7
-    picker._lang_buttons['日语'].click()
+    assert picker.voice_list.count() == 6
+    assert "日语" not in picker._lang_buttons
+    picker._lang_buttons["中文"].click()
     assert picker.voice_list.count() == 1
     picker._lang_buttons["英文"].click()
     assert picker.voice_list.count() == 5
@@ -427,7 +428,13 @@ def test_avatar_mirror_running_view_and_settings_dialog(qt_app, tmp_path: Path) 
         "VTube Studio",
         "声音与弹幕",
         "存储管理",
+        "关于",
     ]
+    assert settings.about_brand_label.text() == "NakaLive"
+    assert "中之姬" not in settings.about_brand_label.text()
+    from openvts_live import __version__
+
+    assert __version__ in settings.about_desc_label.text()
     assert settings.provider_combo.count() == len(LATEST_2026_PROVIDER_PRESETS)
     assert settings.chat_effort_combo.currentData() == ThinkingEffort.LOW.value
     assert settings.role_effort_combo.currentData() == ThinkingEffort.MEDIUM.value

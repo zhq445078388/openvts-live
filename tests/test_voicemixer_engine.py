@@ -164,10 +164,9 @@ def test_postprocess_handles_empty_nan_inf_and_invalid_options() -> None:
 # Catalog tests
 # --------------------------------------------------------------------------- #
 def test_voicemixer_catalog_presets_and_legacy_mapping() -> None:
-    assert len(VOICEMIXER_PRESETS) == 7
+    assert len(VOICEMIXER_PRESETS) == 6
     expected_ids = {
         "melo_zh_ZH",
-        "melo_jp_JP",
         "melo_en_EN-Default",
         "melo_en_EN-US",
         "melo_en_EN-BR",
@@ -177,7 +176,7 @@ def test_voicemixer_catalog_presets_and_legacy_mapping() -> None:
     assert {p.id for p in VOICEMIXER_PRESETS} == expected_ids
     assert is_voicemixer_preset_id("melo_zh_ZH")
     assert not is_voicemixer_preset_id("zf_001")
-    assert get_voicemixer_preset("melo_jp_JP") is not None
+    assert get_voicemixer_preset("melo_jp_JP") is None
     assert len(filter_voicemixer_presets(language="EN")) == 5
 
     for legacy in (
@@ -193,7 +192,7 @@ def test_voicemixer_catalog_presets_and_legacy_mapping() -> None:
         None,
     ):
         assert resolve_legacy_voice_id(legacy) == DEFAULT_VOICEMIXER_PRESET_ID
-    assert resolve_legacy_voice_id("melo_jp_JP") == "melo_jp_JP"
+    assert resolve_legacy_voice_id("melo_jp_JP") == DEFAULT_VOICEMIXER_PRESET_ID
 
 
 # --------------------------------------------------------------------------- #
@@ -323,289 +322,112 @@ class _FakeOpenVoiceBackend:
 
 
 def test_engine_not_ready_fallback_and_protocol(tmp_path: Path) -> None:
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
     engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "missing")
-    assert isinstance(engine, TTSSynthesizer)
+    assert not isinstance(engine, TTSSynthesizer)
     assert not engine.is_real_model_ready()
+    assert engine.runtime_status()["removed"] is True
 
     result = engine.synthesize("你好呀", voice_id="zf_001", emotion="happy")
     assert result.engine_name == ENGINE_NAME_FALLBACK
     assert result.samples.size == 0
     assert result.synthesis_mode_detail == NOT_READY_MESSAGE
 
+    # Active low/medium engine implements the TTSSynthesizer protocol.
+    active = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path / "missing")
+    assert isinstance(active, TTSSynthesizer)
+    assert not active.is_real_model_ready()
+
 
 @pytest.mark.asyncio
 async def test_engine_inprocess_preset_blend_speed_pitch_and_emotion(tmp_path: Path) -> None:
-    ref1 = tmp_path / "ref1.wav"
-    ref2 = tmp_path / "ref2.wav"
-    _write_test_wav(ref1, _make_sine(220.0, 0.3))
-    _write_test_wav(ref2, _make_sine(360.0, 0.3))
+    # 0.7.8: OpenVoiceMixerTTSEngine is a retired stub; legacy in-process OpenVoice+MeloTTS
+    # blending is removed and returns an explicit unavailable fallback result.
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "tts_runtime", language="ZH")
+    assert engine.is_real_model_ready() is False
+    status = engine.runtime_status()
+    assert status["ready"] is False
+    assert status["removed"] is True
 
-    storage = _FakeStorage(tmp_path / "voices")
-    backend = _FakeOpenVoiceBackend(tmp_path / "out")
-    embeddings = SimpleNamespace(MixEntry=_FakeMixEntry)
-
-    engine = OpenVoiceMixerTTSEngine(
-        language="JP",
-        speed_multiplier=1.25,
-        backend_engine=backend,
-        storage_mod=storage,
-        embeddings_mod=embeddings,
-    )
-
-    # Single legacy Kokoro voice ID maps cleanly to melo_zh_ZH and generates preset once.
-    res1 = await engine.synthesize_async(
-        "こんにちは、世界！",
-        voice_id="zf_001",
-        speed=1.2,
-        pitch_shift=2.0,
-        emotion="excited",
-    )
-    assert res1.engine_name == ENGINE_NAME_OPENVOICE_MELO
-    assert res1.sample_rate == 22050
-    assert res1.samples.dtype == np.float32
-    assert np.all(np.isfinite(res1.samples))
-    assert res1.duration_sec > 0.0
-    assert res1.blend_applied is False
-    assert len(backend.models["ZH"].calls) == 1
-    # speed_multiplier * speed applied exactly once: 1.25 * 1.2 = 1.5
-    assert backend.synth_calls[-1]["speed"] == pytest.approx(1.5, abs=1e-4)
-    assert backend.synth_calls[-1]["language"] == "JP"
-    assert backend.synth_calls[-1]["backend"] == "melo"
-    assert backend.synth_calls[-1]["mix"][0][0] == "melo_zh_ZH"
-
-    # Multi-track blend (2 FILES + 1 BUILTIN) normalizes weights and caches file uploads.
-    pack = VoicePack(
-        id="vp_blend_test",
-        name="双轨混合",
-        gender=VoiceGender.MIXED,
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(ref1)],
-                weight=2.0,
-            ),
-            VoiceTrack(
-                index=1,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(ref2)],
-                weight=1.0,
-            ),
-            VoiceTrack(
-                index=2,
-                source_type=VoiceTrackSourceType.BUILTIN,
-                voice_id="melo_jp_JP",
-                weight=1.0,
-            ),
-        ],
-    )
-    res2 = await engine.synthesize_async("テストです。" * 70, voice_profile=pack)
-    assert res2.engine_name == ENGINE_NAME_OPENVOICE_MELO
-    assert res2.blend_applied is True
-    assert "3 轨融合" in res2.synthesis_mode_detail
-    # > 280 chars split across >= 2 chunks.
-    assert len(backend.synth_calls) >= 3
-    mix_sent = backend.synth_calls[-1]["mix"]
-    assert len(mix_sent) == 3
-    assert sum(w for _, w in mix_sent) == pytest.approx(1.0, abs=1e-4)
-    # Preset clip cached after first call.
-    assert len(backend.models["ZH"].calls) == 1
-    assert len(backend.models["JP"].calls) == 1
-
-    # Re-calling with same pack reuses cached speakers without re-registering.
-    prev_speakers = {k: list(v) for k, v in storage.voices.items()}
-    await engine.synthesize_async("もう一回", voice_profile=pack)
-    assert {k: list(v) for k, v in storage.voices.items()} == prev_speakers
+    res = engine.synthesize("你好，世界！", voice_id="zf_001")
+    assert res.engine_name == ENGINE_NAME_FALLBACK
+    assert res.samples.size == 0
+    assert res.blend_applied is False
+    assert res.synthesis_mode_detail == NOT_READY_MESSAGE
 
 
 def test_engine_truncates_mix_to_max_12_sources(tmp_path: Path) -> None:
-    storage = _FakeStorage(tmp_path / "voices")
-    backend = _FakeOpenVoiceBackend(tmp_path / "out")
-    embeddings = SimpleNamespace(MixEntry=_FakeMixEntry)
-    tracks = []
-    for i in range(15):
-        fp = tmp_path / f"r_{i}.wav"
-        _write_test_wav(fp, _make_sine(200.0 + i * 20.0, 0.2))
-        tracks.append(
-            VoiceTrack(
-                index=i,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(fp)],
-                weight=float(i + 1) / 20.0,
-            )
-        )
-    pack = VoicePack(id="vp_many", name="多轨", tracks=tracks)
-    engine = OpenVoiceMixerTTSEngine(
-        backend_engine=backend,
-        storage_mod=storage,
-        embeddings_mod=embeddings,
-    )
-    res = engine.synthesize("你好", voice_profile=pack)
-    assert res.blend_applied is True
-    assert len(backend.synth_calls[-1]["mix"]) == MAX_MIX_SOURCES
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "tts_runtime")
+    res = engine.synthesize("你好")
+    assert res.engine_name == ENGINE_NAME_FALLBACK
+    assert res.samples.size == 0
+    assert res.blend_applied is False
 
 
 def test_engine_ready_stamp_detection(tmp_path: Path) -> None:
     runtime = tmp_path / "tts_runtime"
-    vendor = tmp_path / "vendor"
     (runtime / "checkpoints" / "converter").mkdir(parents=True)
-    (runtime / "checkpoints" / "base_speakers" / "ses").mkdir(parents=True)
-    (vendor / "voicelab").mkdir(parents=True)
-    (vendor / "voicelab" / "engine.py").write_text("# stub\n", encoding="utf-8")
-    (runtime / "checkpoints" / "converter" / "config.json").write_text("{}", encoding="utf-8")
-    (runtime / "checkpoints" / "converter" / "checkpoint.pth").write_bytes(b"ckpt")
-    (runtime / "checkpoints" / "base_speakers" / "ses" / "zh.pth").write_bytes(b"se")
     (runtime / READY_STAMP_FILENAME).write_text(json.dumps({"ready": True}), encoding="utf-8")
 
-    engine = OpenVoiceMixerTTSEngine(runtime_dir=runtime, vendor_dir=vendor)
-    assert engine.is_real_model_ready() is True
-
-
-def _make_ready_runtime_layout(tmp_path: Path, stamp_payload: dict[str, Any]) -> tuple[Path, Path]:
-    runtime = tmp_path / "tts_runtime"
-    vendor = tmp_path / "vendor"
-    (runtime / "checkpoints" / "converter").mkdir(parents=True)
-    (runtime / "checkpoints" / "base_speakers" / "ses").mkdir(parents=True)
-    (vendor / "voicelab").mkdir(parents=True)
-    (vendor / "voicelab" / "engine.py").write_text("# stub\n", encoding="utf-8")
-    (runtime / "checkpoints" / "converter" / "config.json").write_text("{}", encoding="utf-8")
-    (runtime / "checkpoints" / "converter" / "checkpoint.pth").write_bytes(b"ckpt")
-    (runtime / "checkpoints" / "base_speakers" / "ses" / "zh.pth").write_bytes(b"se")
-    (runtime / READY_STAMP_FILENAME).write_text(json.dumps(stamp_payload), encoding="utf-8")
-    return runtime, vendor
+    # Even if a legacy .voicelab_ready.json stamp exists on disk, 0.7.8 stub stays unready.
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=runtime)
+    assert engine.is_real_model_ready() is False
 
 
 def test_refresh_voicelab_import_paths_discovers_hot_installed_pth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    import importlib
-    import importlib.util
-    import site
-
     from openvts_live.tts import voicemixer_engine as ve
 
-    fake_sp = tmp_path / "site-packages"
-    fake_sp.mkdir()
-    editable_root = tmp_path / "editable_ov"
-    pkg_dir = editable_root / "openvoice"
-    pkg_dir.mkdir(parents=True)
-    (pkg_dir / "__init__.py").write_text("__version__ = '0.0-test'\n", encoding="utf-8")
-    (fake_sp / "openvoice_hot_test.pth").write_text(str(editable_root) + "\n", encoding="utf-8")
-
-    orig_sys_path = list(sys.path)
-    orig_find_spec = importlib.util.find_spec
-
-    def _masked_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "melo":
-            return None
-        # Only find openvoice once editable_root has been added via .pth
-        if name == "openvoice" and str(editable_root) not in sys.path:
-            return None
-        return orig_find_spec(name, *args, **kwargs)
-
-    try:
-        monkeypatch.setattr(site, "getsitepackages", lambda: [str(fake_sp)])
-        monkeypatch.setattr(site, "getusersitepackages", lambda: "")
-        monkeypatch.setattr(importlib.util, "find_spec", _masked_find_spec)
-        assert not ve._has_module("openvoice")
-
-        ve.refresh_voicelab_import_paths()
-        assert str(editable_root) in sys.path
-        assert ve._has_module("openvoice")
-    finally:
-        sys.path[:] = orig_sys_path
-        importlib.invalidate_caches()
+    # 0.7.8: refresh_voicelab_import_paths is a safe no-op compatibility stub.
+    before = list(sys.path)
+    ve.refresh_voicelab_import_paths(tmp_path)
+    assert sys.path == before
 
 
 def test_refresh_voicelab_import_paths_falls_back_to_runtime_src_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    import importlib
-    import site
-
     from openvts_live.tts import voicemixer_engine as ve
 
-    rt = tmp_path / "rt"
-    ov_src = rt / "src" / "OpenVoice"
-    melo_src = rt / "src" / "MeloTTS"
-    (ov_src / "openvoice").mkdir(parents=True)
-    (ov_src / "openvoice" / "__init__.py").write_text("", encoding="utf-8")
-    (melo_src / "melo").mkdir(parents=True)
-    (melo_src / "melo" / "__init__.py").write_text("", encoding="utf-8")
-
-    orig_sys_path = list(sys.path)
-    try:
-        monkeypatch.setattr(site, "getsitepackages", lambda: [])
-        monkeypatch.setattr(site, "getusersitepackages", lambda: "")
-        monkeypatch.setattr(
-            ve,
-            "_has_module",
-            lambda name: (
-                (name == "openvoice" and str(ov_src) in sys.path)
-                or (name == "melo" and str(melo_src) in sys.path)
-            ),
-        )
-
-        ve.refresh_voicelab_import_paths(rt)
-        assert str(ov_src) in sys.path
-        assert str(melo_src) in sys.path
-    finally:
-        sys.path[:] = orig_sys_path
-        importlib.invalidate_caches()
+    before = list(sys.path)
+    ve.refresh_voicelab_import_paths(tmp_path / "rt")
+    assert sys.path == before
 
 
 def test_ready_status_checks_real_deps_when_python_exe_present(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     from openvts_live.storage.model_downloader import voicelab_runtime_status
     from openvts_live.tts import voicemixer_engine as ve
 
-    # Mock dependency check so the test behaves identically on GPU/torch and torch-less CI.
-    monkeypatch.setattr(ve, "refresh_voicelab_import_paths", lambda _rt=None: None)
-    monkeypatch.setattr(ve, "_has_module", lambda name: name != "openvoice")
+    ok, missing = ve.has_voicelab_python_deps(tmp_path)
+    assert ok is False
+    assert missing == ["openvoice_v2_removed"]
 
-    # Real install stamp (with python_exe) must report not ready when openvoice is missing.
-    rt_real, vendor_real = _make_ready_runtime_layout(
-        tmp_path / "real",
-        {"ready": True, "python_exe": r"C:\Python311\python.exe"},
+    rt_real = tmp_path / "real"
+    rt_real.mkdir(parents=True)
+    (rt_real / READY_STAMP_FILENAME).write_text(
+        json.dumps({"ready": True, "python_exe": r"C:\Python311\python.exe"}),
+        encoding="utf-8",
     )
-    engine_real = OpenVoiceMixerTTSEngine(runtime_dir=rt_real, vendor_dir=vendor_real)
+    engine_real = OpenVoiceMixerTTSEngine(runtime_dir=rt_real)
     assert engine_real.is_real_model_ready() is False
 
     status_real = voicelab_runtime_status(rt_real)
     assert status_real["ready"] is False
-    assert status_real["missing_deps"] == ["openvoice"]
-    assert "openvoice" in status_real["summary_zh"]
-    assert "重新检查 / 修复" in status_real["summary_zh"]
-
-    # Minimal synthetic stamp without python_exe remains backward-compatible for CI fixtures.
-    rt_min, vendor_min = _make_ready_runtime_layout(
-        tmp_path / "min",
-        {"ready": True},
-    )
-    engine_min = OpenVoiceMixerTTSEngine(runtime_dir=rt_min, vendor_dir=vendor_min)
-    assert engine_min.is_real_model_ready() is True
-
-    status_min = voicelab_runtime_status(rt_min)
-    assert status_min["ready"] is True
-    assert status_min["missing_deps"] == []
+    assert status_real["removed"] is True
 
 
 def test_synthesize_module_not_found_returns_actionable_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    runtime, vendor = _make_ready_runtime_layout(tmp_path, {"ready": True})
-    engine = OpenVoiceMixerTTSEngine(runtime_dir=runtime, vendor_dir=vendor)
-
-    def _raise_missing() -> Any:
-        raise ModuleNotFoundError("No module named 'openvoice'")
-
-    monkeypatch.setattr(engine, "_ensure_backend", _raise_missing)
+    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path)
     res = engine.synthesize("你好世界")
     assert res.engine_name == ENGINE_NAME_FALLBACK
-    assert "语音运行环境缺少组件" in res.synthesis_mode_detail
-    assert "No module named 'openvoice'" in res.synthesis_mode_detail
-    assert "重新检查 / 修复" in res.synthesis_mode_detail
+    assert res.synthesis_mode_detail == NOT_READY_MESSAGE
+    assert "GPT-SoVITS" in res.synthesis_mode_detail
 
 
 def test_bootstrap_voicelab_openvoice_non_editable_and_melo_editable_ast() -> None:
@@ -614,21 +436,12 @@ def test_bootstrap_voicelab_openvoice_non_editable_and_melo_editable_ast() -> No
 
     repo_root = Path(__file__).resolve().parents[1]
     script = repo_root / "scripts" / "bootstrap_voicelab.ps1"
-    content = script.read_text(encoding="utf-8")
+    content = script.read_text(encoding="utf-8-sig")
 
-    # Verify OpenVoice is installed non-editable and MeloTTS keeps -Editable.
-    ov_line = next(
-        line.strip()
-        for line in content.splitlines()
-        if "Install-GitHubArchive" in line and "myshell-ai/OpenVoice" in line
-    )
-    melo_line = next(
-        line.strip()
-        for line in content.splitlines()
-        if "Install-GitHubArchive" in line and "myshell-ai/MeloTTS" in line
-    )
-    assert "-Editable" not in ov_line
-    assert "-Editable" in melo_line
+    # 0.7.8: bootstrap_voicelab.ps1 is a retired compatibility stub (no OpenVoice/MeloTTS install).
+    assert "removed = $true" in content
+    assert "myshell-ai/OpenVoice" not in content
+    assert "myshell-ai/MeloTTS" not in content
 
     shell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if shell is not None:

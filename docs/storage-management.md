@@ -1,6 +1,8 @@
 # 安装目录存储管理
 
-OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都放在当前安装目录的数据目录（默认 `<安装目录>\data`）下，不修改系统或用户级环境变量。启动时仅对当前进程及其子进程应用隔离环境，退出后恢复。
+NakaLive（原 OpenVTS-Live）将可控的下载、缓存、临时文件、模型和运行时都放在当前安装目录的数据目录（默认 `<安装目录>\data`）下，不修改系统或用户级环境变量。启动时仅对当前进程及其子进程应用隔离环境，退出后恢复。
+
+> **0.7.8 存储与更新说明**：0.7.8 仅发布 Lite 在线小包且已移除 `vendor/voice-mixer` / OpenVoice V2 运行时；升级已有运行环境时仅做应用差异更新，已校验通过的四档语音权重（GPT-SoVITS v2ProPlus / CosyVoice3 / IndexTTS 2.5）与 STT 权重均保留且不重下。历史旧引擎权重与旧日语配置均只读保留，不会被误删。
 
 ## 目录约定
 
@@ -15,9 +17,9 @@ OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都�
 | 语音模型与源码 | `tts_runtime\checkpoints\`、`tts_runtime\models\`、`tts_runtime\sources\`、`tts_runtime\hf_cache\` |
 | 参考音频降噪缓存 | `cache\reference_denoise\<源文件SHA-256>_v2.wav` |
 | 自包含声线预设目录 | `voices\<voice_id>\{manifest.json, originals\, effective\, features\}` |
-| 固定声线运行时特征投影（超高档） | `voices\_features\<feature_id>.ovts_voice.npz` |
+| 历史兼容声线运行时特征投影（只读保留） | `voices\_features\<feature_id>.ovts_voice.npz` |
 | 听音识别模型 | `models\stt\` |
-| 超高档隔离环境与模型 | `tts_runtime\qwen_tts_venv\`、`tts_runtime\models\` |
+| 超高档 IndexTTS 2.5 模型与 `audio.cpp` 运行时 | `tts_runtime\indextts25\` |
 | 日志、更新包 | `logs\`、`runtime\updates\` |
 | 迁移与清理状态 | `runtime\storage_migration.json` |
 
@@ -25,7 +27,7 @@ OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都�
 
 每个保存的文件参考声线在受保护的用户数据目录 `data\voices\<voice_id>\` 下拥有独立的自包含目录，包含 `manifest.json`（仅相对引用并完整保留可编辑参数，如各轨顺序/权重/降噪/参考文字）、`originals\`（每轨原始录音字节，含伪 WAV）、`effective\`（每轨有效 24 kHz 单声道 WAV，不合并多轨）与 `features\`（已确认的 `.ovts_voice.npz` 固定特征，`allow_pickle=False`）。安全清理不会触碰 `voices\`。`voices\_features\` 仅作为当前引擎的运行时投影，缺失时会从 `voices\<voice_id>\features\` 自动恢复。复制声线会生成独立预设目录（支持同卷硬链接减少占用），删除预设会删除对应目录并回收无引用的运行时特征投影。完整导出 `.voicepack`、`.voice.json` 与 `.preset.yaml` 默认打包上述原件、可编辑参数、每轨有效 WAV 与确认特征（剥离本机绝对路径与无关文件），并提示包含可复用原音；同时保留仅配置导出/导入选项兼容。旧包仅含处理件无原件时明确标记，不伪装原件。
 
-音频解码组件（PyAV）按需安装在主程序 Python 环境（`runtime\python`），独立于语音档位与超高档隔离环境 `tts_runtime\qwen_tts_venv`。安装或修复只写入当前安装目录，使用 `data\cache\pip` 缓存并沿用项目下载源配置、离线 pip 配置（`PIP_NO_INDEX` / `PIP_FIND_LINKS`）及 pip 通用完整性校验；不会下载语音模型，也不会修改原始录音或参考素材。默认全局下载源策略仍仅允许 HTTPS 公网源；仅在解码器安装路径，用户可通过本机环境变量同时显式设置 `OPENVTS_PIP_INDEX` 与 `OPENVTS_DECODER_ALLOW_LOCAL_HTTP_PIP=1` 选用单个本机/内网 PyPI 源（普通 UI 配置、远程清单或失败回退均不会自动启用，HTTP 仅限本机或内网地址，且失败不换源、保留 pip 摘要校验与地址脱敏）。取消、失败或切换/移除轨道不会启用半成品缓存；离线缺少该可选组件时，已有 WAV 导入与基础功能仍可正常使用。
+音频解码组件（PyAV）按需安装在主程序 Python 环境（`runtime\python`），独立于语音档位与超高档运行目录 `tts_runtime\indextts25`。安装或修复只写入当前安装目录，使用 `data\cache\pip` 缓存并沿用项目下载源配置、离线 pip 配置（`PIP_NO_INDEX` / `PIP_FIND_LINKS`）及 pip 通用完整性校验；不会下载语音模型，也不会修改原始录音或参考素材。默认全局下载源策略仍仅允许 HTTPS 公网源；仅在解码器安装路径，用户可通过本机环境变量同时显式设置 `OPENVTS_PIP_INDEX` 与 `OPENVTS_DECODER_ALLOW_LOCAL_HTTP_PIP=1` 选用单个本机/内网 PyPI 源（普通 UI 配置、远程清单或失败回退均不会自动启用，HTTP 仅限本机或内网地址，且失败不换源、保留 pip 摘要校验与地址脱敏）。取消、失败或切换/移除轨道不会启用半成品缓存；离线缺少该可选组件时，已有 WAV 导入与基础功能仍可正常使用。
 
 启动器、四个 bootstrap 脚本、C# launcher 以及 Python 运行时使用同一组路径和环境变量覆盖，包括 `TEMP`/`TMP`/`TMPDIR`、`PIP_CACHE_DIR`、`PIP_CONFIG_FILE`、`UV_CACHE_DIR`、`UV_PYTHON_INSTALL_DIR`、`HF_HOME`、`HF_HUB_CACHE`、`HUGGINGFACE_HUB_CACHE`、`TRANSFORMERS_CACHE`、`MODELSCOPE_CACHE`、`TORCH_HOME`、`XDG_CACHE_HOME`、`PYTHONUSERBASE` 等。覆盖前会把原默认及自定义 Hugging Face 缓存根保存到 `OPENVTS_INHERITED_HF_ROOTS`，供只读发现和按需导入；旧环境变量不会把下载写回原系统盘。
 
@@ -33,20 +35,22 @@ OpenVTS-Live 将可控的下载、缓存、临时文件、模型和运行时都�
 
 ## 旧版资源自动迁移
 
-启动时可识别三类旧资源：`config.yaml` 中的旧版绝对路径（包括 `tts_runtime_dir`、`stt_models_dir`、`tts_qwen_venv_dir`、`data_dir`、`vts.token_path`）、安装器写入的换盘/保留数据交接文件 `runtime\installer_handoff.ini` 与 HKCU 旧安装/保留数据指针、以及覆盖前捕获的共享 Hugging Face 缓存中的固定 Qwen 快照。迁移规则：
+启动时可识别三类旧资源：`config.yaml` 中的旧版绝对路径（包括 `tts_runtime_dir`、`stt_models_dir`、`data_dir`、`vts.token_path`）、安装器写入的换盘/保留数据交接文件 `runtime\installer_handoff.ini` 与 HKCU 旧安装/保留数据指针、以及覆盖前捕获的共享 Hugging Face 缓存中的历史模型快照。迁移规则：
 
 1. 先检查目标目录可写和可用空间；空间不足或只读时提示目标位置、所需空间和可用空间并安全停止，不回退到系统盘。
 2. 文件先写入目标盘暂存目录并逐个校验大小和 SHA-256，再原子落盘；目标已有不同内容时保留原文件并报告冲突，不覆盖。
-3. 校验通过后才备份并原子更新 `config.yaml`。旧来源默认保留；**只有**同时满足“安装器/注册表可信换盘交接 + 目标按清单完成全量 SHA-256 校验且可用 + 旧安装无活动进程与其他配置引用 + 确认本应用独占”时，才会按清单逐文件自动回收：旧程序固定入口、具备逐文件构建清单（真实构建阶段生成 `runtime\app\release_files.json`，包含 `runtime`/`skills` 下相对路径、大小与 SHA-256，不含 `data`、清单自身和临时文件）且未被修改的旧程序文件、已迁成并校验通过的旧模型与 `qwen_tts_venv`、旧应用独占的 `data\cache`/`data\temp`/`data\runtime\updates`。旧版 release 只有名称/版本、没有逐文件清单时，完整保留旧 `runtime` 与 `skills`；模型、venv 与缓存采用正向白名单识别应用文件，混杂的无扩展名、`.bak`、`.log` 等未识别/用户文件同样保留，不会误删。任何一项证据不足、来源变化、目标校验失败或存在链接都会保留并记录原因；不会仅凭可编辑配置、路径形状或 ready 标记删除旧目录或未知数据。
+3. 校验通过后才备份并原子更新 `config.yaml`。旧来源默认保留；**只有**同时满足“安装器/注册表可信换盘交接 + 目标按清单完成全量 SHA-256 校验且可用 + 旧安装无活动进程与其他配置引用 + 确认本应用独占”时，才会按清单逐文件自动回收：旧程序固定入口、具备逐文件构建清单（真实构建阶段生成 `runtime\app\release_files.json`，包含 `runtime`/`skills` 下相对路径、大小与 SHA-256，不含 `data`、清单自身和临时文件）且未被修改的旧程序文件、已迁成并校验通过的旧模型、旧应用独占的 `data\cache`/`data\temp`/`data\runtime\updates`。旧版 release 只有名称/版本、没有逐文件清单时，完整保留旧 `runtime` 与 `skills`；模型与缓存采用正向白名单识别应用文件，混杂的无扩展名、`.bak`、`.log` 等未识别/用户文件同样保留，不会误删。任何一项证据不足、来源变化、目标校验失败或存在链接都会保留并记录原因；不会仅凭可编辑配置、路径形状或 ready 标记删除旧目录或未知数据。
 4. 旧数据根目录中的用户配置与素材（人设、声线、声音包、记忆库、预设、认证令牌、试听录音、模型适配配置）在新建 D 盘安装/换盘时安全导入，已有较新文件不覆盖；用户数据、录音和未知文件不会被自动回收，旧副本保留。
-5. 源目录含符号链接或目录联接点时中止该项并保留旧配置与原件；仅对旧 `tts_runtime\hf_cache\hub\models--*\snapshots` 中指向同一仓库受限 `blobs` 的文件软链做只读解析并复制为普通文件，目录链接、越界链接和未知链接一律拒绝。同一 blob 被多处引用时只按物理内容复制一次，其余快照路径使用同卷硬链接保持独立路径与离线可读，容量预检按去重后的物理字节计算；回收时保留无法证明安全的链接快照与 blob，但仍会回收同来源中可验证的非链接模型、venv、旧程序与缓存。共享 Hugging Face 快照导入同样只允许同仓库受限 `blobs` 文件软链，并按固定清单对全部文件（包括大权重）做完整 SHA-256 校验。
+5. 源目录含符号链接或目录联接点时中止该项并保留旧配置与原件；仅对旧 `tts_runtime\hf_cache\hub\models--*\snapshots` 中指向同一仓库受限 `blobs` 的文件软链做只读解析并复制为普通文件，目录链接、越界链接和未知链接一律拒绝。同一 blob 被多处引用时只按物理内容复制一次，其余快照路径使用同卷硬链接保持独立路径与离线可读，容量预检按去重后的物理字节计算；回收时保留无法证明安全的链接快照与 blob，但仍会回收同来源中可验证的非链接模型、旧程序与缓存。共享 Hugging Face 快照导入同样只允许同仓库受限 `blobs` 文件软链，并按固定清单对全部文件（包括大权重）做完整 SHA-256 校验。
 6. 虚拟环境不直接搬移，也不执行复制目录内的 Python、`sitecustomize` 或 `.pth` 启动代码：只做静态校验（`pyvenv.cfg`、受信任运行时启动器摘要、拒绝启动钩子），通过后才落盘；不通过则保留旧环境和对应配置，确保仍可离线使用。
-7. 共享的 pip/uv/HuggingFace 缓存和系统临时目录不会整删或误删；旧默认/自定义 HF 缓存中经过校验的 Qwen 模型在需要时复制导入到安装目录并保留原缓存，未联网也可直接复用。
+7. 共享的 pip/uv/HuggingFace 缓存和系统临时目录不会整删或误删；超高档 IndexTTS 2.5 支持通过界面或 `OPENVTS_INDEXTTS25_OFFLINE_DIR` 从本地离线目录校验导入并保留原文件。
 8. 迁移未完成且配置仍指向外部旧路径时，启动、依赖维护、模型/更新下载和语音安装都会被阻止，并明确提示旧路径与失败原因；处理空间、权限、冲突或链接后重试。
 9. 迁移带进程锁与存储操作锁、支持幂等重试；中断后再次启动会清理本程序在当前数据目录内的暂存目录并继续。大型迁移在后台线程执行，界面显示进度且保持响应。
 10. 换盘交接与保留数据指针属于一次性事务：迁移与配置切换完成后即记录已消费指纹、清除对应 `installer_handoff.ini` 条目与 HKCU 保留值，随后才开始回收；失败重试或旧位置之后重新安装都不会再次自动处理同一旧位置。若活动卸载注册表仍指向非当前安装根，则禁止回收旧程序/缓存。回收部分失败时报告为 `partial`、计入失败统计并在界面明确显示，未完成删除的旧文件保留且不会通过重试扩大删除范围。
 
 ## 安装器升级与换盘
+
+> **升级策略说明（NakaLive）**：从旧版 **OpenVTS-Live** 升级到 **NakaLive** 时，安装程序**只卸载旧程序再安装新版，所有模型权重与用户资产（包括新版不用的旧引擎权重）必须保留**。请区分**「卸载旧程序」**和**「删除数据」**：独立卸载旧版应选择**保留数据**；升级前建议备份个人数据（`data\`）；遇到保护失败时**请勿手动清空目录**。旧模型仅作保留，不承诺全部可直接用于新引擎。以下合并与换盘机制仅作旧版 `OpenVTS-Live` 历史实现参考。
 
 NSIS 安装器升级时不再锁定旧安装位置：可原地升级，也可选择新的安装目录（例如从 C 盘换到 D 盘）。跨目录升级或保留数据卸载后重装会记录 `data\runtime\installer_handoff.ini` 与 HKCU 保留数据指针，新位置首次启动只读导入旧配置、素材与模型；安装器本身不会递归清理旧目录，首次启动仅在满足上述证据条件时按清单逐文件回收旧副本，其余文件继续保留。
 
@@ -76,7 +80,7 @@ Python 主界面（设置页/语音安装弹窗）、`launch_app.py --maintain` 
 
 Windows 卸载确认界面提供默认不勾选的“同时删除已下载的模型和缓存”复选框（带 Tab 焦点），并说明勾选后重新安装需要重新下载，且不影响人设、声线、录音、配置等用户数据。勾选状态在确认页销毁前的 LEAVE 回调中读取并传入卸载 Section；该选项与原有的“删除全部个人数据目录”提示相互独立：未勾选、取消卸载、静默默认（仅显式 `/DELETEDOWNLOADEDMODELS` 才启用）以及升级换盘都不会因此清理模型。
 
-勾选后会先于 `runtime\` 程序文件移除执行安全清理：已准备运行时的安装优先调用 `launch_app.py --uninstall-clean-downloads`，未安装 `runtime\python`（例如从未启动过的 Lite 安装）或运行时辅助失败时降级到随安装包提供的 `runtime\app\storage_common.ps1` 只读白名单清理逻辑；两者获取并持有同一把 `runtime\storage_operation.lock`，并在锁路径、每个清理根、每个中间目录与每次删除前检查重解析点，拒绝穿过任意中间目录联接点；缺少清理组件时安全跳过并提示。清理只针对本安装 `data\` 内正向识别的 TTS 检查点/模型/源码/缓存/HF 缓存/NLTK/超高档虚拟环境、STT 模型文件及 `cache`/`temp`/`runtime\updates` 应用缓存，逐文件删除后仅移除空目录，绝不递归删除整个 `data`；用户录音、自建声线、人设、记忆库、配置、无扩展名或 `.bak`/`.log` 等未识别/自建文件、外部或共享缓存及任何链接/目录联接点路径都会保留。成功、无内容可清理、存在链接/任务占用而跳过、部分失败会分别给出准确提示。
+勾选后会先于 `runtime\` 程序文件移除执行安全清理：已准备运行时的安装优先调用 `launch_app.py --uninstall-clean-downloads`，未安装 `runtime\python`（例如从未启动过的 Lite 安装）或运行时辅助失败时降级到随安装包提供的 `runtime\app\storage_common.ps1` 只读白名单清理逻辑；两者获取并持有同一把 `runtime\storage_operation.lock`，并在锁路径、每个清理根、每个中间目录与每次删除前检查重解析点，拒绝穿过任意中间目录联接点；缺少清理组件时安全跳过并提示。清理只针对本安装 `data\` 内正向识别的 TTS 检查点/模型/源码/缓存/HF 缓存/NLTK、STT 模型文件及 `cache`/`temp`/`runtime\updates` 应用缓存，逐文件删除后仅移除空目录，绝不递归删除整个 `data`；用户录音、自建声线、人设、记忆库、配置、无扩展名或 `.bak`/`.log` 等未识别/自建文件、外部或共享缓存及任何链接/目录联接点路径都会保留。成功、无内容可清理、存在链接/任务占用而跳过、部分失败会分别给出准确提示。
 
 卸载程序文件同样不再递归删除整个 `runtime`/`skills`：安装包生成的逐文件清单存在时，只删除清单内且仍与官方摘要一致的未修改文件与清单自身，保留用户新增/修改文件并提示所在目录；旧版没有逐文件清单或清理组件不可用时保守保留 `runtime`/`skills`，仅删除程序入口与卸载器。像升级一样，链接/目录联接点不会被跟随，个人数据删除选项与可选模型清理语义保持不变。
 

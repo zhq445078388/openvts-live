@@ -44,8 +44,17 @@ class GPUDeviceEntry:
     vram_total_mb: int | None = None
     vram_free_mb: int | None = None
     gcn_arch: str | None = None
+    compute_capability: tuple[int, int] | None = None
+    bf16_supported: bool | None = None
+    arch_compatible: bool | None = None
+    recommended_dtype: Literal["bfloat16", "float16", "float32"] = "float32"
 
     def to_dict(self) -> dict[str, Any]:
+        cc_str = (
+            f"{self.compute_capability[0]}.{self.compute_capability[1]}"
+            if self.compute_capability is not None
+            else None
+        )
         return {
             "index": self.index,
             "torch_device": self.torch_device,
@@ -55,6 +64,10 @@ class GPUDeviceEntry:
             "vram_total_mb": self.vram_total_mb,
             "vram_free_mb": self.vram_free_mb,
             "gcn_arch": self.gcn_arch,
+            "compute_capability": cc_str,
+            "bf16_supported": self.bf16_supported,
+            "arch_compatible": self.arch_compatible,
+            "recommended_dtype": self.recommended_dtype,
         }
 
 
@@ -74,6 +87,11 @@ class TorchGPURuntime:
     cuda_version: str | None = None
     hip_version: str | None = None
     gcn_arch: str | None = None
+    compute_capability: tuple[int, int] | None = None
+    bf16_supported: bool | None = None
+    arch_compatible: bool | None = None
+    arch_list: tuple[str, ...] = field(default_factory=tuple)
+    recommended_dtype: Literal["bfloat16", "float16", "float32"] = "float32"
     devices: tuple[GPUDeviceEntry, ...] = field(default_factory=tuple)
     reason: str = ""
 
@@ -90,6 +108,11 @@ class TorchGPURuntime:
         return self.available and self.backend == "directml"
 
     def to_dict(self) -> dict[str, Any]:
+        cc_str = (
+            f"{self.compute_capability[0]}.{self.compute_capability[1]}"
+            if self.compute_capability is not None
+            else None
+        )
         return {
             "available": self.available,
             "backend": self.backend,
@@ -103,6 +126,11 @@ class TorchGPURuntime:
             "cuda_version": self.cuda_version,
             "hip_version": self.hip_version,
             "gcn_arch": self.gcn_arch,
+            "compute_capability": cc_str,
+            "bf16_supported": self.bf16_supported,
+            "arch_compatible": self.arch_compatible,
+            "arch_list": list(self.arch_list),
+            "recommended_dtype": self.recommended_dtype,
             "cuda_available": self.cuda_available,
             "rocm_available": self.rocm_available,
             "directml_available": self.directml_available,
@@ -143,6 +171,16 @@ class ResolvedDevice:
             "hip_version": self.runtime.hip_version,
             "cuda_version": self.runtime.cuda_version,
             "gcn_arch": self.runtime.gcn_arch,
+            "compute_capability": (
+                f"{self.runtime.compute_capability[0]}.{self.runtime.compute_capability[1]}"
+                if self.runtime.compute_capability is not None
+                else None
+            ),
+            "bf16_supported": self.runtime.bf16_supported,
+            "arch_compatible": self.runtime.arch_compatible,
+            "recommended_dtype": (
+                self.runtime.recommended_dtype if self.backend != "cpu" else "float32"
+            ),
             "devices": [d.to_dict() for d in self.runtime.devices],
         }
 
@@ -251,9 +289,127 @@ def normalize_device_preference(value: str | None) -> str:
     )
 
 
+def select_torch_dtype_name(
+    *,
+    backend: str,
+    bf16_supported: bool | None = None,
+    compute_capability: tuple[int, int] | None = None,
+) -> Literal["bfloat16", "float16", "float32"]:
+    """Pick a safe Torch inference dtype name for ``backend`` and hardware BF16 capability.
+
+    Pre-Ampere CUDA GPUs (e.g. Turing ``sm_75``: RTX 20xx / T4) lack native BF16 tensor
+    cores; fall back to ``float16`` instead of emulated/unsupported ``bfloat16``.
+    """
+    key = (backend or "cpu").strip().lower()
+    if key not in ("cuda", "rocm"):
+        return "float32"
+    if bf16_supported is True:
+        return "bfloat16"
+    if bf16_supported is False:
+        return "float16"
+    if key == "cuda" and compute_capability is not None:
+        return "bfloat16" if int(compute_capability[0]) >= 8 else "float16"
+    return "bfloat16"
+
+
+def _probe_arch_list(cuda_api: Any) -> tuple[str, ...]:
+    fn = getattr(cuda_api, "get_arch_list", None)
+    if not callable(fn):
+        return ()
+    try:
+        raw = fn()
+        return tuple(str(x).strip().lower() for x in (raw or ()) if str(x).strip())
+    except Exception:
+        return ()
+
+
+def _cuda_arch_matches(cc: tuple[int, int], arch_list: tuple[str, ...]) -> bool:
+    """Return True if ``arch_list`` covers CUDA compute capability ``cc`` (incl. ``a`` suffix)."""
+    maj_min = f"{cc[0]}{cc[1]}"
+    valid_tags = {
+        f"sm_{maj_min}",
+        f"sm_{maj_min}a",
+        f"compute_{maj_min}",
+        f"compute_{maj_min}a",
+    }
+    return any(entry in valid_tags for entry in arch_list)
+
+
+def _probe_device_capability_and_dtype(
+    cuda_api: Any,
+    props: Any,
+    backend: GPUBackend,
+    idx: int,
+    gcn_arch: str | None,
+    arch_list: tuple[str, ...],
+) -> tuple[
+    tuple[int, int] | None,
+    bool | None,
+    bool | None,
+    Literal["bfloat16", "float16", "float32"],
+]:
+    cc: tuple[int, int] | None = None
+    if props is not None:
+        maj = getattr(props, "major", None)
+        mino = getattr(props, "minor", None)
+        if isinstance(maj, int) and isinstance(mino, int) and maj > 0:
+            cc = (maj, mino)
+    if cc is None:
+        cap_fn = getattr(cuda_api, "get_device_capability", None)
+        if callable(cap_fn):
+            try:
+                raw_cap = cap_fn(idx)
+                if (
+                    isinstance(raw_cap, (tuple, list))
+                    and len(raw_cap) == 2
+                    and isinstance(raw_cap[0], int)
+                    and isinstance(raw_cap[1], int)
+                    and raw_cap[0] > 0
+                ):
+                    cc = (raw_cap[0], raw_cap[1])
+            except Exception:
+                pass
+
+    bf16_ok: bool | None = None
+    bf16_fn = getattr(cuda_api, "is_bf16_supported", None)
+    if callable(bf16_fn):
+        try:
+            bf16_ok = bool(bf16_fn(including_emulation=False))
+        except TypeError:
+            # Older PyTorch lacks including_emulation kwarg; on CUDA < sm_80 is_bf16_supported
+            # may still report False, or guard explicitly with cc[0] >= 8.
+            try:
+                raw_bf16 = bool(bf16_fn())
+                if backend == "cuda" and cc is not None:
+                    bf16_ok = raw_bf16 and cc[0] >= 8
+                else:
+                    bf16_ok = raw_bf16
+            except Exception:
+                bf16_ok = None
+        except Exception:
+            bf16_ok = None
+    if bf16_ok is None and backend == "cuda" and cc is not None:
+        bf16_ok = cc[0] >= 8
+
+    arch_ok: bool | None = None
+    if backend == "cuda" and cc is not None and arch_list:
+        arch_ok = _cuda_arch_matches(cc, arch_list)
+    elif backend == "rocm" and gcn_arch and arch_list:
+        gfx_entries = tuple(a.split(":", 1)[0] for a in arch_list if a.startswith("gfx"))
+        if gfx_entries:
+            arch_ok = gcn_arch.lower().split(":", 1)[0] in gfx_entries
+
+    rec_dtype = select_torch_dtype_name(
+        backend=backend,
+        bf16_supported=bf16_ok,
+        compute_capability=cc,
+    )
+    return cc, bf16_ok, arch_ok, rec_dtype
+
+
 def _probe_cuda_or_rocm(
     torch_mod: Any,
-) -> tuple[list[GPUDeviceEntry], GPUBackend | None, str | None, str | None]:
+) -> tuple[list[GPUDeviceEntry], GPUBackend | None, str | None, str | None, tuple[str, ...]]:
     version_obj = getattr(torch_mod, "version", None)
     hip_ver = getattr(version_obj, "hip", None)
     cuda_ver = getattr(version_obj, "cuda", None)
@@ -262,17 +418,18 @@ def _probe_cuda_or_rocm(
 
     cuda_api = getattr(torch_mod, "cuda", None)
     if cuda_api is None:
-        return [], None, cuda_str, hip_str
+        return [], None, cuda_str, hip_str, ()
     try:
         if not bool(cuda_api.is_available()):
-            return [], None, cuda_str, hip_str
+            return [], None, cuda_str, hip_str, ()
         count = int(cuda_api.device_count())
     except Exception:
-        return [], None, cuda_str, hip_str
+        return [], None, cuda_str, hip_str, ()
 
     if count <= 0:
-        return [], None, cuda_str, hip_str
+        return [], None, cuda_str, hip_str, ()
 
+    arch_list = _probe_arch_list(cuda_api)
     entries: list[GPUDeviceEntry] = []
     detected_backend: GPUBackend | None = None
     for idx in range(count):
@@ -292,6 +449,7 @@ def _probe_cuda_or_rocm(
         total_mb: int | None = None
         free_mb: int | None = None
         gcn_arch: str | None = None
+        props: Any = None
 
         try:
             props = cuda_api.get_device_properties(idx)
@@ -314,6 +472,10 @@ def _probe_cuda_or_rocm(
         except Exception:
             pass
 
+        cc, bf16_ok, arch_ok, rec_dtype = _probe_device_capability_and_dtype(
+            cuda_api, props, backend, idx, gcn_arch, arch_list
+        )
+
         entries.append(
             GPUDeviceEntry(
                 index=idx,
@@ -324,10 +486,14 @@ def _probe_cuda_or_rocm(
                 vram_total_mb=total_mb,
                 vram_free_mb=free_mb,
                 gcn_arch=gcn_arch,
+                compute_capability=cc,
+                bf16_supported=bf16_ok,
+                arch_compatible=arch_ok,
+                recommended_dtype=rec_dtype,
             )
         )
 
-    return entries, detected_backend, cuda_str, hip_str
+    return entries, detected_backend, cuda_str, hip_str, arch_list
 
 
 def _probe_directml(directml_mod: Any) -> list[GPUDeviceEntry]:
@@ -427,7 +593,7 @@ def _detect_torch_gpu_runtime_uncached(
             )
 
     torch_ver = str(getattr(torch_mod, "__version__", "") or "") or None
-    entries, backend, cuda_str, hip_str = _probe_cuda_or_rocm(torch_mod)
+    entries, backend, cuda_str, hip_str, arch_list = _probe_cuda_or_rocm(torch_mod)
 
     if entries and backend is not None:
         primary = entries[0]
@@ -444,6 +610,11 @@ def _detect_torch_gpu_runtime_uncached(
             cuda_version=cuda_str,
             hip_version=hip_str,
             gcn_arch=primary.gcn_arch,
+            compute_capability=primary.compute_capability,
+            bf16_supported=primary.bf16_supported,
+            arch_compatible=primary.arch_compatible,
+            arch_list=arch_list,
+            recommended_dtype=primary.recommended_dtype,
             devices=tuple(entries),
             reason="",
         )

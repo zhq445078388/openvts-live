@@ -335,16 +335,6 @@ def test_tts_tier_switch_prompts_reverts_and_persists(
     import openvts_live.storage.hardware as hw_mod
 
     monkeypatch.setattr(hw_mod, "probe_hardware", lambda **_kw: hw_ok)
-    monkeypatch.setattr(
-        sd_mod,
-        "voicelab_runtime_status",
-        lambda *_a, **_kw: {
-            "ready": True,
-            "gpu_available": False,
-            "cosyvoice_ready": False,
-            "missing_deps": [],
-        },
-    )
 
     install_calls: list[str] = []
     install_result = {"ok": False}

@@ -39,7 +39,6 @@ from openvts_live.llm.sniffer import (
 from openvts_live.logging_setup import get_logger
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig, LLMProtocol
 from openvts_live.storage.model_downloader import get_voice_model_readiness
-from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.stt.capture import list_input_devices
 from openvts_live.tts.playback import list_output_devices
@@ -245,14 +244,20 @@ TTS_TIER_SHORT_ZH: dict[str, str] = {
 _TTS_TIER_DESC_ZH: dict[str, str] = {
     "low": "纯 CPU，无需独显",
     "medium": "显卡加速，回复更快",
-    "high": "原生情感，声音更有感情",
-    "xhigh": "最自然，可模仿声音",
+    "high": "原生情感（模型就绪时）",
+    "xhigh": "本地 IndexTTS 2.5 Q8_0（向量情绪 · 分段输出 · CPU 已实测）",
 }
 _TTS_TIER_SIZE_HINT_ZH: dict[str, str] = {
-    "low": "首次需联网下载语音组件",
-    "medium": "首次需联网下载显卡加速组件",
-    "high": "首次需联网下载约 3–5 GB",
-    "xhigh": "首次需联网下载约 7–10 GB",
+    "low": "标准档 GPT-SoVITS（CPU FP32，也是多轨捏声前置）",
+    "medium": "中档 GPT-SoVITS（GPU FP32 加速）",
+    "high": "首次需联网下载约 0.9 GB（含独立 GGML 组件，支持断点续传）",
+    "xhigh": "确认 bilibili 许可后下载约 3.5 GB 或离线导入（支持断点续传；多轨捏声另需标准档 GPT-SoVITS）",
+}
+_TTS_TIER_PLAIN_HINT_ZH: dict[str, str] = {
+    "low": "安装后即可开口说话",
+    "medium": "安装后即可开口说话",
+    "high": "约 0.9 GB，安装后即可使用",
+    "xhigh": "确认许可后下载或本地导入",
 }
 
 
@@ -316,41 +321,58 @@ def populate_tts_tier_combo(
         combo.blockSignals(False)
 
 
-def tts_tier_runtime_ready(tier: str, audio_cfg: Any) -> tuple[bool, str]:
-    """Return (ready, reason_zh) for tier matching the main-window checker."""
+def _resolve_guard_data_dir(
+    audio_cfg: Any,
+    *,
+    data_dir: str | Path | None = None,
+    install_root: str | Path | None = None,
+) -> Path:
+    if data_dir is not None and str(data_dir).strip():
+        return Path(str(data_dir)).expanduser()
+    raw_rt = str(getattr(audio_cfg, "tts_runtime_dir", "") or "").strip()
+    if raw_rt:
+        rt_path = Path(raw_rt).expanduser()
+        if not rt_path.is_absolute():
+            if install_root is not None and str(install_root).strip():
+                base_root = Path(str(install_root)).expanduser()
+            else:
+                from openvts_live.storage.storage_policy import infer_install_root
+
+                base_root = infer_install_root(Path.cwd() / "data")
+            rt_path = base_root / rt_path
+        if rt_path.name.lower() == "tts_runtime":
+            return rt_path.parent
+        return rt_path
+    return Path("./data")
+
+
+def tts_tier_runtime_ready(
+    tier: str,
+    audio_cfg: Any,
+    *,
+    data_dir: str | Path | None = None,
+    install_root: str | Path | None = None,
+    deep: bool = False,
+) -> tuple[bool, str]:
+    """Return (ready, reason_zh) for tier via the unified voice environment guard."""
+    from openvts_live.storage.voice_env_guard import evaluate_tier_with_guard
+
     norm = str(tier or "low").strip().lower()
-    runtime_dir = str(getattr(audio_cfg, "tts_runtime_dir", "") or "")
-    if norm == "xhigh":
-        from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
-
-        venv_dir = str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip()
-        qst = qwen_tts_runtime_status(
-            runtime_dir, venv_dir or None, repos=configured_repos(audio_cfg)
-        )
-        if qst.get("ready"):
-            return True, ""
-        return False, qst.get("model_hint") or "超高档声音还没安装好，现在安装吗？"
-    from openvts_live.storage.model_downloader import voicelab_runtime_status
-
-    st = voicelab_runtime_status(runtime_dir)
-    vl_ready = bool(st.get("ready"))
-    gpu_ready = bool(st.get("gpu_available"))
-    cosy_ready = bool(st.get("cosyvoice_ready"))
-    if norm == "high":
-        if vl_ready and cosy_ready and gpu_ready:
-            return True, ""
-        if vl_ready and cosy_ready:
-            return False, "高档声音还没开启显卡加速，现在安装加速组件吗？"
-        return False, "高档声音还没安装好，现在安装吗？"
-    if norm == "medium":
-        if not vl_ready:
-            return False, "中档声音还没安装好，现在安装吗？"
-        if not gpu_ready:
-            return False, "中档声音还没开启显卡加速，现在安装加速组件吗？"
-        return True, ""
-    if vl_ready:
-        return True, ""
-    return False, "标准声音还没安装好，现在安装吗？"
+    runtime_dir = str(getattr(audio_cfg, "tts_runtime_dir", "") or "").strip() or None
+    resolved_data = _resolve_guard_data_dir(
+        audio_cfg,
+        data_dir=data_dir,
+        install_root=install_root,
+    )
+    ready, reason, _report = evaluate_tier_with_guard(
+        norm,
+        resolved_data,
+        audio_config=audio_cfg,
+        install_root=install_root,
+        runtime_dir=runtime_dir,
+        deep=deep,
+    )
+    return bool(ready), str(reason or "")
 
 
 def _hardware_tier_gate(
@@ -423,54 +445,45 @@ def format_tts_tier_preflight_detail(
     gpu_name: str,
     gpu_vram_gb: float,
 ) -> str:
-    """Plain-Chinese line describing the selected voice tier and hardware recommendation."""
+    """Short plain-Chinese status line for the preflight voice row (no jargon)."""
+    del gpu_name, gpu_vram_gb
     eff = _normalize_tier_key(tier)
     rec = _normalize_tier_key(recommended_tier)
     tier_zh = TTS_TIER_SHORT_ZH[eff]
-    tier_desc = _TTS_TIER_DESC_ZH[eff]
     rec_zh = TTS_TIER_SHORT_ZH[rec]
-    size_hint = _TTS_TIER_SIZE_HINT_ZH.get(eff, "")
+    plain_hint = _TTS_TIER_PLAIN_HINT_ZH.get(eff, "安装后即可使用")
     if tier_ready:
-        status = "已就绪"
-    elif size_hint:
-        status = f"尚未安装（{size_hint}）"
-    else:
-        status = "尚未安装"
-    hw_desc = _format_gpu_hw_desc(gpu_name, gpu_vram_gb)
+        if eff == rec:
+            return f"当前「{tier_zh}」已就绪，可以直接开播。"
+        return f"当前「{tier_zh}」已就绪；硬件更推荐「{rec_zh}」。"
     if eff == rec:
-        if rec == "low":
-            return f"当前已按本机配置为你选择「{tier_zh}」（{tier_desc}）· {status}"
-        if hw_desc:
-            return (
-                f"当前已按你的显卡（{hw_desc}）为你选择「{tier_zh}」"
-                f"（{tier_desc}）· {status}"
-            )
-        return f"当前已按本机配置为你选择「{tier_zh}」（{tier_desc}）· {status}"
-    rec_gpu = f"（{hw_desc}）" if hw_desc else ""
-    return (
-        f"当前档位：「{tier_zh}」（{tier_desc}）· {status}；"
-        f"硬件推荐：「{rec_zh}」{rec_gpu}"
-    )
+        return f"当前「{tier_zh}」尚未安装（{plain_hint}）。"
+    return f"当前「{tier_zh}」尚未安装；推荐切换「{rec_zh}」。"
 
 
 def format_tts_tier_preflight_tooltip(
     *,
     tier: str,
     recommended_tier: str,
+    gpu_name: str = "",
+    gpu_vram_gb: float = 0.0,
 ) -> str:
-    """Detailed tooltip (engine names and download size notes) for the voice row."""
+    """Detailed tooltip (engine names, FP32, VRAM, download size) for the voice row."""
     from openvts_live.tts.capabilities import TTS_CAPABILITIES
 
     eff = _normalize_tier_key(tier)
     rec = _normalize_tier_key(recommended_tier)
     eff_caps = TTS_CAPABILITIES[eff]
+    hw_desc = _format_gpu_hw_desc(gpu_name, gpu_vram_gb)
     lines = [
         f"当前档位：{TTS_TIER_SHORT_ZH[eff]}（{_TTS_TIER_DESC_ZH[eff]}）",
         f"技术细节：{eff_caps.label_zh}",
     ]
+    if hw_desc:
+        lines.append(f"检测显卡：{hw_desc}")
     size_hint = _TTS_TIER_SIZE_HINT_ZH.get(eff, "")
     if size_hint:
-        lines.append(f"下载要求：{size_hint}")
+        lines.append(f"下载与前置：{size_hint}")
     if rec != eff:
         rec_caps = TTS_CAPABILITIES[rec]
         lines.append(
@@ -726,9 +739,40 @@ def collect_preflight_snapshot(
 
     cfg = repo.load_config()
     llm_state, llm_reason, llm_checked_at = get_llm_probe_info(repo, cfg)
-    readiness = get_voice_model_readiness(
-        cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir
+    data_root = _resolve_guard_data_dir(
+        cfg.audio,
+        data_dir=getattr(repo, "base_dir", None) or getattr(repo, "data_dir", None),
     )
+    rt_meta: dict[str, Any] = {}
+    rt_blocked = False
+    try:
+        from openvts_live.storage.voice_env_guard import resolve_voice_runtime_dir
+
+        rt_meta = resolve_voice_runtime_dir(
+            data_root,
+            audio_config=cfg.audio,
+            runtime_dir=str(cfg.audio.tts_runtime_dir or "").strip() or None,
+        )
+        rt_blocked = bool(
+            rt_meta.get("blocked")
+            or not rt_meta.get("inside_install_root")
+            or rt_meta.get("unsafe_reparse")
+        )
+    except Exception:
+        logger.debug("Voice runtime dir resolution failed in preflight", exc_info=True)
+
+    if rt_blocked:
+        readiness = get_voice_model_readiness(
+            cfg.audio.tts_runtime_dir,
+            cfg.audio.stt_models_dir,
+            probe_tts=False,
+        )
+    else:
+        readiness = get_voice_model_readiness(
+            cfg.audio.tts_runtime_dir,
+            cfg.audio.stt_models_dir,
+            audio_config=cfg.audio,
+        )
     hw_report: Mapping[str, Any] = (
         hardware_report if isinstance(hardware_report, Mapping) else probe_hardware()
     )
@@ -750,7 +794,59 @@ def collect_preflight_snapshot(
         else ""
     )
     gpu_vram_gb = _resolve_gpu_vram_gb(hw_report)
-    tts_tier_ready, tts_tier_reason = tts_tier_runtime_ready(effective_tier, cfg.audio)
+    tts_tier_ready = False
+    tts_tier_reason = ""
+    voice_guard_summary: dict[str, Any] = {}
+    try:
+        from openvts_live.storage.voice_env_guard import evaluate_tier_with_guard
+
+        tts_tier_ready, tts_tier_reason, guard_report = evaluate_tier_with_guard(
+            effective_tier,
+            data_root,
+            audio_config=cfg.audio,
+            runtime_dir=str(cfg.audio.tts_runtime_dir or "").strip() or None,
+            deep=False,
+        )
+        guard = (guard_report.get("tiers") or {}).get(effective_tier) or {}
+        guard_detail = guard.get("detail") if isinstance(guard.get("detail"), Mapping) else {}
+        guard_status = str(guard.get("status") or "")
+        guard_reasons = [str(r) for r in (guard.get("reasons") or []) if str(r).strip()]
+        guard_actions = [str(a) for a in (guard.get("actions") or []) if str(a).strip()]
+        voice_guard_summary = {
+            "status": guard_status,
+            "tier": str(guard.get("tier") or effective_tier),
+            "engine": str(guard.get("engine") or ""),
+            "backend": str(guard.get("backend") or ""),
+            "reasons": guard_reasons,
+            "actions": guard_actions,
+            "language_supported": bool(guard_detail.get("language_supported", True)),
+            "jp_unsupported": bool(guard_detail.get("jp_unsupported", False)),
+            "runtime_dir": str(guard_report.get("runtime_root") or rt_meta.get("path") or ""),
+            "blocked": bool(guard_report.get("blocked") or rt_blocked),
+            "migration_hint": str(
+                guard_report.get("migration_hint") or rt_meta.get("migration_hint") or ""
+            ),
+        }
+        if rt_blocked:
+            tts_tier_ready = False
+            if not tts_tier_reason:
+                tts_tier_reason = str(rt_meta.get("migration_hint") or "外部语音运行目录已阻断")
+    except Exception:
+        logger.debug("Voice environment guard evaluation failed in preflight", exc_info=True)
+        if rt_blocked:
+            tts_tier_ready = False
+            tts_tier_reason = str(rt_meta.get("migration_hint") or "外部语音运行目录已阻断")
+            voice_guard_summary = {
+                "status": "unverified",
+                "tier": effective_tier,
+                "engine": "",
+                "backend": "blocked",
+                "reasons": [tts_tier_reason],
+                "actions": [tts_tier_reason],
+                "runtime_dir": str(rt_meta.get("path") or cfg.audio.tts_runtime_dir or ""),
+                "blocked": True,
+                "migration_hint": tts_tier_reason,
+            }
     try:
         in_devices = list_input_devices()
     except Exception:
@@ -771,6 +867,7 @@ def collect_preflight_snapshot(
         "tts_gpu_vram_gb": gpu_vram_gb,
         "tts_allowed_tiers": list(allowed_tiers or []),
         "tts_tier_restrictions": restrictions,
+        "voice_env_guard": voice_guard_summary,
         "stt_ready": bool(
             readiness.get(
                 "stt_all_ready",
@@ -1003,6 +1100,8 @@ class PreflightCheckPanel(QWidget):
         self._ping_handler = ping_handler
         self._hardware_report = hardware_report
         self._llm_quick_dirty = False
+        self._tts_action_kind: str = "install"
+        self._tts_language_unsupported: bool = False
         self._rows: dict[str, _CheckRow] = {}
         self._last_results: dict[str, str] = {}
         self._recheck_gen = 0
@@ -1072,6 +1171,9 @@ class PreflightCheckPanel(QWidget):
         return _normalize_tier_key(effective_tier), allowed, restrictions
 
     def _on_tts_action_clicked(self) -> None:
+        if self._tts_action_kind == "switch_language" or self._tts_language_unsupported:
+            self.open_settings_requested.emit("voice:language")
+            return
         if not self._route_to_settings and self._has_receivers("install_tts_requested()"):
             self.install_tts_requested.emit()
             return
@@ -1632,15 +1734,72 @@ class PreflightCheckPanel(QWidget):
             gpu_name=gpu_name,
             gpu_vram_gb=gpu_vram_gb,
         )
-        missing_models = str(snapshot.get("tts_tier_reason") or "")
-        if effective_tier == "xhigh" and not tts_ready and missing_models.startswith("缺少"):
-            tts_detail = tts_detail.rsplit("·", 1)[0] + "· " + missing_models
-        else:
-            missing_models = ""
+        guard_summary = snapshot.get("voice_env_guard")
+        guard_dict = guard_summary if isinstance(guard_summary, Mapping) else {}
+        guard_status = str(guard_dict.get("status") or "").strip().lower()
+        guard_lang_supported = bool(guard_dict.get("language_supported", True))
+        guard_jp_unsupported = bool(guard_dict.get("jp_unsupported", False))
+        guard_reasons = [
+            str(r).strip() for r in (guard_dict.get("reasons") or ()) if str(r).strip()
+        ]
+        guard_actions = [
+            str(a).strip() for a in (guard_dict.get("actions") or ()) if str(a).strip()
+        ]
+        if (
+            guard_status in ("degraded", "unverified", "missing")
+            or bool(guard_dict.get("blocked"))
+            or guard_jp_unsupported
+            or not guard_lang_supported
+        ):
+            tts_ready = False
+        tier_reason = str(snapshot.get("tts_tier_reason") or "").strip()
         tts_tip = format_tts_tier_preflight_tooltip(
             tier=effective_tier,
             recommended_tier=recommended_tier,
+            gpu_name=gpu_name,
+            gpu_vram_gb=gpu_vram_gb,
         )
+        if effective_tier == "xhigh":
+            from openvts_live.storage.indextts25_assets import INDEXTTS25_LICENSE_NOTICE_ZH
+
+            xhigh_extra_lines = [
+                "能力边界：CPU 中文已实测（单条约 20–30 秒，22050 Hz）；Vulkan 仅 R9700 冒烟（其他未验证）；EN/JP 未单独实测；分段输出，不支持原生笑声/吸气。",
+                INDEXTTS25_LICENSE_NOTICE_ZH,
+            ]
+            if guard_actions:
+                xhigh_extra_lines.append("修复建议：" + "；".join(guard_actions[:2]))
+            tts_tip = f"{tts_tip}\n" + "\n".join(xhigh_extra_lines)
+            if tts_ready and guard_status == "pass":
+                tts_detail = (
+                    f"{tts_detail}（CPU 可用，分段输出；Vulkan 未验证；受 bilibili 模型许可约束）"
+                )
+            elif guard_status in ("unverified", "degraded"):
+                reason_text = "；".join(guard_reasons[:2]) or tier_reason or "状态未验证或降级"
+                action_text_hint = (
+                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
+                )
+                tts_detail = f"超高档（IndexTTS 2.5 Q8_0）：{reason_text}{action_text_hint}"
+            elif tier_reason:
+                action_text_hint = (
+                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
+                )
+                tts_detail = f"超高档（IndexTTS 2.5 Q8_0）：{tier_reason}{action_text_hint}"
+        elif effective_tier == "high":
+            if tts_ready:
+                tts_tip = f"{tts_tip}\n前置说明：中/英文定稿或单参考音直用；多轨捏声另需标准档。"
+            elif guard_status == "degraded" and guard_reasons:
+                action_text_hint = (
+                    f" 建议：{'；'.join(guard_actions[:1])}" if guard_actions else ""
+                )
+                tts_detail = f"{tts_detail} · {'；'.join(guard_reasons[:1])}{action_text_hint}"
+            else:
+                tts_tip = f"{tts_tip}\n前置说明：支持断点续传；多轨捏声另需标准档 GPT-SoVITS。"
+        if guard_status == "degraded" and (guard_jp_unsupported or not guard_lang_supported):
+            tier_short_zh = TTS_TIER_SHORT_ZH[_normalize_tier_key(effective_tier)]
+            tts_detail = (
+                f"当前「{tier_short_zh}」模型资产已具备，但当前版本（0.7.8）暂不支持日语（JP）语音合成，"
+                "请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
         self._rows["tts"].detail_label.setToolTip(tts_tip)
         self.tts_tier_combo.setToolTip(tts_tip)
         allowed_raw = snapshot.get("tts_allowed_tiers")
@@ -1659,14 +1818,46 @@ class PreflightCheckPanel(QWidget):
             tier_restrictions=restrictions,
             current_tier=effective_tier,
         )
+        lang_unsupported = bool(guard_jp_unsupported or not guard_lang_supported)
+        self._tts_language_unsupported = lang_unsupported
         if tts_ready:
+            self._tts_action_kind = "none"
             self._rows["tts"].set_result("ok", tts_detail)
             results["tts"] = "ok"
+        elif lang_unsupported:
+            self._tts_action_kind = "switch_language"
+            self._rows["tts"].set_result(
+                "warn",
+                tts_detail,
+                action_text="切换语言 / 检查",
+            )
+            results["tts"] = "warn"
+        elif effective_tier == "xhigh" and guard_status in ("unverified", "degraded"):
+            self._tts_action_kind = "install"
+            self._rows["tts"].set_result(
+                "warn",
+                tts_detail,
+                action_text="修复 / 检查超高档",
+            )
+            results["tts"] = "warn"
+        elif effective_tier == "high" and guard_status == "degraded":
+            self._tts_action_kind = "switch_language"
+            self._rows["tts"].set_result(
+                "warn",
+                tts_detail,
+                action_text="切换语言 / 检查",
+            )
+            results["tts"] = "warn"
         else:
+            self._tts_action_kind = "install"
             self._rows["tts"].set_result(
                 "error",
                 tts_detail,
-                action_text="下载语音模型" if missing_models else "安装说话声音",
+                action_text=(
+                    "安装 / 导入超高档语音"
+                    if effective_tier == "xhigh"
+                    else "安装说话声音"
+                ),
             )
             results["tts"] = "error"
 
@@ -1773,12 +1964,73 @@ class PreflightDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.repo = repo
-        self.setWindowTitle("开播前检查")
-        self.resize(700, 600)
+        from openvts_live.ui.theme import (
+            APP_BRAND_NAME,
+            APP_POSITIONING_ZH,
+            APP_TAGLINE_ZH,
+        )
+
+        self.setWindowTitle(f"{APP_BRAND_NAME} · 开播前检查")
+        self.resize(700, 620)
+        self.setMinimumSize(540, 480)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        self.brand_header_card = QFrame(self)
+        self.brand_header_card.setObjectName("preflightBrandHeader")
+        self.brand_header_card.setStyleSheet(
+            "QFrame#preflightBrandHeader { background: #ffffff; border: 1px solid #e2e8f0; "
+            "border-radius: 10px; }"
+        )
+        hdr_layout = QVBoxLayout(self.brand_header_card)
+        hdr_layout.setContentsMargins(16, 12, 16, 12)
+        hdr_layout.setSpacing(6)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self.brand_title_label = QLabel(APP_BRAND_NAME, self.brand_header_card)
+        self.brand_title_label.setStyleSheet(
+            "font-size: 20px; font-weight: 700; color: #0f172a; background: transparent;"
+        )
+        title_row.addWidget(self.brand_title_label)
+
+        self.brand_tagline_label = QLabel(APP_TAGLINE_ZH, self.brand_header_card)
+        self.brand_tagline_label.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #0369a1; background: #e0f2fe; "
+            "border-radius: 10px; padding: 2px 10px;"
+        )
+        title_row.addWidget(self.brand_tagline_label)
+        title_row.addStretch(1)
+        hdr_layout.addLayout(title_row)
+
+        self.brand_banner_label = QLabel(
+            f"{APP_POSITIONING_ZH}：定制性格、声音、记忆与弹幕互动。",
+            self.brand_header_card,
+        )
+        self.brand_banner_label.setWordWrap(True)
+        self.brand_banner_label.setStyleSheet(
+            "font-size: 12px; color: #475569; background: transparent;"
+        )
+        hdr_layout.addWidget(self.brand_banner_label)
+
+        self.onboarding_guide_label = QLabel(
+            "① 连接大模型   →   ② 选声音并试听   →   ③ 开始直播",
+            self.brand_header_card,
+        )
+        self.onboarding_guide_label.setWordWrap(True)
+        self.onboarding_guide_label.setToolTip(
+            "听音识别与说话声音相互独立，互不替代；"
+            "多轨/内置音色捏声需要标准档 GPT-SoVITS（FP32，具体显存要求见下方档位提示）。"
+        )
+        self.onboarding_guide_label.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #1e40af; background: #eff6ff; "
+            "border: 1px solid #dbeafe; border-radius: 6px; padding: 6px 10px;"
+        )
+        hdr_layout.addWidget(self.onboarding_guide_label)
+
+        root.addWidget(self.brand_header_card)
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -1806,6 +2058,7 @@ class PreflightDialog(QDialog):
 
         footer = QHBoxLayout()
         self.dont_show_cb = QCheckBox("下次启动不再自动弹出", self)
+        self.dont_show_cb.setToolTip("随时可在顶部「开播前检查」重新打开")
         self.dont_show_cb.setChecked(is_preflight_dismissed(repo))
         footer.addWidget(self.dont_show_cb)
         footer.addStretch(1)

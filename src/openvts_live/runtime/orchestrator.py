@@ -147,8 +147,9 @@ STATIC_RICH_TEXT_GUIDE = (
     "- 区间：<属性=值>整句文本</>（勿拆词）；支持 音量(0.2-3)、速度(0.5-2)、音调(-4~4)、"
     "情绪(开心/活泼/温柔/委屈/惊讶/生气/害羞/强调/撒娇)、"
     "语气(正常/吐舌/鼓嘴/气声/悄悄话)、重音=1、拖音=1.3。\n"
-    "- 事件：<停顿=0.5/>、<表情=开心/>、<动作=歪头/>、<笑/>、<轻笑/>、<叹气/>、<吸气/>、<哼/>。\n"
-    "- 示例：<情绪=开心>你好呀！</><停顿=0.3/><动作=歪头/>今天<速度=0.9>超开心</>~<轻笑/>\n"
+    "- 事件：<停顿=0.5/>、<表情=开心/>、<动作=歪头/>、<微笑/>、<害羞/>"
+    "（不拼人工白噪声；仅原生支持的档位可表达笑/吸气）。\n"
+    "- 示例：<情绪=开心>你好呀！</><停顿=0.3/><动作=歪头/>今天<速度=0.9>超开心</>~<微笑/>\n"
     "- 字幕与记忆会自动去标签，平时自然说话即可。"
 )
 
@@ -375,6 +376,7 @@ class _StreamingReplySpeaker:
         self._segmenter = SentenceSegmenter(
             soft_cap_chars=soft_cap_chars,
             first_sentence_soft_cap_chars=min(_FIRST_SENTENCE_SOFT_CAP_CHARS, soft_cap_chars),
+            hard_cap_chars=max(soft_cap_chars, 60),
         )
         self._suppressed = False
         self._style: SpeechStyle | None = None
@@ -587,10 +589,13 @@ class LiveSessionOrchestrator:
             self._installed_consolidation_cb = True
 
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
-        from openvts_live.tts.capabilities import get_tts_capabilities
+        from openvts_live.tts.capabilities import (
+            get_tts_capabilities,
+            resolve_effective_tts_capabilities,
+        )
 
-        effective_caps = getattr(self.tts_service, "_tts_capabilities", None)
-        if effective_caps is None:
+        base_caps = getattr(self.tts_service, "_tts_capabilities", None)
+        if base_caps is None:
             raw_tier = str(getattr(config.audio, "tts_tier", "low") or "low")
             eff_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(raw_tier)
             if downgraded:
@@ -600,7 +605,12 @@ class LiveSessionOrchestrator:
                     eff_tier,
                     downgrade_reason,
                 )
-            effective_caps = get_tts_capabilities(eff_tier)
+            base_caps = get_tts_capabilities(eff_tier)
+        effective_caps = resolve_effective_tts_capabilities(
+            base_caps,
+            synthesizer=getattr(self.tts_service, "_synthesizer", None),
+            voice_profile=getattr(self.tts_service, "_voice_profile", None),
+        )
         allowed_exprs = self._current_allowed_expressions()
         self.tool_registry: ToolRegistry = (
             agent.registry
@@ -862,13 +872,23 @@ class LiveSessionOrchestrator:
             self._active_toggle_hotkeys.add(key)
 
     def _rebuild_stage_tools(self, *, tts_capabilities: Any | None = None) -> None:
-        from openvts_live.tts.capabilities import get_tts_capabilities
+        from openvts_live.tts.capabilities import (
+            get_tts_capabilities,
+            resolve_effective_tts_capabilities,
+        )
 
-        caps = tts_capabilities
-        if caps is None:
-            caps = getattr(self.tts_service, "_tts_capabilities", None) or get_tts_capabilities(
+        base_caps = tts_capabilities
+        if base_caps is None:
+            base_caps = getattr(
+                self.tts_service, "_tts_capabilities", None
+            ) or get_tts_capabilities(
                 getattr(getattr(self.config, "audio", None), "tts_tier", "low")
             )
+        caps = resolve_effective_tts_capabilities(
+            base_caps,
+            synthesizer=getattr(self.tts_service, "_synthesizer", None),
+            voice_profile=getattr(self.tts_service, "_voice_profile", None),
+        )
         allowed_exprs = self._current_allowed_expressions()
         new_registry = build_default_stage_tools(
             vts_backend=self.vts_backend,
@@ -886,10 +906,17 @@ class LiveSessionOrchestrator:
         if hasattr(self.agent, "_allowed_vts_expressions"):
             self.agent._allowed_vts_expressions = allowed_exprs
 
+    def refresh_active_voice_capabilities(self) -> None:
+        """Re-resolve route-aware TTS capabilities after a live voice-profile switch."""
+        self._rebuild_stage_tools()
+
     def refresh_tts_capabilities(self, tier: str) -> None:
         """Rebuild stage tools and update the running agent's TTS capability gating."""
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
-        from openvts_live.tts.capabilities import get_tts_capabilities
+        from openvts_live.tts.capabilities import (
+            get_tts_capabilities,
+            resolve_effective_tts_capabilities,
+        )
 
         normalized, downgraded, downgrade_reason = resolve_allowed_tts_tier(tier)
         if downgraded:
@@ -899,12 +926,17 @@ class LiveSessionOrchestrator:
                 normalized,
                 downgrade_reason,
             )
-        caps = get_tts_capabilities(normalized)
+        base_caps = get_tts_capabilities(normalized)
         if hasattr(self.config, "audio") and self.config.audio is not None:
             with contextlib.suppress(Exception):
                 self.config.audio.tts_tier = normalized
         if self.tts_service is not None and hasattr(self.tts_service, "set_tts_tier"):
             self.tts_service.set_tts_tier(normalized)
+        caps = resolve_effective_tts_capabilities(
+            base_caps,
+            synthesizer=getattr(self.tts_service, "_synthesizer", None),
+            voice_profile=getattr(self.tts_service, "_voice_profile", None),
+        )
         self._rebuild_stage_tools(tts_capabilities=caps)
 
     def switch_tts_tier(self, tier: str) -> None:
@@ -924,7 +956,49 @@ class LiveSessionOrchestrator:
                 if self.repo is not None
                 else frozen_features_dir(self.config.data_dir)
             )
-            new_engine = create_tts_engine(audio_cfg, features_dir=features_dir)
+            cv3_vec_resolver = None
+            cv3_vec_saver = None
+            anc_vec_resolver = None
+            anc_vec_saver = None
+            ov2_vec_resolver = None
+            ov2_vec_saver = None
+            moss_codes_resolver = None
+            moss_codes_saver = None
+            gpt_ge_resolver = None
+            gpt_ge_saver = None
+            anchor_resolver = None
+            if self.repo is not None and hasattr(self.repo, "make_engine_vector_hooks"):
+                cv3_vec_resolver, cv3_vec_saver = self.repo.make_engine_vector_hooks(
+                    "cosyvoice3_prompt"
+                )
+                anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
+                    "cosyvoice3_anchor_prompt"
+                )
+                moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
+                    "moss_nano_prompt_codes"
+                )
+                ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
+                    "openvoice_v2"
+                )
+                gpt_ge_resolver, gpt_ge_saver = self.repo.make_engine_vector_hooks(
+                    "gpt_sovits_v2pp_ge"
+                )
+                anchor_resolver = self.repo.resolve_icl_anchor_path
+            new_engine = create_tts_engine(
+                audio_cfg,
+                features_dir=features_dir,
+                icl_anchor_resolver=anchor_resolver,
+                vector_resolver=cv3_vec_resolver,
+                vector_saver=cv3_vec_saver,
+                anchor_vector_resolver=anc_vec_resolver,
+                anchor_vector_saver=anc_vec_saver,
+                ov2_vector_resolver=ov2_vec_resolver,
+                ov2_vector_saver=ov2_vec_saver,
+                moss_codes_resolver=moss_codes_resolver,
+                moss_codes_saver=moss_codes_saver,
+                gpt_ge_resolver=gpt_ge_resolver,
+                gpt_ge_saver=gpt_ge_saver,
+            )
             if self.tts_service is not None:
                 if hasattr(self.tts_service, "replace_synthesizer"):
                     self.tts_service.replace_synthesizer(new_engine)
@@ -2041,26 +2115,11 @@ class LiveSessionOrchestrator:
         voice_id = str(
             getattr(profile, "id", "") or getattr(self.preset, "voice_pack_id", "") or ""
         )
-        frozen_id = ""
-        recipe_digest = ""
+        anchor_sha = ""
         if profile is not None:
-            frozen_map = getattr(profile, "frozen_profiles", None)
-            if isinstance(frozen_map, dict):
-                qwen_ref = frozen_map.get("qwen3_tts")
-                if isinstance(qwen_ref, dict):
-                    frozen_id = str(qwen_ref.get("feature_id") or "")
-                    recipe_digest = str(qwen_ref.get("recipe_digest") or "")
-            if not recipe_digest:
-                with contextlib.suppress(Exception):
-                    from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
-                    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
-                    from openvts_live.tts.voice_features import compute_recipe_digest
-
-                    tracks = QwenTTSEngine._extract_file_tracks(profile)
-                    if tracks:
-                        recipe_digest = compute_recipe_digest(
-                            tracks, denoise_version=DENOISE_ALGO_VERSION
-                        )
+            anchor = getattr(profile, "icl_anchor", None)
+            if isinstance(anchor, dict) and anchor.get("enabled", True):
+                anchor_sha = str(anchor.get("sha256") or "")
         profile_fp = self._voice_profile_recipe_fingerprint(profile)
         raw_pitch = getattr(tts, "_pitch_shift", None)
         pitch = float(self.preset.pitch_shift if raw_pitch is None else raw_pitch)
@@ -2068,19 +2127,18 @@ class LiveSessionOrchestrator:
             getattr(self.preset, "speed", 1.0) or 1.0
         )
         tier = str(getattr(self.config.audio, "tts_tier", "low") or "low").strip().lower()
-        model_mode = str(getattr(self.config.audio, "tts_qwen_model_mode", "auto") or "auto")
+        engine_id = str(getattr(synth, "engine_name", type(synth).__name__) or "")
         speaker = str(getattr(tts, "_speaker_name", "") or "")
         return (
             id(synth),
             self._ack_cache_generation,
             tier,
+            engine_id,
             voice_id,
-            frozen_id,
-            recipe_digest,
+            anchor_sha,
             profile_fp,
             round(pitch, 3),
             round(speed, 3),
-            model_mode,
             speaker,
         )
 
@@ -2215,76 +2273,9 @@ class LiveSessionOrchestrator:
         if self._closed or self.repo is None or self.tts_service is None:
             return False
         synth = getattr(self.tts_service, "_synthesizer", None)
-        freeze_fn = getattr(synth, "freeze_voice_feature", None)
-        if synth is None or not callable(freeze_fn):
-            return False
-        if self._turn_lock.locked() or self._tts_is_busy():
-            return False
-        pack = self.repo.get_voice_pack(self.preset.voice_pack_id)
-        if pack is None:
-            return False
-        from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
-        from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
-        from openvts_live.tts.voice_features import (
-            QWEN_ENGINE_FAMILY,
-            FrozenFeatureError,
-            compute_model_fingerprint,
-            compute_recipe_digest,
-            frozen_feature_path,
-            frozen_features_dir,
-            load_and_verify_frozen_feature,
-        )
-
-        tracks = QwenTTSEngine._extract_file_tracks(pack)
-        if not tracks:
-            return False
-        ready_fn = getattr(synth, "is_real_model_ready", None)
-        if callable(ready_fn):
-            try:
-                if not bool(ready_fn(voice_profile=pack)):
-                    return False
-            except Exception:
-                return False
-        recipe_digest = compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
-        frozen_ref, _err = QwenTTSEngine._extract_frozen_ref(pack)
-        features_dir = frozen_features_dir(self.repo.base_dir)
-        model_ref = str(getattr(synth, "base_model_id", "") or "")
-        expected_fp = compute_model_fingerprint(model_ref) if model_ref else ""
-        if frozen_ref is not None and (
-            not frozen_ref.recipe_digest or frozen_ref.recipe_digest == recipe_digest
-        ):
-            try:
-                load_and_verify_frozen_feature(
-                    frozen_feature_path(features_dir, frozen_ref.feature_id),
-                    expected_model_fingerprint=expected_fp or None,
-                    expected_engine_family=QWEN_ENGINE_FAMILY,
-                )
-                return False
-            except FrozenFeatureError:
-                pass
-        try:
-            res = await asyncio.to_thread(
-                freeze_fn,
-                pack,
-                features_dir=features_dir,
-            )
-        except Exception:
-            logger.debug("On-demand voice pack freeze upgrade skipped", exc_info=True)
-            return False
-        ref_dict = res.get("feature_ref_dict") if isinstance(res, dict) else None
-        if self._closed or not isinstance(ref_dict, dict):
-            return False
-        updated = self.repo.update_voice_pack_frozen_profile(
-            pack.id,
-            QWEN_ENGINE_FAMILY,
-            ref_dict,
-            expected_recipe_digest=recipe_digest,
-        )
-        if updated is not None and getattr(self.tts_service, "_voice_profile", None) is not None:
-            cur_vp = self.tts_service._voice_profile
-            if getattr(cur_vp, "id", None) == updated.id:
-                self.tts_service._voice_profile = updated
-        return updated is not None
+        # Legacy frozen feature auto-upgrade is retired; preserve existing preset data read-only.
+        _ = synth
+        return False
 
     async def _run_idle_voice_tasks(self) -> None:
         if self._closed:

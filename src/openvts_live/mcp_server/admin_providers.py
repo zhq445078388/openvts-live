@@ -253,8 +253,8 @@ def _normalize_voice_tracks(
             voice_id = _require_text(voice_id_raw, f"tracks[{raw_index}].voice_id")
             if get_voicemixer_preset(voice_id) is None:
                 raise ValueError(
-                    f"tracks[{raw_index}].voice_id {voice_id!r} is not in the built-in "
-                    "MeloTTS catalog. Use voice_list_builtin_catalog to pick built-in voices."
+                    f"tracks[{raw_index}].voice_id {voice_id!r} is not in the supported "
+                    "ZH/EN built-in voice catalog. Use voice_list_builtin_catalog to pick built-in voices."
                 )
             tracks.append(
                 VoiceTrack(
@@ -325,9 +325,7 @@ def _catalog_language_filter(value: str | None) -> str | None:
         return "zh"
     if raw in {"en", "en-us", "en_us", "english", "英文"}:
         return "en"
-    if raw in {"jp", "ja", "japanese", "日本語", "日语"}:
-        return "jp"
-    raise ValueError("language must be zh, en, jp, or omitted.")
+    raise ValueError("language must be zh, en, or omitted (Japanese is not supported in 0.7.8).")
 
 
 def _catalog_entry_payload(entry: Any) -> dict[str, Any]:

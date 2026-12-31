@@ -382,7 +382,7 @@ def test_env_stamp_drift_detection_and_maintain_commands(tmp_path: Path) -> None
         joined = " ".join(command)
         assert "-m pip install" in joined
         assert "--index-url" in joined
-        assert ".[desktop,audio,danmaku]" in joined
+        assert ".[desktop,audio,danmaku,moss-nano]" in joined
         assert "dev" not in joined
         assert "--trusted-host" not in joined
     with pytest.raises(ValueError):
@@ -421,7 +421,7 @@ def test_run_pip_install_with_fallback_tries_next_mirror_and_writes_stamp(tmp_pa
         assert "dev" not in joined
         assert "--trusted-host" not in joined
     saved = json.loads(stamp.read_text(encoding="utf-8"))
-    assert saved["extras"] == ["desktop", "audio", "danmaku"]
+    assert saved["extras"] == ["desktop", "audio", "danmaku", "moss-nano"]
     assert saved["pyproject_sha256"]
 
 

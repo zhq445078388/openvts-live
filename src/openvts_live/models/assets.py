@@ -184,8 +184,19 @@ class VoiceTrack(BaseModel):
         return list(self.original_file_paths or self.file_paths)
 
 
+TargetVocalRegister = Literal["auto", "low", "mid", "high"]
+
+
 class VoicePack(BaseModel):
-    """Pure reusable timbre pack (no preset-owned ``pitch_shift``)."""
+    """Pure reusable timbre pack (no preset-owned ``pitch_shift``).
+
+    ``target_vocal_register`` is an optional user-selected vocal register target
+    stored independently of ``gender`` (descriptive timbre category),
+    ``CharacterPreset.pitch_shift`` (runtime tuning), and active ``tts_tier``.
+    ``engine_vector_profiles`` indexes engine-specific vector/prompt caches
+    strictly separated by engine space (``openvoice_v2``, ``cosyvoice3_prompt``)
+    so switching tiers never mixes incompatible spaces.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -193,9 +204,13 @@ class VoicePack(BaseModel):
     name: str = Field(min_length=1)
     is_builtin: bool = False
     gender: VoiceGender = VoiceGender.FEMALE
+    target_vocal_register: TargetVocalRegister | None = None
     description: str = ""
     tracks: list[VoiceTrack] = Field(default_factory=list)
     frozen_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    engine_vector_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    icl_anchor: dict[str, Any] | None = None
+    gpt_sovits_audition: dict[str, Any] | None = None
 
 
 def normalize_vault_key(name: str) -> str:

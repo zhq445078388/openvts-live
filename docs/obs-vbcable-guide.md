@@ -1,6 +1,6 @@
 # OBS + VB-Cable + VTube Studio 实战推流指南
 
-本文面向希望将 **OpenVTS-Live** 接入 **OBS Studio** 开播的主播与开发者，覆盖透明背景立绘采集、虚拟声卡路由、防自听回声调优、透明字幕叠加以及常见故障排查。
+本文面向希望将 **NakaLive**（原 **OpenVTS-Live**）接入 **OBS Studio** 开播的主播与开发者，覆盖透明背景立绘采集、虚拟声卡路由、防自听回声调优、透明字幕叠加以及常见故障排查。
 
 > 返回项目主页：[README_ZH.md](../README_ZH.md) | 安全与合规说明：[SECURITY.md](../SECURITY.md)
 
@@ -8,9 +8,9 @@
 
 ```mermaid
 flowchart LR
-    subgraph OpenVTS["OpenVTS-Live (本地运行时)"]
+    subgraph OpenVTS["NakaLive / OpenVTS-Live (本地运行时)"]
         LLM["Live Agent / MCP"]
-        TTS["Kokoro TTS 播报"]
+        TTS["四档中/英 TTS (GPT-SoVITS / CosyVoice3 / IndexTTS 2.5)"]
         Mixer["60Hz 动作混合器 (ios / vbridger)"]
         SubWS["字幕 WebSocket (127.0.0.1:8765)"]
         WebUI["Web 服务 (127.0.0.1:8766)"]

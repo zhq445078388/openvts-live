@@ -30,7 +30,7 @@ import numpy as np
 FROZEN_FEATURE_SCHEMA_VERSION = 1
 FROZEN_FEATURE_SUFFIX = ".ovts_voice.npz"
 FROZEN_FEATURES_DIR_PARTS: tuple[str, ...] = ("voices", "_features")
-QWEN_ENGINE_FAMILY = "qwen3_tts"
+DEFAULT_ENGINE_FAMILY = "indextts25_gguf"
 DEFAULT_DOWNMIX_MODE = "safe_mono_v1"
 
 CloneMode = Literal["x_vector_only", "icl", "multitrack_blend"]
@@ -68,7 +68,7 @@ class FrozenVoiceRef:
 
     feature_id: str
     schema_version: int = FROZEN_FEATURE_SCHEMA_VERSION
-    engine_family: str = QWEN_ENGINE_FAMILY
+    engine_family: str = DEFAULT_ENGINE_FAMILY
     model_id: str = ""
     model_fingerprint: str = ""
     recipe_digest: str = ""
@@ -98,7 +98,7 @@ class FrozenVoiceRef:
         return cls(
             feature_id=feature_id,
             schema_version=schema_version,
-            engine_family=str(raw.get("engine_family") or QWEN_ENGINE_FAMILY).strip(),
+            engine_family=str(raw.get("engine_family") or DEFAULT_ENGINE_FAMILY).strip(),
             model_id=str(raw.get("model_id") or "").strip(),
             model_fingerprint=str(raw.get("model_fingerprint") or "").strip(),
             recipe_digest=str(raw.get("recipe_digest") or "").strip(),
@@ -293,7 +293,7 @@ def save_frozen_feature_atomic(
     ref_spk_embedding: np.ndarray,
     ref_code: np.ndarray | None = None,
     ref_text: str = "",
-    engine_family: str = QWEN_ENGINE_FAMILY,
+    engine_family: str = DEFAULT_ENGINE_FAMILY,
     model_id: str = "",
     model_fingerprint: str = "",
     recipe_digest: str = "",
@@ -544,7 +544,7 @@ __all__ = [
     "FrozenFeatureIncompatibleError",
     "FrozenFeatureMissingError",
     "FrozenVoiceRef",
-    "QWEN_ENGINE_FAMILY",
+    "DEFAULT_ENGINE_FAMILY",
     "compute_model_fingerprint",
     "compute_recipe_digest",
     "compute_tensors_sha256",

@@ -47,6 +47,12 @@ def _app() -> QApplication:
 
 
 def _make_repo(tmp_path: Path) -> AssetRepository:
+    try:
+        from tests._voice_private_python import install_valid_private_python
+    except ImportError:
+        from _voice_private_python import install_valid_private_python
+
+    install_valid_private_python(tmp_path)
     repo = AssetRepository(base_dir=tmp_path)
     ensure_builtin_assets(repo)
     return repo
@@ -228,7 +234,9 @@ def test_u2_u7_settings_tabs_and_single_download_routing(
     rv.voice_pack_panel.action_btn.click()
     assert tabs_requested == ["voice:tts"]
     assert rv.tts_tier_badge.text() == "声音：标准 · 中文"
-    assert "OpenVoice V2" in rv.tts_tier_badge.toolTip()
+    assert "GPT-SoVITS v2ProPlus" in rv.tts_tier_badge.toolTip()
+    assert "GPT-SoVITS v2ProPlus" not in rv.tts_tier_badge.text()
+    assert "MOSS-TTS-Nano" not in rv.tts_tier_badge.toolTip()
     assert "OpenVoice V2" not in rv.tts_tier_badge.text()
     rv.close()
 
@@ -256,7 +264,7 @@ def test_u2_u7_settings_tabs_and_single_download_routing(
     assert "GPU" in dlg.tts_tier_combo.itemText(1)
     assert "即将推出" not in dlg.tts_tier_combo.itemText(1)
     assert tier_model.item(2).isEnabled() is True
-    assert "CosyVoice2" in dlg.tts_tier_combo.itemText(2)
+    assert "CosyVoice3" in dlg.tts_tier_combo.itemText(2)
     assert "即将推出" not in dlg.tts_tier_combo.itemText(2)
     dlg.close()
 
@@ -278,9 +286,19 @@ def test_round1b_voice_banner_states_and_tooltips(tmp_path: Path) -> None:
     rv.voice_pack_panel.action_btn.click()
     assert requested == ["voice:both"]
 
-    # Only STT missing
+    # Legacy OpenVoice V2 alone must NOT mark Stage 4 GPT-SoVITS TTS ready.
     _write_voicelab_ready(tmp_path / "tts_runtime")
     rv.voice_pack_panel.refresh_state()
+    assert (
+        rv.voice_pack_panel.banner_label.text()
+        == "AI 现在既不能说话，也听不到你：需要准备两个语音组件。"
+    )
+    # Only STT missing once GPT-SoVITS v2ProPlus is ready
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        rv.voice_pack_panel.refresh_state()
     assert (
         rv.voice_pack_panel.banner_label.text()
         == "AI 还听不到你说话：需要下载「听音识别」组件。"
@@ -397,7 +415,11 @@ def test_u4_live_controls_verbatim_and_transcript_labels(tmp_path: Path) -> None
 
     # Engine ready on disk but no speech service attached -> still refuses (P2-6).
     _write_voicelab_ready(tmp_path / "tts_runtime")
-    rv.refresh_status()
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        rv.refresh_status()
     rv.test_input.setText("欢迎新朋友")
     rv.send_test_btn.click()
     assert send_emitted == []
@@ -571,7 +593,11 @@ def test_u5_preflight_panel_checks_and_dismiss(tmp_path: Path) -> None:
     assert VTS_AUTH_GUIDE in panel._rows["vts"].detail_label.text()
 
     _write_voicelab_ready(tmp_path / "tts_runtime")
-    panel.recheck(sync=True)
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        panel.recheck(sync=True)
     assert panel.statuses()["tts"] == "ok"
 
     set_preflight_dismissed(repo, True)
@@ -1717,7 +1743,11 @@ async def test_fix3_p2_6_test_speak_and_verbatim_refuse_without_ready_service(
     repo = _make_repo(tmp_path)
     _write_voicelab_ready(tmp_path / "tts_runtime")
     rv = RunningViewWidget(repo)
-    rv.refresh_status()
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        rv.refresh_status()
     assert rv._tts_ready is True
     assert rv._tts_service is None
 

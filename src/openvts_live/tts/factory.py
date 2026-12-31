@@ -10,10 +10,11 @@ from typing import Any
 
 from openvts_live.storage.hardware import resolve_allowed_tts_tier
 from openvts_live.tts.capabilities import normalize_tts_tier
+from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
 from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
+from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
 from openvts_live.tts.gpu_runtime import normalize_device_preference
-from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
-from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
+from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 
 logger = logging.getLogger(__name__)
 
@@ -22,12 +23,15 @@ def _resolve_device_for_tier(tier: str, audio_cfg: Any) -> str:
     """Map TTS tier to inference device preference.
 
     - ``low``: always pinned to ``"cpu"`` (original CPU-only low tier).
-    - ``medium`` / ``high`` / ``xhigh``: GPU acceleration (``"gpu"`` by default,
-      covering NVIDIA CUDA, AMD ROCm/HIP, and DirectML on medium; honors
-      ``audio_cfg.tts_device`` or ``VOICELAB_DEVICE`` when targeting a specific
-      GPU such as ``cuda:1`` / ``rocm:1``).
+    - ``xhigh``: IndexTTS 2.5 Q8_0 (audio.cpp) defaults to ``"cpu"`` and honors
+      ``audio_cfg.tts_indextts25_backend`` (``"cpu"`` or candidate ``"vulkan"``).
+    - ``medium`` / ``high``: GPU acceleration (``"gpu"`` by default, honors
+      ``audio_cfg.tts_device`` or ``VOICELAB_DEVICE``).
     """
-    if tier not in ("medium", "high", "xhigh"):
+    if tier == "xhigh":
+        raw_be = str(getattr(audio_cfg, "tts_indextts25_backend", "cpu") or "cpu").strip().lower()
+        return "vulkan" if raw_be == "vulkan" else "cpu"
+    if tier not in ("medium", "high"):
         return "cpu"
 
     raw_cfg_device = str(getattr(audio_cfg, "tts_device", "") or "").strip()
@@ -55,20 +59,40 @@ def create_tts_engine(
     audio_cfg: Any,
     *,
     hardware_report: Mapping[str, Any] | None = None,
+    data_dir: str | Path | None = None,
     features_dir: str | Path | None = None,
-) -> OpenVoiceMixerTTSEngine | CosyVoiceTTSEngine | QwenTTSEngine:
-    """Create the configured TTS synthesizer with hardware VRAM hard gating.
+    icl_anchor_resolver: Any | None = None,
+    vector_resolver: Any | None = None,
+    vector_saver: Any | None = None,
+    anchor_vector_resolver: Any | None = None,
+    anchor_vector_saver: Any | None = None,
+    ov2_vector_resolver: Any | None = None,
+    ov2_vector_saver: Any | None = None,
+    moss_codes_resolver: Any | None = None,
+    moss_codes_saver: Any | None = None,
+    gpt_ge_resolver: Any | None = None,
+    gpt_ge_saver: Any | None = None,
+) -> (
+    GptSovitsV2ProPlusEngine
+    | CosyVoice3TTSEngine
+    | CosyVoiceTTSEngine
+    | Indextts25TTSEngine
+):
+    """Create the configured TTS synthesizer with hardware gating.
 
-    - ``low``: OpenVoice V2 + MeloTTS on CPU.
-    - ``medium``: OpenVoice V2 + MeloTTS on GPU (CUDA / ROCm / DirectML fallback).
-    - ``high``: CosyVoice2-0.5B + OpenVoice V2 bridge on GPU (CUDA / ROCm, safe
-      CPU / OpenVoice V2 fallback when weights are missing or on DirectML).
-    - ``xhigh``: Qwen3-TTS 1.7B isolated sidecar on GPU (CUDA / ROCm).
+    - ``low``: GPT-SoVITS v2ProPlus on CPU FP32 (no silent fallback to MOSS/OV2).
+    - ``medium``: GPT-SoVITS v2ProPlus preferring GPU with real operator probe and
+      explicit observable fallback to GPT-SoVITS CPU FP32.
+    - ``high``: Fun-CosyVoice3-0.5B-2512 quantized GGUF (``Lourdle/cosyvoice.cpp``)
+      consuming finalized 24 kHz anchors (Vulkan discrete GPU / CPU fallback).
+    - ``xhigh``: IndexTTS 2.5 Q8_0 (``audio.cpp``) local native engine consuming
+      finalized 24 kHz anchors (CPU baseline with optional Vulkan candidate).
 
     When the requested tier exceeds the hardware gate (unless
     ``OPENVTS_IGNORE_HARDWARE_TIER_GATE=1``), logs a clear warning and safely
     downgrades to the highest allowed implemented tier.
     """
+    _ = features_dir
     requested_tier = normalize_tts_tier(getattr(audio_cfg, "tts_tier", "low"))
     effective_tier, downgraded, downgrade_reason = resolve_allowed_tts_tier(
         requested_tier,
@@ -91,41 +115,81 @@ def create_tts_engine(
     device = _resolve_device_for_tier(effective_tier, audio_cfg)
 
     if effective_tier == "high":
-        raw_fp16 = getattr(audio_cfg, "tts_cosyvoice_fp16", None)
-        fp16_opt = bool(raw_fp16) if isinstance(raw_fp16, bool) else None
-        return CosyVoiceTTSEngine(
+        raw_chunk_val = getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 50)
+        raw_chunk_tokens = 50 if raw_chunk_val is None else int(raw_chunk_val)
+        cfg_be = str(getattr(audio_cfg, "tts_cosyvoice3_backend", "vulkan") or "vulkan").strip()
+        effective_device = device
+        if device == "gpu" and cfg_be.lower() in ("cpu", "cuda", "vulkan"):
+            effective_device = cfg_be.lower()
+        return CosyVoice3TTSEngine(
             runtime_dir=runtime_dir,
             language=language,
-            device=device,
+            device=effective_device,
             fallback_to_cpu=True,
-            fp16=fp16_opt,
             postprocess_options=postprocess_options,
             speed_multiplier=speed_multiplier,
+            chunk_tokens=raw_chunk_tokens,
+            icl_anchor_resolver=icl_anchor_resolver,
+            vector_resolver=vector_resolver,
+            vector_saver=vector_saver,
+            anchor_vector_resolver=anchor_vector_resolver,
+            anchor_vector_saver=anchor_vector_saver,
         )
 
     if effective_tier == "xhigh":
-        return QwenTTSEngine(
+        idx_backend = str(
+            getattr(audio_cfg, "tts_indextts25_backend", "cpu") or "cpu"
+        ).strip().lower()
+        idx_threads = int(getattr(audio_cfg, "tts_indextts25_threads", 4) or 4)
+        idx_offline = str(getattr(audio_cfg, "tts_indextts25_offline_dir", "") or "").strip()
+        idx_seed_raw = getattr(audio_cfg, "tts_indextts25_seed", None)
+        idx_seed = int(idx_seed_raw) if idx_seed_raw is not None else None
+        return Indextts25TTSEngine(
             runtime_dir=runtime_dir,
-            venv_dir=str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or "").strip() or None,
-            features_dir=features_dir,
+            data_dir=data_dir,
             language=language,
+            backend_preference=idx_backend,
+            threads=idx_threads,
             device=device,
             fallback_to_cpu=True,
             postprocess_options=postprocess_options,
             speed_multiplier=speed_multiplier,
-            model_mode=str(getattr(audio_cfg, "tts_qwen_model_mode", "auto") or "auto"),
-            speaker=str(getattr(audio_cfg, "tts_qwen_speaker", "") or ""),
-            custom_model_id=str(getattr(audio_cfg, "tts_qwen_model_id", "") or ""),
-            base_model_id=str(getattr(audio_cfg, "tts_qwen_base_model_id", "") or ""),
+            seed=idx_seed,
+            offline_dir=idx_offline,
+            icl_anchor_resolver=icl_anchor_resolver,
+            hardware_report=hardware_report,
         )
 
-    return OpenVoiceMixerTTSEngine(
+    _ = (ov2_vector_resolver, ov2_vector_saver, moss_codes_resolver, moss_codes_saver)
+    gpt_model_dir = str(getattr(audio_cfg, "tts_gpt_sovits_model_dir", "") or "").strip() or None
+    gpt_offline_dir = str(getattr(audio_cfg, "tts_gpt_sovits_offline_dir", "") or "").strip() or None
+    gpt_code_dir = str(getattr(audio_cfg, "tts_gpt_sovits_code_dir", "") or "").strip() or None
+    gpt_python_exe = str(getattr(audio_cfg, "tts_gpt_sovits_python_exe", "") or "").strip() or None
+    gpt_pydeps_dir = str(getattr(audio_cfg, "tts_gpt_sovits_pydeps_dir", "") or "").strip() or None
+    gpt_threads = int(getattr(audio_cfg, "tts_gpt_sovits_threads", 0) or 0)
+    gpt_gpu_backend = str(getattr(audio_cfg, "tts_gpt_sovits_gpu_backend", "auto") or "auto").strip().lower()
+    gpt_chunk_length = int(getattr(audio_cfg, "tts_gpt_sovits_chunk_length", 16) or 16)
+    gpt_seed_raw = getattr(audio_cfg, "tts_gpt_sovits_seed", 42)
+    gpt_seed = 42 if gpt_seed_raw is None else int(gpt_seed_raw)
+    return GptSovitsV2ProPlusEngine(
         runtime_dir=runtime_dir,
+        tier=effective_tier,
+        model_dir=gpt_model_dir,
+        offline_dir=gpt_offline_dir,
+        code_dir=gpt_code_dir,
+        python_exe=gpt_python_exe,
+        pydeps_dir=gpt_pydeps_dir,
         language=language,
-        device=device,
-        fallback_to_cpu=True,
+        device="cpu" if effective_tier == "low" else device,
+        gpu_backend="cpu" if effective_tier == "low" else gpt_gpu_backend,
+        fallback_to_cpu=(effective_tier == "low" or gpt_gpu_backend in ("auto", "cpu")),
+        threads=gpt_threads,
+        chunk_length=gpt_chunk_length,
+        seed=gpt_seed,
         postprocess_options=postprocess_options,
         speed_multiplier=speed_multiplier,
+        gpt_ge_resolver=gpt_ge_resolver,
+        gpt_ge_saver=gpt_ge_saver,
     )
 
 

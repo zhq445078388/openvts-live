@@ -82,20 +82,42 @@ def _copy_packaged_launcher(root: Path, launcher_source: Path | None = None) -> 
     return target
 
 
-def _build_openvts_wheel(path: Path, version: str = "0.7.4") -> Path:
+def _build_openvts_wheel(
+    path: Path,
+    version: str = "0.7.4",
+    *,
+    stub_mcp_server_entry: bool = False,
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     dist_info = f"openvts_live-{version}.dist-info"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for source in sorted((ROOT / "src" / "openvts_live").rglob("*.py")):
             if "__pycache__" in source.parts:
                 continue
-            arcname = str(Path("openvts_live") / source.relative_to(ROOT / "src" / "openvts_live"))
-            archive.write(source, arcname.replace("\\", "/"))
+            rel = source.relative_to(ROOT / "src" / "openvts_live").as_posix()
+            if rel == "__init__.py":
+                continue
+            if stub_mcp_server_entry and rel in ("mcp_server/__init__.py", "mcp_server/server.py"):
+                continue
+            archive.write(source, f"openvts_live/{rel}")
         init_source = (ROOT / "src" / "openvts_live" / "__init__.py").read_text(
             encoding="utf-8"
         )
         if f'__version__ = "{version}"' not in init_source:
-            archive.writestr("openvts_live/__init__.py", f'__version__ = "{version}"\n')
+            init_source = f'__version__ = "{version}"\n'
+        archive.writestr("openvts_live/__init__.py", init_source)
+        if stub_mcp_server_entry:
+            archive.writestr(
+                "openvts_live/mcp_server/__init__.py",
+                "from openvts_live.mcp_server.server import create_mcp_server\n"
+                '__all__ = ["create_mcp_server"]\n',
+            )
+            archive.writestr(
+                "openvts_live/mcp_server/server.py",
+                "from mcp.server.mcpserver import MCPServer\n\n"
+                "def create_mcp_server():\n"
+                "    return MCPServer()\n",
+            )
         archive.writestr(
             f"{dist_info}/METADATA",
             f"Metadata-Version: 2.1\nName: openvts-live\nVersion: {version}\n",
@@ -117,8 +139,14 @@ def _build_stub_wheel(
     dist_info = f"{normalized_dist}-{normalized_ver}.dist-info"
     path = directory / f"{normalized_dist}-{normalized_ver}-py3-none-any.whl"
     package_file = module_name.replace(".", "/") + "/__init__.py"
+    extra_files: dict[str, str] = {}
+    if normalized_dist == "mcp" and version.startswith("2."):
+        extra_files["mcp/server/__init__.py"] = ""
+        extra_files["mcp/server/mcpserver.py"] = "class MCPServer:\n    pass\n"
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(package_file, "")
+        for rel, content in extra_files.items():
+            archive.writestr(rel, content)
         archive.writestr(
             f"{dist_info}/METADATA",
             f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n",
@@ -128,9 +156,10 @@ def _build_stub_wheel(
             "Wheel-Version: 1.0\nGenerator: openvts-tests\n"
             "Root-Is-Purelib: true\nTag: py3-none-any\n",
         )
+        record_entries = [package_file, *extra_files.keys(), f"{dist_info}/METADATA", f"{dist_info}/WHEEL", f"{dist_info}/RECORD"]
         archive.writestr(
             f"{dist_info}/RECORD",
-            f"{package_file},,\n{dist_info}/METADATA,,\n{dist_info}/WHEEL,,\n{dist_info}/RECORD,,\n",
+            "".join(f"{name},,\n" for name in record_entries),
         )
     return path
 
@@ -615,7 +644,7 @@ def test_python_launch_log_includes_version_redacts_and_rotates(tmp_path: Path) 
     )
     assert first == data_dir / "logs" / "launch.log"
     content = first.read_text(encoding="utf-8")
-    assert "[version=0.7.7]" in content
+    assert "[version=0.7.8]" in content
     assert "user:pass" not in content and "secret123" not in content
     assert "topsecret123" not in content
     for _ in range(4):
@@ -885,15 +914,13 @@ def test_bootstrap_voicelab_low_space_failure_logs_to_app_data_directory(
     assert log.is_file()
     text = log.read_text(encoding="utf-8", errors="replace")
     assert "[voicelab]" in text
-    assert "version=0.7.4" in text
-    assert "mirror_mode=cn (国内源)" in text
-    assert "stage=检查存储目录与空间" in text
+    assert "stage=legacy_retired" in text
     assert "exit_code=1" in text
-    assert "磁盘空间不足" in text
+    assert "OpenVoice V2" in text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows bootstrap fixture only")
-def test_bootstrap_cosyvoice_and_qwen_preflight_failures_log_to_app_data(tmp_path: Path) -> None:
+def test_bootstrap_cosyvoice_preflight_failures_log_to_app_data(tmp_path: Path) -> None:
     shell = _find_powershell()
     if not shell:
         pytest.skip("Windows PowerShell unavailable")
@@ -911,20 +938,6 @@ def test_bootstrap_cosyvoice_and_qwen_preflight_failures_log_to_app_data(tmp_pat
             ],
             "[cosyvoice]",
             "mirror_mode=global (海外源)",
-        ),
-        (
-            "qwen_tts",
-            "bootstrap_qwen_tts.ps1",
-            [
-                "-PythonExe",
-                sys.executable,
-                "-MirrorMode",
-                "cn",
-                "-DeviceMode",
-                "cpu",
-            ],
-            "[qwen_tts]",
-            "mirror_mode=cn (国内源)",
         ),
     )
     for component, script_name, extra_args, component_tag, mirror_line in cases:
@@ -1497,7 +1510,7 @@ _STUB_DEPENDENCIES = (
     ("pyyaml", "6.0.1", "yaml"),
     ("httpx", "0.27.0", "httpx"),
     ("websockets", "13.0", "websockets"),
-    ("mcp", "1.6.0", "mcp"),
+    ("mcp", "2.4.1", "mcp"),
     ("PySide6", "6.7.0", "PySide6"),
     ("PySide6-Fluent-Widgets", "1.7.0", "qfluentwidgets"),
     ("qasync", "0.27.0", "qasync"),
@@ -1506,6 +1519,8 @@ _STUB_DEPENDENCIES = (
     ("sherpa-onnx", "1.10.0", "sherpa_onnx"),
     ("soundfile", "0.12.1", "soundfile"),
     ("aiohttp", "3.10.0", "aiohttp"),
+    ("onnxruntime", "1.19.0", "onnxruntime"),
+    ("sentencepiece", "0.2.0", "sentencepiece"),
 )
 
 
@@ -1513,7 +1528,10 @@ def _make_offline_runtime_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
     root = tmp_path / "D 盘 Lite 安装 测试"
     launcher_file = _copy_packaged_launcher(root)
     app_dir = launcher_file.parent
-    _build_openvts_wheel(app_dir / "openvts_live-0.7.4-py3-none-any.whl")
+    _build_openvts_wheel(
+        app_dir / "openvts_live-0.7.4-py3-none-any.whl",
+        stub_mcp_server_entry=True,
+    )
     wheelhouse = tmp_path / "wheelhouse"
     wheelhouse.mkdir()
     for dist_name, version, module_name in _STUB_DEPENDENCIES:
@@ -1666,3 +1684,50 @@ def test_real_packaged_maintain_installs_wheel_deps_and_repeats_offline(tmp_path
     assert stale.returncode == 0, stale.stdout + stale.stderr
     assert "正在恢复应用组件" in stale.stdout
     assert "Version: 0.7.4" in metadata.read_text(encoding="utf-8")
+
+    # Negative regression: incompatible mcp 1.x in an offline wheelhouse must be refused.
+    bad_dir = tmp_path / "bad_mcp_1x"
+    bad_wheelhouse = bad_dir / "wheelhouse"
+    bad_wheelhouse.mkdir(parents=True)
+    for dist_name, version, module_name in _STUB_DEPENDENCIES:
+        ver = "1.6.0" if dist_name == "mcp" else version
+        _build_stub_wheel(bad_wheelhouse, dist_name, ver, module_name)
+    bad_env = dict(env)
+    bad_env["PIP_FIND_LINKS"] = str(bad_wheelhouse)
+    bad_root = bad_dir / "app"
+    bad_launcher = _copy_packaged_launcher(bad_root)
+    _build_openvts_wheel(
+        bad_launcher.parent / "openvts_live-0.7.4-py3-none-any.whl",
+        stub_mcp_server_entry=True,
+    )
+    bad_venv = bad_root / "runtime" / "python"
+    bad_create = subprocess.run(
+        [sys.executable, "-m", "venv", str(bad_venv)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_clean_fixture_env(),
+        check=False,
+    )
+    if bad_create.returncode == 0:
+        bad_env["OPENVTS_APP_ROOT"] = str(bad_root)
+        rejected = subprocess.run(
+            [
+                str(bad_venv / "Scripts" / "python.exe"),
+                str(bad_launcher),
+                "--maintain",
+                "--data-dir",
+                str(bad_root / "data"),
+                "--mirror-mode",
+                "cn",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            env=bad_env,
+            check=False,
+        )
+        assert rejected.returncode != 0
+        assert "mcp>=2.0" in (rejected.stdout + rejected.stderr)

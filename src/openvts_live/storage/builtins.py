@@ -133,7 +133,7 @@ BUILTIN_VOICES: tuple[VoicePack, ...] = (
             VoiceTrack(
                 index=1,
                 source_type=VoiceTrackSourceType.BUILTIN,
-                voice_id="melo_jp_JP",
+                voice_id="melo_en_EN-Default",
                 weight=0.30,
             ),
         ],
@@ -147,7 +147,7 @@ BUILTIN_VOICES: tuple[VoicePack, ...] = (
             VoiceTrack(
                 index=0,
                 source_type=VoiceTrackSourceType.BUILTIN,
-                voice_id="melo_jp_JP",
+                voice_id="melo_en_EN-US",
                 weight=0.55,
             ),
             VoiceTrack(

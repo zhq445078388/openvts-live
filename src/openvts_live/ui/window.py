@@ -56,12 +56,12 @@ from openvts_live.models.assets import (
 from openvts_live.models.config import LATEST_2026_PROVIDER_PRESETS, AppConfig
 from openvts_live.models.mbti import mbti_code_label
 from openvts_live.storage.builtins import ensure_builtin_assets
-from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import (
     AssetRepository,
     BuiltinAssetError,
     _unique_copy_name,
 )
+from openvts_live.ui.theme import APP_BRAND_NAME
 from openvts_live.ui.wheel_guard import install_global_wheel_guard
 from openvts_live.ui.widgets.asset_dialogs import (
     PersonaEditDialog,
@@ -254,12 +254,14 @@ class _SttInstallProgressDialog(QDialog):
         *,
         tts_dir: str,
         stt_dir: str,
+        probe_tts: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("下载听音识别组件")
         self.setFixedWidth(440)
         self._tts_dir = str(tts_dir or "")
         self._stt_dir = str(stt_dir or "")
+        self._probe_tts = bool(probe_tts)
         self._worker: _ModelDownloadWorker | None = None
         self._cancelling = False
         self._pending_report: dict[str, Any] | None = None
@@ -305,6 +307,7 @@ class _SttInstallProgressDialog(QDialog):
             stt_dir=self._stt_dir,
             cancel_event=threading.Event(),
             only="stt",
+            probe_tts=self._probe_tts,
             parent=None,
         )
         _ACTIVE_MODEL_WORKERS.add(worker)
@@ -700,6 +703,7 @@ class HomePresetsPage(QWidget):
     open_settings_requested = Signal(str)
     open_preflight_requested = Signal()
     tts_tier_changed = Signal(str)
+    _tts_warning_signal = Signal(str)
 
     def __init__(
         self,
@@ -734,8 +738,22 @@ class HomePresetsPage(QWidget):
         self._pause_lock_loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._teardown_tasks: set[asyncio.Task[object]] = set()
+        self._tts_warning_signal.connect(self._on_tts_warning_message)
         self._build_ui()
         self.refresh_presets()
+
+    def _on_tts_warning_message(self, message: str) -> None:
+        cleaned = str(message or "").strip()
+        if not cleaned:
+            return
+        self.running_view.set_status_hint(f"⚠ {cleaned}")
+        InfoBar.warning(
+            title="语音提示",
+            content=cleaned,
+            duration=5000,
+            position=InfoBarPosition.TOP,
+            parent=self,
+        )
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -1036,6 +1054,8 @@ class HomePresetsPage(QWidget):
             self._owns_memory = False
         self.running_view.set_orchestrator_active(False)
         self.running_view.set_short_term_count_provider(None)
+        if self._tts_service is not None and hasattr(self._tts_service, "set_warning_callback"):
+            self._tts_service.set_warning_callback(None)
 
         tasks = list(self._bg_tasks)
         for task in tasks:
@@ -1739,6 +1759,10 @@ class HomePresetsPage(QWidget):
             if self._vts_controller is not None:
                 self._tts_service.set_lipsync_callback(
                     self._vts_controller.set_lipsync_level_sync
+                )
+            if hasattr(self._tts_service, "set_warning_callback"):
+                self._tts_service.set_warning_callback(
+                    lambda msg: self._tts_warning_signal.emit(str(msg))
                 )
 
         self.running_view.load_preset(active_preset)
@@ -2735,10 +2759,36 @@ class OpenVTSMainWindow(FluentWindow):
                     downgrade_reason,
                 )
             headless_audio = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+            cv3_vec_resolver, cv3_vec_saver = self.repo.make_engine_vector_hooks(
+                "cosyvoice3_prompt"
+            )
+            anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
+                "cosyvoice3_anchor_prompt"
+            )
+            moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
+                "moss_nano_prompt_codes"
+            )
+            ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
+                "openvoice_v2"
+            )
+            gpt_ge_resolver, gpt_ge_saver = self.repo.make_engine_vector_hooks(
+                "gpt_sovits_v2pp_ge"
+            )
             engine = create_tts_engine(
                 cfg.audio,
                 hardware_report=hw_report,
                 features_dir=self.repo.frozen_features_dir(),
+                icl_anchor_resolver=self.repo.resolve_icl_anchor_path,
+                vector_resolver=cv3_vec_resolver,
+                vector_saver=cv3_vec_saver,
+                anchor_vector_resolver=anc_vec_resolver,
+                anchor_vector_saver=anc_vec_saver,
+                ov2_vector_resolver=ov2_vec_resolver,
+                ov2_vector_saver=ov2_vec_saver,
+                moss_codes_resolver=moss_codes_resolver,
+                moss_codes_saver=moss_codes_saver,
+                gpt_ge_resolver=gpt_ge_resolver,
+                gpt_ge_saver=gpt_ge_saver,
             )
             player = AudioPlayer(
                 device=cfg.audio.output_device or None,
@@ -2753,8 +2803,9 @@ class OpenVTSMainWindow(FluentWindow):
             )
         if self.vts_controller is not None:
             self.tts_service.set_lipsync_callback(self.vts_controller.set_lipsync_level_sync)
+        self._register_anchor_prewarm_listener()
 
-        self.setWindowTitle("OpenVTS-Live")
+        self.setWindowTitle(APP_BRAND_NAME)
         self.resize(1140, 740)
 
         self.home_page = HomePresetsPage(
@@ -2915,6 +2966,55 @@ class OpenVTSMainWindow(FluentWindow):
         cfg.audio.speech_style = str(style_id or "")
         self.repo.save_config(cfg)
 
+    def _register_anchor_prewarm_listener(self) -> None:
+        """Subscribe to finalized-anchor events for installed MOSS Nano background prewarm."""
+        reg_fn = getattr(self.repo, "register_anchor_finalized_listener", None)
+        if not callable(reg_fn):
+            return
+
+        def _on_anchor_finalized(pack: Any, anchor_meta: dict[str, Any]) -> None:
+            import threading
+
+            from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
+            from openvts_live.tts.moss_nano_engine import MossNanoTTSEngine
+
+            def _bg() -> None:
+                with contextlib.suppress(Exception):
+                    cfg = self.repo.load_config()
+                    if self._voice_runtime_probe_gate(cfg.audio).get("blocked"):
+                        return
+                    rt_dir = str(
+                        getattr(cfg.audio, "tts_runtime_dir", "./data/tts_runtime")
+                        or "./data/tts_runtime"
+                    )
+                    m_dir = (
+                        str(getattr(cfg.audio, "tts_moss_nano_model_dir", "") or "").strip()
+                        or None
+                    )
+                    st = moss_nano_runtime_status(rt_dir, model_dir_override=m_dir)
+                    if not st.get("encode_ready"):
+                        return
+                    resolver, saver = self.repo.make_anchor_vector_hooks(
+                        "moss_nano_prompt_codes"
+                    )
+                    tmp_eng = MossNanoTTSEngine(
+                        runtime_dir=rt_dir,
+                        model_dir=m_dir,
+                        device="cpu",
+                        icl_anchor_resolver=self.repo.resolve_icl_anchor_path,
+                        moss_codes_resolver=resolver,
+                        moss_codes_saver=saver,
+                    )
+                    tmp_eng.prewarm_anchor_prompt(pack, anchor_meta=anchor_meta)
+
+            threading.Thread(
+                target=_bg,
+                name="ovts-moss-anchor-prewarm",
+                daemon=True,
+            ).start()
+
+        reg_fn(_on_anchor_finalized)
+
     def _active_tier_ready_status(self) -> tuple[bool, str]:
         cfg = self.repo.load_config()
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
@@ -2939,6 +3039,53 @@ class OpenVTSMainWindow(FluentWindow):
             with contextlib.suppress(RuntimeError):
                 dlg.panel.recheck()
 
+    def _voice_data_dir(self) -> str | Path | None:
+        return getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None)
+
+    def _voice_runtime_probe_gate(self, audio_cfg: Any) -> dict[str, Any]:
+        data_dir = self._voice_data_dir()
+        if not data_dir:
+            return {
+                "blocked": False,
+                "blocked_reason": "",
+                "migration_hint": "",
+                "repair_hint": "",
+                "hint_zh": "",
+            }
+        try:
+            from openvts_live.storage.voice_env_guard import resolve_runtime_probe_gate
+
+            return resolve_runtime_probe_gate(
+                data_dir,
+                audio_config=audio_cfg,
+                runtime_dir=getattr(audio_cfg, "tts_runtime_dir", None),
+            )
+        except Exception:
+            return {
+                "blocked": False,
+                "blocked_reason": "",
+                "migration_hint": "",
+                "repair_hint": "",
+                "hint_zh": "",
+            }
+
+    @staticmethod
+    def _voice_gate_title_and_hint(gate: dict[str, Any]) -> tuple[str, str]:
+        is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
+        hint = (
+            str(gate.get("hint_zh") or "").strip()
+            or str(gate.get("repair_hint") or "").strip()
+            or str(gate.get("migration_hint") or "").strip()
+        )
+        if not hint:
+            hint = (
+                "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
+                if is_private_py
+                else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
+            )
+        title = "语音环境需修复" if is_private_py else "语音运行目录需迁移"
+        return title, hint
+
     def _prompt_direct_tts_install(
         self,
         parent: QWidget | None = None,
@@ -2946,7 +3093,47 @@ class OpenVTSMainWindow(FluentWindow):
         tier: str | None = None,
     ) -> bool:
         cfg = self.repo.load_config()
+        gate = self._voice_runtime_probe_gate(cfg.audio)
+        if gate.get("blocked"):
+            title, hint = self._voice_gate_title_and_hint(gate)
+            with contextlib.suppress(Exception):
+                InfoBar.warning(
+                    title=title,
+                    content=hint,
+                    position=InfoBarPosition.TOP,
+                    parent=parent if parent is not None else self,
+                )
+            return False
         from openvts_live.storage.hardware import resolve_allowed_tts_tier
+        from openvts_live.tts.engine import (
+            SUPPORTED_TTS_LANGUAGES,
+            UNSUPPORTED_JP_TTS_MESSAGE,
+            is_unsupported_jp_language,
+            normalize_tts_language,
+        )
+
+        raw_lang = str(getattr(cfg.audio, "tts_language", "ZH") or "ZH").strip()
+        lang_unsupported = is_unsupported_jp_language(raw_lang)
+        if not lang_unsupported:
+            try:
+                norm_lang = normalize_tts_language(raw_lang, allow_legacy_jp=True)
+                lang_unsupported = norm_lang not in SUPPORTED_TTS_LANGUAGES
+            except ValueError:
+                lang_unsupported = True
+        if lang_unsupported:
+            lang_msg = (
+                UNSUPPORTED_JP_TTS_MESSAGE
+                if is_unsupported_jp_language(raw_lang)
+                else f"当前配置语言（{raw_lang}）暂不支持语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
+            with contextlib.suppress(Exception):
+                InfoBar.warning(
+                    title="当前语言暂不支持语音合成",
+                    content=lang_msg,
+                    position=InfoBarPosition.TOP,
+                    parent=parent if parent is not None else self,
+                )
+            return False
 
         raw_tier = tier or cfg.audio.tts_tier
         eff_tier, _dg, _rsn = resolve_allowed_tts_tier(
@@ -2957,10 +3144,10 @@ class OpenVTSMainWindow(FluentWindow):
         ok, _msg = prompt_and_install_voice_engine(
             parent if parent is not None else self,
             tier=eff_tier,
-            qwen_repos=configured_repos(cfg.audio),
             runtime_dir=cfg.audio.tts_runtime_dir,
             reason=reason or "说话声音还没安装好，现在安装吗？",
-            qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
+            audio_config=cfg.audio,
+            data_dir=self._voice_data_dir(),
         )
         if ok:
             invalidate_cached_preview_engine()
@@ -2994,7 +3181,19 @@ class OpenVTSMainWindow(FluentWindow):
             return False
 
         cfg = self.repo.load_config()
-        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+        gate = self._voice_runtime_probe_gate(cfg.audio)
+        probe_tts = not bool(gate.get("blocked"))
+        readiness = (
+            get_voice_model_readiness(
+                cfg.audio.tts_runtime_dir,
+                cfg.audio.stt_models_dir,
+                audio_config=cfg.audio,
+            )
+            if probe_tts
+            else get_voice_model_readiness(
+                cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir, probe_tts=False
+            )
+        )
         stt_ready = bool(
             readiness.get(
                 "stt_all_ready",
@@ -3010,6 +3209,7 @@ class OpenVTSMainWindow(FluentWindow):
             parent if parent is not None else self,
             tts_dir=str(cfg.audio.tts_runtime_dir),
             stt_dir=str(cfg.audio.stt_models_dir),
+            probe_tts=probe_tts,
         )
         self._active_stt_install_dialog = dlg
         ok = False
@@ -3054,6 +3254,18 @@ class OpenVTSMainWindow(FluentWindow):
         from openvts_live.storage.model_downloader import get_voice_model_readiness
 
         cfg = self.repo.load_config()
+        gate = self._voice_runtime_probe_gate(cfg.audio)
+        if gate.get("blocked"):
+            title, hint = self._voice_gate_title_and_hint(gate)
+            with contextlib.suppress(Exception):
+                InfoBar.warning(
+                    title=title,
+                    content=hint,
+                    position=InfoBarPosition.TOP,
+                    parent=parent if parent is not None else self,
+                )
+            self._refresh_voice_readiness_ui()
+            return False
         tts_ready, _ = self._is_tier_runtime_ready(
             str(cfg.audio.tts_tier or "low").strip().lower(),
             cfg.audio,
@@ -3064,7 +3276,11 @@ class OpenVTSMainWindow(FluentWindow):
             if not ok_all:
                 self._refresh_voice_readiness_ui()
                 return False
-        readiness = get_voice_model_readiness(cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir)
+        readiness = get_voice_model_readiness(
+            cfg.audio.tts_runtime_dir,
+            cfg.audio.stt_models_dir,
+            audio_config=cfg.audio,
+        )
         stt_ready = bool(
             readiness.get(
                 "stt_all_ready",
@@ -3128,11 +3344,27 @@ class OpenVTSMainWindow(FluentWindow):
             str(getattr(audio_cfg, "tts_language", "ZH") or "ZH"),
             round(float(getattr(audio_cfg, "tts_speed_multiplier", 1.0)), 3),
             str(getattr(audio_cfg, "tts_runtime_dir", "") or ""),
-            str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or ""),
-            str(getattr(audio_cfg, "tts_qwen_model_mode", "auto") or "auto"),
-            str(getattr(audio_cfg, "tts_qwen_speaker", "") or ""),
-            str(getattr(audio_cfg, "tts_qwen_model_id", "") or ""),
-            str(getattr(audio_cfg, "tts_qwen_base_model_id", "") or ""),
+            str(getattr(audio_cfg, "tts_indextts25_backend", "cpu") or "cpu"),
+            int(getattr(audio_cfg, "tts_indextts25_threads", 4) or 4),
+            str(getattr(audio_cfg, "tts_indextts25_offline_dir", "") or ""),
+            getattr(audio_cfg, "tts_indextts25_seed", None),
+            str(getattr(audio_cfg, "tts_cosyvoice3_backend", "vulkan") or "vulkan"),
+            int(getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 50) or 0),
+            str(getattr(audio_cfg, "tts_gpt_sovits_model_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_gpt_sovits_offline_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_gpt_sovits_code_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_gpt_sovits_python_exe", "") or ""),
+            str(getattr(audio_cfg, "tts_gpt_sovits_pydeps_dir", "") or ""),
+            str(getattr(audio_cfg, "tts_gpt_sovits_gpu_backend", "auto") or "auto"),
+            int(getattr(audio_cfg, "tts_gpt_sovits_threads", 0) or 0),
+            int(getattr(audio_cfg, "tts_gpt_sovits_chunk_length", 16) or 16),
+            42
+            if getattr(audio_cfg, "tts_gpt_sovits_seed", 42) is None
+            else int(getattr(audio_cfg, "tts_gpt_sovits_seed", 42)),
+            str(getattr(audio_cfg, "tts_moss_nano_model_dir", "") or ""),
+            int(getattr(audio_cfg, "tts_moss_nano_threads", 4) or 4),
+            bool(getattr(audio_cfg, "tts_moss_nano_loudness_align", True)),
+            bool(getattr(audio_cfg, "tts_moss_nano_silence_guard", True)),
             pp_tuple,
         )
 
@@ -3177,6 +3409,9 @@ class OpenVTSMainWindow(FluentWindow):
             pitch_shift=float(getattr(active_preset, "pitch_shift", 0.0)),
             speaker_name=str(getattr(active_preset, "name", "")),
         )
+        refresh_voice_caps = getattr(orch, "refresh_active_voice_capabilities", None)
+        if callable(refresh_voice_caps):
+            refresh_voice_caps()
         invalidate_ack = getattr(orch, "invalidate_ack_cache", None)
         if callable(invalidate_ack):
             invalidate_ack()
@@ -3208,7 +3443,11 @@ class OpenVTSMainWindow(FluentWindow):
                         refresh_status()
 
     def _is_tier_runtime_ready(self, tier: str, audio_cfg: Any) -> tuple[bool, str]:
-        return tts_tier_runtime_ready(tier, audio_cfg)
+        return tts_tier_runtime_ready(
+            tier,
+            audio_cfg,
+            data_dir=getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None),
+        )
 
     def switch_tts_tier_from_main_ui(self, tier: str) -> str:
         """Persist, hot-switch, and synchronize the voice tier from main-page selectors."""
@@ -3232,18 +3471,29 @@ class OpenVTSMainWindow(FluentWindow):
                     parent=self,
                 )
 
+            gate = self._voice_runtime_probe_gate(cfg.audio)
+            if gate.get("blocked"):
+                title, hint = self._voice_gate_title_and_hint(gate)
+                with contextlib.suppress(Exception):
+                    InfoBar.warning(
+                        title=title,
+                        content=hint,
+                        position=InfoBarPosition.TOP,
+                        parent=self,
+                    )
+                self._sync_main_tier_combos(prev_tier)
+                return prev_tier
+
             if not self._is_headless_mode():
                 ready, reason = self._is_tier_runtime_ready(eff_tier, cfg.audio)
                 if not ready:
                     ok, _msg = prompt_and_install_voice_engine(
                         self,
                         tier=eff_tier,
-                        qwen_repos=configured_repos(cfg.audio),
                         runtime_dir=cfg.audio.tts_runtime_dir,
                         reason=reason,
-                        qwen_venv_dir=str(
-                            getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""
-                        ).strip(),
+                        audio_config=cfg.audio,
+                        data_dir=self._voice_data_dir(),
                     )
                     if not ok:
                         # P2-2: never save an uninstalled tier; revert selectors cleanly.
@@ -3462,10 +3712,13 @@ class OpenVTSMainWindow(FluentWindow):
             return False
 
     def maybe_show_first_run_preflight(self) -> PreflightDialog | None:
+        if getattr(self, "_startup_preflight_shown", False):
+            return None
         if is_preflight_dismissed(self.repo):
             return None
         if self._is_startup_preflight_all_ready():
             return None
+        self._startup_preflight_shown = True
         dialog = self.open_preflight_dialog(exec_dialog=False)
         dialog.show()
         return dialog
@@ -3656,10 +3909,36 @@ class OpenVTSMainWindow(FluentWindow):
 
         from openvts_live.tts.factory import create_tts_engine
 
+        cv3_vec_resolver, cv3_vec_saver = self.repo.make_engine_vector_hooks(
+            "cosyvoice3_prompt"
+        )
+        anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
+            "cosyvoice3_anchor_prompt"
+        )
+        moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
+            "moss_nano_prompt_codes"
+        )
+        ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
+            "openvoice_v2"
+        )
+        gpt_ge_resolver, gpt_ge_saver = self.repo.make_engine_vector_hooks(
+            "gpt_sovits_v2pp_ge"
+        )
         new_engine = create_tts_engine(
             audio_cfg,  # type: ignore[arg-type]
             hardware_report=hardware_report,
             features_dir=self.repo.frozen_features_dir(),
+            icl_anchor_resolver=self.repo.resolve_icl_anchor_path,
+            vector_resolver=cv3_vec_resolver,
+            vector_saver=cv3_vec_saver,
+            anchor_vector_resolver=anc_vec_resolver,
+            anchor_vector_saver=anc_vec_saver,
+            ov2_vector_resolver=ov2_vec_resolver,
+            ov2_vector_saver=ov2_vec_saver,
+            moss_codes_resolver=moss_codes_resolver,
+            moss_codes_saver=moss_codes_saver,
+            gpt_ge_resolver=gpt_ge_resolver,
+            gpt_ge_saver=gpt_ge_saver,
         )
         replace_fn = getattr(self.tts_service, "replace_synthesizer", None)
         if callable(replace_fn):
@@ -4031,10 +4310,30 @@ def _launch_desktop_app_impl(
             eff_startup_tier,
             rsn_startup,
         )
+    cv3_vec_resolver, cv3_vec_saver = repo.make_engine_vector_hooks("cosyvoice3_prompt")
+    anc_vec_resolver, anc_vec_saver = repo.make_anchor_vector_hooks(
+        "cosyvoice3_anchor_prompt"
+    )
+    moss_codes_resolver, moss_codes_saver = repo.make_anchor_vector_hooks(
+        "moss_nano_prompt_codes"
+    )
+    ov2_vec_resolver, ov2_vec_saver = repo.make_engine_vector_hooks("openvoice_v2")
+    gpt_ge_resolver, gpt_ge_saver = repo.make_engine_vector_hooks("gpt_sovits_v2pp_ge")
     tts_engine = create_tts_engine(
         cfg.audio,
         hardware_report=hw_report,
         features_dir=repo.frozen_features_dir(),
+        icl_anchor_resolver=repo.resolve_icl_anchor_path,
+        vector_resolver=cv3_vec_resolver,
+        vector_saver=cv3_vec_saver,
+        anchor_vector_resolver=anc_vec_resolver,
+        anchor_vector_saver=anc_vec_saver,
+        ov2_vector_resolver=ov2_vec_resolver,
+        ov2_vector_saver=ov2_vec_saver,
+        moss_codes_resolver=moss_codes_resolver,
+        moss_codes_saver=moss_codes_saver,
+        gpt_ge_resolver=gpt_ge_resolver,
+        gpt_ge_saver=gpt_ge_saver,
     )
     audio_player = AudioPlayer(
         device=cfg.audio.output_device or None,

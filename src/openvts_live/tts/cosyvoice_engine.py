@@ -85,11 +85,11 @@ from openvts_live.tts.progress import (
     coerce_progress_event,
     device_fallback_warning,
 )
-from openvts_live.tts.voicemixer_engine import (
-    SUPPORTED_LANGUAGES,
-    OpenVoiceMixerTTSEngine,
-    _normalize_language,
-    clear_melo_bert_device_caches,
+from openvts_live.tts.engine import (
+    SUPPORTED_TTS_LANGUAGES as SUPPORTED_LANGUAGES,
+    UNSUPPORTED_JP_TTS_MESSAGE,
+    is_unsupported_jp_language,
+    normalize_tts_language,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +145,23 @@ SPEAKER_ONLY_KEYS: tuple[str, ...] = (
 )
 
 _PUNCT_ONLY_RE = re.compile(r"^\s*$", re.UNICODE)
+_COSYVOICE_NATIVE_PARALINGUISTIC_TOKENS: dict[str, str] = {
+    "laugh": "[laughter]",
+    "chuckle": "[laughter]",
+    "inhale": "[breath]",
+}
+_COSYVOICE_SPECIAL_TOKEN_RE = re.compile(
+    r"\[(?:laughter|breath|quick_breath|sigh|cough|noise|clucking|accent|hissing|vocalized-noise|lipsmack|mn)\]|"
+    r"</?(?:laughter|strong)>",
+    re.IGNORECASE,
+)
+
+
+def _strip_cosyvoice_special_tokens(text: str) -> str:
+    """Strip CosyVoice2-only inline tokens before forwarding text to fallback engines."""
+    if not text or ("[" not in text and "<" not in text):
+        return text
+    return _COSYVOICE_SPECIAL_TOKEN_RE.sub("", text).strip()
 
 
 def _sha256_file(path: Path) -> str:
@@ -806,7 +823,7 @@ class CosyVoiceTTSEngine:
             model_dir=model_dir,
             wetext_dir=wetext_dir,
         )
-        self.language = _normalize_language(language)
+        self.language = normalize_tts_language(language, allow_legacy_jp=True)
         self._device_preference = normalize_device_preference(device)
         self._fallback_to_cpu = bool(fallback_to_cpu)
         self._gpu_runtime_override = gpu_runtime
@@ -871,7 +888,7 @@ class CosyVoiceTTSEngine:
             fallback_to_cpu=self._fallback_to_cpu,
             runtime=runtime,
         )
-        # CosyVoice2's PyTorch/Whisper/Qwen2 stack cannot execute on DirectML.
+        # CosyVoice2's PyTorch/Whisper/LLM stack cannot execute on DirectML.
         if resolved.backend == "directml":
             if not self._directml_warned:
                 self._directml_warned = True
@@ -999,8 +1016,10 @@ class CosyVoiceTTSEngine:
         """Alias for ``runtime_status()``."""
         return self.runtime_status()
 
-    def _get_fallback_engine(self, *, language: str | None = None) -> OpenVoiceMixerTTSEngine:
-        target_lang = _normalize_language(language or self.language)
+    def _get_fallback_engine(self, *, language: str | None = None) -> Any | None:
+        target_lang = normalize_tts_language(language or self.language, allow_legacy_jp=True)
+        if is_unsupported_jp_language(target_lang):
+            return None
         if self._fallback_engine is not None:
             cur_lang = getattr(self._fallback_engine, "language", None)
             if cur_lang and cur_lang != target_lang and hasattr(
@@ -1008,15 +1027,27 @@ class CosyVoiceTTSEngine:
             ):
                 self._fallback_engine.set_language(target_lang)
             return self._fallback_engine
-        self._fallback_engine = OpenVoiceMixerTTSEngine(
-            runtime_dir=self.runtime_dir,
-            language=target_lang,
-            device="cpu",
-            fallback_to_cpu=True,
-            postprocess_options=self.postprocess_options,
-            speed_multiplier=self.speed_multiplier,
-        )
-        return self._fallback_engine
+        if self.runtime_dir is None:
+            return None
+        try:
+            from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
+            candidate = GptSovitsV2ProPlusEngine(
+                runtime_dir=self.runtime_dir,
+                tier="low",
+                language=target_lang,
+                device="cpu",
+                fallback_to_cpu=True,
+                postprocess_options=self.postprocess_options,
+                speed_multiplier=self.speed_multiplier,
+            )
+            if candidate.is_real_model_ready():
+                self._fallback_engine = candidate
+                return self._fallback_engine
+            candidate.close()
+        except Exception:
+            pass
+        return None
 
     def _ensure_cosyvoice_paths_on_sys_path(self) -> None:
         if self.src_dir is None:
@@ -1039,8 +1070,7 @@ class CosyVoiceTTSEngine:
             resolved = self._resolve_device()
             use_fp16 = self.effective_fp16
 
-            # Ensure MeloTTS GPU models are not competing for VRAM during CosyVoice2 load.
-            clear_melo_bert_device_caches()
+            pass
             self._ensure_cosyvoice_paths_on_sys_path()
             apply_onnxruntime_provider_shim(backend=resolved.backend)
 
@@ -1207,8 +1237,11 @@ class CosyVoiceTTSEngine:
             if self._reference_synthesizer_factory is not None:
                 bridge = self._reference_synthesizer_factory()
             else:
-                bridge = OpenVoiceMixerTTSEngine(
-                    runtime_dir=self.runtime_dir,
+                from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
+                bridge = GptSovitsV2ProPlusEngine(
+                    runtime_dir=self.runtime_dir or Path("./data/tts_runtime"),
+                    tier="low",
                     language=bridge_lang,
                     device="cpu",
                     fallback_to_cpu=True,
@@ -1226,7 +1259,7 @@ class CosyVoiceTTSEngine:
             sr = int(getattr(audio, "sample_rate", 22050) or 22050)
             eng_name = str(getattr(audio, "engine_name", "") or "")
             if samples.size == 0 or eng_name == ENGINE_NAME_FALLBACK:
-                detail = str(getattr(audio, "synthesis_mode_detail", "") or "OpenVoice V2 不可用")
+                detail = str(getattr(audio, "synthesis_mode_detail", "") or "参考音桥接引擎不可用")
                 raise RuntimeError(f"无法生成 CosyVoice2 参考音色音频：{detail}")
 
             _write_wav_pcm16(out_wav, samples, sr)
@@ -1529,9 +1562,34 @@ class CosyVoiceTTSEngine:
         if reason is None and not self._missing_warned:
             self._missing_warned = True
             logger.warning("%s", fallback_reason)
+        safe_text = _strip_cosyvoice_special_tokens(text)
+        if not safe_text:
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=str(getattr(voice_profile, "id", "") or voice_id or ""),
+                text="",
+                engine_name=ENGINE_NAME_FALLBACK,
+                blend_applied=False,
+                blend_fallback_reason=fallback_reason,
+                synthesis_mode_detail="CosyVoice2 已回退：仅包含专有副语言标记，已跳过朗读。",
+            )
         fb = self._get_fallback_engine(language=language)
+        if fb is None:
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=str(getattr(voice_profile, "id", "") or voice_id or ""),
+                text=safe_text,
+                engine_name=ENGINE_NAME_FALLBACK,
+                blend_applied=False,
+                blend_fallback_reason=fallback_reason,
+                synthesis_mode_detail=f"{fallback_reason}；当前没有已就绪的受支持备用引擎，未能生成任何音频。",
+            )
         res = fb.synthesize(
-            text,
+            safe_text,
             voice_profile=voice_profile,
             voice_id=voice_id,
             speed=speed,
@@ -1581,6 +1639,22 @@ class CosyVoiceTTSEngine:
         if not self.supports_native_emotion_for(voice_profile=voice_profile, voice_id=voice_id):
             return False
         return (style or "").strip().lower() in ("whisper", "breathy")
+
+    def native_paralinguistic_token_for(
+        self,
+        cue: str,
+        *,
+        voice_profile: Any | None = None,
+        voice_id: str | None = None,
+    ) -> str | None:
+        """Return a CosyVoice2 native inline token (``[laughter]`` / ``[breath]``) when active.
+
+        Returns ``None`` on fallback paths (missing weights, closed engine, or JP) so
+        non-native engines never receive raw bracket tokens to read aloud.
+        """
+        if not self.supports_native_emotion_for(voice_profile=voice_profile, voice_id=voice_id):
+            return None
+        return _COSYVOICE_NATIVE_PARALINGUISTIC_TOKENS.get((cue or "").strip().lower())
 
     def synthesize(
         self,
@@ -1665,23 +1739,17 @@ class CosyVoiceTTSEngine:
 
         clamped_pitch = _clamp_pitch_shift(pitch_shift)
 
-        # P1-5: Safely delegate JP requests to OpenVoice/MeloTTS JP (no EN spell-out mangling).
-        if self.language == "JP":
-            if not self._jp_fallback_warned:
-                self._jp_fallback_warned = True
-                logger.warning(
-                    "CosyVoice2 high tier currently supports ZH/EN only; delegating JP to "
-                    "OpenVoice V2 + MeloTTS JP."
-                )
-            return self._fallback_synthesize(
-                cleaned,
-                voice_profile=voice_profile,
-                voice_id=voice_id,
-                speed=speed,
-                pitch_shift=clamped_pitch,
-                emotion=emotion,
-                reason="高档 CosyVoice2 暂不支持日语前端，已委派给 OpenVoice V2 + MeloTTS (JP)",
-                language="JP",
+        if is_unsupported_jp_language(self.language):
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=cleaned,
+                engine_name=ENGINE_NAME_FALLBACK,
+                blend_applied=False,
+                blend_fallback_reason=UNSUPPORTED_JP_TTS_MESSAGE,
+                synthesis_mode_detail=UNSUPPORTED_JP_TTS_MESSAGE,
             )
 
         if not self.is_real_model_ready():
@@ -2084,7 +2152,7 @@ class CosyVoiceTTSEngine:
         return self.device_info()
 
     def set_language(self, language: str) -> str:
-        normalized = _normalize_language(language)
+        normalized = normalize_tts_language(language, allow_legacy_jp=True)
         with GLOBAL_TTS_ENGINE_LOCK, self._lock:
             self.language = normalized
             if self._explicit_default_prompt_text is None:

@@ -1,4 +1,4 @@
-"""Packaged-aware path resolvers for runtime assets (vendor/voice-mixer & bootstrap script)."""
+"""Packaged-aware path resolvers for runtime assets and bundled private dependencies."""
 
 from __future__ import annotations
 
@@ -45,43 +45,6 @@ def _app_root_candidates() -> list[Path]:
     return deduped
 
 
-def resolve_vendor_voicemixer_dir() -> Path:
-    """Resolve ``vendor/voice-mixer`` for both dev source checkouts and packaged builds."""
-    candidates: list[Path] = []
-    for root in _app_root_candidates():
-        candidates.append(root / "vendor" / "voice-mixer")
-    for candidate in candidates:
-        if (candidate / "voicelab" / "engine.py").is_file():
-            return candidate
-    # Return the highest-priority expected location for actionable error messages.
-    return candidates[0] if candidates else Path("vendor") / "voice-mixer"
-
-
-def resolve_bootstrap_voicelab_script() -> Path | None:
-    """Resolve ``bootstrap_voicelab.ps1`` for both dev checkouts and packaged builds."""
-    candidates: list[Path] = []
-    for root in _app_root_candidates():
-        # Packaged builds stage directly at runtime/app/bootstrap_voicelab.ps1
-        candidates.append(root / "bootstrap_voicelab.ps1")
-        # Dev checkouts keep it at <repo>/scripts/bootstrap_voicelab.ps1
-        candidates.append(root / "scripts" / "bootstrap_voicelab.ps1")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def resolve_bootstrap_qwen_tts_script() -> Path | None:
-    """Resolve ``bootstrap_qwen_tts.ps1`` for both dev checkouts and packaged builds."""
-    candidates: list[Path] = []
-    for root in _app_root_candidates():
-        candidates.append(root / "bootstrap_qwen_tts.ps1")
-        candidates.append(root / "scripts" / "bootstrap_qwen_tts.ps1")
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
 
 def resolve_console_python_exe(executable: str | Path | None = None) -> str:
     """Return a console-capable Python executable (``pythonw.exe`` -> sibling ``python.exe``)."""
@@ -98,9 +61,45 @@ def resolve_console_python_exe(executable: str | Path | None = None) -> str:
     return str(exe_path)
 
 
+def resolve_bundled_runtime_deps_dir(subpath: str) -> Path | None:
+    """Resolve ``<install_root>/runtime/deps/<subpath>`` for packaged private native deps.
+
+    Returns ``None`` if not present; never falls back to arbitrary ``build/`` directories.
+    """
+    rel = Path(subpath)
+    candidates: list[Path] = []
+    env_root = os.environ.get("OPENVTS_APP_ROOT")
+    if env_root and env_root.strip():
+        root = Path(env_root.strip()).expanduser().resolve()
+        candidates.append(root / "runtime" / "deps" / rel)
+        candidates.append(root / "deps" / rel)
+    try:
+        exe = Path(sys.executable).resolve()
+        # Packaged layout: <root>/runtime/python/python.exe -> <root>/runtime/deps/<subpath>
+        if len(exe.parents) >= 2:
+            candidates.append(exe.parents[1] / "deps" / rel)
+        if len(exe.parents) >= 3:
+            candidates.append(exe.parents[2] / "runtime" / "deps" / rel)
+            candidates.append(exe.parents[2] / "deps" / rel)
+    except OSError:
+        pass
+    here = Path(__file__).resolve()
+    # Installed site-packages layout: <root>/runtime/python/Lib/site-packages/openvts_live/storage/...
+    if len(here.parents) >= 6:
+        candidates.append(here.parents[5] / "deps" / rel)
+    if len(here.parents) >= 7:
+        candidates.append(here.parents[6] / "runtime" / "deps" / rel)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 __all__ = [
-    "resolve_bootstrap_qwen_tts_script",
-    "resolve_bootstrap_voicelab_script",
+    "resolve_bundled_runtime_deps_dir",
     "resolve_console_python_exe",
-    "resolve_vendor_voicemixer_dir",
 ]

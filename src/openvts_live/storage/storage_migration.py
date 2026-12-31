@@ -35,7 +35,6 @@ from openvts_live.storage.storage_policy import (
     ensure_storage_ready,
     find_reparse_ancestor,
     format_bytes,
-    inherited_hf_roots,
     is_reparse_or_symlink,
     is_within,
     read_storage_state,
@@ -52,16 +51,15 @@ from openvts_live.storage.storage_policy import (
 
 ProgressCallback = Callable[[int, str], None]
 
-CONFIG_KEYS = ("data_dir", "token_path", "tts_runtime_dir", "stt_models_dir", "tts_qwen_venv_dir")
+CONFIG_KEYS = ("data_dir", "token_path", "tts_runtime_dir", "stt_models_dir")
 _TTS_MARKERS = (
     ".voicelab_ready.json",
-    ".qwen_tts_ready.json",
     "checkpoints",
     "hf_cache",
     "nltk_data",
     "sources",
     "models",
-    "qwen_tts_venv",
+    "indextts25",
     "install.log",
 )
 _STT_MARKERS = ("model.int8.onnx", "model.onnx", "tokens.txt", "silero_vad.onnx")
@@ -113,7 +111,7 @@ def _load_config_yaml(config_path: Path) -> tuple[str, dict[str, Any]] | None:
 
 
 def _extract_config_value(parsed: dict[str, Any], key: str) -> str:
-    if key in {"tts_runtime_dir", "stt_models_dir", "tts_qwen_venv_dir"}:
+    if key in {"tts_runtime_dir", "stt_models_dir"}:
         audio = parsed.get("audio")
         if isinstance(audio, dict):
             value = audio.get(key)
@@ -131,6 +129,22 @@ def _extract_config_value(parsed: dict[str, Any], key: str) -> str:
     return ""
 
 
+_REMOVED_QWEN_KEY_RE = re.compile(r"^\s*(tts_qwen_[A-Za-z0-9_]+)\s*:")
+
+
+def _strip_removed_qwen_config_lines(raw_text: str) -> tuple[str, list[str]]:
+    """Strip removed legacy ``tts_qwen_*`` scalar lines while keeping comments and other keys."""
+    kept: list[str] = []
+    removed: list[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        m = _REMOVED_QWEN_KEY_RE.match(line)
+        if m:
+            removed.append(m.group(1))
+            continue
+        kept.append(line)
+    return "".join(kept), removed
+
+
 def _write_config_updates(
     config_path: Path,
     updates: dict[str, str],
@@ -138,13 +152,14 @@ def _write_config_updates(
     backup_dir: Path,
 ) -> tuple[bool, str]:
     """Atomically replace selected top-level/audio scalar keys, keeping comments."""
-    if not updates:
-        return True, ""
     try:
         raw_text = config_path.read_text(encoding="utf-8")
     except OSError as exc:
         return False, f"无法读取配置文件：{exc}"
-    lines = raw_text.splitlines(keepends=True)
+    cleaned_text, removed_qwen = _strip_removed_qwen_config_lines(raw_text)
+    if not updates and not removed_qwen:
+        return True, ""
+    lines = cleaned_text.splitlines(keepends=True)
     pending = dict(updates)
     rewritten: list[str] = []
     for line in lines:
@@ -215,13 +230,6 @@ def _legacy_data_subpath_kind(source: Path, kind: str) -> str:
             if parts[idx] == "data" and parts[idx + 1] == "models" and parts[idx + 2] == "stt":
                 return "app_data"
         return "custom"
-    if kind == "qwen_venv":
-        if parts and parts[-1] == "qwen_tts_venv":
-            if len(parts) >= 2 and parts[-2] == "tts_runtime":
-                return "app_data"
-            if len(parts) >= 3 and parts[-2] == "data":
-                return "app_data"
-        return "custom"
     return "other"
 
 
@@ -233,7 +241,13 @@ def _recognized_resource(source: Path, kind: str) -> bool:
     except OSError:
         return False
     if kind == "tts_runtime":
-        return any(name in names for name in _TTS_MARKERS)
+        if any(name in names for name in _TTS_MARKERS):
+            return True
+        gsv_dir = source / "gpt_sovits_v2proplus"
+        if gsv_dir.is_dir() and not is_reparse_or_symlink(gsv_dir):
+            with contextlib.suppress(OSError):
+                return any(gsv_dir.iterdir())
+        return False
     if kind == "stt_models":
         if any(name in names for name in _STT_MARKERS):
             return True
@@ -243,8 +257,6 @@ def _recognized_resource(source: Path, kind: str) -> bool:
                     if any((entry / name).is_file() for name in _STT_MARKERS):
                         return True
         return False
-    if kind == "qwen_venv":
-        return (source / "pyvenv.cfg").is_file()
     return False
 
 
@@ -639,6 +651,16 @@ _USER_DATA_EXCLUDED_TOPLEVEL = {
     ".downloads",
     "config.yaml",
 }
+_LEGACY_RUNTIME_IMPORT_FILES: tuple[str, ...] = ("ui_prefs.json",)
+
+
+def _legacy_ui_prefs_file(runtime_dir: Path) -> Path | None:
+    if not runtime_dir.is_dir() or is_reparse_or_symlink(runtime_dir):
+        return None
+    prefs_path = runtime_dir / "ui_prefs.json"
+    if not prefs_path.is_file() or is_reparse_or_symlink(prefs_path):
+        return None
+    return prefs_path
 
 
 def _copy_user_data_staged(
@@ -660,6 +682,37 @@ def _copy_user_data_staged(
     for entry in top_entries:
         name = entry.name
         if name.lower() in _USER_DATA_EXCLUDED_TOPLEVEL:
+            if name.lower() == "runtime":
+                runtime_path = Path(entry.path)
+                if (
+                    entry.is_symlink()
+                    or is_reparse_or_symlink(runtime_path)
+                    or not entry.is_dir(follow_symlinks=False)
+                ):
+                    continue
+                for rel_name in _LEGACY_RUNTIME_IMPORT_FILES:
+                    prefs_path = runtime_path / rel_name
+                    rel = f"{name}/{rel_name}"
+                    if prefs_path.is_symlink() or is_reparse_or_symlink(prefs_path):
+                        skipped_links.append(rel)
+                        continue
+                    try:
+                        if prefs_path.is_file():
+                            st = prefs_path.stat(follow_symlinks=False)
+                            if name not in dirs:
+                                dirs.append(name)
+                            files.append(
+                                {
+                                    "rel": rel,
+                                    "path": prefs_path,
+                                    "size": int(st.st_size),
+                                    "mtime_ns": int(st.st_mtime_ns),
+                                }
+                            )
+                    except OSError as exc:
+                        raise _MigrationAbort(
+                            "error", f"读取旧用户数据失败：{prefs_path}（{exc}）"
+                        ) from exc
             continue
         entry_path = Path(entry.path)
         if entry.is_symlink() or is_reparse_or_symlink(entry_path):
@@ -1473,7 +1526,6 @@ def _managed_destinations(paths: StoragePaths) -> dict[str, Path]:
     return {
         "tts_runtime": paths.tts_runtime_dir,
         "stt_models": paths.stt_models_dir,
-        "qwen_venv": paths.tts_runtime_dir / "qwen_tts_venv",
     }
 
 
@@ -1979,6 +2031,7 @@ def adopt_legacy_config_if_fresh(
         except Exception:
             continue
         try:
+            adopted_text, _removed_qwen = _strip_removed_qwen_config_lines(legacy_text)
             paths.data_dir.mkdir(parents=True, exist_ok=True)
             backup_dir = paths.runtime_dir / "backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1989,14 +2042,14 @@ def adopt_legacy_config_if_fresh(
                 shutil.copy2(config_path, backup)
                 backup_path = str(backup)
             tmp = config_path.with_name(f"{config_path.name}.adopt.{os.getpid()}.tmp")
-            tmp.write_text(legacy_text, encoding="utf-8")
+            tmp.write_text(adopted_text, encoding="utf-8")
             os.replace(tmp, config_path)
         except OSError:
             continue
         return {
             "source": str(legacy_cfg),
             "dest": str(config_path),
-            "bytes": len(legacy_text.encode("utf-8")),
+            "bytes": len(adopted_text.encode("utf-8")),
             "backup": backup_path,
             "trusted_root_index": root_index,
             "trusted_root_source": root.get("source", ""),
@@ -2012,6 +2065,11 @@ def _has_importable_user_data(legacy_data: Path) -> bool:
         return False
     for entry in entries:
         if entry.name.lower() in _USER_DATA_EXCLUDED_TOPLEVEL:
+            if (
+                entry.name.lower() == "runtime"
+                and _legacy_ui_prefs_file(Path(entry.path)) is not None
+            ):
+                return True
             continue
         if entry.is_symlink() or is_reparse_or_symlink(entry.path):
             continue
@@ -2025,74 +2083,6 @@ def _has_importable_user_data(legacy_data: Path) -> bool:
             continue
     return False
 
-
-def _plan_shared_qwen_items(
-    paths: StoragePaths,
-    parsed: dict[str, Any],
-) -> list[dict[str, Any]]:
-    try:
-        from openvts_live.storage import qwen_models as qm
-    except Exception:
-        return []
-    audio = parsed.get("audio") if isinstance(parsed.get("audio"), dict) else {}
-    repos: list[str] = []
-    for raw in (
-        audio.get("tts_qwen_base_model_id"),
-        audio.get("tts_qwen_model_id"),
-        qm.BASE,
-        qm.CUSTOM,
-    ):
-        value = str(raw or "").strip()
-        if value in qm.FILES and value not in repos:
-            repos.append(value)
-    roots = inherited_hf_roots(exclude_root=paths.data_dir)
-    items: list[dict[str, Any]] = []
-    for repo in repos:
-        expected = qm.FILES[repo]
-        target = paths.tts_runtime_dir / "models" / repo.split("/")[-1]
-        if all(qm._valid(target / name, size, sha) for name, (size, sha) in expected.items()):
-            continue
-        found: Path | None = None
-        for hub in roots:
-            repo_root = hub / ("models--" + repo.replace("/", "--"))
-            snapshots: list[Path] = []
-            revision = qm.REVISIONS.get(repo)
-            if revision:
-                snapshots.append(repo_root / "snapshots" / revision)
-            try:
-                ref = (repo_root / "refs" / "main").read_text(encoding="ascii").strip()
-                if re.fullmatch("[0-9a-f]{40}", ref):
-                    snapshots.append(repo_root / "snapshots" / ref)
-            except (OSError, UnicodeError):
-                pass
-            for snapshot in snapshots:
-                if not snapshot.is_dir() or find_reparse_ancestor(snapshot) is not None:
-                    continue
-                snapshot_ok = all(
-                    qm._valid(snapshot / name, size, sha)
-                    for name, (size, sha) in expected.items()
-                )
-                if snapshot_ok:
-                    found = snapshot
-                    break
-            if found is not None:
-                break
-        if found is None:
-            continue
-        items.append(
-            {
-                "key": f"shared_model:{repo}",
-                "repo": repo,
-                "kind": "shared_model",
-                "action": "migrate",
-                "source": str(found),
-                "dest": str(target),
-                "ownership": "shared_readonly",
-                "bytes": sum(size for size, _sha in expected.values()),
-                "reason": "共享 Hugging Face 缓存模型只读导入，保留原缓存",
-            }
-        )
-    return items
 
 
 def plan_storage_migration(
@@ -2158,7 +2148,7 @@ def plan_storage_migration(
                         "reason": "将旧认证令牌安全复制到当前数据目录",
                     }
                 )
-    for key in ("tts_runtime_dir", "stt_models_dir", "tts_qwen_venv_dir"):
+    for key in ("tts_runtime_dir", "stt_models_dir"):
         raw = _extract_config_value(parsed, key)
         if not raw:
             continue
@@ -2166,7 +2156,6 @@ def plan_storage_migration(
         kind = {
             "tts_runtime_dir": "tts_runtime",
             "stt_models_dir": "stt_models",
-            "tts_qwen_venv_dir": "qwen_venv",
         }[key]
         dest = dests[kind]
         if _same_path(source, dest):
@@ -2295,7 +2284,7 @@ def plan_storage_migration(
                     "bytes": 0,
                     "reason": (
                         f"从受信任旧安装目录导入用户配置与素材（来源：{root['source']}），"
-                        "保留原目录"
+                        "保留用户资产原件"
                     ),
                 }
             )
@@ -2320,10 +2309,12 @@ def plan_storage_migration(
                     "dest": str(dests[kind]),
                     "ownership": "legacy_readonly",
                     "bytes": safe_tree_size(source),
-                    "reason": f"从受信任旧安装目录只读导入（来源：{root['source']}），保留原目录",
+                    "reason": (
+                        f"从受信任旧安装目录只读导入（来源：{root['source']}）；"
+                        "校验通过后可按清单回收已校验旧副本"
+                    ),
                 }
             )
-    items.extend(_plan_shared_qwen_items(paths, parsed))
     for item in items:
         if "trusted_root_index" in item or not item.get("source"):
             continue
@@ -2412,7 +2403,7 @@ def migration_blockers(
     )
     trusted_data_dirs = [Path(root["data_dir"]) for root in trusted_roots]
     blockers: list[dict[str, str]] = []
-    for key in ("tts_runtime_dir", "stt_models_dir", "tts_qwen_venv_dir"):
+    for key in ("tts_runtime_dir", "stt_models_dir"):
         raw = _extract_config_value(parsed, key)
         if not raw or not Path(raw).expanduser().is_absolute():
             continue
@@ -2422,7 +2413,6 @@ def migration_blockers(
         kind = {
             "tts_runtime_dir": "tts_runtime",
             "stt_models_dir": "stt_models",
-            "tts_qwen_venv_dir": "qwen_venv",
         }[key]
         recognized_legacy = _legacy_data_subpath_kind(source, kind) == "app_data"
         in_trusted_root = any(is_within(source, root) for root in trusted_data_dirs)
@@ -2734,30 +2724,11 @@ def _is_reclaimable_app_file(kind: str, rel: str) -> bool:
             "am.mvn",
             "cmvn.txt",
         }
-    if kind == "qwen_venv":
-        if normalized in {"pyvenv.cfg", "lib64"}:
-            return True
-        if _looks_like_user_document(normalized):
-            return False
-        if len(parts) < 2 or parts[0] not in {
-            "scripts",
-            "bin",
-            "lib",
-            "include",
-            "dlls",
-            "share",
-        }:
-            return False
-        name = parts[-1]
-        if name in _VENV_EXTENSIONLESS_NAMES:
-            return True
-        if parts[0] in {"bin", "scripts"} and re.fullmatch(r"python\d+(?:\.\d+)*", name):
-            return True
-        return name.endswith(_VENV_FILE_SUFFIXES)
     if kind == "tts_runtime":
         allowed_dirs = {
             "checkpoints",
             "models",
+            "indextts25",
             "sources",
             "src",
             "hf_cache",
@@ -2767,7 +2738,6 @@ def _is_reclaimable_app_file(kind: str, rel: str) -> bool:
         }
         allowed_files = {
             ".voicelab_ready.json",
-            ".qwen_tts_ready.json",
             "install.log",
         }
         if len(parts) == 1:
@@ -3050,7 +3020,7 @@ def _valid_install_manifest(install_root: Path) -> bool:
         return False
     return (
         isinstance(parsed, dict)
-        and str(parsed.get("name", "")) == "OpenVTS-Live"
+        and str(parsed.get("name", "")) in {"NakaLive", "OpenVTS-Live"}
         and bool(str(parsed.get("version", "")).strip())
     )
 
@@ -3091,7 +3061,10 @@ def _load_program_file_manifest(install_root: Path) -> dict[str, dict[str, Any]]
         for raw_rel, raw_meta in raw_files.items():
             rel = str(raw_rel or "").replace("\\", "/").strip("/")
             parts = rel.split("/")
-            is_root_entry = len(parts) == 1 and parts[0].lower() == "openvts-live.exe"
+            is_root_entry = len(parts) == 1 and parts[0].lower() in {
+                "nakalive.exe",
+                "openvts-live.exe",
+            }
             if (
                 not rel
                 or rel.startswith("/")
@@ -3135,18 +3108,20 @@ def _reclaim_old_program_files(legacy_root: Path, current_install_root: Path) ->
     ):
         result["kept"].append("新旧安装目录互相包含，跳过旧程序回收")
         return result
-    if not (current_install_root / "OpenVTS-Live.exe").is_file() or not _valid_install_manifest(
-        current_install_root
-    ):
+    if not (
+        (current_install_root / "NakaLive.exe").is_file()
+        or (current_install_root / "OpenVTS-Live.exe").is_file()
+    ) or not _valid_install_manifest(current_install_root):
         result["kept"].append("新安装目录证据不足，保留旧程序文件")
         return result
-    if not (legacy_root / "OpenVTS-Live.exe").is_file() or not _valid_install_manifest(
-        legacy_root
-    ):
+    if not (
+        (legacy_root / "NakaLive.exe").is_file()
+        or (legacy_root / "OpenVTS-Live.exe").is_file()
+    ) or not _valid_install_manifest(legacy_root):
         result["kept"].append("旧安装程序清单不足，保留旧程序文件")
         return result
     targets: list[Path] = []
-    for name in ("OpenVTS-Live.exe", "uninst.exe"):
+    for name in ("NakaLive.exe", "OpenVTS-Live.exe", "uninst.exe"):
         candidate = legacy_root / name
         if is_reparse_or_symlink(candidate):
             result["kept"].append(f"旧程序入口是链接，保留：{name}")
@@ -3256,7 +3231,7 @@ def _reclaim_old_program_files(legacy_root: Path, current_install_root: Path) ->
             result["removed_dirs"] += _prune_empty_dirs(base)
     if (legacy_root / "data").exists():
         result["kept"].append("旧 data 目录保留（仅回收符合条件且已校验的清单文件）")
-    allowed_top = {"OpenVTS-Live.exe", "uninst.exe", "runtime", "skills", "data"}
+    allowed_top = {"NakaLive.exe", "OpenVTS-Live.exe", "uninst.exe", "runtime", "skills", "data"}
     try:
         unknown = sorted(e.name for e in os.scandir(legacy_root) if e.name not in allowed_top)
     except OSError:
@@ -3567,7 +3542,7 @@ def _reclaim_trusted_legacy_after_migration(
             if kind == "user_data":
                 _keep("item", str(entry.get("source", "")), "用户数据/素材保留，不自动删除")
                 continue
-            if kind not in {"tts_runtime", "stt_models", "qwen_venv"}:
+            if kind not in {"tts_runtime", "stt_models"}:
                 continue
             source = Path(str(entry.get("source", "")))
             dest = Path(str(entry.get("dest", "")))
@@ -3577,18 +3552,12 @@ def _reclaim_trusted_legacy_after_migration(
                 block_root_reclaim = True
                 continue
             base_python_path: Path | None = None
-            if kind == "qwen_venv":
-                base_python_text = str(entry.get("base_python", "") or "")
-                if base_python_text:
-                    base_python_path = Path(base_python_text)
-                target_ok, target_reason = _target_venv_verified(dest, entry)
-            else:
-                target_ok, target_reason = _target_manifest_verified(dest, manifest)
+            target_ok, target_reason = _target_manifest_verified(dest, manifest)
             if not target_ok:
                 _keep("item", str(source), target_reason)
                 block_root_reclaim = True
                 continue
-            exclude_rel = {"qwen_tts_venv"} if kind == "tts_runtime" else None
+            exclude_rel = None
             unchanged, _files, source_reason = _source_manifest_unchanged(
                 source,
                 manifest,
@@ -3629,12 +3598,17 @@ def _reclaim_trusted_legacy_after_migration(
                     (entry, source, delete_manifest, bool(materialized_paths))
                 )
             else:
+                src_exists = source.exists()
                 entry.update(
                     reclaimed_bytes=0,
                     reclaimed_files=0,
                     removed_dirs=0,
                     freed_bytes=int(entry.get("freed_bytes", 0)),
-                    kept_source=source.exists(),
+                    kept_source=src_exists,
+                    source_dir_exists=src_exists,
+                    kept_all_source_files=True,
+                    reclaimed_rel_paths=[],
+                    reclaim_state="none",
                     reclaimed=False,
                     reclaim_reason="旧来源仅含 HF 链接快照与 blobs，已完整保留",
                 )
@@ -3654,44 +3628,118 @@ def _reclaim_trusted_legacy_after_migration(
                 outcome = {"freed_bytes": 0, "removed_files": 0, "failed": []}
             dirs_removed = _prune_empty_dirs(source) if outcome["removed_files"] else 0
             freed = int(outcome["freed_bytes"])
+            removed_files = int(outcome["removed_files"])
+            failed_rels = list(outcome["failed"])
+            failed_set = set(failed_rels)
+            reclaimed_rel_paths = (
+                sorted(rel for rel in delete_manifest if rel not in failed_set)
+                if removed_files
+                else []
+            )
+            src_exists = source.exists()
+            kept_all_files = removed_files == 0
+            if failed_rels:
+                reclaim_state = "error"
+            elif removed_files == 0:
+                reclaim_state = "none"
+            elif src_exists or had_links or entry.get("preserved_user_files"):
+                reclaim_state = "partial"
+            else:
+                reclaim_state = "all"
+
             entry["reclaimed_bytes"] = freed
-            entry["reclaimed_files"] = int(outcome["removed_files"])
+            entry["reclaimed_files"] = removed_files
             entry["removed_dirs"] = dirs_removed
             entry["freed_bytes"] = int(entry.get("freed_bytes", 0)) + freed
-            entry["kept_source"] = source.exists()
-            entry["reclaimed"] = bool(freed and not outcome["failed"])
-            if outcome["failed"]:
-                entry["reclaim_reason"] = (
-                    f"部分旧文件未能删除，已保留：{outcome['failed'][0]}"
-                )
+            entry["kept_source"] = src_exists
+            entry["source_dir_exists"] = src_exists
+            entry["kept_all_source_files"] = kept_all_files
+            entry["reclaimed_rel_paths"] = reclaimed_rel_paths[:50]
+            entry["reclaim_state"] = reclaim_state
+            entry["reclaimed"] = bool(freed and not failed_rels)
+
+            base_reason = str(entry.get("reason", "")).strip()
+            for stale_suffix in (
+                "；校验通过后可按清单回收已校验旧副本",
+                "；保留原目录",
+                "，保留原目录",
+            ):
+                if base_reason.endswith(stale_suffix):
+                    base_reason = base_reason[: -len(stale_suffix)].rstrip("；，")
+
+            if failed_rels:
+                if removed_files:
+                    reclaim_reason = (
+                        f"已按清单回收 {removed_files} 个旧副本（{format_bytes(freed)}），"
+                        f"另有 {len(failed_rels)} 个未能删除并已保留：{failed_rels[0]}"
+                    )
+                else:
+                    reclaim_reason = (
+                        f"未能删除 {len(failed_rels)} 个旧文件，已全部保留：{failed_rels[0]}"
+                    )
+                entry["reclaim_reason"] = reclaim_reason
+                entry["reason"] = f"{base_reason}；{reclaim_reason}" if base_reason else reclaim_reason
                 run["failed"].append(
                     {
                         "scope": "item",
                         "path": str(source),
-                        "files": list(outcome["failed"])[:50],
+                        "files": failed_rels[:50],
                     }
                 )
-            else:
+            elif reclaim_state == "none":
+                reclaim_reason = "目标完整校验通过，本次未回收旧副本"
+                if had_links:
+                    reclaim_reason += "；旧 HF 链接快照与引用 blobs 保持原样"
+                if entry.get("preserved_user_files"):
+                    reclaim_reason += "；混杂的未识别/用户文件已保留"
+                entry["reclaim_reason"] = reclaim_reason
+                entry["reason"] = (
+                    f"{base_reason}；未回收旧副本（源目录与文件均保留）"
+                    if base_reason
+                    else reclaim_reason
+                )
+            elif reclaim_state == "partial":
                 reclaim_reason = (
-                    "目标完整校验通过、无活动引用且来源未变化，已按清单回收旧副本"
+                    f"目标完整校验通过、无活动引用且来源未变化，"
+                    f"已按清单回收 {removed_files} 个已校验旧副本（{format_bytes(freed)}），"
+                    "源目录仍在（其余文件已保留）"
                 )
                 if had_links:
                     reclaim_reason += "；旧 HF 链接快照与引用 blobs 保持原样"
                 if entry.get("preserved_user_files"):
                     reclaim_reason += "；混杂的未识别/用户文件已保留"
                 entry["reclaim_reason"] = reclaim_reason
-                if freed:
-                    entry["reason"] = (
-                        str(entry.get("reason", "")).rstrip("；") + "；已按清单回收旧副本"
-                    )
+                entry["reason"] = (
+                    f"{base_reason}；已按清单回收 {removed_files} 个已校验旧副本"
+                    f"（{format_bytes(freed)}），源目录仍在（其余文件已保留）"
+                    if base_reason
+                    else reclaim_reason
+                )
+            else:
+                reclaim_reason = (
+                    f"目标完整校验通过、无活动引用且来源未变化，"
+                    f"已按清单回收全部 {removed_files} 个已校验旧副本（{format_bytes(freed)}），"
+                    "源目录已移除"
+                )
+                entry["reclaim_reason"] = reclaim_reason
+                entry["reason"] = (
+                    f"{base_reason}；已按清单回收全部 {removed_files} 个已校验旧副本"
+                    f"（{format_bytes(freed)}），源目录已移除"
+                    if base_reason
+                    else reclaim_reason
+                )
             run["items"].append(
                 {
                     "key": entry.get("key"),
                     "path": str(source),
                     "freed_bytes": freed,
-                    "removed_files": int(outcome["removed_files"]),
+                    "removed_files": removed_files,
                     "removed_dirs": dirs_removed,
-                    "failed": outcome["failed"],
+                    "source_dir_exists": src_exists,
+                    "kept_all_source_files": kept_all_files,
+                    "reclaim_state": reclaim_state,
+                    "reclaimed_rel_paths": reclaimed_rel_paths[:50],
+                    "failed": failed_rels,
                 }
             )
             run["freed_bytes"] += freed
@@ -3892,14 +3940,12 @@ def migrate_storage(
 
             config_path = paths.data_dir / "config.yaml"
             loaded_after = _load_config_yaml(config_path)
-            parsed_config = loaded_after[1] if loaded_after is not None else {}
+            _ = loaded_after
             backup_dir = paths.runtime_dir / "backups"
             config_updates: dict[str, str] = {}
-            processed_tts: list[dict[str, Any]] = []
-            nested_sources: set[str] = set()
 
             for item in planned:
-                if item.get("key") == "tts_qwen_venv_dir" or item.get("action") == "adopt_config":
+                if item.get("action") == "adopt_config":
                     continue
                 entry = {**item}
                 report["items"].append(entry)
@@ -3947,29 +3993,11 @@ def migrate_storage(
                         entry.update(status="migrated", kept_source=True)
                     continue
                 if item.get("kind") == "shared_model":
-                    repo = str(item.get("repo", ""))
-                    try:
-                        if not repo:
-                            raise _MigrationAbort("verification_failed", "共享模型条目缺少固定清单")
-                        from openvts_live.storage import qwen_models as _qm
-
-                        expected_files = _qm.FILES.get(repo)
-                        if not expected_files:
-                            raise _MigrationAbort("verification_failed", "共享模型不在固定清单中")
-                        result = _copy_hf_snapshot_verified(
-                            source,
-                            dest,
-                            expected_files,
-                            paths,
-                            label=f"（{repo}）",
-                            progress=progress,
-                        )
-                    except _MigrationAbort as exc:
-                        entry.update(status=exc.status, reason=exc.reason)
-                        continue
-                    entry.update(result)
-                    entry.update(status="migrated", kept_source=True)
-                    entry.setdefault("reason", "共享缓存模型已导入，原缓存保留")
+                    entry.update(
+                        status="skipped",
+                        kept_source=True,
+                        reason="共享缓存模型迁移清单已停用，保留原缓存",
+                    )
                     continue
                 if item.get("kind") == "token":
                     try:
@@ -3982,13 +4010,12 @@ def migrate_storage(
                     if item.get("key") in CONFIG_KEYS:
                         config_updates[str(item["key"])] = str(dest)
                     continue
-                exclude = {"qwen_tts_venv"} if item.get("kind") == "tts_runtime" else set()
                 try:
                     result = _copy_dir_staged(
                         source,
                         dest,
                         paths,
-                        exclude_rel=exclude,
+                        exclude_rel=set(),
                         progress=progress,
                         allow_hf_links=item.get("kind") == "tts_runtime",
                     )
@@ -4000,80 +4027,6 @@ def migrate_storage(
                 entry.setdefault("reason", "已复制并校验，原始来源按要求保留")
                 if item.get("key") in CONFIG_KEYS:
                     config_updates[str(item["key"])] = str(dest)
-                if item.get("kind") == "tts_runtime":
-                    processed_tts.append(
-                        {
-                            "source": source,
-                            "dest": dest,
-                            "ownership": item.get("ownership", "legacy_readonly"),
-                            "trusted_root_index": item.get("trusted_root_index"),
-                            "trusted_root_source": item.get("trusted_root_source", ""),
-                            "config_key": (
-                                item.get("key") if item.get("key") in CONFIG_KEYS else None
-                            ),
-                        }
-                    )
-                    nested_sources.add(_norm(source / "qwen_tts_venv"))
-
-            explicit_venv_items = [i for i in planned if i.get("key") == "tts_qwen_venv_dir"]
-            for item in explicit_venv_items:
-                if _norm(item["source"]) in nested_sources:
-                    continue
-                entry = {**item}
-                report["items"].append(entry)
-                source = Path(item["source"])
-                dest = Path(item["dest"])
-                if item.get("action") == "repoint":
-                    config_updates["tts_qwen_venv_dir"] = str(dest)
-                    entry.update(status="repointed", verified=False)
-                    continue
-                try:
-                    result = _relocate_venv(
-                        source, dest, paths, progress=progress, validator=validator
-                    )
-                except _MigrationAbort as exc:
-                    entry.update(status=exc.status, reason=exc.reason, kept_source=True)
-                    continue
-                entry.update(result)
-                entry.update(status="migrated", kept_source=True)
-                entry.setdefault("reason", "虚拟环境已校验迁移，旧环境保留")
-                config_updates["tts_qwen_venv_dir"] = str(dest)
-
-            raw_qwen = _extract_config_value(parsed_config, "tts_qwen_venv_dir")
-            resolved_qwen = (
-                resolve_config_path(raw_qwen, install_root=paths.install_root) if raw_qwen else None
-            )
-            for tts in processed_tts:
-                nested_source = tts["source"] / "qwen_tts_venv"
-                if not nested_source.exists():
-                    continue
-                nested_dest = tts["dest"] / "qwen_tts_venv"
-                base_key = tts["config_key"] or "legacy_tts"
-                entry = {
-                    "key": f"{base_key}#qwen_tts_venv",
-                    "kind": "qwen_venv",
-                    "source": str(nested_source),
-                    "dest": str(nested_dest),
-                    "ownership": tts["ownership"],
-                    "trusted_root_index": tts.get("trusted_root_index"),
-                    "trusted_root_source": tts.get("trusted_root_source", ""),
-                    "status": "pending",
-                }
-                report["items"].append(entry)
-                try:
-                    result = _relocate_venv(
-                        nested_source, nested_dest, paths, progress=progress, validator=validator
-                    )
-                except _MigrationAbort as exc:
-                    entry.update(status=exc.status, reason=exc.reason, kept_source=True)
-                    if resolved_qwen is None or _same_path(resolved_qwen, nested_source):
-                        config_updates.setdefault("tts_qwen_venv_dir", str(nested_source))
-                    continue
-                entry.update(result)
-                entry.update(status="migrated", kept_source=True)
-                entry.setdefault("reason", "虚拟环境已校验迁移，旧环境保留")
-                if resolved_qwen is not None and _same_path(resolved_qwen, nested_source):
-                    config_updates["tts_qwen_venv_dir"] = str(nested_dest)
 
             if config_updates:
                 if not config_path.is_file():
@@ -4133,11 +4086,15 @@ def migrate_storage(
                 parts.append(f"冲突未覆盖 {summary['conflicts']} 项")
             if summary["errors"]:
                 parts.append(f"失败/未完成 {summary['errors']} 项")
-            if reclaim_bytes:
+            reclaim_removed = int(reclaim_report.get("removed_files", 0))
+            if reclaim_bytes or reclaim_removed:
                 parts.append(f"已按清单回收旧文件 {format_bytes(reclaim_bytes)}")
             if reclaim_failures:
-                parts.append(f"旧文件回收部分失败，保留 {reclaim_failures} 项")
-            elif not reclaim_bytes and summary["migrated"]:
+                if reclaim_bytes or reclaim_removed:
+                    parts.append(f"旧文件回收部分失败，保留 {reclaim_failures} 项")
+                else:
+                    parts.append(f"旧文件回收失败 {reclaim_failures} 项（已保留未删除文件）")
+            elif not reclaim_bytes and not reclaim_removed and summary["migrated"]:
                 parts.append("旧来源文件均已保留")
             report["message_zh"] = "；".join(parts) or "没有需要迁移的旧版资源"
 
@@ -4332,12 +4289,7 @@ def cleanup_uninstall_downloads(
                 ),
                 keep_reason="TTS 模型/缓存：",
             )
-        _clean_tree(
-            paths.tts_runtime_dir / "qwen_tts_venv",
-            lambda rel: _is_reclaimable_app_file("qwen_venv", rel),
-            keep_reason="超高档语音环境：",
-        )
-        for name in (".voicelab_ready.json", ".qwen_tts_ready.json", "install.log"):
+        for name in (".voicelab_ready.json", "install.log"):
             ready_file = paths.tts_runtime_dir / name
             if not ready_file.is_file():
                 continue

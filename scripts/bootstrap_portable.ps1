@@ -89,8 +89,8 @@ $PythonOfficialUrls = @(
 )
 $PythonChinaUrls = @(
     'https://npmmirror.com/mirrors/python/3.11.9/python-3.11.9-embed-amd64.zip',
-    'https://mirrors.huaweicloud.com/python/3.11.9/python-3.11.9-embed-amd64.zip',
-    'https://registry.npmmirror.com/-/binary/python/3.11.9/python-3.11.9-embed-amd64.zip'
+    'https://registry.npmmirror.com/-/binary/python/3.11.9/python-3.11.9-embed-amd64.zip',
+    'https://mirrors.huaweicloud.com/python/3.11.9/python-3.11.9-embed-amd64.zip'
 )
 
 function Get-RedactedText {
@@ -651,21 +651,37 @@ try {
     }
     if ($BundledWheel) {
         $script:CurrentStage = '安装内置应用组件'
-        Write-Host '正在写入内置应用组件...'
-        $wheelResult = Invoke-BootstrapNativeCapture -FilePath $PythonExe -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--progress-bar', 'off', '--no-index', '--no-deps', '--force-reinstall', $BundledWheel.FullName) -WorkingDirectory $Root
-        foreach ($outLine in @($wheelResult.StdOut -split "`r?`n")) {
-            if (-not [string]::IsNullOrWhiteSpace($outLine)) { Write-Host $outLine; Write-BootstrapLog ("[pip-wheel] {0}" -f $outLine) }
-        }
-        foreach ($errLine in @($wheelResult.StdErr -split "`r?`n")) {
-            if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Host $errLine; Write-BootstrapLog ("[pip-wheel:stderr] {0}" -f $errLine) }
-        }
-        if ($wheelResult.ExitCode -ne 0) {
-            throw ('内置应用组件安装失败（退出码 {0}）。请查看日志：{1}' -f $wheelResult.ExitCode, $LogFile)
-        }
         $wheelSha = Get-Sha256Hex -Path $BundledWheel.FullName
         $wheelStampPath = Join-Path $PortableDir '.openvts_wheel_sha256'
-        [System.IO.File]::WriteAllText($wheelStampPath, $wheelSha, $Utf8NoBom)
-        Write-BootstrapLog ("Wrote wheel SHA-256 stamp: {0}" -f $wheelSha)
+        $existingWheelSha = ''
+        if (Test-Path -LiteralPath $wheelStampPath -PathType Leaf) {
+            try { $existingWheelSha = ([System.IO.File]::ReadAllText($wheelStampPath, $Utf8NoBom)).Trim() } catch { }
+        }
+        $wheelAlreadyReady = $false
+        if (-not [string]::IsNullOrWhiteSpace($wheelSha) -and $existingWheelSha -eq $wheelSha) {
+            try {
+                & $PythonExe -c "import openvts_live" *> $null
+                if ($LASTEXITCODE -eq 0) { $wheelAlreadyReady = $true }
+            } catch { }
+        }
+        if ($wheelAlreadyReady) {
+            Write-Host '内置应用组件已是最新版本，跳过重复安装。'
+            Write-BootstrapLog ("Bundled wheel SHA-256 unchanged ({0}); skipping reinstall." -f $wheelSha)
+        } else {
+            Write-Host '正在写入内置应用组件...'
+            $wheelResult = Invoke-BootstrapNativeCapture -FilePath $PythonExe -Arguments @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '--progress-bar', 'off', '--no-index', '--no-deps', '--force-reinstall', $BundledWheel.FullName) -WorkingDirectory $Root
+            foreach ($outLine in @($wheelResult.StdOut -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($outLine)) { Write-Host $outLine; Write-BootstrapLog ("[pip-wheel] {0}" -f $outLine) }
+            }
+            foreach ($errLine in @($wheelResult.StdErr -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($errLine)) { Write-Host $errLine; Write-BootstrapLog ("[pip-wheel:stderr] {0}" -f $errLine) }
+            }
+            if ($wheelResult.ExitCode -ne 0) {
+                throw ('内置应用组件安装失败（退出码 {0}）。请查看日志：{1}' -f $wheelResult.ExitCode, $LogFile)
+            }
+            [System.IO.File]::WriteAllText($wheelStampPath, $wheelSha, $Utf8NoBom)
+            Write-BootstrapLog ("Wrote wheel SHA-256 stamp: {0}" -f $wheelSha)
+        }
     }
     Write-BootstrapLog 'Portable python311._pth configured and pip available.'
 

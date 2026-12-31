@@ -66,26 +66,11 @@ def test_bootstrap_voicelab_pins_nltk_and_self_check() -> None:
     assert raw.startswith(b"\xef\xbb\xbf")
     text = raw.decode("utf-8-sig")
 
-    assert "$env:NLTK_ALLOW_PROXIED_URLOPEN = '1'" in text
-    for pin in (
-        "'numba==0.64.0'",
-        "'llvmlite==0.46.0'",
-        "'protobuf>=4.25.8,<5.0.0'",
-        "'googleapis-common-protos==1.75.0'",
-        "'google-api-core==2.30.0'",
-        "'proto-plus==1.28.2'",
-        "'av>=12.0.0'",
-    ):
-        assert pin in text, f"Missing pin {pin} in bootstrap_voicelab.ps1"
-
-    assert "import torch, numpy, librosa, transformers, openvoice.api, melo.api" in text
-    assert "function Invoke-StreamingDownload" in text
-    assert "[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" in text
-    assert (
-        "Invoke-StreamingDownload -Url $unidicUrl -Destination $unidicZip "
-        "-Label 'unidic-3.1.0.zip' -TimeoutSec 1800 -Resume"
-    ) in text
-    assert "$curlCmd = Get-Command curl.exe" in text
+    assert "removed = $true" in text
+    assert "OpenVoice V2" in text
+    assert "openvoice.api" not in text
+    assert "melo.api" not in text
+    assert "unidic-3.1.0.zip" not in text
 
 
 def test_bootstrap_portable_and_cosyvoice_streaming_dl() -> None:
@@ -107,29 +92,12 @@ def test_bootstrap_portable_and_cosyvoice_streaming_dl() -> None:
     assert "Invoke-StreamingDownload -Url $url -Destination $zipPath -Label $dlLabel" in cosy_text
 
 
-def test_bootstrap_qwen_tts_auto_uv_and_progress_markers() -> None:
-    raw = (SCRIPTS / "bootstrap_qwen_tts.ps1").read_bytes()
-    assert raw.startswith(b"\xef\xbb\xbf")
-    text = raw.decode("utf-8-sig")
-
-    assert "function Invoke-StreamingDownload" in text
-    assert "function Install-PortableUv" in text
-    uv_url = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
-    assert uv_url in text
-    assert "https://gh-proxy.com/" in text
-    assert "tools\\uv" in text
-    assert "[DL] file={0} received={1} total={2} speed_bps={3} pct={4}" in text
-    for pct in ("5%", "15%", "30%", "50%", "70%", "85%", "95%", "100%"):
-        assert f"[PROGRESS] {pct} " in text, f"Missing [PROGRESS] {pct} in bootstrap_qwen_tts.ps1"
-
-
 @pytest.mark.parametrize(
     "script_name",
     [
         "bootstrap_portable.ps1",
         "bootstrap_voicelab.ps1",
         "bootstrap_cosyvoice.ps1",
-        "bootstrap_qwen_tts.ps1",
     ],
 )
 def test_all_bootstrap_ps1_ast_valid(script_name: str) -> None:
@@ -220,31 +188,6 @@ def test_open_vts_launcher_cs_handles_dl_and_pip_dl() -> None:
     )
 
 
-def test_bootstrap_qwen_tts_gpu_torch_and_resilient_uv_fallback() -> None:
-    raw = (SCRIPTS / "bootstrap_qwen_tts.ps1").read_bytes()
-    assert raw.startswith(b"\xef\xbb\xbf")
-    text = raw.decode("utf-8-sig")
-
-    assert "function Get-DetectedGpuHardware" in text
-    assert "nvidia-smi" in text
-    assert "https://download.pytorch.org/whl/cu124" in text
-    assert "https://download.pytorch.org/whl/cu126" in text
-    assert "https://download.pytorch.org/whl/cu128" in text
-    assert "https://stable.repo.amd.com/rocm/whl-next/" in text
-    assert "https://repo.amd.com/rocm/whl-multi-arch/" in text
-    assert "torch[device-$rocmArch]" in text
-    assert "$usePipOnly = [bool]$useSystemSite -or ($installedTorchAccel -eq 'rocm')" in text
-
-    assert "function Test-UrlReachable" in text
-    assert "function Get-OrderedCandidates" in text
-    fn_start = text.index("function Install-PortableUv")
-    fn_end = text.index("$PinnedTransformers =", fn_start)
-    uv_fn = text[fn_start:fn_end]
-    loop_pos = uv_fn.index("foreach ($url in $urls)")
-    extract_pos = uv_fn.index("[System.IO.Compression.ZipFile]::ExtractToDirectory")
-    validate_pos = uv_fn.index("Get-ChildItem -LiteralPath $extractDir -Filter 'uv.exe'")
-    assert loop_pos < extract_pos < validate_pos
-
 
 def test_run_streaming_pip_timeout_kills_child_tree_promptly() -> None:
     import time
@@ -334,7 +277,7 @@ def test_run_streaming_pip_timeout_degraded_without_job_object_does_not_block_on
     child_code = (
         f"import os, pathlib, time; "
         f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
-        f"time.sleep(2.5)"
+        f"time.sleep(3.5)"
     )
     parent_code = (
         f"import subprocess, sys; "
@@ -350,7 +293,9 @@ def test_run_streaming_pip_timeout_degraded_without_job_object_does_not_block_on
             say=lambda _line: None,
         )
     elapsed = time.monotonic() - t0
-    assert elapsed < 1.3, (
+    # Orphan child sleeps 3.5s holding stdout open; < 2.2s strictly proves we did not block
+    # on pipe close while tolerating Windows taskkill overhead under full-suite CPU load.
+    assert elapsed < 2.2, (
         f"_run_streaming_pip blocked on pipe close when Job Object was unavailable: {elapsed:.2f}s"
     )
     # Clean up the detached test child so no stray process lingers.
@@ -380,8 +325,7 @@ def test_configure_voicelab_env_sets_nltk_proxy_flag_and_path(
     monkeypatch.delenv("NLTK_ALLOW_PROXIED_URLOPEN", raising=False)
 
     dirs = _configure_voicelab_env(tmp_path / "rt")
-    assert str(dirs["nltk_data"]) == fake_nltk.data.path[0]
-    assert fake_nltk.data.path[1] == "C:/existing/nltk"
+    assert fake_nltk.data.path == [str(dirs["nltk_data"])]
     import os
 
     assert os.environ.get("NLTK_ALLOW_PROXIED_URLOPEN") == "1"

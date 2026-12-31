@@ -333,135 +333,105 @@ def _find_sensevoice_pair(models_dir: str | Path | None) -> tuple[Path, Path] | 
     return None
 
 
-def voicelab_runtime_status(runtime_dir: str | Path | None) -> dict[str, Any]:
-    """Return readiness status for the unified Python 3.11 OpenVoice V2 + MeloTTS runtime."""
+def voicelab_runtime_status(
+    runtime_dir: str | Path | None,
+    *,
+    verify_deps: bool = False,
+) -> dict[str, Any]:
+    """Return compatibility runtime status (legacy OpenVoice V2 removed; reports CosyVoice3)."""
+    _ = verify_deps
     root = Path(runtime_dir) if runtime_dir is not None else Path("./data/tts_runtime")
-    stamp_path = root / ".voicelab_ready.json"
-    stamp_payload: dict[str, Any] | None = None
-    stamp_ready = False
-    if stamp_path.is_file():
-        try:
-            parsed = json.loads(stamp_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                stamp_payload = parsed
-                stamp_ready = bool(parsed.get("ready"))
-        except (OSError, json.JSONDecodeError):
-            stamp_payload = None
-            stamp_ready = False
-    conv_dir = root / "checkpoints" / "converter"
-    ses_dir = root / "checkpoints" / "base_speakers" / "ses"
-    converter_ok = _is_nonempty_file(conv_dir / "config.json") and _is_nonempty_file(
-        conv_dir / "checkpoint.pth"
-    )
-    zh_ok = _is_nonempty_file(ses_dir / "zh.pth")
-    jp_ok = _is_nonempty_file(ses_dir / "jp.pth")
-    en_ok = _is_nonempty_file(ses_dir / "en-default.pth") or _is_nonempty_file(
-        ses_dir / "en-newest.pth"
-    )
-    checkpoints_ready = converter_ok and (zh_ok or jp_ok or en_ok)
-    ready = bool(stamp_ready and checkpoints_ready)
-    missing_deps: list[str] = []
-    if stamp_ready and checkpoints_ready:
-        stamp_has_python_exe = isinstance(stamp_payload, dict) and bool(
-            str(stamp_payload.get("python_exe") or "").strip()
-        )
-        if stamp_has_python_exe:
-            from openvts_live.tts.voicemixer_engine import has_voicelab_python_deps
-
-            deps_ok, missing_deps = has_voicelab_python_deps(root)
-            if not deps_ok:
-                ready = False
 
     gpu_available = False
     gpu_backend = "cpu"
     gpu_name: str | None = None
-    gpu_label = "CPU"
     try:
-        from openvts_live.tts.gpu_runtime import (
-            detect_torch_gpu_runtime,
-            format_gpu_backend_label,
-        )
+        from openvts_live.tts.gpu_runtime import detect_torch_gpu_runtime
 
-        # Avoid triggering a multi-second synchronous `import torch` on the UI thread
-        # when the ready stamp already records GPU probe metadata.
-        stamp_has_gpu = (
-            stamp_payload is not None
-            and "gpu_available" in stamp_payload
-            and "gpu_backend" in stamp_payload
-        )
-        if "torch" not in sys.modules and stamp_has_gpu:
-            assert stamp_payload is not None
-            gpu_available = bool(stamp_payload.get("gpu_available"))
-            gpu_backend = str(stamp_payload.get("gpu_backend") or "cpu").strip().lower()
-            raw_name = str(stamp_payload.get("gpu_name") or "").strip()
-            gpu_name = raw_name or None
-            vendor = (
-                "AMD"
-                if gpu_backend == "rocm"
-                else ("NVIDIA" if gpu_backend == "cuda" else "")
-            )
-            gpu_label = format_gpu_backend_label(gpu_backend, vendor)
-        elif "torch" in sys.modules or importlib.util.find_spec("torch") is not None:
+        if "torch" in sys.modules or importlib.util.find_spec("torch") is not None:
             gpu_rt = detect_torch_gpu_runtime()
             gpu_available = bool(gpu_rt.available)
             gpu_backend = str(gpu_rt.backend)
             gpu_name = gpu_rt.gpu_name
-            gpu_label = format_gpu_backend_label(gpu_rt.backend, gpu_rt.vendor)
     except Exception:
         pass
 
+    from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
+    from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
     from openvts_live.tts.cosyvoice_engine import is_cosyvoice_runtime_ready
 
-    cosyvoice_ready, cosy_src_ok, cosy_model_ok = is_cosyvoice_runtime_ready(root)
+    cosy3_status = cosyvoice3_runtime_status(root)
+    cosy3_ready = bool(cosy3_status.get("ready"))
+    moss_status = moss_nano_runtime_status(root)
+    moss_ready = bool(moss_status.get("ready"))
+    legacy_cosy2_ready, cosy_src_ok, cosy_model_ok = is_cosyvoice_runtime_ready(root)
 
-    if ready and cosyvoice_ready and gpu_available:
-        summary_zh = (
-            "语音引擎（OpenVoice V2 + MeloTTS + CosyVoice2-0.5B，"
-            f"支持低档 CPU / 中档 {gpu_label} GPU / 高档原生情感）已就绪"
-        )
-    elif ready and gpu_available:
-        summary_zh = (
-            f"语音引擎（OpenVoice V2 + MeloTTS，支持低档 CPU / 中档 {gpu_label} GPU）已就绪"
-        )
-    elif ready:
-        summary_zh = "低档语音引擎（OpenVoice V2 + MeloTTS，CPU）已就绪"
-    elif missing_deps:
-        summary_zh = (
-            f"语音引擎依赖缺失（{', '.join(missing_deps)}），请点击「重新检查 / 修复」"
-        )
+    if cosy3_ready:
+        summary_zh = "高档 CosyVoice3-0.5B-2512 量化版（中/英独立后端）已就绪"
     else:
-        summary_zh = "语音引擎（OpenVoice V2 + MeloTTS）尚未安装"
+        summary_zh = "旧版 OpenVoice V2 + MeloTTS 已移除；请安装受支持的四档中/英文语音引擎"
 
     return {
         "runtime_dir": str(root),
-        "ready": ready,
-        "stamp_ready": stamp_ready,
-        "checkpoints_ready": checkpoints_ready,
-        "missing_deps": missing_deps,
-        "cosyvoice_ready": cosyvoice_ready,
+        "ready": False,
+        "removed": True,
+        "stamp_ready": False,
+        "checkpoints_ready": False,
+        "missing_deps": [],
+        "cosyvoice_ready": cosy3_ready,
+        "cosyvoice3_ready": cosy3_ready,
+        "cosyvoice3_status": cosy3_status,
+        "moss_nano_ready": moss_ready,
+        "moss_nano_status": moss_status,
+        "legacy_cosyvoice2_ready": legacy_cosy2_ready,
         "cosyvoice_source_ready": cosy_src_ok,
         "cosyvoice_model_ready": cosy_model_ok,
-        "languages_ready": {"ZH": zh_ok, "JP": jp_ok, "EN": en_ok},
+        "languages_ready": {"ZH": False, "EN": False},
         "gpu_available": gpu_available,
         "gpu_backend": gpu_backend,
         "gpu_name": gpu_name,
         "summary_zh": summary_zh,
-        "license_notice": (
-            "OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may carry "
-            "non-commercial restrictions."
-        ),
+        "license_notice": "",
     }
 
 
 def get_voice_model_readiness(
     tts_dir: str | Path,
     stt_dir: str | Path,
+    *,
+    probe_tts: bool = True,
+    audio_config: Any = None,
 ) -> dict[str, Any]:
-    """Return structured readiness for OpenVoice V2 runtime (TTS) and SenseVoice/Silero (STT)."""
+    """Return structured readiness for GPT-SoVITS v2ProPlus (TTS) and SenseVoice/Silero (STT)."""
     tts_path = Path(tts_dir)
     stt_path = Path(stt_dir)
-    vl_status = voicelab_runtime_status(tts_path)
-    tts_ready = bool(vl_status["ready"])
+    if probe_tts:
+        from openvts_live.storage.gpt_sovits_assets import gpt_sovits_runtime_status
+
+        def _opt(name: str) -> Any:
+            return getattr(audio_config, name, None) if audio_config is not None else None
+
+        gsv_status = gpt_sovits_runtime_status(
+            tts_path,
+            model_dir=_opt("tts_gpt_sovits_model_dir"),
+            offline_dir=_opt("tts_gpt_sovits_offline_dir"),
+            code_dir=_opt("tts_gpt_sovits_code_dir"),
+            python_exe=_opt("tts_gpt_sovits_python_exe"),
+            pydeps_dir=_opt("tts_gpt_sovits_pydeps_dir"),
+            verify_sha256=False,
+        )
+        gsv_ready = bool(gsv_status.get("ready"))
+        vl_ready = False
+        from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
+
+        moss_ready = bool(moss_nano_runtime_status(tts_path).get("ready"))
+        tts_ready = gsv_ready
+    else:
+        gsv_status = {"ready": False}
+        gsv_ready = False
+        vl_ready = False
+        moss_ready = False
+        tts_ready = False
     stt_ready = _find_sensevoice_pair(stt_path) is not None
     vad_ready = _find_silero_model_file(stt_path) is not None
 
@@ -473,18 +443,37 @@ def get_voice_model_readiness(
 
     stt_all_ready = not missing
     if stt_all_ready and tts_ready:
-        summary_zh = "语音合成与听音识别已就绪"
+        summary_zh = "语音合成（GPT-SoVITS v2ProPlus）与听音识别已就绪"
     else:
         parts: list[str] = []
-        if not tts_ready:
-            parts.append("低档语音引擎尚未安装")
+        if not probe_tts:
+            parts.append("已跳过外部语音运行目录探测")
+        elif not tts_ready:
+            parts.append("GPT-SoVITS v2ProPlus 语音引擎尚未就绪")
         if not stt_all_ready:
             parts.append("听音识别未下载")
         summary_zh = "，".join(parts) or "语音组件未就绪"
 
+    voice_deps_dir = str(tts_path / "deps")
+    voice_manifest_exists = (
+        (tts_path / "deps" / "voice-dependencies.json").is_file() if probe_tts else False
+    )
     return {
         "tts_dir": str(tts_path),
         "stt_dir": str(stt_path),
+        "voice_deps_dir": voice_deps_dir,
+        "tts_probe_skipped": not probe_tts,
+        "voice_env_guard": {
+            "deps_dir": voice_deps_dir,
+            "manifest_present": voice_manifest_exists,
+            "tts_probe_skipped": not probe_tts,
+            "gpt_sovits_ready": gsv_ready,
+            "gpt_sovits_status": gsv_status,
+            "moss_ready": moss_ready,
+            "voicelab_ready": vl_ready,
+            "fallback_only": False,
+        },
+        "gpt_sovits_ready": gsv_ready,
         "tts_ready": tts_ready,
         "stt_ready": stt_ready,
         "vad_ready": vad_ready,
@@ -492,7 +481,9 @@ def get_voice_model_readiness(
         "all_ready": bool(stt_all_ready and tts_ready),
         "missing_bundles": missing,
         "summary_zh": summary_zh,
-        "tts_status_zh": "已就绪" if tts_ready else "尚未安装",
+        "tts_status_zh": (
+            "已跳过外部路径探测" if not probe_tts else ("已就绪" if tts_ready else "尚未安装")
+        ),
         "stt_status_zh": "已就绪" if stt_all_ready else "未下载",
     }
 
@@ -1796,6 +1787,7 @@ def download_missing_voice_models(
     probe_fn: Callable[[str], float | None] | None = None,
     timeout_seconds: float = 60.0,
     max_workers: int = MAX_DOWNLOAD_WORKERS,
+    probe_tts: bool = True,
 ) -> dict[str, Any]:
     """Download and install any missing voice model bundles.
 
@@ -1810,7 +1802,11 @@ def download_missing_voice_models(
     stt_path = Path(stt_dir)
     targets = {"tts": tts_path, "stt": stt_path}
 
-    readiness = get_voice_model_readiness(tts_path, stt_path)
+    readiness = (
+        get_voice_model_readiness(tts_path, stt_path)
+        if probe_tts
+        else get_voice_model_readiness(tts_path, stt_path, probe_tts=False)
+    )
     ready_map = {
         "sensevoice": bool(readiness["stt_ready"]),
         "silero_vad": bool(readiness["vad_ready"]),
@@ -1895,7 +1891,11 @@ def download_missing_voice_models(
 
             release_operation_lock(lock_root, op_token)
 
-    final_readiness = get_voice_model_readiness(tts_path, stt_path)
+    final_readiness = (
+        get_voice_model_readiness(tts_path, stt_path)
+        if probe_tts
+        else get_voice_model_readiness(tts_path, stt_path, probe_tts=False)
+    )
     report["readiness"] = final_readiness
     selection_ok = _selection_ready(normalized_only, final_readiness)
     report["success"] = bool(

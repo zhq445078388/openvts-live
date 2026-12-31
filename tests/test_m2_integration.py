@@ -435,7 +435,8 @@ def test_cli_doctor_and_subtitle_html_smoke(
     assert rc_doc == 0
     doc_out = capsys.readouterr().out
     assert "Audio output devices:" in doc_out
-    assert "OpenVoice V2 TTS" in doc_out
+    assert "TTS (" in doc_out
+    assert "OpenVoice V2 TTS" not in doc_out
 
     rc_json = cli_main(["doctor", "--data-dir", str(tmp_path), "--skip-vts", "--json"])
     assert rc_json == 0

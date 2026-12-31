@@ -90,9 +90,9 @@ MCP_SERVER_INSTRUCTIONS = "\n".join(
         "linking persona, voice pack, and long-term vault.",
         "- persona_* (4 tools): list/create personas (persona_list, persona_create) and read/"
         "patch the editable persona draft (persona_get_draft, persona_update_fields).",
-        "- voice_* (6 tools): inspect the 7 built-in MeloTTS catalog voices "
+        "- voice_* (6 tools): inspect the built-in ZH/EN catalog voices "
         "(voice_list_builtin_catalog), manage saved voice packs (voice_list/get/create/update/"
-        "delete). OpenVoice V2 + MeloTTS supports up to 12-track blending and ZH/EN/JP output.",
+        "delete). GPT-SoVITS v2ProPlus / CosyVoice3 / IndexTTS 2.5 support up to 12-track blending and ZH/EN output.",
         "- vault_* (4 tools): list/create long-term vaults (vault_list, vault_create with "
         "exclusive collision protection), list/add validated facts across the 7 memory "
         "dimensions (vault_list_facts, vault_add_facts).",
@@ -172,8 +172,7 @@ MCP_SERVER_INSTRUCTIONS = "\n".join(
         "- Secret safety: config_get_llm/config_update_llm/config_test_llm/preset_export never "
         "return raw API keys, tokens, cookies, or URL userinfo; base_url secrets are redacted. "
         "Never echo secrets in follow-up messages.",
-        "- Ethics: voice_create/voice_update must use voices you own or have permission to use "
-        "(and note OpenVoice V2 pretrained weights may carry non-commercial restrictions).",
+        "- Ethics: voice_create/voice_update must use voices you own or have permission to use.",
         "- Memory dimensions are strictly fact, preference, event, relationship, topic, gag, "
         "promise (or their Chinese labels); importance is an integer 1-5.",
     ]
@@ -447,14 +446,24 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "情绪=开心/兴奋/友好/温柔/平静/冷静/严肃/强调/惊讶/疑问/思考/委屈/哭腔/生气/嫌弃/"
             "害羞/尴尬/撒娇/傲娇/得意/害怕/疲惫/嘲讽[:0.0..1.0]|"
             "强度=0.0..1.0|语气=气声/悄悄话/吐舌/鼓嘴|重音=1|拖音=1.3>文本</>, plus inline "
-            "<停顿=0.5/> <表情=开心/> <动作=歪头/> <笑/> <轻笑/> <叹气/> <吸气/> <哼/> "
-            "(also supports <情绪=开心:0.8> and <情绪=开心|强度=0.8>).\n"
+            "<停顿=0.5/> (digital silence) <表情=开心/> <动作=歪头/> <微笑/> <害羞/> "
+            "(also supports <情绪=开心:0.8> and <情绪=开心|强度=0.8> on native-emotion routes; "
+            "on non-native routes such as low/medium or xhigh custom/cloned/finalized Base voices, "
+            "inline <情绪=...> falls back to fixed procedural prosody (not intensity-scaled) plus "
+            "expression cue only, plain emotion/emotion_intensity params are ignored, "
+            "<轻笑/> falls back to expression cue only, and <吸气/> has no audio/cue and is "
+            "dropped; native <笑/>/<轻笑/>/<吸气/> are used only on engines that support them "
+            "natively, with no artificial noise fallback).\n"
             "Parameters: text (required non-empty string); emotion (optional string: "
             "neutral, happy, excited, friendly, gentle, calm, serious, emphasis, surprised, "
             "questioning, thinking, sad, angry, shy, playful, fearful, disgusted, crying, "
             "proud, tired, embarrassed, tsundere, sarcastic, or ZH aliases); emotion_intensity "
             "(optional number 0.0-1.0, default 0.7 — controls native emotion expressiveness on "
-            "high-tier CosyVoice2 / xhigh-tier Qwen3-TTS); "
+            "high-tier CosyVoice3-0.5B-2512 quantized "
+            "[<0.4 subtle, 0.4-0.75 moderate, >=0.75 expressive] or "
+            "xhigh-tier IndexTTS 2.5 Q8_0 "
+            "[continuous 0.0-1.0 emotion_alpha with 8-dim emotion_vector; segment-level output, "
+            "no native laughter/breath cues]); "
             "voice (optional voice-pack id or name override); speed (number 0.5-2.0, default "
             "1.0); interrupt (boolean, default false — stop current playback and clear pending "
             "queue first); wait_done (boolean, default false — await completion when true, "
@@ -485,9 +494,12 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             },
             "emotion_intensity": {
                 "description": (
-                    "Optional native emotion intensity 0.0-1.0 (default 0.7; <0.4 subtle, "
-                    "0.4-0.75 moderate, >=0.75 expressive) for native-emotion tiers "
-                    "(high CosyVoice2 / xhigh Qwen3-TTS)."
+                    "Optional native emotion intensity 0.0-1.0 (default 0.7). "
+                    "high CosyVoice3-0.5B-2512 quantized "
+                    "(<0.4 subtle, 0.4-0.75 moderate, >=0.75 expressive); "
+                    "xhigh IndexTTS 2.5 Q8_0 (continuous 0.0-1.0 emotion_alpha; "
+                    "segment-level output, no native laughter/breath cues). "
+                    "Ignored on low/medium tiers."
                 ),
                 "minimum": 0.0,
                 "maximum": 1.0,
@@ -1149,13 +1161,13 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     "voice_list_builtin_catalog": {
         "group": "voice",
         "description": (
-            "Purpose: Browse and filter the built-in 7-voice MeloTTS catalog so an external "
+            "Purpose: Browse and filter the built-in ZH/EN voice catalog so an external "
             "agent can blend original voices for a target timbre.\n"
             "Parameters: gender (optional: female, male, en, mixed/neutral, or omitted); "
-            "language (optional: zh, en, jp, or omitted); search (optional free-text query "
+            "language (optional: zh, en, or omitted); search (optional free-text query "
             "matching id/name/description); limit (integer 1-7, default 7).\n"
             "Returns: {voices: [{id, label, name, gender, language, style, tags, description}], "
-            "count: int, total_catalog: 7, filters: {...}}."
+            "count: int, total_catalog: 6, filters: {...}}."
         ),
         "parameters": {
             "gender": {
@@ -1164,7 +1176,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 )
             },
             "language": {
-                "description": "Optional language filter: zh, en, jp, or omitted."
+                "description": "Optional language filter: zh, en, or omitted (Japanese is not supported in 0.7.8)."
             },
             "search": {
                 "description": (
@@ -1203,7 +1215,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
     "voice_create": {
         "group": "voice",
         "description": (
-            "Purpose: Create a reusable original-voice blend. Use only built-in MeloTTS voices "
+            "Purpose: Create a reusable original-voice blend. Use only built-in ZH/EN voices "
             "from voice_list_builtin_catalog (or validated local file tracks); never 1:1 "
             "personal voice cloning.\n"
             "Parameters: name (required non-empty string); tracks (required non-empty list of "
@@ -1217,7 +1229,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
             "tracks": {
                 "description": (
                     "Required non-empty list of track objects, e.g. "
-                    "[{'voice_id': 'melo_zh_ZH', 'weight': 0.7}, {'voice_id': 'melo_jp_JP', "
+                    "[{'voice_id': 'melo_zh_ZH', 'weight': 0.7}, {'voice_id': 'melo_en_EN-Default', "
                     "'weight': 0.3}]. Each weight must be > 0 and <= 2.0."
                 )
             },

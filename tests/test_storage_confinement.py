@@ -24,7 +24,6 @@ import pytest
 import yaml
 
 from openvts_live.storage import model_downloader, storage_migration, storage_policy, updater
-from openvts_live.storage import qwen_models as qm
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER_PATH = ROOT / "scripts" / "launch_app.py"
@@ -631,180 +630,6 @@ def test_external_custom_paths_and_shared_caches_are_preserved(tmp_path: Path) -
         assert directory.joinpath("shared.bin").read_bytes() == b"shared"
 
 
-def test_shared_qwen_snapshot_imports_on_demand_and_keeps_original(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runtime = tmp_path / "D_install" / "data" / "tts_runtime"
-    runtime.mkdir(parents=True)
-    fake_home = tmp_path / "fake_home"
-    cache_root = fake_home / ".cache" / "huggingface" / "hub"
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    for key in (
-        "HF_HOME",
-        "HF_HUB_CACHE",
-        "HUGGINGFACE_HUB_CACHE",
-        "TRANSFORMERS_CACHE",
-        "PYTORCH_TRANSFORMERS_CACHE",
-        "PYTORCH_PRETRAINED_BERT_CACHE",
-    ):
-        monkeypatch.delenv(key, raising=False)
-    files = {
-        "config.json": b'{"model_type":"qwen3_tts","tts_model_type":"base"}',
-        "model.safetensors": b"fake-qwen-weights",
-        "speech_tokenizer/config.json": b"tokenizer-config",
-    }
-    monkeypatch.setitem(
-        qm.FILES,
-        qm.BASE,
-        {name: (len(data), _sha(data)) for name, data in files.items()},
-    )
-    snapshot = (
-        cache_root
-        / ("models--" + qm.BASE.replace("/", "--"))
-        / "snapshots"
-        / qm.REVISIONS[qm.BASE]
-    )
-    for name, data in files.items():
-        path = snapshot / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    monkeypatch.setattr(
-        qm.dl,
-        "_download_with_retry",
-        lambda *_a, **_k: pytest.fail("shared snapshot import must stay offline"),
-    )
-    progress: list[tuple[int, str]] = []
-    cancel = threading.Event()
-    qm.download_models(runtime, (qm.BASE,), "", cancel, lambda p, m: progress.append((p, m)))
-    target = qm._target(runtime, qm.BASE)
-    for name, data in files.items():
-        assert (target / name).read_bytes() == data
-    # Shared originals are retained untouched.
-    for name, data in files.items():
-        assert (snapshot / name).read_bytes() == data
-    assert not list(target.rglob("*.openvts-import"))
-    assert any("共享缓存" in message for _pct, message in progress)
-
-
-def test_shared_snapshot_import_stops_when_space_is_insufficient(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runtime = tmp_path / "D_install" / "data" / "tts_runtime"
-    runtime.mkdir(parents=True)
-    fake_home = tmp_path / "fake_home"
-    cache_root = fake_home / ".cache" / "huggingface" / "hub"
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    for key in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE"):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setitem(
-        qm.FILES,
-        qm.BASE,
-        {"model.safetensors": (len(b"weights"), _sha(b"weights"))},
-    )
-    snapshot = (
-        cache_root
-        / ("models--" + qm.BASE.replace("/", "--"))
-        / "snapshots"
-        / qm.REVISIONS[qm.BASE]
-    )
-    snapshot.mkdir(parents=True)
-    (snapshot / "model.safetensors").write_bytes(b"weights")
-    monkeypatch.setattr(storage_policy, "available_bytes", lambda _path: 1)
-    with pytest.raises(qm.dl.ModelDownloadError) as excinfo:
-        qm.download_models(runtime, (qm.BASE,), "", threading.Event(), lambda *_: None)
-    message = str(excinfo.value)
-    assert "目标位置" in message and "需要" in message and "可用" in message
-    assert not qm._target(runtime, qm.BASE).exists()
-    assert (snapshot / "model.safetensors").read_bytes() == b"weights"
-
-
-# ---------------------------------------------------------------------------
-# Venv relocation / compatibility
-# ---------------------------------------------------------------------------
-
-
-def _make_fake_venv(directory: Path) -> None:
-    (directory / "Scripts").mkdir(parents=True)
-    (directory / "Lib" / "site-packages").mkdir(parents=True)
-    (directory / "pyvenv.cfg").write_text(
-        "home = C:\\OldPython311\r\ninclude-system-site-packages = false\r\nversion = 3.11.9\r\n",
-        encoding="utf-8",
-    )
-    (directory / "Scripts" / "python.exe").write_bytes(b"fake-python")
-    (directory / "Lib" / "site-packages" / "demo.pth").write_text(
-        str(directory / "Lib" / "site-packages") + "\n", encoding="utf-8"
-    )
-
-
-def test_venv_incompatible_relocation_keeps_old_environment_and_config(tmp_path: Path) -> None:
-    legacy = _make_legacy_install(tmp_path)
-    old_venv = legacy["tts"] / "qwen_tts_venv"
-    _make_fake_venv(old_venv)
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    config = _write_config(
-        data_d,
-        tts=str(legacy["tts"]),
-        stt=str(data_d / "models" / "stt"),
-        qwen_venv="",
-    )
-    report = storage_migration.migrate_storage(
-        data_d,
-        app_root=install_d,
-        validator=lambda _venv, _base: (False, "缺少依赖"),
-        cleanup_stale_temp=False,
-    )
-    assert report["status"] == "ok", report
-    loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
-    assert Path(loaded["audio"]["tts_runtime_dir"]) == data_d / "tts_runtime"
-    # Venv was not blindly copied; config points at the still-working old venv.
-    assert Path(loaded["audio"]["tts_qwen_venv_dir"]) == old_venv
-    assert old_venv.joinpath("Scripts", "python.exe").read_bytes() == b"fake-python"
-    assert not (data_d / "tts_runtime" / "qwen_tts_venv").exists()
-    nested = next(i for i in report["items"] if i.get("kind") == "qwen_venv")
-    assert nested["status"] == "kept_incompatible"
-    assert "缺少依赖" in nested["reason"]
-
-
-def test_real_venv_relocates_with_pyvenv_rewrite_and_validation(tmp_path: Path) -> None:
-    legacy = _make_legacy_install(tmp_path)
-    old_venv = legacy["tts"] / "qwen_tts_venv"
-    created = subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(old_venv)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if created.returncode != 0:
-        pytest.skip(f"cannot create test venv: {created.stderr}")
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    config = _write_config(data_d, tts=str(legacy["tts"]), stt=str(data_d / "models" / "stt"))
-    report = storage_migration.migrate_storage(
-        data_d, app_root=install_d, cleanup_stale_temp=False
-    )
-    assert report["status"] == "ok", report
-    new_venv = data_d / "tts_runtime" / "qwen_tts_venv"
-    assert _venv_python(new_venv).is_file()
-    cfg = (new_venv / "pyvenv.cfg").read_text(encoding="utf-8")
-    assert "OldPython311" not in cfg
-    py = _venv_python(new_venv)
-    probe = subprocess.run(
-        [str(py), "-c", "import sys; print(sys.prefix)"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert probe.returncode == 0, probe.stderr
-    assert Path(probe.stdout.strip().splitlines()[-1]) == new_venv
-    assert _venv_python(old_venv).is_file()
-    assert yaml.safe_load(config.read_text(encoding="utf-8"))["audio"]["tts_runtime_dir"] == str(
-        data_d / "tts_runtime"
-    )
-
 
 # ---------------------------------------------------------------------------
 # Cleanup boundaries
@@ -1089,12 +914,9 @@ def test_bootstrap_scripts_use_confined_storage_and_cleanup() -> None:
             "Exit-OpenVtsStorageOperation",
         ),
         "bootstrap_voicelab.ps1": (
-            "Initialize-OpenVtsStorage",
-            "Clear-OpenVtsAppCache",
+            "Write-OpenVtsFailureLog",
             "-DataRoot $DataRoot",
-            "Enter-OpenVtsStorageOperation",
-            "[int64](5GB)",
-            "[int64](8GB)",
+            "removed = $true",
         ),
         "bootstrap_cosyvoice.ps1": (
             "Initialize-OpenVtsStorage",
@@ -1102,14 +924,6 @@ def test_bootstrap_scripts_use_confined_storage_and_cleanup() -> None:
             "-DataRoot $DataRoot",
             "Enter-OpenVtsStorageOperation",
             "[int64](4GB)",
-        ),
-        "bootstrap_qwen_tts.ps1": (
-            "Initialize-OpenVtsStorage",
-            "Clear-OpenVtsAppCache",
-            "-DataRoot $DataRoot",
-            "Enter-OpenVtsStorageOperation",
-            "[int64](6GB)",
-            "[int64](2GB)",
         ),
     }
     for name, markers in scripts.items():
@@ -1146,12 +960,37 @@ def test_csharp_launcher_storage_contract_compiles(tmp_path: Path) -> None:
         "MODELSCOPE_CACHE",
         "TORCH_HOME",
         "TEMP",
-        'StoragePolicy.ApplyEnvironment(psi, layout)',
-        'StoragePolicy.ApplyEnvironment(checkPsi, layout)',
+        "StoragePolicy.ApplyEnvironment(psi, layout)",
+        "public static ProcessStartInfo CreateConsolePsi(",
+        "ChildCommands.CreateConsolePsi(layout, checkArgs, mirrorMode)",
+        "ChildCommands.CreateConsolePsi(layout, installArgs, mirrorMode)",
         ' -DataDir " + ProcessUtil.QuoteArg(layout.DataDir)',
     ):
         assert token in text, token
-    assert text.count("StoragePolicy.ApplyEnvironment") >= 5
+    # Verify unified delegation chain: CreateConsolePsi / CreateGuiPsi -> CreatePsi -> ApplyEnvironment
+    create_psi_start = text.index("public static ProcessStartInfo CreatePsi(")
+    create_console_start = text.index("public static ProcessStartInfo CreateConsolePsi(", create_psi_start)
+    create_gui_start = text.index("public static ProcessStartInfo CreateGuiPsi(", create_console_start)
+    run_capture_start = text.index("public static ChildResult RunCapture(", create_gui_start)
+    create_psi_body = text[create_psi_start:create_console_start]
+    create_console_body = text[create_console_start:create_gui_start]
+    create_gui_body = text[create_gui_start:run_capture_start]
+    assert "StoragePolicy.ApplyEnvironment(psi, layout);" in create_psi_body
+    assert "CreatePsi(" in create_console_body
+    assert "CreatePsi(" in create_gui_body
+    # Verify every PowerShell bootstrap launch path also applies StoragePolicy.ApplyEnvironment
+    ps_launches = [
+        idx
+        for idx in range(len(text))
+        if text.startswith('psi.FileName = "powershell.exe";', idx)
+    ]
+    assert len(ps_launches) >= 2
+    for idx in ps_launches:
+        snippet = text[idx : idx + 1200]
+        assert "layout.BootstrapPs1Path" in snippet
+        assert "StoragePolicy.ApplyEnvironment(psi, layout);" in snippet
+    # All Python/bootstrap child-process creation paths go through CreatePsi or the bootstrap blocks above
+    assert text.count("StoragePolicy.ApplyEnvironment(psi, layout);") == 1 + len(ps_launches)
     builder = _load_module(
         "openvts_storage_builder_tests", ROOT / "scripts" / "build_windows_release.py"
     )
@@ -1217,7 +1056,8 @@ def test_storage_management_tab_shows_locations_usage_and_safe_cleanup(
 
     repo = AssetRepository(base_dir=data_dir)
     dlg = SettingsDialog(repo)
-    assert dlg.tabs.count() == 4
+    assert dlg.tabs.count() == 5
+    assert dlg.tabs.tabText(4) == "关于"
     assert dlg.tabs.tabText(3) == "存储管理"
     assert hasattr(dlg, "storage_cleanup_btn") and hasattr(dlg, "storage_migrate_btn")
     overview = dlg._refresh_storage_sync()
@@ -1341,6 +1181,60 @@ def test_trusted_handoff_migrates_old_c_install_into_fresh_d_data(tmp_path: Path
     assert not again["blockers"]
 
 
+def test_trusted_handoff_migrates_only_ui_prefs_and_preserves_conflicts(tmp_path: Path) -> None:
+    legacy = _make_legacy_install(tmp_path)
+    _write_full_old_config(legacy)
+    old_runtime = legacy["data"] / "runtime"
+    old_runtime.mkdir(parents=True, exist_ok=True)
+    old_prefs = '{"preflight_dismissed": true, "theme": "dark"}\n'
+    (old_runtime / "ui_prefs.json").write_text(old_prefs, encoding="utf-8")
+    (old_runtime / "instance.lock").write_text("locked", encoding="utf-8")
+    (old_runtime / "startup.log").write_text("old log", encoding="utf-8")
+
+    # Case 1: fresh destination imports ui_prefs.json only, skips other runtime files.
+    install_d = tmp_path / "D_install_prefs"
+    data_d = install_d / "data"
+    _write_handoff(data_d, install_dir=legacy["root"], legacy_data=legacy["data"])
+    report = storage_migration.migrate_storage(
+        data_d, app_root=install_d, cleanup_stale_temp=False
+    )
+    assert report["status"] == "ok", report
+    dest_prefs = data_d / "runtime" / "ui_prefs.json"
+    assert dest_prefs.is_file()
+    assert dest_prefs.read_text(encoding="utf-8") == old_prefs
+    assert not (data_d / "runtime" / "instance.lock").exists()
+    assert not (data_d / "runtime" / "startup.log").exists()
+    # Legacy originals are preserved.
+    assert (old_runtime / "ui_prefs.json").read_text(encoding="utf-8") == old_prefs
+
+    # Case 2: identical content already present does not conflict.
+    same_report = storage_migration._copy_user_data_staged(
+        legacy["data"],
+        data_d,
+        storage_migration.resolve_storage_paths(data_d, app_root=install_d),
+    )
+    assert not same_report["conflicts"]
+    assert same_report["verified_existing"] >= 1
+
+    # Case 3: different destination prefs keep both source and destination intact.
+    conflict_install = tmp_path / "D_install_conflict"
+    conflict_data = conflict_install / "data"
+    conflict_prefs = conflict_data / "runtime" / "ui_prefs.json"
+    conflict_prefs.parent.mkdir(parents=True, exist_ok=True)
+    new_prefs = '{"preflight_dismissed": false, "theme": "light"}\n'
+    conflict_prefs.write_text(new_prefs, encoding="utf-8")
+    conflict_result = storage_migration._copy_user_data_staged(
+        legacy["data"],
+        conflict_data,
+        storage_migration.resolve_storage_paths(conflict_data, app_root=conflict_install),
+    )
+    assert "runtime/ui_prefs.json" in conflict_result["conflicts"]
+    assert conflict_prefs.read_text(encoding="utf-8") == new_prefs
+    assert (old_runtime / "ui_prefs.json").read_text(encoding="utf-8") == old_prefs
+    assert not (conflict_data / "runtime" / "instance.lock").exists()
+    assert not (conflict_data / "runtime" / "startup.log").exists()
+
+
 def test_registry_discovered_preserved_data_reinstall_copies_without_old_exe(
     tmp_path: Path,
 ) -> None:
@@ -1375,114 +1269,6 @@ def test_registry_discovered_preserved_data_reinstall_copies_without_old_exe(
     assert report["reclaim"]["freed_bytes"] > 0
 
 
-def _make_shared_snapshot(hub_root: Path, repo: str, files: dict[str, bytes]) -> Path:
-    snapshot = (
-        hub_root
-        / ("models--" + repo.replace("/", "--"))
-        / "snapshots"
-        / qm.REVISIONS[repo]
-    )
-    for name, data in files.items():
-        path = snapshot / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-    return snapshot
-
-
-def test_legacy_shared_hf_cache_survives_env_override_and_imports_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake_home = tmp_path / "fake_home"
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    monkeypatch.setenv("HOME", str(fake_home))
-    default_hub = fake_home / ".cache" / "huggingface" / "hub"
-    files_base = {
-        "config.json": b'{"model_type":"qwen3_tts","tts_model_type":"base"}',
-        "model.safetensors": b"default-shared-base",
-    }
-    files_custom = {
-        "config.json": b'{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}',
-        "model.safetensors": b"custom-shared-voice",
-    }
-    monkeypatch.setitem(
-        qm.FILES, qm.BASE, {k: (len(v), _sha(v)) for k, v in files_base.items()}
-    )
-    monkeypatch.setitem(
-        qm.FILES, qm.CUSTOM, {k: (len(v), _sha(v)) for k, v in files_custom.items()}
-    )
-    default_snapshot = _make_shared_snapshot(default_hub, qm.BASE, files_base)
-    custom_hub = tmp_path / "custom_hf_cache" / "hub"
-    custom_snapshot = _make_shared_snapshot(custom_hub, qm.CUSTOM, files_custom)
-    monkeypatch.setenv("HF_HUB_CACHE", str(custom_hub))
-    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(custom_hub))
-
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    runtime = data_d / "tts_runtime"
-    paths, undo = storage_policy.apply_storage_environment(data_d, app_root=install_d)
-    try:
-        assert paths.temp_dir.is_dir()
-        assert os.environ["HF_HUB_CACHE"].startswith(str(data_d))
-        assert os.environ["XDG_CACHE_HOME"].startswith(str(data_d))
-        roots = os.environ.get("OPENVTS_INHERITED_HF_ROOTS", "")
-        assert str(default_hub) in roots
-        assert str(custom_hub) in roots
-        assert qm.find_model(runtime, qm.BASE) == default_snapshot
-        assert qm.find_model(runtime, qm.CUSTOM) == custom_snapshot
-        monkeypatch.setattr(
-            qm.dl,
-            "_download_with_retry",
-            lambda *_a, **_k: pytest.fail("legacy shared cache must be reused offline"),
-        )
-        progress: list[tuple[int, str]] = []
-        qm.download_models(
-            runtime,
-            (qm.BASE, qm.CUSTOM),
-            "",
-            threading.Event(),
-            lambda pct, msg: progress.append((pct, msg)),
-        )
-    finally:
-        storage_policy.restore_environment(undo)
-    for repo, files, snapshot in (
-        (qm.BASE, files_base, default_snapshot),
-        (qm.CUSTOM, files_custom, custom_snapshot),
-    ):
-        target = qm._target(runtime, repo)
-        for name, data in files.items():
-            assert (target / name).read_bytes() == data
-            assert (snapshot / name).read_bytes() == data
-    assert any("共享缓存" in msg for _pct, msg in progress)
-
-
-def test_startup_migration_plans_and_imports_shared_qwen_snapshot(tmp_path: Path) -> None:
-    fake_home = tmp_path / "fake_home"
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    monkeypatch.setenv("HOME", str(fake_home))
-    try:
-        hub = fake_home / ".cache" / "huggingface" / "hub"
-        files = {"model.safetensors": b"shared-qwen-import", "config.json": b"cfg"}
-        monkeypatch.setitem(
-            qm.FILES, qm.BASE, {k: (len(v), _sha(v)) for k, v in files.items()}
-        )
-        monkeypatch.setitem(qm.FILES, qm.CUSTOM, {"model.safetensors": (999, "0" * 64)})
-        snapshot = _make_shared_snapshot(hub, qm.BASE, files)
-        install_d = tmp_path / "D_install"
-        data_d = install_d / "data"
-        report = storage_migration.migrate_storage(
-            data_d, app_root=install_d, cleanup_stale_temp=False
-        )
-        assert report["status"] == "ok", report
-        shared_items = [i for i in report["items"] if i.get("kind") == "shared_model"]
-        assert len(shared_items) == 1 and shared_items[0]["status"] == "migrated"
-        target = data_d / "tts_runtime" / "models" / qm.BASE.split("/")[-1]
-        for name, data in files.items():
-            assert (target / name).read_bytes() == data
-            assert (snapshot / name).read_bytes() == data
-    finally:
-        monkeypatch.undo()
-
 
 def test_shared_shape_and_ready_marker_never_authorize_deleting_source(tmp_path: Path) -> None:
     shared = tmp_path / "SharedModels" / "data" / "tts_runtime"
@@ -1513,44 +1299,6 @@ def test_shared_shape_and_ready_marker_never_authorize_deleting_source(tmp_path:
     # No recursive cleanup happened on either old or new root.
     assert report["summary"]["freed_bytes"] == 0
 
-
-def test_venv_migration_never_executes_copied_python_or_sitecustomize(tmp_path: Path) -> None:
-    legacy = _make_legacy_install(tmp_path)
-    old_venv = legacy["tts"] / "qwen_tts_venv"
-    created = subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(old_venv)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    if created.returncode != 0:
-        pytest.skip(f"cannot create test venv: {created.stderr}")
-    marker = tmp_path / "sitecustomize_executed.txt"
-    hook = _venv_site_packages(old_venv) / "sitecustomize.py"
-    hook.parent.mkdir(parents=True, exist_ok=True)
-    hook.write_text(
-        "from pathlib import Path\n"
-        f"Path({str(marker)!r}).write_text('executed', encoding='utf-8')\n",
-        encoding="utf-8",
-    )
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    config = _write_config(
-        data_d,
-        tts=str(legacy["tts"]),
-        stt=str(data_d / "models" / "stt"),
-        qwen_venv="",
-    )
-    report = storage_migration.migrate_storage(
-        data_d, app_root=install_d, cleanup_stale_temp=False
-    )
-    assert report["status"] == "ok", report
-    assert not marker.exists(), "migration executed copied Python/sitecustomize code"
-    nested = next(i for i in report["items"] if i.get("kind") == "qwen_venv")
-    assert nested["status"] == "kept_incompatible"
-    assert _venv_python(old_venv).is_file()
-    loaded = yaml.safe_load(config.read_text(encoding="utf-8"))
-    assert Path(loaded["audio"]["tts_qwen_venv_dir"]) == old_venv
 
 
 def test_failed_migration_blocks_startup_install_commands_and_explains_target(
@@ -1644,10 +1392,6 @@ def test_storage_operation_lock_mutual_exclusion_for_cleanup_and_downloaders(
                 },
                 data_dir / "runtime" / "updates",
             )
-        runtime = data_dir / "tts_runtime"
-        runtime.mkdir(parents=True, exist_ok=True)
-        with pytest.raises(qm.dl.ModelDownloadError, match="正在进行"):
-            qm.download_models(runtime, (qm.BASE,), "", threading.Event(), lambda *_: None)
     finally:
         storage_policy.release_operation_lock(data_dir, token)
     cleaned = storage_policy.cleanup_storage(data_dir, app_root=tmp_path / "D_install")
@@ -1934,7 +1678,7 @@ def test_csharp_and_installer_repair_contracts_compile_isolated(tmp_path: Path) 
     (src / "runtime" / "app").mkdir(parents=True)
     (src / "skills" / "openvts-live").mkdir(parents=True)
     (src / "data").mkdir(parents=True)
-    (src / "OpenVTS-Live.exe").write_bytes(b"MZ" + b"\x00" * 512)
+    (src / "NakaLive.exe").write_bytes(b"MZ" + b"\x00" * 512)
     (src / "runtime" / "app" / "launch_app.py").write_text("print(1)\n", encoding="utf-8")
     (src / "runtime" / "app" / "bootstrap_portable.ps1").write_text("# stub\n", encoding="utf-8")
     (src / "runtime" / "app" / "storage_common.ps1").write_text("# stub\n", encoding="utf-8")
@@ -2218,65 +1962,6 @@ def test_reclaim_requires_trusted_handoff_not_just_editable_config(tmp_path: Pat
     assert (legacy["root"] / "runtime" / "app" / "launch_app.py").is_file()
 
 
-def test_reclaim_nested_qwen_venv_after_full_target_manifest_verification(
-    tmp_path: Path,
-) -> None:
-    legacy = _make_legacy_install(tmp_path)
-    _write_full_old_config(legacy)
-    _make_program_install(legacy["root"], version="0.7.2")
-    old_venv = legacy["tts"] / "qwen_tts_venv"
-    created = subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(old_venv)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
-    assert created.returncode == 0, created.stdout + created.stderr
-    package_file = _venv_site_packages(old_venv) / "openvts_probe.py"
-    package_file.parent.mkdir(parents=True, exist_ok=True)
-    package_file.write_text("VALUE = 1\n", encoding="utf-8")
-    old_root_note = legacy["tts"] / "user-notes.txt"
-    old_root_note.write_text("keep-old-model-note", encoding="utf-8")
-    old_venv_note = old_venv / "user-notes.txt"
-    old_venv_note.write_text("keep-old-venv-note", encoding="utf-8")
-    old_config = legacy["data"] / "config.yaml"
-    old_config.write_text(
-        old_config.read_text(encoding="utf-8").replace(
-            '  tts_qwen_venv_dir: ""',
-            f"  tts_qwen_venv_dir: {json.dumps(str(old_venv))}",
-        ),
-        encoding="utf-8",
-    )
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    _make_program_install(install_d, version="0.8.0")
-    _write_handoff(data_d, install_dir=legacy["root"], legacy_data=legacy["data"])
-    report = storage_migration.migrate_storage(
-        data_d, app_root=install_d, cleanup_stale_temp=False
-    )
-    assert report["status"] == "ok", report
-    nested = next(
-        item
-        for item in report["items"]
-        if item.get("kind") == "qwen_venv" and item.get("status") == "migrated"
-    )
-    assert nested["target_manifest"]
-    assert report["reclaim"]["freed_bytes"] > 0
-    assert not (legacy["tts"] / "checkpoints" / "converter" / "checkpoint.pth").exists()
-    assert not _venv_python(old_venv).exists()
-    assert not _venv_python(old_venv).is_symlink()
-    assert old_root_note.read_text(encoding="utf-8") == "keep-old-model-note"
-    assert old_venv_note.read_text(encoding="utf-8") == "keep-old-venv-note"
-    new_venv = data_d / "tts_runtime" / "qwen_tts_venv"
-    new_probe = _venv_site_packages(new_venv) / "openvts_probe.py"
-    assert not new_probe.is_symlink()
-    assert new_probe.read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert (new_venv / "user-notes.txt").read_text(encoding="utf-8") == "keep-old-venv-note"
-    loaded = yaml.safe_load((data_d / "config.yaml").read_text(encoding="utf-8"))
-    assert Path(loaded["audio"]["tts_qwen_venv_dir"]) == new_venv
-
 
 def test_reclaim_fails_closed_for_active_process_shared_ref_or_failed_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2534,75 +2219,6 @@ def test_hf_symlink_escape_or_directory_link_aborts_without_switch(tmp_path: Pat
     assert config2.read_text(encoding="utf-8") == before2
     assert (outside / "secret.bin").read_bytes() == b"outside-secret"
 
-
-def test_shared_qwen_symlink_snapshot_imports_with_full_sha_including_large_weight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake_home = tmp_path / "fake_home_symlink"
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
-    monkeypatch.setenv("HOME", str(fake_home))
-    large = b"A" * (9 * 1024 * 1024)
-    small = b'{"model_type":"qwen3_tts","tts_model_type":"base"}'
-    files = {"model.safetensors": large, "config.json": small}
-    monkeypatch.setitem(
-        qm.FILES,
-        qm.BASE,
-        {name: (len(data), _sha(data)) for name, data in files.items()},
-    )
-    hub = fake_home / ".cache" / "huggingface" / "hub"
-    repo_dir = hub / ("models--" + qm.BASE.replace("/", "--"))
-    blob = repo_dir / "blobs" / _sha(large)
-    blob.parent.mkdir(parents=True)
-    blob.write_bytes(large)
-    snapshot = repo_dir / "snapshots" / qm.REVISIONS[qm.BASE]
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_bytes(small)
-    if not _make_file_symlink(
-        snapshot / "model.safetensors", Path(os.path.relpath(blob, snapshot))
-    ):
-        pytest.skip("cannot create file symlink on this host")
-    install_d = tmp_path / "D_install"
-    data_d = install_d / "data"
-    report = storage_migration.migrate_storage(
-        data_d, app_root=install_d, cleanup_stale_temp=False
-    )
-    assert report["status"] == "ok", report
-    shared = next(i for i in report["items"] if i.get("kind") == "shared_model")
-    assert shared["status"] == "migrated"
-    runtime = data_d / "tts_runtime"
-    target = qm._target(runtime, qm.BASE)
-    assert (target / "model.safetensors").read_bytes() == large
-    assert not (target / "model.safetensors").is_symlink()
-    shutil.rmtree(fake_home)
-    assert hashlib.sha256((target / "model.safetensors").read_bytes()).hexdigest() == _sha(large)
-    assert qm.find_model(runtime, qm.BASE) == target
-
-    # Same-size corrupted large blob must be rejected by full pinned SHA verification.
-    corrupt_home = tmp_path / "fake_home_corrupt"
-    monkeypatch.setenv("USERPROFILE", str(corrupt_home))
-    monkeypatch.setenv("HOME", str(corrupt_home))
-    corrupt_hub = corrupt_home / ".cache" / "huggingface" / "hub"
-    corrupt_repo = corrupt_hub / ("models--" + qm.BASE.replace("/", "--"))
-    blob2 = corrupt_repo / "blobs" / _sha(b"B" * len(large))
-    blob2.parent.mkdir(parents=True)
-    blob2.write_bytes(b"B" * len(large))
-    snap2 = corrupt_repo / "snapshots" / qm.REVISIONS[qm.BASE]
-    snap2.mkdir(parents=True)
-    (snap2 / "config.json").write_bytes(small)
-    assert _make_file_symlink(
-        snap2 / "model.safetensors", Path(os.path.relpath(blob2, snap2))
-    )
-    install2 = tmp_path / "D_install_corrupt"
-    data2 = install2 / "data"
-    report2 = storage_migration.migrate_storage(
-        data2, app_root=install2, cleanup_stale_temp=False
-    )
-    assert report2["status"] == "partial"
-    bad_item = next(i for i in report2["items"] if i.get("kind") == "shared_model")
-    assert bad_item["status"] == "verification_failed"
-    target2 = qm._target(data2 / "tts_runtime", qm.BASE)
-    assert not (target2 / "model.safetensors").exists()
-    assert blob2.read_bytes() == b"B" * len(large)
 
 
 def test_storage_report_is_strictly_read_only_zero_writes(
@@ -3548,10 +3164,6 @@ def _make_uninstall_cleanup_fixture(tmp_path: Path) -> dict[str, Path]:
         (snapshot / "model.bin").write_bytes(b"hf-downloaded")
     (tts / "nltk_data" / "corpora").mkdir(parents=True, exist_ok=True)
     (tts / "nltk_data" / "corpora" / "cmudict.zip").write_bytes(b"nltk-downloaded")
-    venv_python = tts / "qwen_tts_venv" / "Scripts" / "python.exe"
-    venv_python.parent.mkdir(parents=True, exist_ok=True)
-    venv_python.write_bytes(b"venv-python")
-    (tts / "qwen_tts_venv" / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
     stt.mkdir(parents=True, exist_ok=True)
     (stt / "model.int8.onnx").write_bytes(b"stt-downloaded")
     (stt / "tokens.txt").write_text("tokens", encoding="utf-8")
@@ -3575,9 +3187,6 @@ def _make_uninstall_cleanup_fixture(tmp_path: Path) -> dict[str, Path]:
         "tts_checkpoint_image": tts / "checkpoints" / "user-diagram.png",
         "tts_checkpoint_bak": tts / "checkpoints" / "checkpoint.pth.bak",
         "tts_checkpoint_log": tts / "checkpoints" / "debug.log",
-        "venv_note": tts / "qwen_tts_venv" / "user-notes.txt",
-        "venv_important": tts / "qwen_tts_venv" / "Lib" / "site-packages" / "important",
-        "venv_bak": tts / "qwen_tts_venv" / "Scripts" / "tool.bak",
         "stt_note": stt / "user-notes.txt",
         "pip_note": cache_pip / "user-notes.txt",
         "pip_important": cache_pip / "important",
@@ -3608,7 +3217,6 @@ def _make_uninstall_cleanup_fixture(tmp_path: Path) -> dict[str, Path]:
         "checkpoint": checkpoint,
         "qwen_model": qwen_model,
         "blob": blob,
-        "venv_python": venv_python,
         "cache_pip": cache_pip,
         "temp": data_dir / "temp",
         "updates": updates,
@@ -3632,7 +3240,7 @@ def test_uninstall_cleanup_python_only_removes_app_downloads_and_preserves_users
     )
     assert report["status"] == "ok", report
     assert report["freed_bytes"] > 0 and report["removed_files"] > 0
-    for key in ("checkpoint", "qwen_model", "blob", "venv_python"):
+    for key in ("checkpoint", "qwen_model", "blob"):
         assert not fixture[key].exists(), key
     assert not (fixture["stt"] / "model.int8.onnx").exists()
     assert not (fixture["stt"] / "tokens.txt").exists()
@@ -3647,9 +3255,6 @@ def test_uninstall_cleanup_python_only_removes_app_downloads_and_preserves_users
         "tts_checkpoint_image",
         "tts_checkpoint_bak",
         "tts_checkpoint_log",
-        "venv_note",
-        "venv_important",
-        "venv_bak",
         "stt_note",
         "pip_note",
         "pip_important",
@@ -3696,6 +3301,87 @@ def test_uninstall_cleanup_python_only_removes_app_downloads_and_preserves_users
     assert not (tmp_path / "missing").exists()
 
 
+def test_gpt_sovits_only_handoff_migrates_weights_and_part_without_reclaim(
+    tmp_path: Path,
+) -> None:
+    legacy_root = tmp_path / "C_old_078" / "OpenVTS-Live"
+    legacy_data = legacy_root / "data"
+    legacy_tts = legacy_data / "tts_runtime"
+    gsv_weights = legacy_tts / "gpt_sovits_v2proplus" / "weights"
+    gsv_weights.mkdir(parents=True)
+    ckpt_bytes = b"gsv-s1v3-weights"
+    part_bytes = b"gsv-partial-download"
+    (gsv_weights / "s1v3.ckpt").write_bytes(ckpt_bytes)
+    (gsv_weights / "s2Gv2ProPlus.pth.part").write_bytes(part_bytes)
+    (legacy_root / "OpenVTS-Live.exe").write_bytes(b"MZ-078")
+    _write_config(
+        legacy_data,
+        tts=str(legacy_tts),
+        stt=str(legacy_data / "models" / "stt"),
+    )
+
+    install_d = tmp_path / "D_install"
+    data_d = install_d / "data"
+    _write_handoff(data_d, install_dir=legacy_root, legacy_data=legacy_data)
+
+    report = storage_migration.migrate_storage(
+        data_d, app_root=install_d, cleanup_stale_temp=False
+    )
+    assert report["status"] == "ok", report
+    assert not report["blockers"] and not report["blocked"]
+    tts_item = next(
+        item for item in report["items"] if item.get("key") == "tts_runtime_dir"
+    )
+    assert tts_item["status"] == "migrated"
+
+    new_weights = data_d / "tts_runtime" / "gpt_sovits_v2proplus" / "weights"
+    assert (new_weights / "s1v3.ckpt").read_bytes() == ckpt_bytes
+    assert (new_weights / "s2Gv2ProPlus.pth.part").read_bytes() == part_bytes
+
+    loaded = yaml.safe_load((data_d / "config.yaml").read_text(encoding="utf-8"))
+    assert Path(loaded["audio"]["tts_runtime_dir"]) == data_d / "tts_runtime"
+    # Deletion scope is not expanded: gpt_sovits_v2proplus files stay in the old root.
+    assert (gsv_weights / "s1v3.ckpt").read_bytes() == ckpt_bytes
+    assert (gsv_weights / "s2Gv2ProPlus.pth.part").read_bytes() == part_bytes
+
+    # Second startup is idempotent.
+    second = storage_migration.migrate_storage(
+        data_d, app_root=install_d, cleanup_stale_temp=False
+    )
+    assert second["status"] == "noop", second
+    assert not second["blockers"]
+
+
+def test_external_custom_gpt_sovits_dir_is_preserved_not_migrated(
+    tmp_path: Path,
+) -> None:
+    install_d = tmp_path / "D_install"
+    data_d = install_d / "data"
+    custom_tts = tmp_path / "D_custom" / "my_gsv_models"
+    gsv_weights = custom_tts / "gpt_sovits_v2proplus" / "weights"
+    gsv_weights.mkdir(parents=True)
+    (gsv_weights / "s1v3.ckpt").write_bytes(b"custom-gsv-weights")
+    (gsv_weights / "s2Gv2ProPlus.pth.part").write_bytes(b"custom-gsv-part")
+    config = _write_config(
+        data_d,
+        tts=str(custom_tts),
+        stt=str(data_d / "models" / "stt"),
+    )
+    before = config.read_text(encoding="utf-8")
+
+    report = storage_migration.migrate_storage(
+        data_d, app_root=install_d, cleanup_stale_temp=False
+    )
+    assert report["status"] == "noop", report
+    assert not report["blockers"]
+    assert report["items"][0]["key"] == "tts_runtime_dir"
+    assert report["items"][0]["status"] == "kept_custom"
+    assert config.read_text(encoding="utf-8") == before
+    assert not (data_d / "tts_runtime" / "gpt_sovits_v2proplus").exists()
+    assert (gsv_weights / "s1v3.ckpt").read_bytes() == b"custom-gsv-weights"
+    assert (gsv_weights / "s2Gv2ProPlus.pth.part").read_bytes() == b"custom-gsv-part"
+
+
 def test_uninstall_cleanup_powershell_fallback_sandboxed(tmp_path: Path) -> None:
     ps_exe = _find_powershell()
     assert ps_exe is not None
@@ -3726,7 +3412,6 @@ def test_uninstall_cleanup_powershell_fallback_sandboxed(tmp_path: Path) -> None
     assert not (data_dir / "runtime" / "storage_operation.lock").exists()
     assert not fixture["checkpoint"].exists()
     assert not fixture["qwen_model"].exists()
-    assert not fixture["venv_python"].exists()
     assert not (fixture["stt"] / "model.int8.onnx").exists()
     assert not (fixture["cache_pip"] / "old.whl").exists()
     for key in (
@@ -3735,9 +3420,6 @@ def test_uninstall_cleanup_powershell_fallback_sandboxed(tmp_path: Path) -> None
         "tts_model_important",
         "tts_checkpoint_bak",
         "tts_checkpoint_log",
-        "venv_note",
-        "venv_important",
-        "venv_bak",
         "stt_note",
         "pip_note",
         "pip_important",
@@ -4272,7 +3954,7 @@ def _make_release_fixture(
     (root / "runtime" / "assets").mkdir(parents=True, exist_ok=True)
     (root / "skills" / "openvts-live").mkdir(parents=True, exist_ok=True)
     (root / "data").mkdir(exist_ok=True)
-    (root / "OpenVTS-Live.exe").write_bytes(f"MZ-{version}".encode())
+    (root / "NakaLive.exe").write_bytes(f"MZ-{version}".encode())
     (root / "runtime" / "app" / "launch_app.py").write_text(
         f"print('launch {version}')\n", encoding="utf-8"
     )
@@ -4281,7 +3963,7 @@ def _make_release_fixture(
         root / "runtime" / "app" / "storage_common.ps1",
     )
     (root / "runtime" / "app" / "release_manifest.json").write_text(
-        json.dumps({"name": "OpenVTS-Live", "version": version, "layout": "packaged"}),
+        json.dumps({"name": "NakaLive", "version": version, "layout": "packaged"}),
         encoding="utf-8",
     )
     wheel_name = f"openvts_live-{version}-py3-none-any.whl"
@@ -4375,6 +4057,11 @@ def test_powershell_upgrade_merge_manifest_conflicts_and_lite_preservation(
     voice_file = old_root / "data" / "voices" / "keep.wav"
     voice_file.parent.mkdir(parents=True)
     voice_file.write_bytes(b"user-voice")
+    legacy_exe_kept = old_root / "OpenVTS-Live.exe"
+    legacy_exe_kept.write_bytes(b"legacy-exe-do-not-delete")
+    legacy_engine_kept = old_root / "data" / "tts_runtime" / "old_engine.bin"
+    legacy_engine_kept.parent.mkdir(parents=True, exist_ok=True)
+    legacy_engine_kept.write_bytes(b"legacy-engine-weights")
     new_full = _make_release_fixture(
         tmp_path / "full_new" / "OpenVTS-Live",
         "0.9.0",
@@ -4409,6 +4096,8 @@ def test_powershell_upgrade_merge_manifest_conflicts_and_lite_preservation(
     assert custom_asset.read_text(encoding="utf-8") == "custom asset keep"
     assert python_user.read_text(encoding="utf-8") == "python user file"
     assert voice_file.read_bytes() == b"user-voice"
+    assert legacy_exe_kept.read_bytes() == b"legacy-exe-do-not-delete"
+    assert legacy_engine_kept.read_bytes() == b"legacy-engine-weights"
     backup = _latest_upgrade_backup(old_root)
     backup_files = backup / "files"
     assert (backup / "RESTORE.txt").is_file()
@@ -4423,7 +4112,7 @@ def test_powershell_upgrade_merge_manifest_conflicts_and_lite_preservation(
     ) == "user modified old official\n"
     assert not (backup_files / "runtime" / "app" / "stale_old.py").exists()
     assert not (backup_files / "runtime" / "app" / "openvts_live-0.8.0-py3-none-any.whl").exists()
-    assert not (backup_files / "OpenVTS-Live.exe").exists()
+    assert not (backup_files / "NakaLive.exe").exists()
     assert not list(old_root.rglob(".openvts-upgrade-*"))
     target_manifest = json.loads(
         (old_root / "runtime" / "app" / "release_files.json").read_text(encoding="utf-8")
@@ -4480,7 +4169,7 @@ def test_powershell_upgrade_merge_manifest_conflicts_and_lite_preservation(
     assert (old_lite / "skills/openvts-live/SKILL.md").read_text(encoding="utf-8") == (
         "# skill 0.9.0\n"
     )
-    assert (old_lite / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (old_lite / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     assert custom_skill.exists()  # unrelated full fixture untouched
     backups_root = old_lite / "data" / "runtime" / "upgrade-backups"
     assert not [path for path in backups_root.glob("upgrade-*") if path.is_dir()]
@@ -4628,7 +4317,7 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
     old_root = _make_release_fixture(
         tmp_path / "exe_old" / "OpenVTS-Live", "0.8.0", include_runtime_python=True
     )
-    old_exe = old_root / "OpenVTS-Live.exe"
+    old_exe = old_root / "NakaLive.exe"
     old_exe.write_bytes(b"MZ-user-modified-exe")
     new_src = _make_release_fixture(
         tmp_path / "exe_new" / "OpenVTS-Live", "0.9.0", include_runtime_python=True
@@ -4647,10 +4336,10 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
     assert old_exe.read_bytes() == b"MZ-0.9.0"
     assert flag.is_file()
     backup = _latest_upgrade_backup(old_root)
-    assert (backup / "files" / "OpenVTS-Live.exe").read_bytes() == b"MZ-user-modified-exe"
+    assert (backup / "files" / "NakaLive.exe").read_bytes() == b"MZ-user-modified-exe"
     restore = (backup / "RESTORE.txt").read_text(encoding="utf-8")
-    assert "OpenVTS-Live.exe" in restore
-    assert "files\\OpenVTS-Live.exe" in restore
+    assert "NakaLive.exe" in restore
+    assert "files\\NakaLive.exe" in restore
 
     # Re-running with the now-identical entry must not create another backup.
     retried = _run_storage_common_ps(tmp_path, args)
@@ -4670,7 +4359,7 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
         include_runtime_python=False,
         include_manifest=False,
     )
-    old_nm_exe = old_no_manifest / "OpenVTS-Live.exe"
+    old_nm_exe = old_no_manifest / "NakaLive.exe"
     assert old_nm_exe.read_bytes() == b"MZ-0.8.0"
     new_lite = _make_release_fixture(
         tmp_path / "exe_new_lite" / "OpenVTS-Live",
@@ -4708,7 +4397,7 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
         ],
     )
     assert merged_official.returncode == 0, merged_official.stdout + merged_official.stderr
-    assert (old_official / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (old_official / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     official_backups = old_official / "data" / "runtime" / "upgrade-backups"
     assert not [path for path in official_backups.glob("upgrade-*") if path.is_dir()]
     assert not list(old_official.rglob(".openvts-upgrade-*"))
@@ -4722,7 +4411,7 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
     )
     legacy_manifest_path = legacy_manifest_root / "runtime" / "app" / "release_files.json"
     legacy_manifest = json.loads(legacy_manifest_path.read_text(encoding="utf-8"))
-    legacy_manifest["files"].pop("OpenVTS-Live.exe", None)
+    legacy_manifest["files"].pop("NakaLive.exe", None)
     legacy_manifest_path.write_text(json.dumps(legacy_manifest), encoding="utf-8")
     legacy_merged = _run_storage_common_ps(
         tmp_path,
@@ -4734,14 +4423,14 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
         ],
     )
     assert legacy_merged.returncode == 0, legacy_merged.stdout + legacy_merged.stderr
-    assert (legacy_manifest_root / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (legacy_manifest_root / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     legacy_backups = legacy_manifest_root / "data" / "runtime" / "upgrade-backups"
     assert not [path for path in legacy_backups.glob("upgrade-*") if path.is_dir()]
 
-    # An unrelated directory with a non-install OpenVTS-Live.exe is still protected.
+    # An unrelated directory with a non-install NakaLive.exe is still protected.
     stray_root = tmp_path / "stray_target" / "OpenVTS-Live"
     stray_root.mkdir(parents=True)
-    stray_exe = stray_root / "OpenVTS-Live.exe"
+    stray_exe = stray_root / "NakaLive.exe"
     stray_exe.write_bytes(b"MZ-unrelated-custom-entry")
     stray_merged = _run_storage_common_ps(
         tmp_path,
@@ -4756,7 +4445,7 @@ def test_powershell_upgrade_merge_protects_entry_exe_and_skips_identical(
     assert stray_exe.read_bytes() == b"MZ-0.9.0"
     stray_backup = _latest_upgrade_backup(stray_root)
     assert (
-        stray_backup / "files" / "OpenVTS-Live.exe"
+        stray_backup / "files" / "NakaLive.exe"
     ).read_bytes() == b"MZ-unrelated-custom-entry"
 
 
@@ -4790,7 +4479,7 @@ def test_powershell_upgrade_merge_repeated_normal_upgrades_accumulate_no_backups
             ],
         )
         assert merged.returncode == 0, merged.stdout + merged.stderr
-        assert (install_root / "OpenVTS-Live.exe").read_bytes() == f"MZ-{version}".encode()
+        assert (install_root / "NakaLive.exe").read_bytes() == f"MZ-{version}".encode()
         assert (install_root / "runtime/app/launch_app.py").read_text(
             encoding="utf-8"
         ) == f"print('launch {version}')\n"
@@ -4805,7 +4494,7 @@ def test_powershell_upgrade_merge_repeated_normal_upgrades_accumulate_no_backups
         (install_root / "runtime/app/release_files.json").read_text(encoding="utf-8")
     )
     assert manifest["version"] == "1.1.0"
-    assert "OpenVTS-Live.exe" in manifest["files"]
+    assert "NakaLive.exe" in manifest["files"]
 
 
 def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retries(
@@ -4814,7 +4503,7 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
     old_root = _make_release_fixture(
         tmp_path / "exe_fail_old" / "OpenVTS-Live", "0.8.0", include_runtime_python=True
     )
-    old_exe = old_root / "OpenVTS-Live.exe"
+    old_exe = old_root / "NakaLive.exe"
     old_exe.write_bytes(b"MZ-custom-exe-before-failure")
     new_src = _make_release_fixture(
         tmp_path / "exe_fail_new" / "OpenVTS-Live", "0.9.0", include_runtime_python=True
@@ -4830,7 +4519,7 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         assert failed.returncode == 1, failed.stdout + failed.stderr
         assert old_exe.read_bytes() == b"MZ-custom-exe-before-failure"
         backup = _latest_upgrade_backup(old_root)
-        saved_exe = backup / "files" / "OpenVTS-Live.exe"
+        saved_exe = backup / "files" / "NakaLive.exe"
         assert saved_exe.read_bytes() == b"MZ-custom-exe-before-failure"
         assert (backup / "RESTORE.txt").is_file()
         assert not list(old_root.rglob(".openvts-upgrade-*"))
@@ -4846,7 +4535,7 @@ def test_powershell_upgrade_merge_entry_replace_failure_keeps_original_and_retri
         "0.8.0",
         include_runtime_python=True,
     )
-    official_exe = official_root / "OpenVTS-Live.exe"
+    official_exe = official_root / "NakaLive.exe"
     official_src = _make_release_fixture(
         tmp_path / "exe_fail_official_new" / "OpenVTS-Live",
         "0.9.0",
@@ -4932,7 +4621,7 @@ def test_powershell_upgrade_merge_directory_file_conflicts_backed_up(tmp_path: P
     assert (
         backup_files / "runtime/app/new_feature.py/keep.txt"
     ).read_text(encoding="utf-8") == "user dir data"
-    assert not (backup_files / "OpenVTS-Live.exe").exists()
+    assert not (backup_files / "NakaLive.exe").exists()
     restore = (backup_files.parent / "RESTORE.txt").read_text(encoding="utf-8")
     for rel in ("runtime/app/user-slot", "runtime/app/legacy-slot", "runtime/app/new_feature.py"):
         assert rel in restore
@@ -4942,13 +4631,13 @@ def test_powershell_upgrade_merge_directory_file_conflicts_backed_up(tmp_path: P
     assert "runtime/app/new_feature.py" in manifest["files"]
     assert not list(old_root.rglob(".openvts-upgrade-*"))
 
-    # Reverse root-entry conflict: a directory named OpenVTS-Live.exe becomes a file.
+    # Reverse root-entry conflict: a directory named NakaLive.exe becomes a file.
     exe_dir_old = _make_release_fixture(
         tmp_path / "dir_conflict_exe_old" / "OpenVTS-Live",
         "0.8.0",
         include_runtime_python=False,
     )
-    exe_path = exe_dir_old / "OpenVTS-Live.exe"
+    exe_path = exe_dir_old / "NakaLive.exe"
     exe_path.unlink()
     exe_path.mkdir()
     (exe_path / "keep.txt").write_text("old exe dir data", encoding="utf-8")
@@ -4971,9 +4660,9 @@ def test_powershell_upgrade_merge_directory_file_conflicts_backed_up(tmp_path: P
     assert exe_path.read_bytes() == b"MZ-0.9.0"
     exe_backup = _latest_upgrade_backup(exe_dir_old)
     assert (
-        exe_backup / "files" / "OpenVTS-Live.exe" / "keep.txt"
+        exe_backup / "files" / "NakaLive.exe" / "keep.txt"
     ).read_text(encoding="utf-8") == "old exe dir data"
-    assert "OpenVTS-Live.exe" in (exe_backup / "RESTORE.txt").read_text(encoding="utf-8")
+    assert "NakaLive.exe" in (exe_backup / "RESTORE.txt").read_text(encoding="utf-8")
 
 
 def test_powershell_upgrade_merge_backup_failure_before_modification_reports_path(
@@ -5006,12 +4695,12 @@ def test_powershell_upgrade_merge_backup_failure_before_modification_reports_pat
         ) == "print('user launch before failure')\n"
         assert locked_slot.is_file()
         assert locked_slot.read_text(encoding="utf-8") == "locked slot file"
-        assert (old_root / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.8.0"
+        assert (old_root / "NakaLive.exe").read_bytes() == b"MZ-0.8.0"
         assert not list(old_root.rglob(".openvts-upgrade-*"))
         backup = _latest_upgrade_backup(old_root)
         saved_launcher = backup / "files" / "runtime" / "app" / "launch_app.py"
         assert saved_launcher.read_text(encoding="utf-8") == "print('user launch before failure')\n"
-        assert not (backup / "files" / "OpenVTS-Live.exe").exists()
+        assert not (backup / "files" / "NakaLive.exe").exists()
         failed_backup_slot = backup / "files" / "runtime" / "app" / "locked-slot"
         if failed_backup_slot.exists():
             # POSIX PowerShell may leave a copy behind after a failed move; the
@@ -5050,12 +4739,12 @@ def test_powershell_upgrade_merge_rejects_entry_junction(tmp_path: Path) -> None
         "0.8.0",
         include_runtime_python=False,
     )
-    (old_root / "OpenVTS-Live.exe").unlink()
+    (old_root / "NakaLive.exe").unlink()
     external = tmp_path / "external_entry"
     external.mkdir()
     sentinel = external / "keep.bin"
     sentinel.write_bytes(b"external entry data")
-    if not _make_junction(old_root / "OpenVTS-Live.exe", external):
+    if not _make_junction(old_root / "NakaLive.exe", external):
         pytest.skip("cannot create directory junction on this host")
     new_src = _make_release_fixture(
         tmp_path / "entry_junction_new" / "OpenVTS-Live",
@@ -5194,6 +4883,7 @@ def _run_upgrade_nsis_probe(
         '!include "LogicLib.nsh"',
         '!include "FileFunc.nsh"',
         "!insertmacro GetParent",
+        '!define PRODUCT_EXE_NAME "NakaLive.exe"',
         "Var UpgradeStageDir",
         path_check,
         upgrade_macro,
@@ -5246,7 +4936,7 @@ def test_nsis_upgrade_probe_actual_full_lite_conflicts_and_junction(tmp_path: Pa
         include_runtime_python=True,
         extra_files={"runtime/app/stale_old.py": "old stale official"},
     )
-    (full_old / "OpenVTS-Live.exe").write_bytes(b"MZ-probe-user-exe-full")
+    (full_old / "NakaLive.exe").write_bytes(b"MZ-probe-user-exe-full")
     (full_old / "runtime" / "app" / "launch_app.py").write_text(
         "print('probe user modified')\n", encoding="utf-8"
     )
@@ -5283,14 +4973,14 @@ def test_nsis_upgrade_probe_actual_full_lite_conflicts_and_junction(tmp_path: Pa
     assert custom_skill.read_text(encoding="utf-8") == "custom skill keep"
     assert custom_python.read_text(encoding="utf-8") == "python user keep"
     assert voice.read_bytes() == b"voice"
-    assert (full_old / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (full_old / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     assert not list(full_old.glob("*.ovtsstage"))
     backup = _latest_upgrade_backup(full_old)
     assert (backup / "files" / "runtime" / "app" / "launch_app.py").read_text(
         encoding="utf-8"
     ) == "print('probe user modified')\n"
-    assert (backup / "files" / "OpenVTS-Live.exe").read_bytes() == b"MZ-probe-user-exe-full"
-    assert "OpenVTS-Live.exe" in (backup / "RESTORE.txt").read_text(encoding="utf-8")
+    assert (backup / "files" / "NakaLive.exe").read_bytes() == b"MZ-probe-user-exe-full"
+    assert "NakaLive.exe" in (backup / "RESTORE.txt").read_text(encoding="utf-8")
     assert (backup / "RESTORE.txt").is_file()
 
     # Lite upgrade with old manifest-less content and prepared runtime/python.
@@ -5342,7 +5032,7 @@ def test_nsis_upgrade_probe_actual_full_lite_conflicts_and_junction(tmp_path: Pa
     assert (lite_old / "runtime/app/lite-feature.py").read_text(
         encoding="utf-8"
     ) == "lite feature file"
-    assert (lite_old / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (lite_old / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     assert (lite_old / "runtime/app/launch_app.py").read_text(encoding="utf-8") == (
         "print('launch 0.9.0')\n"
     )
@@ -5353,12 +5043,12 @@ def test_nsis_upgrade_probe_actual_full_lite_conflicts_and_junction(tmp_path: Pa
     assert (
         lite_backup / "files" / "runtime" / "app" / "lite-feature.py" / "keep.txt"
     ).read_text(encoding="utf-8") == "lite dir keep"
-    assert not (lite_backup / "files" / "OpenVTS-Live.exe").exists()
+    assert not (lite_backup / "files" / "NakaLive.exe").exists()
     assert not (lite_backup / "files" / "runtime" / "app" / "launch_app.py").exists()
     lite_restore = (lite_backup / "RESTORE.txt").read_text(encoding="utf-8")
     for rel in ("runtime/app/lite-slot", "runtime/app/lite-feature.py"):
         assert rel in lite_restore
-    assert "OpenVTS-Live.exe" not in lite_restore
+    assert "NakaLive.exe" not in lite_restore
     assert not list(lite_old.rglob(".openvts-upgrade-*"))
 
     # Junction in skills: helper preflight aborts before any change; external stays intact.
@@ -5406,7 +5096,7 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
         "0.8.0",
         include_runtime_python=True,
     )
-    (full_target / "OpenVTS-Live.exe").write_bytes(b"MZ-cross-user-exe")
+    (full_target / "NakaLive.exe").write_bytes(b"MZ-cross-user-exe")
     (full_target / "runtime" / "app" / "launch_app.py").write_text(
         "print('target modified')\n", encoding="utf-8"
     )
@@ -5449,7 +5139,7 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
     assert (full_target / "runtime" / "app" / "user-slot" / "newmod.py").read_text(
         encoding="utf-8"
     ) == "cross nested module"
-    assert (full_target / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (full_target / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     assert (full_target / "runtime" / "app" / "my_tool.py").read_text(
         encoding="utf-8"
     ) == "print('my tool')\n"
@@ -5462,7 +5152,7 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
     assert (backup / "files" / "runtime" / "app" / "launch_app.py").read_text(
         encoding="utf-8"
     ) == "print('target modified')\n"
-    assert (backup / "files" / "OpenVTS-Live.exe").read_bytes() == b"MZ-cross-user-exe"
+    assert (backup / "files" / "NakaLive.exe").read_bytes() == b"MZ-cross-user-exe"
     assert (backup / "files" / "runtime" / "app" / "user-slot").read_text(
         encoding="utf-8"
     ) == "cross user slot"
@@ -5470,12 +5160,12 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
         backup / "files" / "runtime" / "app" / "new_feature.py" / "keep.txt"
     ).read_text(encoding="utf-8") == "cross dir keep"
     restore = (backup / "RESTORE.txt").read_text(encoding="utf-8")
-    for rel in ("OpenVTS-Live.exe", "runtime/app/user-slot", "runtime/app/new_feature.py"):
+    for rel in ("NakaLive.exe", "runtime/app/user-slot", "runtime/app/new_feature.py"):
         assert rel in restore
     assert (old_source / "runtime" / "app" / "launch_app.py").read_text(
         encoding="utf-8"
     ) == "print('launch 0.8.0')\n"
-    assert (old_source / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.8.0"
+    assert (old_source / "NakaLive.exe").read_bytes() == b"MZ-0.8.0"
     assert (old_source / "runtime" / "app" / "openvts_live-0.8.0-py3-none-any.whl").is_file()
     assert old_source_voice.read_bytes() == b"old-source-voice"
 
@@ -5524,7 +5214,7 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
     assert (lite_target / "runtime" / "app" / "lite-slot" / "newmod.py").read_text(
         encoding="utf-8"
     ) == "lite target nested"
-    assert (lite_target / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (lite_target / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     assert (lite_target / "runtime/app/launch_app.py").read_text(encoding="utf-8") == (
         "print('launch 0.9.0')\n"
     )
@@ -5533,14 +5223,14 @@ def test_nsis_upgrade_probe_cross_drive_target_with_existing_content(tmp_path: P
         lite_backup / "files" / "runtime" / "app" / "openvts_live-0.8.0-py3-none-any.whl"
     ).exists()
     assert not (lite_backup / "files" / "runtime" / "app" / "launch_app.py").exists()
-    assert not (lite_backup / "files" / "OpenVTS-Live.exe").exists()
+    assert not (lite_backup / "files" / "NakaLive.exe").exists()
     assert (lite_backup / "files" / "runtime" / "app" / "lite-slot").read_text(
         encoding="utf-8"
     ) == "lite target slot"
     lite_restore = (lite_backup / "RESTORE.txt").read_text(encoding="utf-8")
     assert "runtime/app/lite-slot" in lite_restore
     assert "openvts_live-0.8.0-py3-none-any.whl" not in lite_restore
-    assert "OpenVTS-Live.exe" not in lite_restore
+    assert "NakaLive.exe" not in lite_restore
     assert not list(lite_target.rglob(".openvts-upgrade-*"))
 
 
@@ -5570,7 +5260,7 @@ def test_nsis_upgrade_probe_repeated_normal_upgrades_accumulate_no_backups(
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert marker.read_text(encoding="utf-8") == "OK"
-        assert (full_root / "OpenVTS-Live.exe").read_bytes() == f"MZ-{version}".encode()
+        assert (full_root / "NakaLive.exe").read_bytes() == f"MZ-{version}".encode()
         assert (full_root / "runtime/app/launch_app.py").read_text(
             encoding="utf-8"
         ) == f"print('launch {version}')\n"
@@ -5606,7 +5296,7 @@ def test_nsis_upgrade_probe_repeated_normal_upgrades_accumulate_no_backups(
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert marker.read_text(encoding="utf-8") == "OK"
-        assert (lite_root / "OpenVTS-Live.exe").read_bytes() == f"MZ-{version}".encode()
+        assert (lite_root / "NakaLive.exe").read_bytes() == f"MZ-{version}".encode()
         assert custom_tool.read_text(encoding="utf-8") == "keep custom tool"
         assert (lite_root / "runtime/python/prepared.exe").read_bytes() == b"prepared"
     lite_backups = lite_root / "data" / "runtime" / "upgrade-backups"
@@ -5643,7 +5333,7 @@ def test_nsis_upgrade_probe_backup_failure_then_retry_succeeds(tmp_path: Path) -
         assert locked.is_file()
         assert locked.read_text(encoding="utf-8") == "locked probe slot"
         assert not (old_root / "runtime" / "app" / "locked-slot" / "newmod.py").exists()
-        assert (old_root / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.8.0"
+        assert (old_root / "NakaLive.exe").read_bytes() == b"MZ-0.8.0"
         error_text = (
             old_root / "data" / "runtime" / "upgrade-backups" / "upgrade-error.log"
         ).read_text(encoding="utf-8")
@@ -5661,7 +5351,7 @@ def test_nsis_upgrade_probe_backup_failure_then_retry_succeeds(tmp_path: Path) -
     assert (old_root / "runtime" / "app" / "locked-slot" / "newmod.py").read_text(
         encoding="utf-8"
     ) == "unlocked module"
-    assert (old_root / "OpenVTS-Live.exe").read_bytes() == b"MZ-0.9.0"
+    assert (old_root / "NakaLive.exe").read_bytes() == b"MZ-0.9.0"
     backup = _latest_upgrade_backup(old_root)
     assert (backup / "files" / "runtime" / "app" / "locked-slot").read_text(
         encoding="utf-8"
@@ -5695,3 +5385,151 @@ def test_nsis_upgrade_probe_rejects_junction_ancestor(tmp_path: Path) -> None:
     assert not marker.exists()
     assert sentinel.read_text(encoding="utf-8") == "keep through alias"
     assert list(real_install.iterdir()) == [sentinel]
+
+
+def test_reclaim_report_fields_and_wording_distinguish_all_partial_none_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _make_pair(name: str, *, include_user_file: bool = False) -> tuple[Path, Path, dict[str, Any]]:
+        old_root = tmp_path / name / "old_openvts"
+        old_data = old_root / "data"
+        new_root = tmp_path / name / "new_nakalive"
+        new_data = new_root / "data"
+        tts_src = old_data / "tts_runtime"
+        tts_dst = new_data / "tts_runtime"
+        wt = tts_src / "checkpoints" / "converter"
+        wt.mkdir(parents=True)
+        (wt / "checkpoint.pth").write_bytes(b"weight-bytes-12345")
+        if include_user_file:
+            (tts_src / "user_custom_note.txt").write_text("keep me", encoding="utf-8")
+        tts_dst.mkdir(parents=True)
+        shutil.copytree(tts_src, tts_dst, dirs_exist_ok=True)
+        manifest = {}
+        for fpath in sorted(p for p in tts_src.rglob("*") if p.is_file()):
+            rel = fpath.relative_to(tts_src).as_posix()
+            st = fpath.stat()
+            manifest[rel] = {
+                "type": "file",
+                "size": int(st.st_size),
+                "mtime_ns": int(st.st_mtime_ns),
+                "sha256": storage_migration._sha256_file(fpath),
+            }
+        _make_program_install(new_root, version="0.8.0")
+        entry = {
+            "key": "legacy_tts_runtime:0",
+            "kind": "tts_runtime",
+            "action": "migrate",
+            "source": str(tts_src),
+            "dest": str(tts_dst),
+            "status": "migrated",
+            "verified": True,
+            "kept_source": True,
+            "trusted_root_index": 0,
+            "trusted_root_source": "installer_handoff",
+            "manifest": manifest,
+            "reason": "从受信任旧安装目录只读导入（来源：installer_handoff）；校验通过后可按清单回收已校验旧副本",
+        }
+        report = {"status": "ok", "items": [entry], "summary": {"migrated": 1}}
+        paths = storage_migration.resolve_storage_paths(new_data, app_root=new_root)
+        trusted = [{"data_dir": str(old_data), "install_dir": str(old_root), "source": "installer_handoff"}]
+        return old_root, tts_src, {"report": report, "paths": paths, "trusted": trusted, "entry": entry}
+
+    # 1) Full reclaim: all files removed and empty source dir pruned.
+    _old_all, src_all, ctx_all = _make_pair("reclaim_all", include_user_file=False)
+    reclaim_all = storage_migration._reclaim_trusted_legacy_after_migration(
+        ctx_all["report"], ctx_all["paths"], ctx_all["trusted"], None
+    )
+    e_all = ctx_all["entry"]
+    assert reclaim_all["removed_files"] == 1
+    assert not src_all.exists()
+    assert e_all["kept_source"] is False
+    assert e_all["source_dir_exists"] is False
+    assert e_all["kept_all_source_files"] is False
+    assert e_all["reclaim_state"] == "all"
+    assert e_all["reclaimed_files"] == 1
+    assert e_all["reclaimed_rel_paths"] == ["checkpoints/converter/checkpoint.pth"]
+    assert "源目录已移除" in e_all["reason"]
+    assert "保留原目录" not in e_all["reason"]
+    assert "校验通过后可按清单回收" not in e_all["reason"]
+
+    # 2) Partial reclaim: verified weight reclaimed while unknown user file & dir remain.
+    _old_part, src_part, ctx_part = _make_pair("reclaim_partial", include_user_file=True)
+    reclaim_part = storage_migration._reclaim_trusted_legacy_after_migration(
+        ctx_part["report"], ctx_part["paths"], ctx_part["trusted"], None
+    )
+    e_part = ctx_part["entry"]
+    assert reclaim_part["removed_files"] == 1
+    assert src_part.exists()
+    assert (src_part / "user_custom_note.txt").is_file()
+    assert e_part["kept_source"] is True  # backward-compatible directory existence meaning
+    assert e_part["source_dir_exists"] is True
+    assert e_part["kept_all_source_files"] is False
+    assert e_part["reclaim_state"] == "partial"
+    assert e_part["reclaimed_rel_paths"] == ["checkpoints/converter/checkpoint.pth"]
+    assert "源目录仍在" in e_part["reason"]
+    assert "已按清单回收 1 个已校验旧副本" in e_part["reason"]
+    assert "保留原目录" not in e_part["reason"]
+
+    # 3) No reclaim: delete_manifest empty (no files deleted).
+    _old_none, src_none, ctx_none = _make_pair("reclaim_none", include_user_file=False)
+    monkeypatch.setattr(storage_migration, "_is_reclaimable_app_file", lambda _k, _r: False)
+    reclaim_none = storage_migration._reclaim_trusted_legacy_after_migration(
+        ctx_none["report"], ctx_none["paths"], ctx_none["trusted"], None
+    )
+    e_none = ctx_none["entry"]
+    assert reclaim_none["removed_files"] == 0
+    assert src_none.exists()
+    assert e_none["kept_source"] is True
+    assert e_none["source_dir_exists"] is True
+    assert e_none["kept_all_source_files"] is True
+    assert e_none["reclaim_state"] == "none"
+    assert e_none["reclaimed_rel_paths"] == []
+    assert "未回收旧副本" in e_none["reason"]
+    assert "已按清单回收" not in e_none["reason"]
+    monkeypatch.undo()
+
+    # 4) Error branch (total failure: 0 removed, 1 failed).
+    _old_err0, src_err0, ctx_err0 = _make_pair("reclaim_err0", include_user_file=False)
+    monkeypatch.setattr(
+        storage_migration,
+        "_delete_manifest_files",
+        lambda _src, man, _allowed: {"freed_bytes": 0, "removed_files": 0, "failed": sorted(man.keys())},
+    )
+    reclaim_err0 = storage_migration._reclaim_trusted_legacy_after_migration(
+        ctx_err0["report"], ctx_err0["paths"], ctx_err0["trusted"], None
+    )
+    e_err0 = ctx_err0["entry"]
+    assert reclaim_err0["status"] == "partial"
+    assert e_err0["reclaim_state"] == "error"
+    assert e_err0["kept_source"] is True
+    assert e_err0["source_dir_exists"] is True
+    assert e_err0["kept_all_source_files"] is True
+    assert e_err0["reclaimed_rel_paths"] == []
+    assert "未能删除 1 个旧文件" in e_err0["reason"]
+    assert "保留原目录" not in e_err0["reason"]
+
+    # 5) Error branch (partial failure: 1 removed, 1 failed).
+    _old_err1, src_err1, ctx_err1 = _make_pair("reclaim_err1", include_user_file=False)
+    monkeypatch.setattr(
+        storage_migration,
+        "_delete_manifest_files",
+        lambda _src, man, _allowed: {
+            "freed_bytes": 18,
+            "removed_files": 1,
+            "failed": ["other_locked.bin"],
+        },
+    )
+    reclaim_err1 = storage_migration._reclaim_trusted_legacy_after_migration(
+        ctx_err1["report"], ctx_err1["paths"], ctx_err1["trusted"], None
+    )
+    e_err1 = ctx_err1["entry"]
+    assert reclaim_err1["status"] == "partial"
+    assert e_err1["reclaim_state"] == "error"
+    assert e_err1["kept_source"] is True
+    assert e_err1["source_dir_exists"] is True
+    assert e_err1["kept_all_source_files"] is False
+    assert e_err1["reclaimed_rel_paths"] == ["checkpoints/converter/checkpoint.pth"]
+    assert "已按清单回收 1 个旧副本" in e_err1["reason"]
+    assert "另有 1 个未能删除并已保留" in e_err1["reason"]
+    assert "保留原目录" not in e_err1["reason"]
+

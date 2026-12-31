@@ -137,10 +137,11 @@ def _clean_preview_cache():
 
 
 def test_catalog_strips_melotts_jargon_and_preserves_builtin_ids() -> None:
-    assert len(VOICEMIXER_PRESETS) == 7
+    assert len(VOICEMIXER_PRESETS) == 6
     preset_ids = {p.id for p in VOICEMIXER_PRESETS}
     assert "melo_zh_ZH" in preset_ids
-    assert "melo_jp_JP" in preset_ids
+    assert "melo_en_EN-US" in preset_ids
+    assert "melo_jp_JP" not in preset_ids
     assert DEFAULT_FEMALE_VOICE_ID == "builtin_female"
     assert DEFAULT_MALE_VOICE_ID == "builtin_male"
     assert {p.id for p in BUILTIN_VOICE_PACKS} == {"builtin_female", "builtin_male"}
@@ -429,14 +430,14 @@ def test_voice_mixer_smart_default_name_and_manual_override(tmp_path: Path) -> N
         dlg._refresh_auto_voice_name()
         assert dlg.name_edit.text() == "中文女声 混音"
 
-        # Assign track 2 -> "中文女声 + 日语女声"
+        # Assign track 2 -> "中文女声 + 英式英文音色"
         dlg._tracks[1].source_type = VoiceTrackSourceType.BUILTIN
-        dlg._tracks[1].voice_id = "melo_jp_JP"
-        dlg._tracks[1].label = "默认日语女声"
+        dlg._tracks[1].voice_id = "melo_en_EN-BR"
+        dlg._tracks[1].label = "英式英文音色"
         dlg._refresh_auto_voice_name()
-        assert dlg.name_edit.text() == "中文女声 + 日语女声"
+        assert dlg.name_edit.text() == "中文女声 + 英式英文音色"
 
-        # Assign track 3 -> "中文女声 + 日语女声 等 3 种声音"
+        # Assign track 3 -> "中文女声 + 英式英文音色 等 3 种声音"
         dlg._tracks.append(
             vp_mod._MixerTrackState(
                 weight=50,
@@ -446,7 +447,7 @@ def test_voice_mixer_smart_default_name_and_manual_override(tmp_path: Path) -> N
             )
         )
         dlg._refresh_auto_voice_name()
-        assert dlg.name_edit.text() == "中文女声 + 日语女声 等 3 种声音"
+        assert dlg.name_edit.text() == "中文女声 + 英式英文音色 等 3 种声音"
 
         # Manual user edit stops auto-updates
         dlg.name_edit.setText("我的专属晚安音")
@@ -459,7 +460,7 @@ def test_voice_mixer_smart_default_name_and_manual_override(tmp_path: Path) -> N
         dlg.name_edit.setText("")
         dlg._on_save()
         assert dlg.saved_pack is not None
-        assert dlg.saved_pack.name == "中文女声 + 日语女声"
+        assert dlg.saved_pack.name == "中文女声 + 英式英文音色"
     finally:
         dlg.close()
 
@@ -550,7 +551,8 @@ def test_voice_mixer_b1_22_copy_and_plain_chinese_labels(tmp_path: Path) -> None
         assert "只用你自己或已获授权的录音" in tip
         assert "12 轨" in tip
         assert "OpenVoice V2 + MeloTTS" not in tip
-        assert "OpenVoice V2 + MeloTTS" in mixer.blend_tip_label.toolTip()
+        assert "GPT-SoVITS v2ProPlus" in mixer.blend_tip_label.toolTip()
+        assert "OpenVoice V2 + MeloTTS" not in mixer.blend_tip_label.toolTip()
 
         # Plain-Chinese track/voice terminology
         assert mixer.add_track_btn.text() == "＋ 添加素材声音"
@@ -577,7 +579,7 @@ def test_torchless_ci_import_and_preview_worker_compatibility() -> None:
         "sys.modules['torch'] = None\n"
         "import openvts_live.storage.voicemixer_catalog as cat\n"
         "import openvts_live.ui.widgets.voice_picker as vp\n"
-        "assert len(cat.VOICEMIXER_PRESETS) == 7\n"
+        "assert len(cat.VOICEMIXER_PRESETS) == 6\n"
         "assert callable(vp.invalidate_cached_preview_engine)\n"
         "assert 'torch' not in [k for k, v in sys.modules.items() if v is not None]\n"
     )

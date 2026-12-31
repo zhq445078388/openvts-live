@@ -159,17 +159,20 @@ class AudioFileDecodeError(AudioDecoderError):
         suffix: str = "",
         source_name: str = "",
         technical_detail: str = "",
+        user_message: str = "",
+        code: str = "file_unreadable",
     ) -> None:
         label = suffix or "未知格式"
-        message = (
+        msg = user_message or (
             f"无法解码参考音频文件（{label}）：文件无法读取，可能已损坏、加密或格式不受支持。"
             "请确认文件完整后重试，或转换为 .wav。"
         )
         super().__init__(
-            message,
-            user_message="无法读取该音频文件，请确认文件完整、未加密或改用 WAV。",
+            msg,
+            user_message=user_message
+            or "无法读取该音频文件，请确认文件完整、未加密或改用 WAV。",
             technical_detail=technical_detail,
-            code="file_unreadable",
+            code=code,
         )
         self.suffix = label
         self.source_name = source_name

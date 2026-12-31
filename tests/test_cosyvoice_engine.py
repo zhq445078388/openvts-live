@@ -587,15 +587,18 @@ def test_config_fp16_and_orchestrator_hot_tier_switch(
             tts_service=svc,
         )
         try:
+            from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
+
             orch.switch_tts_tier("high")
             assert closed_flags == [True]
-            assert isinstance(svc._synthesizer, CosyVoiceTTSEngine)
+            assert isinstance(svc._synthesizer, CosyVoice3TTSEngine)
             assert orch.config.audio.tts_tier == "high"
             assert orch.agent.tts_capabilities.tier == "high"
             speak_def = next(
                 d for d in orch.tool_registry.list_definitions() if d.name == "tts_speak"
             )
-            assert "emotion_intensity" in speak_def.parameters["properties"]
+            # Runtime dir is empty in unit test, so effective capability is conservatively gated.
+            assert "emotion_intensity" not in speak_def.parameters["properties"]
 
             orch.switch_tts_tier("low")
             assert orch.config.audio.tts_tier == "low"

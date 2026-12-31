@@ -1474,15 +1474,25 @@ def test_build_release_manifest_and_layout_checks(
     assert manifest["layout"] == "packaged"
     assert manifest["build_timestamp"] == "2026-12-23T00:00:00Z"
     assert manifest["python_executable"] == "runtime/python/python.exe"
-    assert manifest["update"]["installer_asset"] == "OpenVTS-Live-Setup-0.2.0.exe"
-    assert manifest["update"]["portable_asset"] == "OpenVTS-Live-0.2.0-win64-portable.zip"
+    assert manifest["flavor"] == "lite"
+    assert manifest["update"]["lite_installer_asset"] == "NakaLive-Lite-Setup-0.2.0.exe"
+    assert "installer_asset" not in manifest["update"]
+    assert "portable_asset" not in manifest["update"]
     assert manifest["update"]["releases_api_url"].startswith("https://api.github.com/repos/")
 
-    release_dir = tmp_path / "OpenVTS-Live"
+    full_manifest = builder.generate_release_manifest(
+        "0.2.0", build_timestamp="2026-12-23T00:00:00Z", flavor="full"
+    )
+    assert full_manifest["flavor"] == "full"
+    assert full_manifest["update"]["installer_asset"] == "NakaLive-Setup-0.2.0.exe"
+    assert full_manifest["update"]["portable_asset"] == "NakaLive-0.2.0-win64-portable.zip"
+    assert full_manifest["update"]["lite_installer_asset"] == "NakaLive-Lite-Setup-0.2.0.exe"
+
+    release_dir = tmp_path / "NakaLive"
     release_dir.mkdir()
-    for name in ("OpenVTS-Live.exe", "data", "skills", "runtime"):
+    for name in ("NakaLive.exe", "data", "skills", "runtime"):
         entry = release_dir / name
-        if name == "OpenVTS-Live.exe":
+        if name.endswith(".exe"):
             entry.write_bytes(b"exe")
         else:
             entry.mkdir()
@@ -1575,23 +1585,23 @@ def test_build_release_trim_rules_and_staged_runtime_trim(
 def test_build_release_portable_zip_and_version_info(
     builder: ModuleType, tmp_path: Path
 ) -> None:
-    release_dir = tmp_path / "OpenVTS-Live"
+    release_dir = tmp_path / "NakaLive"
     (release_dir / "data").mkdir(parents=True)
     (release_dir / "skills" / "openvts-live").mkdir(parents=True)
     (release_dir / "runtime" / "app").mkdir(parents=True)
-    (release_dir / "OpenVTS-Live.exe").write_bytes(b"exe")
+    (release_dir / "NakaLive.exe").write_bytes(b"exe")
     (release_dir / "skills" / "openvts-live" / "SKILL.md").write_text("# skill", encoding="utf-8")
     (release_dir / "runtime" / "app" / "release_manifest.json").write_text("{}", encoding="utf-8")
 
-    zip_path = tmp_path / "OpenVTS-Live-0.1.0-win64-portable.zip"
+    zip_path = tmp_path / "NakaLive-0.1.0-win64-portable.zip"
     info = builder.build_portable_zip(release_dir, zip_path)
     assert info["path"] == str(zip_path)
     assert info["file_count"] == 3
     assert builder.verify_portable_zip(zip_path) == []
     with zipfile.ZipFile(zip_path) as archive:
         names = archive.namelist()
-    assert "OpenVTS-Live/data/" in names
-    assert "OpenVTS-Live/OpenVTS-Live.exe" in names
+    assert "NakaLive/data/" in names
+    assert "NakaLive/NakaLive.exe" in names
 
     bad_zip = tmp_path / "bad.zip"
     with zipfile.ZipFile(bad_zip, "w") as archive:
@@ -1606,7 +1616,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.7"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.8"
 
 
 def test_build_release_find_tools(
@@ -1637,8 +1647,8 @@ def test_build_release_manifest_assets_and_sha256sums(
     build_dir = tmp_path / "build"
     dist_dir.mkdir()
     build_dir.mkdir()
-    installer = dist_dir / "OpenVTS-Live-Setup-0.1.0.exe"
-    portable = dist_dir / "OpenVTS-Live-0.1.0-win64-portable.zip"
+    installer = dist_dir / "NakaLive-Setup-0.1.0.exe"
+    portable = dist_dir / "NakaLive-0.1.0-win64-portable.zip"
     installer.write_bytes(b"installer-bytes")
     portable.write_bytes(b"portable-bytes")
 
@@ -1652,7 +1662,7 @@ def test_build_release_manifest_assets_and_sha256sums(
     assert installer_asset["size"] == len(b"installer-bytes")
     assert installer_asset["url"] == (
         "https://github.com/OpenVTS-Live/OpenVTS-Live/releases/download/"
-        "v0.1.0/OpenVTS-Live-Setup-0.1.0.exe"
+        "v0.1.0/NakaLive-Setup-0.1.0.exe"
     )
     assert portable_asset["kind"] == "portable"
 
@@ -1734,11 +1744,27 @@ def test_build_release_layout_problem_detection(builder: ModuleType) -> None:
     assert any(item.startswith("right-margin:") for item in problems)
 
 
+def _resolve_live_launcher_exe() -> Path | None:
+    """Resolve configurable local NakaLive.exe launcher for live Windows audits."""
+    raw_exe = os.environ.get("OPENVTS_TEST_LAUNCHER_EXE", "").strip()
+    if raw_exe:
+        candidate = Path(raw_exe)
+        return candidate if candidate.is_file() else None
+    raw_dir = os.environ.get("OPENVTS_TEST_RELEASE_DIR", "").strip()
+    if raw_dir:
+        candidate = Path(raw_dir) / "NakaLive.exe"
+        return candidate if candidate.is_file() else None
+    default_candidate = ROOT / "dist" / "NakaLive" / "NakaLive.exe"
+    return default_candidate if default_candidate.is_file() else None
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only desktop artifacts")
 def test_live_manager_layout_audit_on_dist(builder: ModuleType) -> None:
-    exe = RELEASE_DIR / "OpenVTS-Live.exe"
-    if not exe.is_file():
-        pytest.skip("release launcher not built yet")
+    exe = _resolve_live_launcher_exe()
+    if exe is None:
+        pytest.skip(
+            "set OPENVTS_TEST_LAUNCHER_EXE or build dist/NakaLive/NakaLive.exe for live launcher audit"
+        )
     manage = builder.audit_manager_layout(exe, mode="manage", timeout=25.0)
     assert manage["ok"] is True, manage.get("problems")
     assert manage["controls"] >= 8
@@ -1749,9 +1775,11 @@ def test_live_manager_layout_audit_on_dist(builder: ModuleType) -> None:
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only desktop artifacts")
 def test_live_native_launcher_preserves_mirror_env_and_precedence(tmp_path: Path) -> None:
-    exe = RELEASE_DIR / "OpenVTS-Live.exe"
-    if not exe.is_file():
-        pytest.skip("release launcher not built yet")
+    exe = _resolve_live_launcher_exe()
+    if exe is None:
+        pytest.skip(
+            "set OPENVTS_TEST_LAUNCHER_EXE or build dist/NakaLive/NakaLive.exe for live launcher audit"
+        )
     data_dir = tmp_path / "data"
     env = dict(os.environ)
     env["OPENVTS_MIRROR_MODE"] = "cn"
@@ -1845,20 +1873,21 @@ def test_nsis_installer_script_contract() -> None:
         assert text.index(token) > lang_pos, token
     assert 'VIProductVersion "${PRODUCT_VERSION_4}"' in text
     assert (
-        'VIAddVersionKey /LANG=${LANG_SimpChinese} "ProductName" "OpenVTS-Live 安装程序"'
+        'VIAddVersionKey /LANG=${LANG_SimpChinese} "ProductName" "NakaLive 安装程序"'
         in text
     )
     assert (
-        'VIAddVersionKey /LANG=${LANG_SimpChinese} "FileDescription" "OpenVTS-Live 安装程序"'
+        'VIAddVersionKey /LANG=${LANG_SimpChinese} "FileDescription" "NakaLive 安装程序"'
         in text
     )
 
-    assert 'InstallDir "$LOCALAPPDATA\\Programs\\OpenVTS-Live"' in text
-    assert 'InstallDirRegKey HKCU "${PRODUCT_DIR_REGKEY}" ""' in text
+    assert 'InstallDir "$LOCALAPPDATA\\Programs\\NakaLive"' in text
+    assert 'InstallDirRegKey HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation"' in text
     assert '!define PRODUCT_UNINST_ROOT_KEY "HKCU"' in text
-    assert 'WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\\OpenVTS-Live.exe"' in text
+    assert 'WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\\${PRODUCT_EXE_NAME}"' in text
     assert 'DeleteRegKey HKCU "${PRODUCT_UNINST_KEY}"' in text
-    assert "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenVTS-Live" in text
+    assert 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NakaLive' in text
+    assert 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenVTS-Live' in text
     for reg_value in (
         "DisplayName",
         "DisplayVersion",
@@ -1872,10 +1901,15 @@ def test_nsis_installer_script_contract() -> None:
         "EstimatedSize",
     ):
         assert f'"{reg_value}"' in text
-    assert "OpenVTS-Live 更新与环境管理.lnk" in text
-    assert "卸载 OpenVTS-Live.lnk" in text
+    assert "NakaLive 更新与环境管理.lnk" in text
+    assert "卸载 NakaLive.lnk" in text
     assert "--manage" in text
-    assert 'CreateShortCut "$DESKTOP\\OpenVTS-Live.lnk"' in text
+    assert 'CreateShortCut "$DESKTOP\\NakaLive.lnk"' in text
+    assert 'Delete "$DESKTOP\\OpenVTS-Live.lnk"' not in text
+    assert 'Delete "$DESKTOP\\NakaLive.lnk"' not in text
+    assert "-UninstallLegacyVerifyShortcutsOnly" in text
+    assert "-UninstallRemoveOwnedShortcutsForInstall" in text
+    assert "-UninstallRemoveOwnedShortcuts" in text
     assert 'WriteUninstaller "$INSTDIR\\uninst.exe"' in text
 
     # Upgrade safety: never recursively clear runtime/skills or data; stage new payload,
@@ -1982,8 +2016,8 @@ def test_nsis_installer_script_contract() -> None:
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.7"' in text
-    assert '!define VERSION_4 "0.7.7.0"' in text
+    assert '!define VERSION "0.7.8"' in text
+    assert '!define VERSION_4 "0.7.8.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
@@ -2012,22 +2046,23 @@ def test_nsis_installer_script_contract() -> None:
 
 
 def test_release_version_metadata_aligned_075(builder: ModuleType) -> None:
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.7"
-    assert '__version__ = "0.7.7"' in (
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.8"
+    assert '__version__ = "0.7.8"' in (
         ROOT / "src" / "openvts_live" / "__init__.py"
     ).read_text(encoding="utf-8")
     launcher_text = (
         ROOT / "packaging" / "windows" / "launcher" / "OpenVTSLauncher.cs"
     ).read_text(encoding="utf-8")
-    assert 'return "0.7.7";' in launcher_text
+    assert 'return "0.7.8";' in launcher_text
     installer_text = (
         ROOT / "packaging" / "windows" / "installer" / "OpenVTS-Live.nsi"
     ).read_text(encoding="utf-8-sig")
-    assert '!define VERSION "0.7.7"' in installer_text
-    assert '!define VERSION_4 "0.7.7.0"' in installer_text
+    assert '!define VERSION "0.7.8"' in installer_text
+    assert '!define VERSION_4 "0.7.8.0"' in installer_text
     changelog_text = (ROOT / "packaging" / "windows" / "CHANGELOG.txt").read_text(
         encoding="utf-8-sig"
     )
+    assert "v0.7.8（2026-12-31）" in changelog_text
     assert "v0.7.7（2026-12-29）" in changelog_text
     assert "v0.7.6（2026-12-28）" in changelog_text
     assert "v0.7.5（2026-12-28）" in changelog_text
@@ -2101,13 +2136,13 @@ def test_compile_installer_passes_nsis_defines(
     def fake_run(command: Any, **kwargs: Any) -> _Ok:
         captured["command"] = list(command)
         captured["cwd"] = kwargs.get("cwd")
-        (out_dir / "OpenVTS-Live-Setup-0.2.0.exe").write_bytes(b"setup")
+        (out_dir / "NakaLive-Setup-0.2.0.exe").write_bytes(b"setup")
         return _Ok()
 
     monkeypatch.setattr(builder, "_run", fake_run)
     info = builder.compile_installer(
         makensis_path=Path(r"C:\NSIS\makensis.exe"),
-        release_dir=tmp_path / "OpenVTS-Live",
+        release_dir=tmp_path / "NakaLive",
         output_dir=out_dir,
         icon_path=tmp_path / "openvts-live.ico",
         license_path=tmp_path / "LICENSE",
@@ -2117,14 +2152,14 @@ def test_compile_installer_passes_nsis_defines(
     assert command[0] == r"C:\NSIS\makensis.exe"
     assert "/DVERSION=0.2.0" in command
     assert "/DVERSION_4=0.2.0.0" in command
-    assert f"/DSOURCE_DIR={tmp_path / 'OpenVTS-Live'}" in command
+    assert f"/DSOURCE_DIR={tmp_path / 'NakaLive'}" in command
     assert f"/DOUTPUT_DIR={out_dir}" in command
     assert f"/DICON_FILE={tmp_path / 'openvts-live.ico'}" in command
     assert f"/DLICENSE_FILE={tmp_path / 'LICENSE'}" in command
     assert f"/DCHANGELOG_FILE={builder.CHANGELOG_FILE}" in command
     assert command[-1] == str(builder.INSTALLER_SCRIPT)
     assert captured["cwd"] == builder.INSTALLER_SCRIPT.parent
-    assert info["path"] == str(out_dir / "OpenVTS-Live-Setup-0.2.0.exe")
+    assert info["path"] == str(out_dir / "NakaLive-Setup-0.2.0.exe")
     assert info["size_bytes"] == len(b"setup")
     assert info["compiler"] == r"C:\NSIS\makensis.exe"
 
@@ -2136,12 +2171,13 @@ def test_nsis_installer_compiles_with_local_makensis(
     makensis = builder.find_makensis()
     if makensis is None:
         pytest.skip("NSIS makensis.exe not installed")
-    src = tmp_path / "OpenVTS-Live"
+    src = tmp_path / "NakaLive"
     (src / "runtime" / "app").mkdir(parents=True)
     (src / "skills" / "openvts-live").mkdir(parents=True)
     (src / "data").mkdir(parents=True)
-    (src / "OpenVTS-Live.exe").write_bytes(b"MZ" + b"\x00" * 512)
+    (src / "NakaLive.exe").write_bytes(b"MZ" + b"\x00" * 512)
     (src / "runtime" / "app" / "launch_app.py").write_text("print(1)\n", encoding="utf-8")
+    (src / "runtime" / "app" / "storage_common.ps1").write_text("# stub\n", encoding="utf-8")
     (src / "skills" / "openvts-live" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
     out_dir = tmp_path / "out"
     out_dir.mkdir()
@@ -2155,7 +2191,7 @@ def test_nsis_installer_compiles_with_local_makensis(
         version="0.1.0",
     )
     installer_path = Path(info["path"])
-    assert installer_path.name == "OpenVTS-Live-Setup-0.1.0.exe"
+    assert installer_path.name == "NakaLive-Setup-0.1.0.exe"
     assert installer_path.is_file() and installer_path.stat().st_size > 10000
 
     ps_exe = shutil.which("powershell") or shutil.which("pwsh")
@@ -2183,9 +2219,9 @@ def test_nsis_installer_compiles_with_local_makensis(
     )
     assert result.returncode == 0, result.stderr
     version_info = json.loads(version_out.read_text(encoding="utf-8"))
-    assert version_info["ProductName"] == "OpenVTS-Live 安装程序"
-    assert version_info["FileDescription"] == "OpenVTS-Live 安装程序"
-    assert version_info["CompanyName"] == "OpenVTS-Live Contributors"
+    assert version_info["ProductName"] == "NakaLive 安装程序"
+    assert version_info["FileDescription"] == "NakaLive 安装程序"
+    assert version_info["CompanyName"] == "NakaLive Contributors"
     assert version_info["FileVersion"] == "0.1.0.0"
     assert version_info["ProductVersion"] == "0.1.0.0"
 
@@ -2259,17 +2295,17 @@ def test_release_file_manifest_build_and_reclaim_reader_integration(
 ) -> None:
     from openvts_live.storage import storage_migration
 
-    release = tmp_path / "OpenVTS-Live"
+    release = tmp_path / "NakaLive"
     (release / "runtime" / "app").mkdir(parents=True)
     (release / "runtime" / "python" / "__pycache__").mkdir(parents=True)
     (release / "skills" / "openvts-live").mkdir(parents=True)
     (release / "data").mkdir()
-    (release / "OpenVTS-Live.exe").write_bytes(b"MZ" + b"\0" * 64)
+    (release / "NakaLive.exe").write_bytes(b"MZ" + b"\0" * 64)
     (release / "runtime" / "app" / "launch_app.py").write_text(
         "print('app')\n", encoding="utf-8"
     )
     (release / "runtime" / "app" / "release_manifest.json").write_text(
-        json.dumps({"name": "OpenVTS-Live", "version": "0.8.0", "layout": "packaged"}),
+        json.dumps({"name": "NakaLive", "version": "0.8.0", "layout": "packaged"}),
         encoding="utf-8",
     )
     (release / "runtime" / "app" / "release_files.json").write_text(
@@ -2288,7 +2324,7 @@ def test_release_file_manifest_build_and_reclaim_reader_integration(
     parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = parsed["files"]
     assert set(files) == {
-        "OpenVTS-Live.exe",
+        "NakaLive.exe",
         "runtime/app/launch_app.py",
         "runtime/app/release_manifest.json",
         "runtime/python/python.exe",

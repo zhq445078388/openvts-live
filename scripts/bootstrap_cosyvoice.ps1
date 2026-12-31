@@ -1,10 +1,10 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-  Install optional high-tier CosyVoice2-0.5B runtime dependencies, pinned sources,
-  model weights, and 4 local wetext FST files into the unified Python 3.11 environment.
+  Install legacy high-tier CosyVoice2-0.5B runtime dependencies (standalone).
 .DESCRIPTION
-  Designed to be called standalone or from scripts/bootstrap_voicelab.ps1 -WithCosyVoice.
+  Standalone script kept for legacy CosyVoice2 environments; 0.7.8 high tier
+  uses quantized Fun-CosyVoice3-0.5B-2512 installed in-app via cosyvoice3_assets.
   Preserves existing AMD ROCm or NVIDIA CUDA torch/torchaudio untouched.
 #>
 [CmdletBinding()]
@@ -76,16 +76,25 @@ $script:TorchConstraintsPath = ''
 
 try {
 if ([string]::IsNullOrWhiteSpace($PythonExe)) {
-    $venvPy = Join-Path $RepoOrAppRoot '.venv\Scripts\python.exe'
-    if (Test-Path -LiteralPath $venvPy -PathType Leaf) {
-        $PythonExe = $venvPy
+    $pyCandidates = @()
+    if ($IsPackagedLayout) {
+        $installRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+        $pyCandidates += (Join-Path $installRoot 'runtime\python\python.exe')
     } else {
-        $cmd = Get-Command python -ErrorAction SilentlyContinue
-        if ($cmd) { $PythonExe = $cmd.Source }
+        $workspaceParent = Split-Path -Parent $RepoOrAppRoot
+        $pyCandidates += (Join-Path $RepoOrAppRoot 'runtime\python\python.exe')
+        $pyCandidates += (Join-Path $workspaceParent 'workspace\python_embeded\python.exe')
+        $pyCandidates += (Join-Path $RepoOrAppRoot 'python_embeded\python.exe')
+    }
+    foreach ($cand in $pyCandidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            $PythonExe = [System.IO.Path]::GetFullPath($cand)
+            break
+        }
     }
 }
 if ([string]::IsNullOrWhiteSpace($PythonExe) -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
-    throw 'Could not locate Python 3.11 interpreter. Pass -PythonExe explicitly.'
+    throw '未找到应用私有 Python 3.11 运行时（runtime\python\python.exe 或随包 python_embeded），不会回退使用仓库 .venv 或系统 PATH Python。请先安装/修复应用私有 Python 运行时，或显式传入 -PythonExe。'
 }
 
 function Invoke-NativeSafe {

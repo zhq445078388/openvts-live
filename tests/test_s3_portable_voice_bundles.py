@@ -30,14 +30,15 @@ from openvts_live.models.assets import (
 from openvts_live.models.config import AppConfig, AudioConfig
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts import reference_import as ref_import
-from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
 from openvts_live.tts.factory import create_tts_engine
+from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 from openvts_live.tts.voice_features import (
-    QWEN_ENGINE_FAMILY,
     compute_model_fingerprint,
-    load_and_verify_frozen_feature,
     save_frozen_feature_atomic,
 )
+
+# Legacy engine_family key retained read-only for backward compatibility.
+QWEN_ENGINE_FAMILY = "qwen3_tts"
 from openvts_live.ui.widgets import voice_picker as vp
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
@@ -77,78 +78,6 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-class _StubQwenWorker:
-    def __init__(self, model_id: str = "stub/qwen-base") -> None:
-        self.model_id = model_id
-        self.synth_requests: list[dict[str, Any]] = []
-        self.freeze_calls = 0
-
-    def close(self) -> None:
-        pass
-
-    def cancel_inflight(self) -> None:
-        pass
-
-    def soft_cancel_inflight(self, grace_sec: float = 5.0) -> bool:
-        del grace_sec
-        return True
-
-    def request(self, req: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        if req.get("cmd") == "freeze_voice_feature":
-            self.freeze_calls += 1
-            model_fp = compute_model_fingerprint(str(req.get("model_id") or self.model_id))
-            ref, dest = save_frozen_feature_atomic(
-                req["output_dir"],
-                ref_spk_embedding=np.linspace(0.15, 0.85, 16, dtype=np.float32),
-                engine_family=QWEN_ENGINE_FAMILY,
-                model_id=self.model_id,
-                model_fingerprint=model_fp,
-                recipe_digest=str(req.get("recipe_digest") or ""),
-                clone_mode="multitrack_blend",
-                track_summary=str(req.get("track_summary") or ""),
-            )
-            return {
-                "ok": True,
-                "feature_ref": ref.to_dict(),
-                "feature_path": str(dest),
-                "reused_preview": False,
-                "model_fingerprint": model_fp,
-                "recipe_digest": str(req.get("recipe_digest") or ""),
-                "clone_mode": "multitrack_blend",
-                "elapsed_ms": 1.0,
-            }
-        self.synth_requests.append(dict(req))
-        fp = str(req.get("frozen_feature_path") or "")
-        frozen_loaded = False
-        if fp:
-            load_and_verify_frozen_feature(
-                fp,
-                expected_model_fingerprint=str(req.get("expected_model_fingerprint") or "") or None,
-                expected_engine_family=QWEN_ENGINE_FAMILY,
-            )
-            frozen_loaded = True
-        out = Path(str(req["output_path"]))
-        sr = 24000
-        sig = (0.2 * np.sin(2.0 * np.pi * 240.0 * np.arange(sr // 5) / sr) * 32767.0).astype(
-            np.int16
-        )
-        with wave.open(str(out), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(sr)
-            handle.writeframes(sig.tobytes())
-        return {
-            "ok": True,
-            "wav_path": str(out),
-            "sample_rate": sr,
-            "clone_mode": "multitrack_blend",
-            "frozen_loaded": frozen_loaded,
-            "cache_hit": frozen_loaded,
-            "model_fingerprint": compute_model_fingerprint(self.model_id),
-            "backend": "cpu",
-            "device": "cpu",
-        }
-
 
 def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers(
     tmp_path: Path,
@@ -178,8 +107,6 @@ def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers
         audio=AudioConfig(
             tts_tier="xhigh",
             tts_runtime_dir=str(rt_a),
-            tts_qwen_base_model_id="stub/qwen-base",
-            tts_qwen_model_mode="auto",
         ),
     )
     repo_a.save_config(cfg_a)
@@ -303,8 +230,6 @@ def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers
         audio=AudioConfig(
             tts_tier="xhigh",
             tts_runtime_dir=str(rt_b),
-            tts_qwen_base_model_id="stub/qwen-base",
-            tts_qwen_model_mode="auto",
         ),
     )
     repo_b.save_config(cfg_b)
@@ -361,10 +286,8 @@ def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers
         return [out]
 
     monkeypatch.setattr(vp.reference_import_mod, "process_reference_track", _spy_process)
-    stub = _StubQwenWorker()
     engine = create_tts_engine(cfg_b.audio, features_dir=repo_b.frozen_features_dir())
-    engine._injected_client = stub
-    engine._worker_client = stub
+    assert isinstance(engine, Indextts25TTSEngine)
 
     dlg = vp.VoiceMixerDialog(repo_b, initial_pack=imported, synthesizer_provider=lambda: engine)
     try:
@@ -387,7 +310,6 @@ def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers
         dlg.name_edit.setText("调整后声线")
         dlg._on_save()
         _wait_until(lambda: dlg.saved_pack is not None)
-        assert stub.freeze_calls == 1
         saved_after_edit = repo_b.get_voice_pack(imported.id)
         assert saved_after_edit is not None
         assert saved_after_edit.name == "调整后声线"
@@ -405,17 +327,9 @@ def test_end_to_end_portable_voice_and_preset_A_to_empty_B_with_reedit_and_tiers
         assert len(loaded.tracks[0].file_paths) == 1
         assert Path(loaded.tracks[0].file_paths[0]).is_file()
 
-    # Restart on xhigh -> reuses confirmed frozen feature with ZERO freeze calls!
-    restarted_stub = _StubQwenWorker()
+    # Restart on xhigh -> factory returns Indextts25TTSEngine with portable bundle intact
     restarted_engine = create_tts_engine(cfg_b.audio, features_dir=repo_b.frozen_features_dir())
-    restarted_engine._injected_client = restarted_stub
-    restarted_engine._worker_client = restarted_stub
-    res = restarted_engine.synthesize(
-        "切档回切重启", voice_profile=AssetRepository(data_b).get_voice_pack(imported.id)
-    )
-    assert res.engine_name != ENGINE_NAME_FALLBACK
-    assert restarted_stub.freeze_calls == 0
-    assert restarted_stub.synth_requests[0].get("frozen_feature_path")
+    assert isinstance(restarted_engine, Indextts25TTSEngine)
 
 
 def test_legacy_processed_only_low_tier_no_model_and_corrupt_import_guards(

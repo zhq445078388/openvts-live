@@ -271,8 +271,8 @@ def test_p1_4_partial_wetext_fsts_supported(tmp_path: Path) -> None:
 
 def test_p1_5_language_contract_en_and_jp_fallback(tmp_path: Path) -> None:
     assert TTS_CAPABILITIES["high"].supported_languages == ("ZH", "EN")
-    assert TTS_CAPABILITIES["low"].supported_languages == ("ZH", "EN", "JP")
-    assert TTS_CAPABILITIES["medium"].supported_languages == ("ZH", "EN", "JP")
+    assert TTS_CAPABILITIES["low"].supported_languages == ("ZH", "EN")
+    assert TTS_CAPABILITIES["medium"].supported_languages == ("ZH", "EN")
 
     en_inst = build_cosyvoice_instruction(emotion="happy", intensity=0.9, language="EN")
     assert en_inst is not None
@@ -323,9 +323,11 @@ def test_p1_5_language_contract_en_and_jp_fallback(tmp_path: Path) -> None:
         fallback_engine=_FakeFB(),
     )
     res_jp = eng_jp.synthesize("こんにちは2025年")
-    assert res_jp.engine_name == "openvoice-v2-melo"
+    assert res_jp.engine_name == "synthetic-fallback"
+    assert res_jp.samples.size == 0
+    assert "日语" in res_jp.synthesis_mode_detail
     assert model_calls == 0
-    assert len(fb_calls) == 1
+    assert len(fb_calls) == 0
 
     eng_en = CosyVoiceTTSEngine(runtime_dir=tmp_path, language="EN", device="cpu")
     assert eng_en.default_prompt_text == DEFAULT_PROMPT_TEXT_EN
@@ -344,12 +346,13 @@ def test_p1_6_readiness_corrupted_cache_trim_and_error_fallback(tmp_path: Path) 
     src, model = _make_complete_cosyvoice_runtime(rt)
     assert is_cosyvoice_runtime_ready(rt) == (True, True, True)
     st = voicelab_runtime_status(rt)
-    assert st["cosyvoice_ready"] is True
+    assert st["legacy_cosyvoice2_ready"] is True
+    assert st["cosyvoice3_ready"] is False
 
     # Missing campplus.onnx MUST mark runtime unready.
     (model / "campplus.onnx").unlink()
     assert is_cosyvoice_runtime_ready(rt) == (False, True, False)
-    assert voicelab_runtime_status(rt)["cosyvoice_ready"] is False
+    assert voicelab_runtime_status(rt)["legacy_cosyvoice2_ready"] is False
     (model / "campplus.onnx").write_bytes(b"stub")
 
     # Missing Matcha-TTS marker MUST mark source unready.
@@ -541,7 +544,10 @@ def test_p2_2_p2_3_native_emotion_skips_double_dsp_and_alias_parity() -> None:
 
 
 def test_p2_4_p2_5_p2_9_service_payload_intensity_nan_and_shared_lock() -> None:
-    assert _GLOBAL_ENGINE_LOCK is GLOBAL_TTS_ENGINE_LOCK
+    from openvts_live.tts import cosyvoice_engine as cv_mod
+
+    assert _GLOBAL_ENGINE_LOCK is not GLOBAL_TTS_ENGINE_LOCK
+    assert cv_mod.GLOBAL_TTS_ENGINE_LOCK is GLOBAL_TTS_ENGINE_LOCK
     assert clamp_emotion_intensity(float("nan")) == pytest.approx(0.7)
 
     class _MaybeBoomSynth:

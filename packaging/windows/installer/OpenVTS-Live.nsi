@@ -8,10 +8,10 @@ ManifestDPIAware true
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !define VERSION "0.7.7"
+  !define VERSION "0.7.8"
 !endif
 !ifndef VERSION_4
-  !define VERSION_4 "0.7.7.0"
+  !define VERSION_4 "0.7.8.0"
 !endif
 !ifndef SOURCE_DIR
   !define SOURCE_DIR "..\..\..\dist\OpenVTS-Live"
@@ -29,14 +29,19 @@ RequestExecutionLevel user
   !define CHANGELOG_FILE "..\CHANGELOG.txt"
 !endif
 
-!define PRODUCT_NAME "OpenVTS-Live"
+!define PRODUCT_NAME "NakaLive"
+!define PRODUCT_TAGLINE "你的 AI 中之人"
 !define PRODUCT_VERSION "${VERSION}"
 !define PRODUCT_VERSION_4 "${VERSION_4}"
-!define PRODUCT_PUBLISHER "OpenVTS-Live Contributors"
+!define PRODUCT_PUBLISHER "NakaLive Contributors"
 !define PRODUCT_WEB_SITE "https://github.com/OpenVTS-Live/OpenVTS-Live"
-!define PRODUCT_EXE_NAME "OpenVTS-Live.exe"
-!define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\OpenVTS-Live.exe"
-!define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenVTS-Live"
+!define PRODUCT_EXE_NAME "NakaLive.exe"
+!define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\NakaLive.exe"
+!define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NakaLive"
+; Legacy OpenVTS-Live entries are ONLY detected and uninstalled (preserving all data), never written.
+!define LEGACY_EXE_NAME "OpenVTS-Live.exe"
+!define LEGACY_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\OpenVTS-Live.exe"
+!define LEGACY_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenVTS-Live"
 !define PRODUCT_UNINST_ROOT_KEY "HKCU"
 !ifdef LITE_BUILD
   !define PRODUCT_OUTFILE "${PRODUCT_NAME}-Lite-Setup-${PRODUCT_VERSION}.exe"
@@ -63,11 +68,11 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "${ICON_FILE}"
 
 ; 1) Welcome
-!define MUI_WELCOMEPAGE_TITLE "欢迎安装 OpenVTS-Live"
+!define MUI_WELCOMEPAGE_TITLE "欢迎安装 NakaLive"
 !ifdef LITE_BUILD
-  !define MUI_WELCOMEPAGE_TEXT "OpenVTS-Live 是一款 100% 纯 CPU、本地优先的 AI 虚拟主播运行时，集成大语言模型对话、多轨语音合成、本地记忆库、弹幕调度与 VTube Studio 动作控制。$\r$\n$\r$\n轻量在线安装版：安装包极小，首次启动将自动从国内镜像下载运行环境（只需一次）。$\r$\n$\r$\n本向导将把 OpenVTS-Live 安装到你的电脑中（默认安装到当前用户的本地目录，无需管理员权限）。$\r$\n$\r$\n点击「下一步」继续。"
+  !define MUI_WELCOMEPAGE_TEXT "NakaLive —— 你的 AI 中之人，是一款接入 VTube Studio 的 AI 虚拟主播软件，集成大语言模型对话、多轨语音合成、本地记忆库、弹幕调度与动作控制。$\r$\n$\r$\n轻量在线安装版：安装包极小，首次启动将自动从国内镜像下载运行环境（只需一次）。$\r$\n$\r$\n本向导将把 NakaLive 安装到你的电脑中（默认安装到当前用户的本地目录，无需管理员权限）。若本机存在旧版安装，向导将在你确认后安全保留全部数据与模型并完成切换。$\r$\n$\r$\n点击「下一步」继续。"
 !else
-  !define MUI_WELCOMEPAGE_TEXT "OpenVTS-Live 是一款 100% 纯 CPU、本地优先的 AI 虚拟主播运行时，集成大语言模型对话、多轨语音合成、本地记忆库、弹幕调度与 VTube Studio 动作控制。$\r$\n$\r$\n本向导将把 OpenVTS-Live 安装到你的电脑中（默认安装到当前用户的本地目录，无需管理员权限）。$\r$\n$\r$\n点击「下一步」继续。"
+  !define MUI_WELCOMEPAGE_TEXT "NakaLive —— 你的 AI 中之人，是一款接入 VTube Studio 的 AI 虚拟主播软件，集成大语言模型对话、多轨语音合成、本地记忆库、弹幕调度与动作控制。$\r$\n$\r$\n本向导将把 NakaLive 安装到你的电脑中（默认安装到当前用户的本地目录，无需管理员权限）。若本机存在旧版安装，向导将在你确认后安全保留全部数据与模型并完成切换。$\r$\n$\r$\n点击「下一步」继续。"
 !endif
 !insertmacro MUI_PAGE_WELCOME
 
@@ -89,16 +94,16 @@ Page custom ChangelogPageCreate ChangelogPageLeave
 ; Keep the Run checkbox label short and free of trailing explanations: MUI2 creates
 ; the checkbox at a fixed height (195u x 10u), so long parenthetical text wraps/clips.
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE_NAME}"
-!define MUI_FINISHPAGE_RUN_TEXT "完成后运行 OpenVTS-Live"
+!define MUI_FINISHPAGE_RUN_TEXT "完成后运行 NakaLive"
 !ifdef LITE_BUILD
-  !define MUI_FINISHPAGE_TEXT "OpenVTS-Live 已安装完成。$\r$\n首次启动会自动准备运行环境，只需一次。"
+  !define MUI_FINISHPAGE_TEXT "NakaLive 已安装完成。$\r$\n首次启动会自动准备运行环境，只需一次。"
 !else
-  !define MUI_FINISHPAGE_TEXT "OpenVTS-Live 已安装完成。$\r$\n点击「完成」关闭安装程序。"
+  !define MUI_FINISHPAGE_TEXT "NakaLive 已安装完成。$\r$\n点击「完成」关闭安装程序。"
 !endif
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller pages
-!define MUI_UNCONFIRMPAGE_TEXT_TOP "确定要卸载 OpenVTS-Live 吗？$\r$\n可在下方选择是否同时删除已下载的模型和缓存；该选项默认不勾选，勾选后重新安装需重新下载，不影响人设、声线、录音与配置。"
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "确定要卸载 NakaLive 吗？$\r$\n可在下方选择是否同时删除已下载的模型和缓存；该选项默认不勾选，勾选后重新安装需重新下载，不影响人设、声线、录音与配置。"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.UnConfirmPageShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.UnConfirmPageLeave
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -109,18 +114,18 @@ Page custom ChangelogPageCreate ChangelogPageLeave
 
 ; ------ Exe file version info (MUST stay AFTER MUI_LANGUAGE, otherwise Chinese is garbled) ------
 VIProductVersion "${PRODUCT_VERSION_4}"
-VIAddVersionKey /LANG=${LANG_SimpChinese} "ProductName" "OpenVTS-Live 安装程序"
-VIAddVersionKey /LANG=${LANG_SimpChinese} "Comments" "OpenVTS-Live 安装程序"
+VIAddVersionKey /LANG=${LANG_SimpChinese} "ProductName" "NakaLive 安装程序"
+VIAddVersionKey /LANG=${LANG_SimpChinese} "Comments" "NakaLive — 你的 AI 中之人"
 VIAddVersionKey /LANG=${LANG_SimpChinese} "CompanyName" "${PRODUCT_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_SimpChinese} "LegalCopyright" "${PRODUCT_PUBLISHER} (c) 2026"
-VIAddVersionKey /LANG=${LANG_SimpChinese} "FileDescription" "OpenVTS-Live 安装程序"
+VIAddVersionKey /LANG=${LANG_SimpChinese} "FileDescription" "NakaLive 安装程序"
 VIAddVersionKey /LANG=${LANG_SimpChinese} "FileVersion" "${PRODUCT_VERSION_4}"
 VIAddVersionKey /LANG=${LANG_SimpChinese} "ProductVersion" "${PRODUCT_VERSION_4}"
 
 Name "${PRODUCT_NAME}"
 OutFile "${OUTPUT_DIR}\${PRODUCT_OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\OpenVTS-Live"
-InstallDirRegKey HKCU "${PRODUCT_DIR_REGKEY}" ""
+InstallDir "$LOCALAPPDATA\Programs\NakaLive"
+InstallDirRegKey HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation"
 ShowInstDetails show
 ShowUnInstDetails show
 
@@ -146,17 +151,19 @@ ShowUnInstDetails show
 
 ${suffix}_sweep:
   ; 2) Terminate any remaining process launched from this install dir
-  ;    (OpenVTS-Live.exe or runtime\python\python*.exe), strictly scoped to $INSTDIR.
+  ;    (NakaLive.exe, OpenVTS-Live.exe or runtime\python\python*.exe), strictly scoped to $INSTDIR.
   ;    No global image-name kill; current PID (the uninstaller itself) is excluded.
-  IfFileExists "$INSTDIR\OpenVTS-Live.exe" ${suffix}_run_sweep
+  IfFileExists "$INSTDIR\${PRODUCT_EXE_NAME}" ${suffix}_run_sweep
+  IfFileExists "$INSTDIR\${LEGACY_EXE_NAME}" ${suffix}_run_sweep
   IfFileExists "$INSTDIR\runtime\python\python.exe" ${suffix}_run_sweep
   Goto ${suffix}_sweep_done
 ${suffix}_run_sweep:
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_INSTDIR", t "$INSTDIR")'
-  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_PROC_NAME", t "OpenVTS-Live.exe")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_PROC_NAME", t "${PRODUCT_EXE_NAME}")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_PROC_NAME", t "${LEGACY_EXE_NAME}")'
   System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_PY_PATTERN", t "python*.exe")'
   ; Win32_Process works across WOW64 bitness (NSIS is 32-bit; Get-Process .Path is empty for 64-bit targets).
-  nsExec::ExecToStack /TIMEOUT=15000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ErrorActionPreference = [System.Management.Automation.ActionPreference]::SilentlyContinue; $$p = $$env:OPENVTS_INSTDIR.TrimEnd([char[]](92,47)) + [IO.Path]::DirectorySeparatorChar; Get-CimInstance Win32_Process | Where-Object { $$_.ProcessId -ne $$PID -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$p, [StringComparison]::OrdinalIgnoreCase) -and ($$_.Name -eq $$env:OPENVTS_PROC_NAME -or $$_.Name -like $$env:OPENVTS_PY_PATTERN) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"'
+  nsExec::ExecToStack /TIMEOUT=15000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$ErrorActionPreference = [System.Management.Automation.ActionPreference]::SilentlyContinue; $$p = $$env:OPENVTS_INSTDIR.TrimEnd([char[]](92,47)) + [IO.Path]::DirectorySeparatorChar; Get-CimInstance Win32_Process | Where-Object { $$_.ProcessId -ne $$PID -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$p, [StringComparison]::OrdinalIgnoreCase) -and ($$_.Name -eq $$env:OPENVTS_PROC_NAME -or $$_.Name -eq $$env:OPENVTS_LEGACY_PROC_NAME -or $$_.Name -like $$env:OPENVTS_PY_PATTERN) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"'
   Pop $2
   Pop $3
 ${suffix}_sweep_done:
@@ -172,10 +179,82 @@ Var PreservedDataDir
 Var LegacyDataDir
 Var MigrationNeeded
 Var DataWasDeleted
+Var LegacyFound
+Var LegacyInstDir
+Var LegacyUninstStr
+Var LegacyVersion
+Var LegacyHadData
+Var LegacyUninstExit
+Var LegacyCommitNeeded
+Var LegacyUpgradeCompleted
 Var InitialInstDir
 Var ChangelogDialog
 Var ChangelogEdit
 Var UpgradeStageDir
+
+!macro CheckLegacyOpenVtsCandidate suffix
+  ${If} $LegacyFound == 0
+    ${DoWhile} $0 != ""
+      StrCpy $1 $0 1 -1
+      ${If} $1 == "\"
+      ${OrIf} $1 == "/"
+        StrCpy $0 $0 -1
+      ${Else}
+        ${ExitDo}
+      ${EndIf}
+    ${Loop}
+    StrLen $1 $0
+    ${If} $1 > 3
+      ; Require formal Uninstall registry entry with non-empty UninstallString & DisplayName
+      ; (App Paths alone or an orphan uninst.exe is NEVER sufficient).
+      ReadRegStr $LegacyVersion HKCU "${LEGACY_UNINST_KEY}" "DisplayVersion"
+      ReadRegStr $LegacyUninstStr HKCU "${LEGACY_UNINST_KEY}" "UninstallString"
+      ReadRegStr $2 HKCU "${LEGACY_UNINST_KEY}" "DisplayName"
+      StrCpy $5 0
+      StrCpy $6 $2 12
+      ${If} $6 == "OpenVTS-Live"
+        StrCpy $6 $2 1 12
+        ${If} $6 == ""
+        ${OrIf} $6 == " "
+          StrCpy $5 1
+        ${EndIf}
+      ${EndIf}
+      ${If} $LegacyUninstStr != ""
+      ${AndIf} $5 == 1
+        ; Require BOTH OpenVTS-Live.exe AND uninst.exe (reject orphan uninst.exe or reused paths)
+        IfFileExists "$0\${LEGACY_EXE_NAME}" 0 ${suffix}_done
+        IfFileExists "$0\uninst.exe" 0 ${suffix}_done
+        ; Reject reparse points on dir, main exe, and uninst.exe
+        System::Call 'kernel32::GetFileAttributesW(w "$0") i .r3'
+        ${If} $3 == -1
+          Goto ${suffix}_done
+        ${EndIf}
+        IntOp $4 $3 & 0x400
+        ${If} $4 != 0
+          Goto ${suffix}_done
+        ${EndIf}
+        System::Call 'kernel32::GetFileAttributesW(w "$0\${LEGACY_EXE_NAME}") i .r3'
+        IntOp $4 $3 & 0x400
+        ${If} $3 == -1
+        ${OrIf} $4 != 0
+          Goto ${suffix}_done
+        ${EndIf}
+        System::Call 'kernel32::GetFileAttributesW(w "$0\uninst.exe") i .r3'
+        IntOp $4 $3 & 0x400
+        ${If} $3 == -1
+        ${OrIf} $4 != 0
+          Goto ${suffix}_done
+        ${EndIf}
+        StrCpy $LegacyFound 1
+        StrCpy $LegacyInstDir "$0"
+        ${If} $LegacyVersion == ""
+          StrCpy $LegacyVersion "旧版"
+        ${EndIf}
+      ${EndIf}
+${suffix}_done:
+    ${EndIf}
+  ${EndIf}
+!macroend
 
 !macro CheckExistingInstallCandidate suffix
   ${If} $IsUpgrade == 0
@@ -190,7 +269,7 @@ Var UpgradeStageDir
       ${EndIf}
     ${Loop}
 
-    ; Accept only valid non-root install dirs containing the app exe or uninstaller
+    ; Accept only valid non-root install dirs containing NakaLive.exe or uninstaller
     StrLen $1 $0
     ${If} $1 > 3
       IfFileExists "$0\${PRODUCT_EXE_NAME}" ${suffix}_found
@@ -201,7 +280,7 @@ ${suffix}_found:
       ; Default to the previous location, but preserve an explicit /D= target.
       ${If} $InitialInstDir == ""
       ${OrIf} $InitialInstDir == "$0"
-      ${OrIf} $InitialInstDir == "$LOCALAPPDATA\Programs\OpenVTS-Live"
+      ${OrIf} $InitialInstDir == "$LOCALAPPDATA\Programs\NakaLive"
         StrCpy $INSTDIR "$0"
       ${Else}
         StrCpy $INSTDIR "$InitialInstDir"
@@ -219,13 +298,19 @@ Function .onInit
   StrCpy $IsUpgrade 0
   StrCpy $PrevVersion ""
   StrCpy $ExistingInstDir ""
+  StrCpy $LegacyFound 0
+  StrCpy $LegacyInstDir ""
+  StrCpy $LegacyUninstStr ""
+  StrCpy $LegacyVersion ""
+  StrCpy $LegacyHadData 0
+  StrCpy $LegacyUpgradeCompleted 0
   StrCpy $InitialInstDir "$INSTDIR"
   StrCpy $PreservedDataDir ""
   StrCpy $LegacyDataDir ""
   StrCpy $MigrationNeeded 0
   ReadRegStr $PreservedDataDir HKCU "Software\OpenVTS-Live" "PreservedDataDir"
 
-  ; Validate candidates in order so a stale InstallLocation falls through to App Paths
+  ; 1) Detect existing NakaLive installation (same-brand upgrade / reinstall / Full<->Lite swap)
   ReadRegStr $0 HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation"
   !insertmacro CheckExistingInstallCandidate ovts_cand_uninst
 
@@ -243,6 +328,25 @@ Function .onInit
     ${EndIf}
     !insertmacro CheckExistingInstallCandidate ovts_cand_appdef
   ${EndIf}
+
+  ; 2) Detect formal legacy OpenVTS-Live installation (ONLY for safe data-preserving uninstall-first)
+  ReadRegStr $0 HKCU "${LEGACY_UNINST_KEY}" "InstallLocation"
+  !insertmacro CheckLegacyOpenVtsCandidate leg_cand_uninst
+
+  ${If} $LegacyFound == 0
+    ReadRegStr $0 HKCU "${LEGACY_DIR_REGKEY}" "Path"
+    !insertmacro CheckLegacyOpenVtsCandidate leg_cand_apppath
+  ${EndIf}
+
+  ${If} $LegacyFound == 0
+    ReadRegStr $1 HKCU "${LEGACY_DIR_REGKEY}" ""
+    ${If} $1 != ""
+      ${GetParent} "$1" $0
+    ${Else}
+      StrCpy $0 ""
+    ${EndIf}
+    !insertmacro CheckLegacyOpenVtsCandidate leg_cand_appdef
+  ${EndIf}
 FunctionEnd
 
 Function ChangelogPageCreate
@@ -250,7 +354,7 @@ Function ChangelogPageCreate
   GetDlgItem $0 $HWNDPARENT 1
   SendMessage $0 ${WM_SETTEXT} 0 "STR:下一步(&N) >"
 
-  !insertmacro MUI_HEADER_TEXT "更新日志" "查看 OpenVTS-Live ${PRODUCT_VERSION} 及历史版本的更新内容"
+  !insertmacro MUI_HEADER_TEXT "更新日志" "查看 NakaLive ${PRODUCT_VERSION} 及历史版本的更新内容"
 
   nsDialogs::Create 1018
   Pop $ChangelogDialog
@@ -321,9 +425,9 @@ FunctionEnd
 Function DirectoryPageShow
   ${If} $IsUpgrade == 1
     ${If} $PrevVersion == "${PRODUCT_VERSION}"
-      SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:检测到已安装 OpenVTS-Live（$PrevVersion），本次将更新至 ${PRODUCT_VERSION}。$\r$\n可直接使用原目录升级，也可选择新的安装目录完成换盘；原目录不会被递归清理，新目录首次启动会只读导入旧配置、素材与模型。"
+      SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:检测到已安装旧版（$PrevVersion），本次将更新至 NakaLive ${PRODUCT_VERSION}。$\r$\n可直接使用原目录升级，也可选择新的安装目录完成换盘；原目录不会被递归清理，新目录首次启动会只读导入旧配置、素材与模型。"
     ${Else}
-      SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:检测到已安装 OpenVTS-Live（$PrevVersion），本次将升级至 ${PRODUCT_VERSION}。$\r$\n可直接使用原目录升级，也可选择新的安装目录完成换盘；原目录不会被递归清理，新目录首次启动会只读导入旧配置、素材与模型。"
+      SendMessage $mui.DirectoryPage.Text ${WM_SETTEXT} 0 "STR:检测到已安装旧版（$PrevVersion），本次将升级至 NakaLive ${PRODUCT_VERSION}。$\r$\n可直接使用原目录升级，也可选择新的安装目录完成换盘；原目录不会被递归清理，新目录首次启动会只读导入旧配置、素材与模型。"
     ${EndIf}
 
     ; Change action button from 安装(&I) to 升级(&U)
@@ -370,7 +474,7 @@ FunctionEnd
   SetOutPath "$UpgradeStageDir\skills"
   File /r "${SOURCE_DIR}\skills\*"
   SetOutPath "$UpgradeStageDir"
-  File "${SOURCE_DIR}\OpenVTS-Live.exe"
+  File "${SOURCE_DIR}\${PRODUCT_EXE_NAME}"
   SetOutPath "$INSTDIR"
   InitPluginsDir
   Delete "$PLUGINSDIR\ovts_upgrade_backup.flag"
@@ -381,7 +485,7 @@ FunctionEnd
     MessageBox MB_ICONSTOP|MB_OK "升级包缺少文件合并组件，已停止安装；原安装目录未被改动。" /SD IDOK
     Abort
   ovts_upgrade_helper_ok:
-  nsExec::ExecToStack /TIMEOUT=900000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$UpgradeStageDir\runtime\app\storage_common.ps1" -UpgradeMergeInstallRoot "$INSTDIR" -UpgradeMergeSourceRoot "$UpgradeStageDir" -UpgradeMergeFlagFile "$PLUGINSDIR\ovts_upgrade_backup.flag"'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$UpgradeStageDir\runtime\app\storage_common.ps1" -UpgradeMergeInstallRoot "$INSTDIR" -UpgradeMergeSourceRoot "$UpgradeStageDir" -UpgradeMergeFlagFile "$PLUGINSDIR\ovts_upgrade_backup.flag"'
   Pop $R8
   Pop $R9
   RMDir /r "$UpgradeStageDir"
@@ -411,49 +515,251 @@ Section "MainSection" SEC01
     Abort
   ${EndIf}
   Call CheckInstallPathNoReparse
-  !insertmacro StopRunningOpenVTS install
-  ${If} $IsUpgrade == 1
-  ${AndIf} $ExistingInstDir != $INSTDIR
-    StrCpy $R9 $INSTDIR
-    StrCpy $INSTDIR $ExistingInstDir
-    !insertmacro StopRunningOpenVTS install_old
-    StrCpy $INSTDIR $R9
+
+  ; Step 0: ALWAYS check and recover any pending interrupted legacy upgrade transaction
+  ; BEFORE legacy detection, stopping any process, or running any install/upgrade merge!
+  ; Uses independent persistent index (%LOCALAPPDATA%\NakaLive\pending_legacy_upgrade.json)
+  ; plus fallback scan of parent($INSTDIR) and %LOCALAPPDATA%\Programs.
+  ; NO /TIMEOUT= so an active rollback/recovery child process is NEVER killed mid-flight.
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\storage_common.ps1 "${SOURCE_DIR}\runtime\app\storage_common.ps1"
+  StrCpy $LegacyCommitNeeded 0
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyRecoverOnly'
+  Pop $LegacyUninstExit
+  Pop $R9
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+  ${If} $LegacyUninstExit == 20
+    MessageBox MB_ICONINFORMATION|MB_OK "检测到上次旧版升级中断，已完整恢复旧版程序与全部数据并校验 SHA-256。$\r$\n$\r$\n$R9$\r$\n$\r$\n请重新运行安装程序继续升级。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${ElseIf} $LegacyUninstExit != 0
+    MessageBox MB_ICONSTOP|MB_OK "检测到未决或异常的旧版升级事务（代码 $LegacyUninstExit），已安全停止以避免覆盖或丢失数据：$\r$\n$R9" /SD IDOK
+    SetErrorLevel 2
+    Abort
   ${EndIf}
 
-  ; Remove legacy shortcuts
-  Delete "$DESKTOP\OpenVTS-Live.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live 更新与环境管理.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\卸载 OpenVTS-Live.lnk"
-  RMDir "$SMPROGRAMS\OpenVTS-Live"
+  ; Common preflight guard (fresh install, legacy upgrade, NakaLive upgrade, same-version reinstall):
+  ; Reject a third-party/foreign uninst.exe in $INSTDIR BEFORE stopping ANY process,
+  ; uninstalling legacy, or overwriting files!
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+  ${If} $LegacyFound == 1
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
+  ${Else}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyVerifyTargetUninstallerOnly'
+  Pop $LegacyUninstExit
+  Pop $R9
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${If} $LegacyUninstExit != 0
+    MessageBox MB_ICONSTOP|MB_OK "目标安装目录预检未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n未停止任何程序且未改动旧安装或任何文件。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
 
-  ; Merge the new payload without recursively deleting runtime/skills.  The helper
-  ; backs up user-modified/conflicting files and removes only manifest-verified stale
-  ; official files and stale bundled wheels.  $INSTDIR\data is never bulk-deleted.
-  !insertmacro OpenVtsUpgradePayload
+  ; Common shortcut ownership preflight (fresh install, legacy upgrade, NakaLive upgrade, same-version reinstall):
+  ; Reject parent junctions, invalid/symlinked shortcuts, foreign targets, or custom arguments on
+  ; Desktop & Start Menu (main/manage/uninstall) for BOTH NakaLive and legacy OpenVTS-Live BEFORE
+  ; stopping ANY process, uninstalling legacy, or overwriting/deleting ANY shortcut!
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+  ${If} $IsUpgrade == 1
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "$ExistingInstDir")'
+  ${Else}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "")'
+  ${EndIf}
+  ${If} $LegacyFound == 1
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
+  ${Else}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyVerifyShortcutsOnly'
+  Pop $LegacyUninstExit
+  Pop $R9
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "")'
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${If} $LegacyUninstExit != 0
+    MessageBox MB_ICONSTOP|MB_OK "快捷方式归属预检未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n未停止任何程序、未卸载旧版且未改动任何快捷方式。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+
+  ; Uninstall-first confirmation MUST happen BEFORE stopping ANY process or modifying ANY file.
+  ${If} $LegacyFound == 1
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONQUESTION|MB_YESNO|MB_DEFBUTTON2 "检测到已安装旧版 OpenVTS-Live（$LegacyVersion），安装 NakaLive 前将先卸载旧程序。$\r$\n$\r$\n所有配置、人设、声线、记忆库、模型、下载分片与未知自定义文件都会被完整保护并保留（不会删除 $LegacyInstDir\data）。$\r$\n$\r$\n是否继续？" IDYES ovts_leg_confirmed
+        SetErrorLevel 1
+        MessageBox MB_ICONINFORMATION|MB_OK "已取消安装，旧版 OpenVTS-Live 与所有数据未被改动。" /SD IDOK
+        Quit
+ovts_leg_confirmed:
+    ${EndIf}
+
+    ; Stage & verify new payload FIRST into an independent temp dir before stopping processes or uninstalling legacy!
+    CreateDirectory "$INSTDIR"
+    GetTempFileName $R7 "$INSTDIR"
+    Delete "$R7"
+    StrCpy $UpgradeStageDir "$R7.ovtsstage"
+    CreateDirectory "$UpgradeStageDir"
+    SetOverwrite ifdiff
+    SetOutPath "$UpgradeStageDir\runtime"
+    File /r "${SOURCE_DIR}\runtime\*"
+    SetOutPath "$UpgradeStageDir\skills"
+    File /r "${SOURCE_DIR}\skills\*"
+    SetOutPath "$UpgradeStageDir"
+    File "${SOURCE_DIR}\${PRODUCT_EXE_NAME}"
+    SetOutPath "$INSTDIR"
+
+    IfFileExists "$UpgradeStageDir\runtime\app\storage_common.ps1" 0 ovts_leg_stage_bad
+    IfFileExists "$UpgradeStageDir\runtime\app\release_manifest.json" 0 ovts_leg_stage_bad
+    IfFileExists "$UpgradeStageDir\${PRODUCT_EXE_NAME}" ovts_leg_stage_ok
+ovts_leg_stage_bad:
+    RMDir /r "$UpgradeStageDir"
+    MessageBox MB_ICONSTOP|MB_OK "新版载荷准备不完整，已停止安装；旧版 OpenVTS-Live 与所有数据未被改动。" /SD IDOK
+    SetErrorLevel 2
+    Abort
+ovts_leg_stage_ok:
+
+    ; Strictly verify legacy identity (incl. uninst.exe own identity) BEFORE shutting down any process (no timeout kill)
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
+    ; 通过寄存器传原始带引号卸载命令，避免内联引号被 System 解析为空串
+    Push $0
+    Push $1
+    StrCpy $0 $LegacyUninstStr
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_UNINST_STR", t r0) i .r1'
+    ${If} $1 == 0
+      Pop $1
+      Pop $0
+      System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+      System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_UNINST_STR", t "")'
+      RMDir /r "$UpgradeStageDir"
+      MessageBox MB_ICONSTOP|MB_OK "旧版身份校验准备失败：无法写入旧版卸载命令环境变量，已中止安装，未停止任何程序且未改动旧安装或数据。" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    Pop $1
+    Pop $0
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$UpgradeStageDir\runtime\app\storage_common.ps1" -UninstallLegacyVerifyIdentityOnly'
+    Pop $LegacyUninstExit
+    Pop $R9
+    ${If} $LegacyUninstExit != 0
+      System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+      System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_UNINST_STR", t "")'
+      RMDir /r "$UpgradeStageDir"
+      MessageBox MB_ICONSTOP|MB_OK "旧版身份校验未通过（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n已中止安装，未停止任何程序且未改动旧安装或数据。" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+
+    ; Now user confirmed AND identity passed -> gracefully stop running instances before transaction
+    IfFileExists "$LegacyInstDir\runtime\python\python.exe" 0 ovts_leg_skip_graceful
+    IfFileExists "$LegacyInstDir\runtime\app\launch_app.py" 0 ovts_leg_skip_graceful
+    IfFileExists "$LegacyInstDir\data\runtime\instance.json" 0 ovts_leg_skip_graceful
+      nsExec::ExecToStack /TIMEOUT=8000 '"$LegacyInstDir\runtime\python\python.exe" "$LegacyInstDir\runtime\app\launch_app.py" --shutdown-instance --data-dir "$LegacyInstDir\data"'
+      Pop $2
+      Pop $3
+      Sleep 200
+ovts_leg_skip_graceful:
+    !insertmacro StopRunningOpenVTS leg_install
+    ${If} $IsUpgrade == 1
+    ${AndIf} $ExistingInstDir != $INSTDIR
+      StrCpy $R9 $INSTDIR
+      StrCpy $INSTDIR $ExistingInstDir
+      !insertmacro StopRunningOpenVTS leg_install_old
+      StrCpy $INSTDIR $R9
+    ${EndIf}
+
+    ; Run atomic uninstall + SHA-256 restore + new payload merge (DEFER COMMIT until after
+    ; new uninst.exe, registry keys, and shortcuts are written & verified!).
+    ; NO /TIMEOUT= so an active uninstaller or rollback is NEVER killed mid-flight!
+    InitPluginsDir
+    Delete "$PLUGINSDIR\ovts_upgrade_backup.flag"
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_STAGE_DIR", t "$UpgradeStageDir")'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$UpgradeStageDir\runtime\app\storage_common.ps1" -UpgradeMergeFlagFile "$PLUGINSDIR\ovts_upgrade_backup.flag" -UninstallLegacyBackupShortcuts -UninstallLegacyDeferCommit'
+    Pop $LegacyUninstExit
+    Pop $R9
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_UNINST_STR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_STAGE_DIR", t "")'
+    RMDir /r "$UpgradeStageDir"
+    ${If} $LegacyUninstExit != 0
+      System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+      MessageBox MB_ICONSTOP|MB_OK "旧版卸载或新版合并未完成（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n已中止安装 NakaLive。请按上述提示核查恢复状态后再重试。" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    StrCpy $LegacyCommitNeeded 1
+  ${Else}
+    ; Non-legacy path (fresh NakaLive install or same-brand NakaLive upgrade/reinstall)
+    !insertmacro StopRunningOpenVTS nonleg_install
+    ${If} $IsUpgrade == 1
+    ${AndIf} $ExistingInstDir != $INSTDIR
+      StrCpy $R9 $INSTDIR
+      StrCpy $INSTDIR $ExistingInstDir
+      !insertmacro StopRunningOpenVTS nonleg_install_old
+      StrCpy $INSTDIR $R9
+    ${EndIf}
+    !insertmacro OpenVtsUpgradePayload
+  ${EndIf}
+
+  ; Remove ONLY ownership-verified legacy OpenVTS-Live and old NakaLive shortcuts
+  ; (re-checked right before recreating; NEVER blind-delete foreign/custom/invalid links!).
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+  ${If} $IsUpgrade == 1
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "$ExistingInstDir")'
+  ${Else}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "")'
+  ${EndIf}
+  ${If} $LegacyFound == 1
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
+  ${Else}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallRemoveOwnedShortcutsForInstall'
+  Pop $R8
+  Pop $R9
+  System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_EXISTING_DIR", t "")'
+  ${If} $R8 != 0
+    ${If} $LegacyCommitNeeded == 1
+      Goto ovts_leg_commit_fail
+    ${EndIf}
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+    MessageBox MB_ICONSTOP|MB_OK "快捷方式清理遇到异源或异常项（代码 $R8），已安全停止且未删除无关快捷方式：$\r$\n$R9" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  ${If} $LegacyCommitNeeded == 0
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
 
   CreateDirectory "$INSTDIR\data"
   SetOutPath "$INSTDIR"
 
-  ; Shortcuts
-  CreateDirectory "$SMPROGRAMS\OpenVTS-Live"
-  CreateShortCut "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live.lnk" "$INSTDIR\OpenVTS-Live.exe"
-  CreateShortCut "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live 更新与环境管理.lnk" "$INSTDIR\OpenVTS-Live.exe" "--manage"
-  CreateShortCut "$SMPROGRAMS\OpenVTS-Live\卸载 OpenVTS-Live.lnk" "$INSTDIR\uninst.exe"
-  CreateShortCut "$DESKTOP\OpenVTS-Live.lnk" "$INSTDIR\OpenVTS-Live.exe"
+  ; Shortcuts (NakaLive single identity)
+  ClearErrors
+  CreateDirectory "$SMPROGRAMS\NakaLive"
+  CreateShortCut "$SMPROGRAMS\NakaLive\NakaLive.lnk" "$INSTDIR\${PRODUCT_EXE_NAME}"
+  CreateShortCut "$SMPROGRAMS\NakaLive\NakaLive 更新与环境管理.lnk" "$INSTDIR\${PRODUCT_EXE_NAME}" "--manage"
+  CreateShortCut "$SMPROGRAMS\NakaLive\卸载 NakaLive.lnk" "$INSTDIR\uninst.exe"
+  CreateShortCut "$DESKTOP\NakaLive.lnk" "$INSTDIR\${PRODUCT_EXE_NAME}"
 
   ; Uninstaller
   WriteUninstaller "$INSTDIR\uninst.exe"
 
-  ; HKCU App Paths + Uninstall registry entries
-  WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\OpenVTS-Live.exe"
+  ; HKCU App Paths + Uninstall entry (NakaLive single identity)
+  WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "" "$INSTDIR\${PRODUCT_EXE_NAME}"
   WriteRegStr HKCU "${PRODUCT_DIR_REGKEY}" "Path" "$INSTDIR"
 
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayName" "${PRODUCT_NAME} ${PRODUCT_VERSION}"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
-  WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\OpenVTS-Live.exe,0"
+  WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\${PRODUCT_EXE_NAME},0"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "UninstallString" '"$INSTDIR\uninst.exe"'
@@ -461,9 +767,80 @@ Section "MainSection" SEC01
   WriteRegDWORD HKCU "${PRODUCT_UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${PRODUCT_UNINST_KEY}" "NoRepair" 1
 
+  ; Late commit point: write & read-back verify migration handoff AND verify new exe,
+  ; uninstaller, shortcuts, and registry entries ALL succeeded BEFORE committing the
+  ; legacy upgrade transaction and deleting backups!
+  ${If} $LegacyCommitNeeded == 1
+    IfErrors ovts_leg_commit_fail
+    IfFileExists "$INSTDIR\${PRODUCT_EXE_NAME}" 0 ovts_leg_commit_fail
+    IfFileExists "$INSTDIR\uninst.exe" 0 ovts_leg_commit_fail
+    IfFileExists "$SMPROGRAMS\NakaLive\NakaLive.lnk" 0 ovts_leg_commit_fail
+    IfFileExists "$DESKTOP\NakaLive.lnk" 0 ovts_leg_commit_fail
+    ReadRegStr $1 HKCU "${PRODUCT_UNINST_KEY}" "DisplayName"
+    ReadRegStr $2 HKCU "${PRODUCT_UNINST_KEY}" "UninstallString"
+    ${If} $1 == ""
+    ${OrIf} $2 == ""
+      Goto ovts_leg_commit_fail
+    ${EndIf}
+    ; Write & read-back verify legacy migration handoff BEFORE commit destroys backups!
+    ${If} $LegacyInstDir != $INSTDIR
+      IfFileExists "$LegacyInstDir\data\*.*" 0 ovts_leg_handoff_ready
+        ClearErrors
+        CreateDirectory "$INSTDIR\data\runtime"
+        WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_install_dir" "$LegacyInstDir"
+        WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_data_dir" "$LegacyInstDir\data"
+        WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "preserved_data_dir" "$LegacyInstDir\data"
+        WriteINIStr "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "from_version" "$LegacyVersion"
+        WriteRegStr HKCU "Software\OpenVTS-Live" "PreservedDataDir" "$LegacyInstDir\data"
+        WriteRegStr HKCU "Software\OpenVTS-Live" "PreviousInstallDir" "$LegacyInstDir"
+        IfErrors ovts_leg_commit_fail
+        ReadINIStr $3 "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "previous_data_dir"
+        ReadINIStr $4 "$INSTDIR\data\runtime\installer_handoff.ini" "handoff" "preserved_data_dir"
+        ReadRegStr $5 HKCU "Software\OpenVTS-Live" "PreservedDataDir"
+        ${If} $3 != "$LegacyInstDir\data"
+        ${OrIf} $4 != "$LegacyInstDir\data"
+        ${OrIf} $5 != "$LegacyInstDir\data"
+          Goto ovts_leg_commit_fail
+        ${EndIf}
+        StrCpy $LegacyHadData 1
+        StrCpy $LegacyDataDir "$LegacyInstDir\data"
+        StrCpy $MigrationNeeded 1
+    ${EndIf}
+ovts_leg_handoff_ready:
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyCommitPending -UninstallLegacyRequireHandoff'
+    Pop $LegacyUninstExit
+    Pop $R9
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+    ${If} $LegacyUninstExit != 0
+      MessageBox MB_ICONSTOP|MB_OK "新版提交确认失败（代码 $LegacyUninstExit）：$\r$\n$R9$\r$\n$\r$\n回滚备份已保留，请重新运行安装程序恢复。" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+    DeleteRegKey HKCU "${LEGACY_DIR_REGKEY}"
+    ${If} $LegacyHadData == 0
+      Delete "$INSTDIR\data\runtime\installer_handoff.ini"
+    ${EndIf}
+    StrCpy $LegacyUpgradeCompleted 1
+    Goto ovts_leg_commit_done
+ovts_leg_commit_fail:
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "$LegacyInstDir")'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\storage_common.ps1" -UninstallLegacyRecoverOnly'
+    Pop $LegacyUninstExit
+    Pop $R9
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_DIR", t "")'
+    MessageBox MB_ICONSTOP|MB_OK "写入新版卸载器、注册项、快捷方式或迁移交接文件失败，已尝试自动回滚旧版程序与数据并撤销新建入口：$\r$\n$R9" /SD IDOK
+    SetErrorLevel 2
+    Abort
+ovts_leg_commit_done:
+    StrCpy $LegacyCommitNeeded 0
+  ${EndIf}
+
   ; Record a read-only migration handoff when moving to another install directory
-  ; or reinstalling after a data-preserving uninstall.  The old directory is never
-  ; recursively cleaned here; the new install imports from it with user consent.
+  ; or reinstalling after a data-preserving uninstall.  NEVER fall through to generic
+  ; default-path inference after a completed legacy uninstall-first upgrade!
+  ${If} $LegacyUpgradeCompleted == 0
   StrCpy $MigrationNeeded 0
   StrCpy $LegacyDataDir ""
   ${If} $IsUpgrade == 1
@@ -494,6 +871,16 @@ ovts_preserved_missing:
 ovts_default_old_data_missing:
     ${EndIf}
   ${EndIf}
+  ${If} $MigrationNeeded == 0
+  ${AndIf} $IsUpgrade == 0
+    StrCpy $3 "$LOCALAPPDATA\Programs\NakaLive\data"
+    ${If} $3 != "$INSTDIR\data"
+      IfFileExists "$3\config.yaml" 0 naka_default_old_data_missing
+      StrCpy $LegacyDataDir "$3"
+      StrCpy $MigrationNeeded 1
+naka_default_old_data_missing:
+    ${EndIf}
+  ${EndIf}
   ${If} $MigrationNeeded == 1
   ${AndIf} $LegacyDataDir != ""
     CreateDirectory "$INSTDIR\data\runtime"
@@ -505,6 +892,7 @@ ovts_default_old_data_missing:
     WriteRegStr HKCU "Software\OpenVTS-Live" "PreservedDataDir" "$LegacyDataDir"
   ${Else}
     Delete "$INSTDIR\data\runtime\installer_handoff.ini"
+  ${EndIf}
   ${EndIf}
 
 !ifdef LITE_BUILD
@@ -594,7 +982,7 @@ FunctionEnd
 Function un.onUninstSuccess
   HideWindow
   ${IfNot} ${Silent}
-    MessageBox MB_ICONINFORMATION|MB_OK "OpenVTS-Live 已成功卸载。"
+    MessageBox MB_ICONINFORMATION|MB_OK "NakaLive 已成功卸载。"
   ${EndIf}
 FunctionEnd
 
@@ -676,7 +1064,8 @@ Section Uninstall
   ${If} $0 <= 3
     Abort
   ${EndIf}
-  IfFileExists "$INSTDIR\OpenVTS-Live.exe" un_inst_sanity_ok
+  IfFileExists "$INSTDIR\${PRODUCT_EXE_NAME}" un_inst_sanity_ok
+  IfFileExists "$INSTDIR\${LEGACY_EXE_NAME}" un_inst_sanity_ok
   IfFileExists "$INSTDIR\uninst.exe" un_inst_sanity_ok un_inst_abort
 un_inst_abort:
   Abort
@@ -746,12 +1135,17 @@ un_inst_sanity_ok:
 un_data_ptr_done:
   ${EndIf}
 
-  ; Remove shortcuts
-  Delete "$DESKTOP\OpenVTS-Live.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\OpenVTS-Live 更新与环境管理.lnk"
-  Delete "$SMPROGRAMS\OpenVTS-Live\卸载 OpenVTS-Live.lnk"
-  RMDir "$SMPROGRAMS\OpenVTS-Live"
+  ; Remove ONLY ownership-verified NakaLive shortcuts belonging to $INSTDIR
+  ; (NEVER blind-delete foreign, custom-argument, invalid, or legacy OpenVTS-Live links!).
+  IfFileExists "$INSTDIR\runtime\app\storage_common.ps1" un_sc_helper un_sc_done
+  un_sc_helper:
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "$INSTDIR")'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\runtime\app\storage_common.ps1" -UninstallRemoveOwnedShortcuts'
+    Pop $R8
+    Pop $R9
+    System::Call 'kernel32::SetEnvironmentVariable(t "OPENVTS_LEGACY_TARGET_DIR", t "")'
+    DetailPrint "快捷方式清理结果（代码 $R8）：$R9"
+  un_sc_done:
 
   ; Remove only manifest-verified program files; preserve user-modified/unknown files
   ; and never recursively delete runtime/skills or traverse junctions.
@@ -766,7 +1160,8 @@ un_data_ptr_done:
     Pop $R9
   un_prog_helper_done:
     DetailPrint "程序文件清理结果（代码 $R8）：$R9"
-  Delete "$INSTDIR\OpenVTS-Live.exe"
+  ; Remove only NakaLive exe + uninstaller (legacy uninstall handled pre-install)
+  Delete "$INSTDIR\${PRODUCT_EXE_NAME}"
   Delete "$INSTDIR\uninst.exe"
   ${If} $R8 == 3
     MessageBox MB_ICONINFORMATION|MB_OK "已卸载程序入口；旧版缺少逐文件清单或检测到用户新增/修改文件，已保留 runtime/skills 中的非官方/修改文件：$\r$\n$INSTDIR" /SD IDOK
@@ -774,7 +1169,7 @@ un_data_ptr_done:
     MessageBox MB_ICONEXCLAMATION|MB_OK "程序文件清理未完全成功（代码 $R8），已保留 runtime/skills 中的剩余文件：$\r$\n$INSTDIR" /SD IDOK
   ${EndIf}
 
-  ; Remove HKCU registry entries
+  ; Remove HKCU registry entries (NakaLive single identity)
   DeleteRegKey HKCU "${PRODUCT_UNINST_KEY}"
   DeleteRegKey HKCU "${PRODUCT_DIR_REGKEY}"
 

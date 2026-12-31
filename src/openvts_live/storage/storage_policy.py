@@ -55,8 +55,8 @@ USER_DATA_DIRS: tuple[str, ...] = (
 )
 
 _APP_TEMP_NAME_RE = re.compile(
-    r"^(?:openvts-bootstrap-|openvts-web-mock-|ovts-voicelab-|ovts-cosy-|ovts-uv-)"
-    r"[0-9a-fA-F]{32}$|^ovts_qwen_probe_\d+$"
+    r"^(?:openvts-bootstrap-|openvts-web-mock-|ovts-voicelab-|ovts-cosy-|ovts-uv-|ovts-indextts25-)"
+    r"[0-9a-fA-F]{32}$|^ovts_indextts25_probe_\d+$"
 )
 _PARTIAL_SUFFIXES = (".part", ".download", ".part.state.json", ".part.state.json.tmp")
 
@@ -106,6 +106,7 @@ class StoragePaths:
     python_user_base: Path
     pip_config_file: Path
     tts_runtime_dir: Path
+    voice_deps_dir: Path
     hf_home: Path
     hf_hub_cache: Path
     nltk_data_dir: Path
@@ -318,6 +319,7 @@ def resolve_storage_paths(
         python_user_base=runtime / "python-user",
         pip_config_file=cache / "pip" / "pip.ini",
         tts_runtime_dir=tts_runtime,
+        voice_deps_dir=tts_runtime / "deps",
         hf_home=hf_home,
         hf_hub_cache=hf_home / "hub",
         nltk_data_dir=tts_runtime / "nltk_data",
@@ -351,6 +353,7 @@ def managed_directories(paths: StoragePaths) -> tuple[Path, ...]:
         paths.torchinductor_cache_dir,
         paths.python_user_base,
         paths.tts_runtime_dir,
+        paths.voice_deps_dir,
         paths.hf_home,
         paths.hf_hub_cache,
         paths.nltk_data_dir,
@@ -474,6 +477,37 @@ def ensure_storage_layout(
     return paths
 
 
+def _minimal_system_path() -> str:
+    """Return a minimal OS system PATH free of external/dev Python directories."""
+    entries: list[str] = []
+    if os.name == "nt":
+        sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+        prog_files = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        entries.extend(
+            (
+                os.path.join(sys_root, "System32"),
+                sys_root,
+                os.path.join(sys_root, "System32", "Wbem"),
+                os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0"),
+            )
+        )
+        nvsmi_dir = os.path.join(prog_files, "NVIDIA Corporation", "NVSMI")
+        if os.path.isdir(nvsmi_dir):
+            entries.append(nvsmi_dir)
+    else:
+        entries.extend(("/usr/bin", "/bin"))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        if not item:
+            continue
+        key = os.path.normcase(item)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return os.pathsep.join(deduped)
+
+
 def storage_env_overrides(paths: StoragePaths) -> dict[str, str]:
     """Return process-local environment overrides that confine third-party writes."""
     hf_hub = str(paths.hf_hub_cache)
@@ -507,19 +541,23 @@ def storage_env_overrides(paths: StoragePaths) -> dict[str, str]:
         "TRITON_CACHE_DIR": str(paths.triton_cache_dir),
         "TORCHINDUCTOR_CACHE_DIR": str(paths.torchinductor_cache_dir),
         "PYTHONUSERBASE": str(paths.python_user_base),
+        "PYTHONNOUSERSITE": "1",
         "NLTK_DATA": str(paths.nltk_data_dir),
         "VOICELAB_CACHE_DIR": str(paths.tts_runtime_dir / ".cache"),
+        "OPENVTS_VOICE_DEPS_DIR": str(paths.voice_deps_dir),
+        "PATH": _minimal_system_path(),
     }
     return overrides
 
 
-# Names that can redirect pip installs away from the selected runtime/venv.
+# Names that can redirect pip/python imports away from the selected runtime/venv.
 _REDIRECTING_ENV_KEYS: tuple[str, ...] = (
     "PIP_TARGET",
     "PIP_PREFIX",
     "PIP_ROOT",
     "PIP_BUILD_TRACKER",
     "PYTHONHOME",
+    "PYTHONPATH",
 )
 
 
@@ -693,7 +731,7 @@ _OPERATION_KIND_LABELS = {
     "cleanup": "安全清理",
     "voice_install": "语音组件安装",
     "model_download": "语音模型下载",
-    "qwen_models": "超高档模型下载",
+    "indextts25_models": "超高档 IndexTTS 2.5 模型下载",
     "update_download": "更新包下载",
     "storage_migration": "旧版资源迁移",
     "dependency_maintain": "运行环境维护",
@@ -1246,7 +1284,7 @@ def read_config_path_values(config_path: Path) -> dict[str, str]:
         return values
     for line in text.splitlines():
         match = re.match(
-            r"^\s*(tts_runtime_dir|stt_models_dir|tts_qwen_venv_dir|data_dir|token_path)\s*:\s*(.+?)\s*$",
+            r"^\s*(tts_runtime_dir|stt_models_dir|data_dir|token_path)\s*:\s*(.+?)\s*$",
             line,
         )
         if not match:
@@ -1376,17 +1414,12 @@ def storage_overview(
 
     tts_runtime = _cfg_path("tts_runtime_dir", paths.tts_runtime_dir)
     stt_models = _cfg_path("stt_models_dir", paths.stt_models_dir)
-    qwen_raw = configured.get("tts_qwen_venv_dir", "").strip()
-    qwen_venv = (
-        resolve_config_path(qwen_raw, install_root=paths.install_root)
-        if qwen_raw
-        else tts_runtime / "qwen_tts_venv"
-    )
+    indextts25_dir = tts_runtime / "indextts25"
 
     items_spec: list[tuple[str, str, Path, str]] = [
         ("tts_runtime", "语音运行时、模型与缓存", tts_runtime, "models"),
         ("stt_models", "听音识别模型", stt_models, "models"),
-        ("qwen_venv", "超高档隔离语音环境", qwen_venv, "models"),
+        ("indextts25_runtime", "超高档语音（IndexTTS 2.5 Q8_0）", indextts25_dir, "models"),
         ("pip_cache", "pip 下载缓存", paths.pip_cache_dir, "cache"),
         ("uv_cache", "uv 下载缓存", paths.uv_cache_dir, "cache"),
         ("temp", "临时文件与解压目录", paths.temp_dir, "temp"),

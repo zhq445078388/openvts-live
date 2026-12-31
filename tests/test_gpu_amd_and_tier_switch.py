@@ -264,55 +264,28 @@ def test_normalize_device_preference_and_amd_arch_mapping() -> None:
     assert suggest_amd_rocm_arch("NVIDIA GeForce RTX 4090") is None
 
 
-def test_clear_melo_bert_caches_and_engine_switch_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Seed synthetic MeloTTS BERT global caches across ZH/JP/EN modules.
-    zh_mod = types.ModuleType("melo.text.chinese_bert")
-    zh_mod.models = {"bert-base-chinese": object()}  # type: ignore[attr-defined]
-    jp_mod = types.ModuleType("melo.text.japanese_bert")
-    jp_mod.models = {"tohoku-nlp/bert": object()}  # type: ignore[attr-defined]
-    en_mod = types.ModuleType("melo.text.english_bert")
-    en_mod.model = object()  # type: ignore[attr-defined]
+def test_clear_melo_bert_caches_is_noop_and_voicemixer_stub_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(sys.modules, "voicelab", raising=False)
+    monkeypatch.delitem(sys.modules, "openvoice", raising=False)
+    monkeypatch.delitem(sys.modules, "melo", raising=False)
 
-    monkeypatch.setitem(sys.modules, "melo.text.chinese_bert", zh_mod)
-    monkeypatch.setitem(sys.modules, "melo.text.japanese_bert", jp_mod)
-    monkeypatch.setitem(sys.modules, "melo.text.english_bert", en_mod)
-
+    # 0.7.8: MeloTTS / OpenVoice V2 removed; clear_melo_bert_device_caches is a safe no-op.
     clear_melo_bert_device_caches()
-    assert zh_mod.models == {}  # type: ignore[attr-defined]
-    assert jp_mod.models == {}  # type: ignore[attr-defined]
-    assert en_mod.model is None  # type: ignore[attr-defined]
 
-    # Repopulate and verify engine.switch_device(cpu -> rocm -> cpu) clears them.
-    zh_mod.models["k"] = object()  # type: ignore[attr-defined]
-    en_mod.model = object()  # type: ignore[attr-defined]
-
-    gb = 1024 * 1024 * 1024
-    fake_torch = _make_fake_torch(
-        version="2.13.0+rocm10.0.0",
-        cuda_available=True,
-        hip_ver="7.15.26333",
-        devices=[{"name": "AMD Radeon AI PRO R9700", "total_bytes": 32 * gb}],
-    )
-    rocm_rt = detect_torch_gpu_runtime(torch_module=fake_torch, directml_module=None)
-
-    eng = OpenVoiceMixerTTSEngine(device="cpu", gpu_runtime=rocm_rt)
-    assert eng.device == "cpu"
-    assert eng.gpu_backend == "cpu"
-
-    info_gpu = eng.switch_device("gpu", strict=True)
-    assert info_gpu["device"] == "cuda:0"
-    assert info_gpu["backend"] == "rocm"
-    assert info_gpu["vendor"] == "AMD"
-    assert info_gpu["gpu_name"] == "AMD Radeon AI PRO R9700"
-    assert info_gpu["backend_label"] == "AMD ROCm"
-    assert zh_mod.models == {}  # type: ignore[attr-defined]
-    assert en_mod.model is None  # type: ignore[attr-defined]
-
-    zh_mod.models["gpu_bert"] = object()  # type: ignore[attr-defined]
-    info_cpu = eng.switch_device("cpu")
-    assert info_cpu["device"] == "cpu"
-    assert info_cpu["backend"] == "cpu"
-    assert zh_mod.models == {}  # type: ignore[attr-defined]
+    eng = OpenVoiceMixerTTSEngine(device="cpu")
+    assert eng.is_real_model_ready() is False
+    st = eng.runtime_status()
+    assert st["ready"] is False
+    assert st["removed"] is True
+    out = eng.synthesize("你好", voice_id="melo_zh_ZH")
+    assert len(out.samples) == 0
+    assert out.blend_fallback_reason
+    assert "已移除" in out.synthesis_mode_detail
+    assert "voicelab" not in sys.modules
+    assert "openvoice" not in sys.modules
+    assert "melo" not in sys.modules
 
 
 def test_factory_maps_low_to_cpu_and_medium_to_gpu_with_device_override(
@@ -346,75 +319,35 @@ def test_factory_maps_low_to_cpu_and_medium_to_gpu_with_device_override(
     assert med_eng_default.requested_device == "gpu"
 
 
-def test_vendored_voicelab_engine_cache_key_isolates_cpu_and_gpu(
+def test_four_tier_zh_en_routing_without_vendor_voicemixer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import importlib.util
+    from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+    from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 
-    if importlib.util.find_spec("scipy") is None:
-        scipy_mod = types.ModuleType("scipy")
-        ndimage_mod = types.ModuleType("scipy.ndimage")
-        ndimage_mod.minimum_filter1d = lambda arr, *_a, **_kw: arr  # type: ignore[attr-defined]
-        ndimage_mod.uniform_filter1d = lambda arr, *_a, **_kw: arr  # type: ignore[attr-defined]
-        scipy_mod.ndimage = ndimage_mod  # type: ignore[attr-defined]
-        monkeypatch.setitem(sys.modules, "scipy", scipy_mod)
-        monkeypatch.setitem(sys.modules, "scipy.ndimage", ndimage_mod)
+    monkeypatch.setenv("OPENVTS_IGNORE_HARDWARE_TIER_GATE", "1")
+    monkeypatch.delitem(sys.modules, "voicelab", raising=False)
+    monkeypatch.delitem(sys.modules, "openvoice", raising=False)
 
-    vendor_dir = Path(__file__).resolve().parents[1] / "vendor" / "voice-mixer"
-    if str(vendor_dir) not in sys.path:
-        sys.path.insert(0, str(vendor_dir))
+    expected_map = (
+        ("low", GptSovitsV2ProPlusEngine),
+        ("medium", GptSovitsV2ProPlusEngine),
+        ("high", CosyVoice3TTSEngine),
+        ("xhigh", Indextts25TTSEngine),
+    )
+    for tier, expected_cls in expected_map:
+        for lang in ("ZH", "EN"):
+            cfg = AppConfig()
+            cfg.audio.tts_tier = tier  # type: ignore[assignment]
+            cfg.audio.tts_language = lang  # type: ignore[assignment]
+            cfg.audio.tts_runtime_dir = str(tmp_path / f"rt_{tier}_{lang}")
+            eng = create_tts_engine(cfg.audio)
+            assert isinstance(eng, expected_cls)
+            assert not isinstance(eng, OpenVoiceMixerTTSEngine)
 
-    from voicelab import config as vl_config
-    from voicelab import storage as vl_storage
-    from voicelab.embeddings import MixEntry
-    from voicelab.engine import OpenVoiceEngine, _normalize_device_string
-
-    assert _normalize_device_string("rocm:1") == "cuda:1"
-    assert _normalize_device_string("gpu") == "cuda:0"
-    assert _normalize_device_string("cpu") == "cpu"
-
-    # Verify cache_key differs between device="cpu" and device="cuda:0".
-    orig_voices = vl_config.VOICES_DIR
-    orig_synth = vl_config.SYNTHETIC_DIR
-    try:
-        vl_config.VOICES_DIR = tmp_path / "voices"
-        vl_config.SYNTHETIC_DIR = tmp_path / "synthetic"
-        spk_dir = vl_storage.speaker_dir("spk_a", create=True)
-        wav_path = spk_dir / "sample.wav"
-        wav_path.write_bytes(b"RIFF0000WAVEfmt ")
-
-        seen_keys: list[str] = []
-
-        orig_find_cached = vl_storage.find_cached
-
-        def _capture_find_cached(folder: str, cache_key: str) -> Any:
-            seen_keys.append(cache_key)
-            return SimpleNamespace(audio_path=wav_path, metadata={"cache_key": cache_key})
-
-        vl_storage.find_cached = _capture_find_cached  # type: ignore[assignment]
-        try:
-            eng_cpu = OpenVoiceEngine(device="cpu")
-            eng_gpu = OpenVoiceEngine(device="cuda:0")
-            eng_cpu.synthesize(
-                "你好",
-                [MixEntry(speaker="spk_a", weight=1.0)],
-                language="ZH",
-                backend="melo",
-            )
-            eng_gpu.synthesize(
-                "你好",
-                [MixEntry(speaker="spk_a", weight=1.0)],
-                language="ZH",
-                backend="melo",
-            )
-        finally:
-            vl_storage.find_cached = orig_find_cached  # type: ignore[assignment]
-
-        assert len(seen_keys) == 2
-        assert seen_keys[0] != seen_keys[1]
-    finally:
-        vl_config.VOICES_DIR = orig_voices
-        vl_config.SYNTHETIC_DIR = orig_synth
+    assert "voicelab" not in sys.modules
+    assert "openvoice" not in sys.modules
 
 
 @pytest.mark.asyncio
@@ -437,6 +370,7 @@ async def test_medium_tier_enables_streaming_chunk_pipeline() -> None:
                 sample_rate=sr,
                 duration_sec=0.04,
                 text=text,
+                engine_name="openvoice-v2-melo",
             )
 
     text = "第一句话说完以后稍微停一下，接着说第二句话！第三句话也马上接上。"
@@ -482,271 +416,118 @@ def test_rocm_conv_inference_context_scoping_and_opt_in(
     assert cudnn.enabled is True
 
 
-def test_hf_mirror_fallback_retries_auto_injected_only(
+def test_legacy_jp_explicitly_rejected_without_silent_downgrade(
+    tmp_path: Path,
+) -> None:
+    from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
+    from openvts_live.tts.engine import UNSUPPORTED_JP_TTS_MESSAGE
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+    from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
+
+    # low / medium GPT-SoVITS raises explicit error for JP / ja / ja-JP (both synthesize and anchor)
+    for jp_code in ("JP", "ja", "ja-JP"):
+        gsv = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path / "rt", tier="medium", language=jp_code)
+        assert gsv.language == "JP"
+        with pytest.raises(RuntimeError, match="日语"):
+            gsv.synthesize("こんにちは")
+        with pytest.raises(RuntimeError, match="日语"):
+            gsv.synthesize_neutral_anchor("こんにちは", None)
+
+    # high CosyVoice3 and xhigh IndexTTS 2.5 return explicit error with no OpenVoice fallback
+    cv3 = CosyVoice3TTSEngine(runtime_dir=tmp_path / "rt", language="JP")
+    cv3_out = cv3.synthesize("こんにちは")
+    assert len(cv3_out.samples) == 0
+    assert cv3_out.blend_fallback_reason == UNSUPPORTED_JP_TTS_MESSAGE
+    assert cv3._get_fallback_engine() is None
+
+    idx = Indextts25TTSEngine(runtime_dir=tmp_path / "rt", language="JP")
+    idx_out = idx.synthesize("こんにちは")
+    assert len(idx_out.samples) == 0
+    assert idx_out.blend_fallback_reason == UNSUPPORTED_JP_TTS_MESSAGE
+    assert idx._get_fallback_engine() is None
+
+
+def test_high_and_xhigh_failure_fallback_uses_supported_engine_or_explicit_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import os
-    import wave
+    from openvts_live.storage import cosyvoice3_assets
+    from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+    from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 
-    from openvts_live.tts import voicemixer_engine as vm
+    cv3 = CosyVoice3TTSEngine(runtime_dir=tmp_path / "rt", language="ZH")
+    idx = Indextts25TTSEngine(runtime_dir=tmp_path / "rt", language="ZH")
 
-    wav_path = tmp_path / "out.wav"
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(22050)
-        wf.writeframes(b"\x00\x00" * 100)
+    # When no supported fallback engine is ready, both return None (never OpenVoiceMixerTTSEngine)
+    monkeypatch.setattr(GptSovitsV2ProPlusEngine, "is_real_model_ready", lambda self: False)
+    monkeypatch.setattr(CosyVoice3TTSEngine, "is_real_model_ready", lambda self: False)
+    monkeypatch.setattr(cosyvoice3_assets, "is_cosyvoice3_ready", lambda _rt: False)
+    assert cv3._get_fallback_engine() is None
+    assert idx._get_fallback_engine() is None
 
-    class FileMetadataError(OSError):
-        pass
+    # When GPT-SoVITS is ready, high and xhigh fall back to GPT-SoVITS and refresh language on switch
+    monkeypatch.setattr(GptSovitsV2ProPlusEngine, "is_real_model_ready", lambda self: True)
+    cv3_fb = cv3._get_fallback_engine(language="ZH")
+    idx_fb = idx._get_fallback_engine(language="ZH")
+    assert isinstance(cv3_fb, GptSovitsV2ProPlusEngine)
+    assert isinstance(idx_fb, GptSovitsV2ProPlusEngine)
+    assert not isinstance(cv3_fb, OpenVoiceMixerTTSEngine)
+    assert not isinstance(idx_fb, OpenVoiceMixerTTSEngine)
+    assert cv3_fb.language == "ZH"
+    assert idx_fb.language == "ZH"
 
-    class _FakeStorage:
-        @staticmethod
-        def list_recordings(_speaker_id: str) -> list[str]:
-            return [str(wav_path)]
+    # Cached fallback must refresh language on ZH -> EN and EN -> ZH
+    assert cv3._get_fallback_engine(language="EN") is cv3_fb
+    assert cv3_fb.language == "EN"
+    assert cv3._get_fallback_engine(language="ZH") is cv3_fb
+    assert cv3_fb.language == "ZH"
+    assert idx._get_fallback_engine(language="EN") is idx_fb
+    assert idx_fb.language == "EN"
+    assert idx._get_fallback_engine(language="ZH") is idx_fb
+    assert idx_fb.language == "ZH"
 
-    class _FakeEmbeddings:
-        class MixEntry:
-            def __init__(self, speaker: str, weight: float) -> None:
-                self.speaker = speaker
-                self.weight = weight
+    # xhigh priority & re-selection: CosyVoice3 preferred when ready; if cached CosyVoice3 becomes unready, downgrade to GPT-SoVITS
+    idx2 = Indextts25TTSEngine(runtime_dir=tmp_path / "rt", language="ZH")
+    cv3_ready_state = {"ready": True}
+    monkeypatch.setattr(cosyvoice3_assets, "is_cosyvoice3_ready", lambda _rt: cv3_ready_state["ready"])
+    monkeypatch.setattr(CosyVoice3TTSEngine, "is_real_model_ready", lambda self: cv3_ready_state["ready"])
+    first_fb = idx2._get_fallback_engine(language="ZH")
+    assert isinstance(first_fb, CosyVoice3TTSEngine)
+    assert first_fb.language == "ZH"
+    assert idx2._get_fallback_engine(language="EN") is first_fb
+    assert first_fb.language == "EN"
 
-    # Stub already-imported huggingface_hub and transformers.utils.hub modules.
-    hf_const = types.ModuleType("huggingface_hub.constants")
-    hf_const.ENDPOINT = "https://hf-mirror.com"  # type: ignore[attr-defined]
-    hf_const.HUGGINGFACE_CO_URL_TEMPLATE = (  # type: ignore[attr-defined]
-        "https://hf-mirror.com/{repo_id}/resolve/{revision}/{filename}"
-    )
-    hf_dl = types.ModuleType("huggingface_hub.file_download")
-    hf_dl.ENDPOINT = "https://hf-mirror.com"  # type: ignore[attr-defined]
-    hf_dl.HUGGINGFACE_CO_URL_TEMPLATE = (  # type: ignore[attr-defined]
-        "https://hf-mirror.com/{repo_id}/resolve/{revision}/{filename}"
-    )
-    hf_api = types.ModuleType("huggingface_hub.hf_api")
-    hf_api.ENDPOINT = "https://hf-mirror.com"  # type: ignore[attr-defined]
-    hf_api._api = object()  # type: ignore[attr-defined]
-    tr_hub = types.ModuleType("transformers.utils.hub")
-    tr_hub.HUGGINGFACE_CO_RESOLVE_ENDPOINT = "https://hf-mirror.com"  # type: ignore[attr-defined]
-    tr_hub.HUGGINGFACE_CO_PREFIX = (  # type: ignore[attr-defined]
-        "https://hf-mirror.com/{model_id}/resolve/{revision}/{filename}"
-    )
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", hf_const)
-    monkeypatch.setitem(sys.modules, "huggingface_hub.file_download", hf_dl)
-    monkeypatch.setitem(sys.modules, "huggingface_hub.hf_api", hf_api)
-    monkeypatch.setitem(sys.modules, "transformers.utils.hub", tr_hub)
-
-    class _FlakyMirrorEngine:
-        def __init__(self, fail_times: int) -> None:
-            self.device = "cpu"
-            self.calls: list[str] = []
-            self.seen_module_endpoints: list[str] = []
-            self._fail_times = fail_times
-
-        def synthesize(self, _text: str, _mix: Any, **_kwargs: Any) -> Any:
-            endpoint = os.environ.get("HF_ENDPOINT", "")
-            self.calls.append(endpoint)
-            self.seen_module_endpoints.append(hf_dl.ENDPOINT)  # type: ignore[attr-defined]
-            if len(self.calls) <= self._fail_times:
-                raise FileMetadataError(
-                    "We couldn't connect to 'https://hf-mirror.com' (308 Permanent Redirect)"
-                )
-            return SimpleNamespace(item=SimpleNamespace(audio_path=wav_path))
-
-    # Case 1: module-level auto-injected HF_ENDPOINT triggers fallback on a rebuilt engine.
-    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
-    monkeypatch.setattr(vm, "_AUTO_INJECTED_HF_ENDPOINT", "https://hf-mirror.com")
-    flaky = _FlakyMirrorEngine(fail_times=1)
-    eng_first = OpenVoiceMixerTTSEngine(
-        device="cpu",
-        backend_engine=flaky,
-        storage_mod=_FakeStorage,
-        embeddings_mod=_FakeEmbeddings,
-    )
-    eng_rebuilt = OpenVoiceMixerTTSEngine(
-        device="cpu",
-        backend_engine=flaky,
-        storage_mod=_FakeStorage,
-        embeddings_mod=_FakeEmbeddings,
-    )
-    assert eng_first is not eng_rebuilt
-    res = eng_rebuilt.synthesize("你好", voice_id="melo_zh_ZH")
-    assert res.engine_name == "openvoice-v2-melo"
-    assert flaky.calls == ["https://hf-mirror.com", "https://huggingface.co"]
-    assert flaky.seen_module_endpoints == ["https://hf-mirror.com", "https://huggingface.co"]
-    assert os.environ.get("HF_ENDPOINT") == "https://huggingface.co"
-    assert hf_const.ENDPOINT == "https://huggingface.co"  # type: ignore[attr-defined]
-    assert hf_const.HUGGINGFACE_CO_URL_TEMPLATE.startswith("https://huggingface.co/")  # type: ignore[attr-defined]
-    assert hf_dl.ENDPOINT == "https://huggingface.co"  # type: ignore[attr-defined]
-    assert hf_dl.HUGGINGFACE_CO_URL_TEMPLATE.startswith("https://huggingface.co/")  # type: ignore[attr-defined]
-    assert hf_api.ENDPOINT == "https://huggingface.co"  # type: ignore[attr-defined]
-    assert hf_api._api is None  # type: ignore[attr-defined]
-    assert tr_hub.HUGGINGFACE_CO_RESOLVE_ENDPOINT == "https://huggingface.co"  # type: ignore[attr-defined]
-    assert tr_hub.HUGGINGFACE_CO_PREFIX.startswith("https://huggingface.co/")  # type: ignore[attr-defined]
-    assert vm._AUTO_INJECTED_HF_ENDPOINT is None
-
-    # Case 2: explicit user HF_ENDPOINT is NOT silently overridden.
-    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
-    monkeypatch.setattr(vm, "_AUTO_INJECTED_HF_ENDPOINT", None)
-    hf_dl.ENDPOINT = "https://hf-mirror.com"  # type: ignore[attr-defined]
-    flaky_user = _FlakyMirrorEngine(fail_times=1)
-    eng_user = OpenVoiceMixerTTSEngine(
-        device="cpu",
-        backend_engine=flaky_user,
-        storage_mod=_FakeStorage,
-        embeddings_mod=_FakeEmbeddings,
-    )
-    res_user = eng_user.synthesize("你好", voice_id="melo_zh_ZH")
-    assert res_user.engine_name != "openvoice-v2-melo"
-    assert flaky_user.calls == ["https://hf-mirror.com"]
-    assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.com"
-    assert hf_dl.ENDPOINT == "https://hf-mirror.com"  # type: ignore[attr-defined]
+    cv3_ready_state["ready"] = False
+    second_fb = idx2._get_fallback_engine(language="EN")
+    assert isinstance(second_fb, GptSovitsV2ProPlusEngine)
+    assert second_fb.language == "EN"
 
 
-def test_directml_melotts_receives_string_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    vendor_dir = Path(__file__).resolve().parents[1] / "vendor" / "voice-mixer"
-    if str(vendor_dir) not in sys.path:
-        sys.path.insert(0, str(vendor_dir))
-
-    from voicelab.engine import OpenVoiceEngine
-
-    imported_dml = {"called": False}
-
-    class _FakeTorchDevice:
-        def __repr__(self) -> str:
-            return "device(type='privateuseone', index=0)"
-
-    fake_dml = types.ModuleType("torch_directml")
-    fake_dml.device = lambda idx=0: _FakeTorchDevice()  # type: ignore[attr-defined]
-
-    orig_import = __import__
-
-    def _spy_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "torch_directml":
-            imported_dml["called"] = True
-            return fake_dml
-        return orig_import(name, *args, **kwargs)
-
-    seen_device: list[Any] = []
-    fake_melo_api = types.ModuleType("melo.api")
-
-    class _FakeTTS:
-        def __init__(self, language: str, device: Any) -> None:
-            # Mirrors pinned MeloTTS melo/api.py:32 (`if 'cuda' in device:`)
-            _ = "cuda" in device
-            seen_device.append((language, device))
-
-    fake_melo_api.TTS = _FakeTTS  # type: ignore[attr-defined]
-    fake_melo = types.ModuleType("melo")
-    fake_melo.api = fake_melo_api  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "torch_directml", fake_dml)
-    monkeypatch.setitem(sys.modules, "melo", fake_melo)
-    monkeypatch.setitem(sys.modules, "melo.api", fake_melo_api)
-    monkeypatch.setattr("builtins.__import__", _spy_import)
-
-    eng = OpenVoiceEngine(device="directml:0")
-    model = eng._tts_model("ZH")
-    assert isinstance(model, _FakeTTS)
-    assert imported_dml["called"] is True
-    assert seen_device == [("ZH", "privateuseone:0")]
-
-
-def test_safe_torch_load_prefers_weights_only_and_falls_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import pickle
-
-    vendor_dir = Path(__file__).resolve().parents[1] / "vendor" / "voice-mixer"
-    if str(vendor_dir) not in sys.path:
-        sys.path.insert(0, str(vendor_dir))
-
-    from voicelab import embeddings as vl_embeddings
-    from voicelab import engine as vl_engine
-
-    calls: list[Any] = []
-
-    def _fake_load(path: Any, map_location: Any = None, weights_only: Any = None) -> str:
-        calls.append(weights_only)
-        if weights_only is True:
-            raise pickle.UnpicklingError("legacy global")
-        return "loaded"
-
-    fake_torch = SimpleNamespace(load=_fake_load)
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-
-    dummy = tmp_path / "m.pth"
-    dummy.write_bytes(b"data")
-
-    assert vl_engine._safe_torch_load(dummy, map_location="cpu") == "loaded"
-    assert calls == [True, False]
-
-    calls.clear()
-    assert vl_embeddings._safe_torch_load(dummy, map_location="cpu") == "loaded"
-    assert calls == [True, False]
-
-
-def test_closed_engine_race_and_stale_close_ownership(
+def test_retired_voicemixer_close_and_concurrent_synthesize_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import os
     import threading
 
-    from openvts_live.tts import voicemixer_engine as vm
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    eng = OpenVoiceMixerTTSEngine(device="cpu")
+    eng.close()
+    assert eng._closed is True
 
-    zh_mod = types.ModuleType("melo.text.chinese_bert")
-    zh_mod.models = {"active": object()}  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "melo.text.chinese_bert", zh_mod)
-
-    class _FakeSubEngine:
-        def __init__(self) -> None:
-            self.closed_count = 0
-            self._tts_models: dict[str, Any] = {"ZH": object()}
-            self._converter = object()
-            self._qwen_worker = None
-
-        def close(self) -> None:
-            self.closed_count += 1
-
-    old_eng = OpenVoiceMixerTTSEngine(device="cpu")
-    new_eng = OpenVoiceMixerTTSEngine(device="cpu")
-
-    old_sub = _FakeSubEngine()
-    new_sub = _FakeSubEngine()
-    old_eng._engine = old_sub
-    new_eng._engine = new_sub
-
-    monkeypatch.setattr(vm, "_LAST_ACTIVE_ENGINE_ID", id(new_eng))
-    monkeypatch.setattr(vm, "_LAST_ACTIVE_TORCH_DEVICE", "cuda:0")
-
-    # Stale old_eng.close() must NOT clear global BERT cache or new_eng ownership.
-    old_eng.close()
-    assert old_eng._closed is True
-    assert old_eng._engine is None
-    assert old_sub._tts_models == {}
-    assert "active" in zh_mod.models  # type: ignore[attr-defined]
-    assert id(new_eng) == vm._LAST_ACTIVE_ENGINE_ID
-    assert vm._LAST_ACTIVE_TORCH_DEVICE == "cuda:0"
-
-    # Calling synthesize on a closed engine under concurrency returns cancelled fallback.
     result_box: list[Any] = []
-    old_eng._injected_engine = object()  # ensure is_real_model_ready() passes pre-lock
 
     def _run_synth() -> None:
-        result_box.append(old_eng.synthesize("你好", voice_id="melo_zh_ZH"))
+        result_box.append(eng.synthesize("你好", voice_id="melo_zh_ZH"))
 
     t = threading.Thread(target=_run_synth)
     t.start()
     t.join(timeout=5)
     assert len(result_box) == 1
     assert result_box[0].engine_name != "openvoice-v2-melo"
-    assert "已关闭" in result_box[0].synthesis_mode_detail
-
-    # Active owner close DOES clear global BERT cache and device ownership.
-    new_eng.close()
-    assert new_sub.closed_count == 1
-    assert zh_mod.models == {}  # type: ignore[attr-defined]
-    assert vm._LAST_ACTIVE_ENGINE_ID is None
-    assert vm._LAST_ACTIVE_TORCH_DEVICE is None
+    assert len(result_box[0].samples) == 0
+    assert "已移除" in result_box[0].synthesis_mode_detail
+    # Retired stub must never mutate user HF_ENDPOINT.
+    assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.com"
 
 
 def test_gpu_runtime_cache_and_stamp_fast_path(
@@ -779,7 +560,9 @@ def test_gpu_runtime_cache_and_stamp_fast_path(
     assert gpu_runtime.detect_torch_gpu_runtime() is fake_rt
     assert calls["n"] == 2
 
-    # voicelab_runtime_status uses .voicelab_ready.json GPU metadata without importing torch.
+    # 0.7.8: voicelab_runtime_status always reports legacy OpenVoice V2 as removed
+    # while leaving pre-existing .voicelab_ready.json and checkpoints untouched.
+    import importlib.util
     import json
 
     rt_dir = tmp_path / "rt"
@@ -790,7 +573,8 @@ def test_gpu_runtime_cache_and_stamp_fast_path(
     (conv / "config.json").write_text("{}", encoding="utf-8")
     (conv / "checkpoint.pth").write_bytes(b"ckpt")
     (ses / "zh.pth").write_bytes(b"zh")
-    (rt_dir / ".voicelab_ready.json").write_text(
+    stamp_path = rt_dir / ".voicelab_ready.json"
+    stamp_path.write_text(
         json.dumps(
             {
                 "ready": True,
@@ -802,17 +586,24 @@ def test_gpu_runtime_cache_and_stamp_fast_path(
         encoding="utf-8",
     )
     monkeypatch.delitem(sys.modules, "torch", raising=False)
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a, **kw: None if name == "torch" else orig_find_spec(name, *a, **kw),
+    )
     monkeypatch.setattr(
         gpu_runtime,
         "detect_torch_gpu_runtime",
         lambda **_kw: (_ for _ in ()).throw(AssertionError("should not probe torch")),
     )
     status = voicelab_runtime_status(rt_dir)
-    assert status["ready"] is True
-    assert status["gpu_available"] is True
-    assert status["gpu_backend"] == "rocm"
-    assert status["gpu_name"] == "AMD Radeon AI PRO R9700"
-    assert "AMD ROCm" in status["summary_zh"]
+    assert status["ready"] is False
+    assert status["removed"] is True
+    assert "已移除" in status["summary_zh"]
+    # Legacy files remain preserved on disk.
+    assert stamp_path.exists()
+    assert (conv / "checkpoint.pth").read_bytes() == b"ckpt"
 
 
 def test_hardware_honest_recommendations_and_badge_fallback() -> None:
@@ -880,35 +671,43 @@ def test_bootstrap_voicelab_checkonly_both_shells_live(shell_name: str) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    # 0.7.8 retired stub returns exit code 1 with structured JSON notice.
+    assert proc.returncode == 1, proc.stderr or proc.stdout
     assert proc.stderr == "", proc.stderr
     payload = json.loads(proc.stdout)
-    assert "gpu_available" in payload
-    assert "gpu_backend" in payload
-    assert "torch_version" in payload
-    assert payload["python_version"] != ""
+    assert payload["ready"] is False
+    assert payload["removed"] is True
+    assert payload["checkpoints_ready"] is False
+    assert "0.7.8 移除" in payload["summary_zh"]
 
 
-def test_bootstrap_voicelab_script_guards_p1_5_6_7() -> None:
+def test_bootstrap_voicelab_retired_stub_guards() -> None:
     script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
-    text = script.read_text(encoding="utf-8")
-    # P1-2: Base64 probe invocation avoids PS 5.1 quote stripping.
-    assert "ToBase64String" in text
-    assert "base64.b64decode" in text
-    # P1-5: RX 9060 -> gfx1200 before gfx1201 and (?![0-9]) boundary.
-    assert text.index("$result.rocm_arch = 'gfx1200'") < text.index(
-        "$result.rocm_arch = 'gfx1201'"
-    )
-    assert "(?![0-9])" in text
-    # P1-6: keep logic checks backend match and re-probes before CPU fallback.
-    assert "$existingTorch.gpu_backend -eq $targetAccel" in text
-    assert "$postFailTorch = Get-TorchGpuStatus" in text
-    # P1-7: captures pre-existing HF_ENDPOINT.
-    assert "$preExistingHfEndpoint" in text
-    assert "$hasPreExistingHfEndpoint" in text
+    raw = script.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "bootstrap_voicelab.ps1 must keep UTF-8 BOM for PS 5.1"
+    text = raw.decode("utf-8-sig")
+    assert "#requires -Version 5.1" in text
+    for param_name in (
+        "$TargetDir",
+        "$PythonExe",
+        "$DataRoot",
+        "$DeviceMode",
+        "$MirrorMode",
+        "$WithCosyVoice",
+        "$CheckOnly",
+    ):
+        assert param_name in text
+    assert "0.7.8 移除" in text
+    assert "exit 1" in text
+    assert "Remove-Item" not in text
+    assert "Invoke-WebRequest" not in text
+    assert "pip install" not in text.lower()
+    assert "unidic" not in text.lower()
 
 
 def test_settings_device_hint_honors_pinned_unavailable_device(
@@ -954,13 +753,13 @@ def test_settings_device_hint_honors_pinned_unavailable_device(
     assert "回退到 CPU" in captured[-1]
 
 
-def test_settings_dialog_xhigh_hint_prefers_qwen_stamp_gpu_metadata(
+def test_settings_dialog_xhigh_hint_reports_indextts25_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
 
     from openvts_live.tts import gpu_runtime as gr_mod
-    from openvts_live.tts import qwen_tts_engine as qe_mod
+    from openvts_live.ui.widgets import settings_dialog as sd_mod
     from openvts_live.ui.widgets.settings_dialog import SettingsDialog
 
     monkeypatch.setattr(
@@ -979,14 +778,14 @@ def test_settings_dialog_xhigh_hint_prefers_qwen_stamp_gpu_metadata(
         ),
     )
     monkeypatch.setattr(
-        qe_mod,
-        "qwen_tts_runtime_status",
+        sd_mod,
+        "indextts25_runtime_status",
         lambda *_a, **_kw: {
             "ready": True,
-            "venv_dir": "fake_venv",
-            "python_exe": "fake_python",
-            "gpu_backend": "rocm",
-            "gpu_name": "AMD Radeon AI PRO R9700",
+            "status": "pass",
+            "backend": "cpu",
+            "reasons": (),
+            "actions": (),
         },
     )
 
@@ -1001,17 +800,28 @@ def test_settings_dialog_xhigh_hint_prefers_qwen_stamp_gpu_metadata(
     SettingsDialog._refresh_tts_device_hint(fake_dlg)  # type: ignore[arg-type]
     assert captured
     hint = captured[-1]
-    assert "Qwen3-TTS 独立环境后端" in hint
-    assert "AMD ROCm" in hint
-    assert "AMD Radeon AI PRO R9700" in hint
-    assert "未检测到 GPU" not in hint
+    assert "IndexTTS 2.5" in hint
+    assert "已就绪" in hint
+
+    monkeypatch.setattr(
+        sd_mod,
+        "indextts25_runtime_status",
+        lambda *_a, **_kw: {
+            "ready": True,
+            "status": "unverified",
+            "backend": "vulkan",
+            "reasons": ("Vulkan 后端尚未实测验证",),
+            "actions": (),
+        },
+    )
+    SettingsDialog._refresh_tts_device_hint(fake_dlg)  # type: ignore[arg-type]
+    assert "未验证" in captured[-1]
 
 
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_bootstrap_invoke_native_command_handles_stderr_and_traceback(
+def test_bootstrap_voicelab_ast_and_non_destructive_exit_both_shells(
     shell_name: str, tmp_path: Path
 ) -> None:
-    import json
     import shutil
     import subprocess
 
@@ -1020,139 +830,70 @@ def test_bootstrap_invoke_native_command_handles_stderr_and_traceback(
         pytest.skip(f"{shell_name} not installed")
 
     script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
-    log_file = tmp_path / "install.log"
-    harness = tmp_path / "harness.ps1"
     script_ps = str(script).replace("'", "''")
-    log_ps = str(log_file).replace("'", "''")
-    py_ps = sys.executable.replace("'", "''")
-    harness.write_text(
-        f"""
-$ErrorActionPreference = 'Stop'
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$InstallLogPath = '{log_ps}'
-$tokens = $null
-$errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    '{script_ps}', [ref]$tokens, [ref]$errors
-)
-if ($errors.Count -gt 0) {{
-    throw "Parse errors in bootstrap_voicelab.ps1: $($errors | Out-String)"
-}}
-$fnType = [System.Management.Automation.Language.FunctionDefinitionAst]
-$fns = @('Write-InstallLog', 'Write-Step', 'Get-RootErrorLine', 'Invoke-NativeCommand')
-foreach ($fnName in $fns) {{
-    $fnAst = $ast.Find({{ param($n) $n -is $fnType -and $n.Name -eq $fnName }}, $true)
-    if ($null -eq $fnAst) {{ throw "Missing function: $fnName" }}
-    Invoke-Expression $fnAst.Extent.Text
-}}
-
-$py = '{py_ps}'
-$hasNativeVar = $null -ne (
-    Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue
-)
-if ($hasNativeVar) {{ $PSNativeCommandUseErrorActionPreference = $true }}
-
-$warnCode = "import sys; sys.stderr.write('UserWarning: harmless warning\\n'); print('ok-out')"
-$warnRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', $warnCode) -Quiet
-$eapAfterOk = [string]$ErrorActionPreference
-$nativeAfterOk = if ($hasNativeVar) {{
-    [bool]$PSNativeCommandUseErrorActionPreference
-}} else {{
-    $null
-}}
-
-$jsonCode = "import json, sys; sys.stderr.write('startup noise\\n'); print(json.dumps({{'k': 1}}))"
-$jsonRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', $jsonCode) -Quiet
-$tbRes = Invoke-NativeCommand -FilePath $py -Arguments @('-c', "import no_such_ovts_mod_xyz") -Quiet
-Write-Step "[STAGE] Mirror failed for test.pth: simulated timeout"
-
-$noiseOnly1 = Get-RootErrorLine -Lines @('Traceback (most recent call last):')
-$noiseOnly2 = Get-RootErrorLine -Lines @(
-    'Traceback (most recent call last):',
-    'System.Management.Automation.RemoteException',
-    'During handling of the above exception, another exception occurred:'
-)
-
-$threwMissing = $false
-try {{
-    $null = Invoke-NativeCommand -FilePath 'ovts_nonexistent_binary_xyz_9999' -Quiet
-}} catch {{
-    $threwMissing = $true
-}}
-$eapAfterThrow = [string]$ErrorActionPreference
-$nativeAfterThrow = if ($hasNativeVar) {{
-    [bool]$PSNativeCommandUseErrorActionPreference
-}} else {{
-    $null
-}}
-
-$out = [ordered]@{{
-    warn_exit = $warnRes.ExitCode
-    warn_root = $warnRes.RootError
-    warn_stdout = ($warnRes.StdOut -join "`n")
-    warn_stderr = ($warnRes.StdErr -join "`n")
-    json_stdout = ($jsonRes.StdOut -join "`n")
-    json_stderr = ($jsonRes.StdErr -join "`n")
-    tb_exit = $tbRes.ExitCode
-    tb_root = $tbRes.RootError
-    noise_only_1 = $noiseOnly1
-    noise_only_2 = $noiseOnly2
-    eap_after_ok = $eapAfterOk
-    eap_after_throw = $eapAfterThrow
-    native_after_ok = $nativeAfterOk
-    native_after_throw = $nativeAfterThrow
-    threw_missing = $threwMissing
-    has_native_var = $hasNativeVar
-}}
-Write-Output ($out | ConvertTo-Json -Compress)
-""",
+    ast_check = tmp_path / "ast_check.ps1"
+    ast_check.write_text(
+        f"$tokens = $null; $errors = $null\n"
+        f"$null = [System.Management.Automation.Language.Parser]::ParseFile('{script_ps}', [ref]$tokens, [ref]$errors)\n"
+        f"if ($errors.Count -gt 0) {{ throw ($errors | Out-String) }}\n",
         encoding="utf-8",
     )
-    proc = subprocess.run(
-        [shell_path, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+    ast_proc = subprocess.run(
+        [shell_path, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ast_check)],
+        capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, proc.stdout
-    out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    assert out_lines[0] == "[STAGE] Mirror failed for test.pth: simulated timeout"
-    assert len(out_lines) == 2, out_lines
-    payload = json.loads(out_lines[1])
-    assert payload["warn_exit"] == 0
-    assert payload["warn_root"] == ""
-    assert payload["warn_stdout"].strip() == "ok-out"
-    assert "UserWarning: harmless warning" in payload["warn_stderr"]
-    assert json.loads(payload["json_stdout"]) == {"k": 1}
-    assert "startup noise" in payload["json_stderr"]
-    assert payload["tb_exit"] != 0
-    assert "Traceback (most recent call last):" not in payload["tb_root"]
-    assert "ModuleNotFoundError: No module named 'no_such_ovts_mod_xyz'" in payload["tb_root"]
-    assert payload["noise_only_1"] == ""
-    assert payload["noise_only_2"] == ""
-    assert payload["eap_after_ok"] == "Stop"
-    assert payload["eap_after_throw"] == "Stop"
-    assert payload["threw_missing"] is True
-    if payload["has_native_var"]:
-        assert payload["native_after_ok"] is True
-        assert payload["native_after_throw"] is True
-    log_text = log_file.read_text(encoding="utf-8")
-    assert "UserWarning: harmless warning" in log_text
-    assert "ModuleNotFoundError: No module named 'no_such_ovts_mod_xyz'" in log_text
-    assert "Mirror failed for test.pth: simulated timeout" in log_text
+    assert ast_proc.returncode == 0, ast_proc.stderr or ast_proc.stdout
+
+    # Seed legacy user assets & config and verify invoking retired stub preserves them untouched.
+    target_dir = tmp_path / "tts_runtime"
+    data_root = tmp_path / "data_root"
+    (target_dir / "checkpoints").mkdir(parents=True)
+    legacy_ckpt = target_dir / "checkpoints" / "legacy.pth"
+    legacy_ckpt.write_bytes(b"legacy-weights")
+    (data_root / "voices" / "custom_user").mkdir(parents=True)
+    user_wav = data_root / "voices" / "custom_user" / "ref.wav"
+    user_wav.write_bytes(b"RIFF-user-voice")
+    user_cfg = data_root / "config.json"
+    user_cfg.write_text('{"tts_language": "JP"}', encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            shell_path,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-TargetDir",
+            str(target_dir),
+            "-DataRoot",
+            str(data_root),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr or proc.stdout
+    assert "[ERROR]" in proc.stdout
+    assert "0.7.8 移除" in proc.stdout
+    assert legacy_ckpt.read_bytes() == b"legacy-weights"
+    assert user_wav.read_bytes() == b"RIFF-user-voice"
+    assert user_cfg.read_text(encoding="utf-8") == '{"tts_language": "JP"}'
 
 
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
+def test_bootstrap_checkonly_does_not_invoke_python_or_create_files_both_shells(
     shell_name: str, tmp_path: Path
 ) -> None:
     import json
-    import os
-    import shlex
     import shutil
     import subprocess
 
@@ -1160,24 +901,8 @@ def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
     if not shell_path:
         pytest.skip(f"{shell_name} not installed")
 
-    if os.name == "nt":
-        wrapper = tmp_path / "noisy_python.cmd"
-        wrapper.write_text(
-            "@echo off\r\n"
-            "echo startup warning: simulated native stderr 1>&2\r\n"
-            f'"{sys.executable}" %*\r\n',
-            encoding="utf-8",
-        )
-    else:
-        wrapper = tmp_path / "noisy_python.sh"
-        wrapper.write_text(
-            "#!/bin/sh\n"
-            'echo "startup warning: simulated native stderr" >&2\n'
-            f'exec {shlex.quote(sys.executable)} "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
     script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
+    target_dir = tmp_path / "rt_checkonly"
     proc = subprocess.run(
         [
             shell_path,
@@ -1188,9 +913,9 @@ def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
             str(script),
             "-CheckOnly",
             "-TargetDir",
-            str(tmp_path / "rt_noisy"),
+            str(target_dir),
             "-PythonExe",
-            str(wrapper),
+            str(tmp_path / "nonexistent_python.exe"),
         ],
         capture_output=True,
         text=True,
@@ -1199,12 +924,12 @@ def test_bootstrap_checkonly_tolerates_stderr_injection_both_shells(
         timeout=30,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert proc.returncode == 1, proc.stderr or proc.stdout
     assert proc.stderr == "", proc.stderr
     payload = json.loads(proc.stdout)
-    expected_ver = f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}"
-    assert payload["python_version"] == expected_ver
-    assert not (tmp_path / "rt_noisy" / "install.log").exists()
+    assert payload["ready"] is False
+    assert payload["removed"] is True
+    assert not target_dir.exists()
 
 
 def test_format_voicelab_install_error_skips_traceback_header_and_points_to_log(
@@ -1315,44 +1040,12 @@ def test_voicelab_install_worker_cancel_kills_process_tree() -> None:
             proc.wait(timeout=2)
 
 
-def test_unidic_extractor_rejects_valid_zip_without_sys_dic(tmp_path: Path) -> None:
-    import re
-    import subprocess
-    import zipfile
-
+def test_bootstrap_voicelab_removed_unidic_and_openvoice_downloads() -> None:
     script = Path(__file__).resolve().parents[1] / "scripts" / "bootstrap_voicelab.ps1"
-    text = script.read_text(encoding="utf-8")
-    match = re.search(
-        r"\$installUnidicCode\s*=\s*@'\r?\n(.*?)\r?\n'@",
-        text,
-        re.DOTALL,
-    )
-    assert match is not None, "installUnidicCode heredoc missing"
-    extractor_code = match.group(1)
-
-    bad_zip = tmp_path / "unidic_bad.zip"
-    with zipfile.ZipFile(bad_zip, "w") as zf:
-        zf.writestr("unidic/README", "missing sys.dic")
-
-    fake_unidic_dir = tmp_path / "fake_unidic"
-    fake_unidic_dir.mkdir()
-    (fake_unidic_dir / "unidic.py").write_text("", encoding="utf-8")
-
-    # Run extractor in an isolated subprocess with fake `unidic` module on sys.path.
-    runner = tmp_path / "run_extract.py"
-    runner.write_text(
-        f"import sys\nsys.path.insert(0, {str(fake_unidic_dir)!r})\n"
-        f"sys.argv = ['extract', {str(bad_zip)!r}, '3.1.0']\n"
-        + extractor_code,
-        encoding="utf-8",
-    )
-    proc = subprocess.run(
-        [sys.executable, str(runner)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    assert proc.returncode != 0
-    assert "missing unidic/sys.dic" in (proc.stderr + proc.stdout)
-    assert not (fake_unidic_dir / "dicdir" / "sys.dic").exists()
+    text = script.read_text(encoding="utf-8-sig")
+    assert "installUnidicCode" not in text
+    assert "unidic" not in text.lower()
+    assert "myshell-ai/OpenVoice" not in text
+    assert "GPT-SoVITS v2ProPlus" in text
+    assert "CosyVoice3" in text
+    assert "IndexTTS 2.5" in text

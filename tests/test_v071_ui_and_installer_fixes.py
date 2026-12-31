@@ -125,6 +125,12 @@ def _app() -> QApplication:
 
 
 def _make_repo(tmp_path: Path, *, tts_tier: str = "low") -> AssetRepository:
+    try:
+        from tests._voice_private_python import install_valid_private_python
+    except ImportError:
+        from _voice_private_python import install_valid_private_python
+
+    install_valid_private_python(tmp_path)
     repo = AssetRepository(base_dir=tmp_path / "data")
     ensure_builtin_assets(repo)
     cfg = repo.load_config()
@@ -162,7 +168,7 @@ def test_nsis_finish_page_keeps_run_label_short_and_moves_explanation_to_body() 
     run_texts = re.findall(r'!define\s+MUI_FINISHPAGE_RUN_TEXT\s+"([^"]*)"', text)
     assert len(run_texts) == 1
     run_text = run_texts[0]
-    assert run_text == "完成后运行 OpenVTS-Live"
+    assert run_text == "完成后运行 NakaLive"
     assert "（" not in run_text
     assert "(" not in run_text
     assert "）" not in run_text
@@ -180,7 +186,7 @@ def test_nsis_finish_page_keeps_run_label_short_and_moves_explanation_to_body() 
     )
     assert finish_branch is not None
     lite_body, full_body = finish_branch.groups()
-    assert "OpenVTS-Live 已安装完成。" in lite_body
+    assert "NakaLive 已安装完成。" in lite_body
     assert "首次启动会自动准备运行环境，只需一次。" in lite_body
     assert "（" not in lite_body
     assert "首次启动" not in full_body
@@ -397,36 +403,136 @@ def test_preflight_llm_handoff_opens_settings_without_mutating_config(
 
 
 def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
+    try:
+        from tests._voice_private_python import install_valid_private_python
+    except ImportError:
+        from _voice_private_python import install_valid_private_python
+
+    install_valid_private_python(tmp_path)
+    rt_dir = tmp_path / "data" / "tts_runtime"
+    rt_dir.mkdir(parents=True, exist_ok=True)
     cfg = SimpleNamespace(
-        tts_runtime_dir=str(tmp_path / "tts_runtime"),
+        tts_runtime_dir=str(rt_dir),
         tts_qwen_venv_dir="",
+        tts_moss_nano_model_dir="",
     )
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": False, "cosyvoice_ready": False},
+    # Legacy MOSS/OV2 ready without GPT-SoVITS -> low/medium/high MUST stay NOT ready!
+    with (
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": False, "weights_ready": False, "code_ready": False},
+        ),
+        patch(
+            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
+            return_value={"ready": True, "ep": {"has_cuda": False}},
+        ),
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": False},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": True, "gpu_available": False, "cosyvoice_ready": False},
+        ),
     ):
-        assert tts_tier_runtime_ready("low", cfg)[0] is True
+        assert tts_tier_runtime_ready("low", cfg)[0] is False
         assert tts_tier_runtime_ready("medium", cfg)[0] is False
         assert tts_tier_runtime_ready("high", cfg)[0] is False
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": False},
+    # GPT-SoVITS ready -> low and medium ready; high still requires CV3 + OV2 bridge.
+    with (
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "weights_ready": True, "code_ready": True},
+        ),
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": False},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": False, "gpu_available": False, "cosyvoice_ready": False},
+        ),
     ):
+        assert tts_tier_runtime_ready("low", cfg)[0] is True
         assert tts_tier_runtime_ready("medium", cfg)[0] is True
         assert tts_tier_runtime_ready("high", cfg)[0] is False
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
+    with (
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "weights_ready": True, "code_ready": True},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": False, "gpu_available": False, "cosyvoice_ready": False},
+        ),
+    ):
+        assert tts_tier_runtime_ready("medium", cfg)[0] is True
+    with (
+        patch(
+            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
+            return_value={"ready": False, "ep": {"has_cuda": False}},
+        ),
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": True},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": False, "gpu_available": False, "cosyvoice_ready": False},
+        ),
+    ):
+        assert tts_tier_runtime_ready("low", cfg)[0] is False
+        assert tts_tier_runtime_ready("medium", cfg)[0] is False
+        # High ZH/EN does NOT require legacy OV2 bridge; JP still does!
+        assert tts_tier_runtime_ready("high", cfg)[0] is True
+        assert (
+            tts_tier_runtime_ready(
+                "high", SimpleNamespace(**{**vars(cfg), "tts_language": "JP"})
+            )[0]
+            is False
+        )
+    with (
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": False},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
+        ),
+    ):
+        # Legacy bridge alone must NOT make high tier ready when CosyVoice3 is missing.
+        assert tts_tier_runtime_ready("high", cfg)[0] is False
+    with (
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": True},
+        ),
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "reason_zh": ""},
+        ),
     ):
         assert tts_tier_runtime_ready("high", cfg)[0] is True
+        assert (
+            tts_tier_runtime_ready(
+                "high", SimpleNamespace(**{**vars(cfg), "tts_language": "EN"})
+            )[0]
+            is True
+        )
+        jp_ready, jp_reason = tts_tier_runtime_ready(
+            "high", SimpleNamespace(**{**vars(cfg), "tts_language": "JP"})
+        )
+        assert jp_ready is False
+        assert "日语" in jp_reason or "JP" in jp_reason
     with patch(
-        "openvts_live.tts.qwen_tts_engine.qwen_tts_runtime_status",
-        return_value={"ready": True},
+        "openvts_live.storage.indextts25_assets.indextts25_runtime_status",
+        return_value={"ready": True, "status": "pass"},
     ):
         assert tts_tier_runtime_ready("xhigh", cfg)[0] is True
     with patch(
-        "openvts_live.tts.qwen_tts_engine.qwen_tts_runtime_status",
-        return_value={"ready": False},
+        "openvts_live.storage.indextts25_assets.indextts25_runtime_status",
+        return_value={"ready": False, "status": "missing"},
     ):
         assert tts_tier_runtime_ready("xhigh", cfg)[0] is False
 
@@ -435,6 +541,10 @@ def test_collect_preflight_snapshot_includes_voice_tier_fields(tmp_path: Path) -
     _app()
     repo = _make_repo(tmp_path, tts_tier="high")
     with (
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": False},
+        ),
         patch(
             "openvts_live.storage.model_downloader.voicelab_runtime_status",
             return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": False},
@@ -467,6 +577,10 @@ def test_collect_preflight_snapshot_includes_voice_tier_fields(tmp_path: Path) -
             return_value=_HW_4060,
         ),
         patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": True},
+        ),
+        patch(
             "openvts_live.storage.model_downloader.voicelab_runtime_status",
             return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
         ),
@@ -492,6 +606,10 @@ def test_preflight_tts_row_shows_matched_gpu_tier_and_inline_switcher(
     repo = _make_repo(tmp_path, tts_tier="high")
     with (
         patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": True},
+        ),
+        patch(
             "openvts_live.storage.model_downloader.voicelab_runtime_status",
             return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
         ),
@@ -507,9 +625,8 @@ def test_preflight_tts_row_shows_matched_gpu_tier_and_inline_switcher(
         panel = PreflightCheckPanel(repo, async_check=False, hardware_report=_HW_4060)
     try:
         detail = panel._rows["tts"].detail_label.text()
-        assert "当前已按你的显卡（NVIDIA GeForce RTX 4060 · 8.0 GB）为你选择「高档」" in detail
-        assert "已就绪" in detail
-        for jargon in ("CosyVoice", "OpenVoice", "Qwen", "MeloTTS"):
+        assert "当前「高档」已就绪" in detail
+        for jargon in ("CosyVoice", "OpenVoice", "Qwen", "MeloTTS", "FP32", "GPT-SoVITS", "8.0 GB"):
             assert jargon not in detail
         assert panel.statuses()["tts"] == "ok"
         assert panel.tts_tier_combo.currentData() == "high"
@@ -526,9 +643,10 @@ def test_preflight_tts_row_shows_matched_gpu_tier_and_inline_switcher(
         assert panel.tts_tier_combo.itemText(xhigh_idx) == "超高档（受限）"
 
         combo_tip = panel.tts_tier_combo.toolTip()
-        assert "CosyVoice2" in combo_tip
-        assert "3–5 GB" in combo_tip
-        assert "CosyVoice2" in panel._rows["tts"].detail_label.toolTip()
+        assert "CosyVoice3" in combo_tip
+        assert "0.9 GB" in combo_tip
+        assert "RTX 4060" in combo_tip
+        assert "CosyVoice3" in panel._rows["tts"].detail_label.toolTip()
 
         emitted: list[str] = []
         panel.tts_tier_change_requested.connect(emitted.append)
@@ -545,20 +663,25 @@ def test_preflight_tts_row_shows_not_ready_size_and_mismatched_recommendation(
 ) -> None:
     _app()
     repo = _make_repo(tmp_path, tts_tier="high")
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": False},
+    with (
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": False},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": False},
+        ),
     ):
         panel_missing = PreflightCheckPanel(
             repo, async_check=False, hardware_report=_HW_4060
         )
     try:
         missing_detail = panel_missing._rows["tts"].detail_label.text()
-        assert (
-            "当前已按你的显卡（NVIDIA GeForce RTX 4060 · 8.0 GB）为你选择「高档」"
-            in missing_detail
-        )
-        assert "尚未安装（首次需联网下载约 3–5 GB）" in missing_detail
+        assert "当前「高档」尚未安装" in missing_detail
+        assert "0.9 GB" in missing_detail
+        assert "RTX 4060" in panel_missing._rows["tts"].detail_label.toolTip()
+        assert "GGML" in panel_missing._rows["tts"].detail_label.toolTip()
         assert panel_missing.statuses()["tts"] == "error"
         assert panel_missing._rows["tts"].action_btn.text() == "安装说话声音"
     finally:
@@ -567,17 +690,30 @@ def test_preflight_tts_row_shows_not_ready_size_and_mismatched_recommendation(
     cfg = repo.load_config()
     cfg.audio.tts_tier = "low"
     repo.save_config(cfg)
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
+    with (
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "weights_ready": True, "code_ready": True},
+        ),
+        patch(
+            "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+            return_value={"ready": True},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": True, "gpu_available": True, "cosyvoice_ready": True},
+        ),
     ):
         panel_mismatch = PreflightCheckPanel(
             repo, async_check=False, hardware_report=_HW_4060
         )
     try:
         mismatch_detail = panel_mismatch._rows["tts"].detail_label.text()
-        assert "当前档位：「标准」（纯 CPU，无需独显）· 已就绪" in mismatch_detail
-        assert "硬件推荐：「高档」（NVIDIA GeForce RTX 4060 · 8.0 GB）" in mismatch_detail
+        assert "当前「标准」已就绪" in mismatch_detail
+        assert "推荐「高档」" in mismatch_detail
+        assert "RTX 4060" not in mismatch_detail
+        assert "FP32" not in mismatch_detail
+        assert "RTX 4060" in panel_mismatch._rows["tts"].detail_label.toolTip()
         assert panel_mismatch.statuses()["tts"] == "ok"
         assert panel_mismatch.tts_tier_combo.currentData() == "low"
         high_idx = panel_mismatch.tts_tier_combo.findData("high")
@@ -592,14 +728,20 @@ def test_preflight_tts_row_shows_not_ready_size_and_mismatched_recommendation(
 def test_preflight_tts_row_cpu_only_matched_tier(tmp_path: Path) -> None:
     _app()
     repo = _make_repo(tmp_path, tts_tier="low")
-    with patch(
-        "openvts_live.storage.model_downloader.voicelab_runtime_status",
-        return_value={"ready": True, "gpu_available": False, "cosyvoice_ready": False},
+    with (
+        patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "weights_ready": True, "code_ready": True},
+        ),
+        patch(
+            "openvts_live.storage.model_downloader.voicelab_runtime_status",
+            return_value={"ready": True, "gpu_available": False, "cosyvoice_ready": False},
+        ),
     ):
         panel = PreflightCheckPanel(repo, async_check=False, hardware_report=_HW_CPU)
     try:
         detail = panel._rows["tts"].detail_label.text()
-        assert "当前已按本机配置为你选择「标准」（纯 CPU，无需独显）· 已就绪" in detail
+        assert "当前「标准」已就绪，可以直接开播。" in detail
         assert "NVIDIA" not in detail
         assert panel.statuses()["tts"] == "ok"
         assert panel.tts_tier_combo.currentData() == "low"

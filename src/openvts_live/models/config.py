@@ -206,13 +206,45 @@ class AudioConfig(BaseModel):
     tts_tier: TTSTier = "low"
     tts_device: str = "auto"
     tts_cosyvoice_fp16: bool | None = None
+    tts_cosyvoice3_backend: Literal["vulkan", "cpu", "cuda"] = "vulkan"
+    tts_cosyvoice3_chunk_tokens: int = Field(default=50, ge=0, le=200)
+    tts_cosyvoice3_offline_dir: str = ""
+    tts_cosyvoice3_model_url: str = ""
+    tts_cosyvoice3_model_sha256: str = ""
+    tts_cosyvoice3_runtime_url: str = ""
+    tts_cosyvoice3_runtime_sha256: str = ""
+    tts_cosyvoice3_ggml_url: str = ""
+    tts_cosyvoice3_ggml_sha256: str = ""
+    tts_cosyvoice3_allow_http: bool = False
+    tts_moss_nano_model_dir: str = ""
+    tts_moss_nano_base_url: str = ""
+    tts_moss_nano_offline_dir: str = ""
+    tts_moss_nano_allow_http: bool = False
+    tts_moss_nano_threads: int = Field(default=4, ge=1, le=32)
+    tts_moss_nano_loudness_align: bool = True
+    tts_moss_nano_silence_guard: bool = True
+    tts_gpt_sovits_model_dir: str = ""
+    tts_gpt_sovits_offline_dir: str = ""
+    tts_gpt_sovits_code_dir: str = ""
+    tts_gpt_sovits_python_exe: str = ""
+    tts_gpt_sovits_pydeps_dir: str = ""
+    tts_gpt_sovits_threads: int = Field(default=0, ge=0, le=64)
+    tts_gpt_sovits_gpu_backend: Literal["auto", "cuda", "rocm", "directml", "cpu"] = "auto"
+    tts_gpt_sovits_chunk_length: int = Field(default=16, ge=4, le=64)
+    tts_gpt_sovits_seed: int = Field(default=42, ge=0, le=2_147_483_647)
     tts_language: Literal["ZH", "EN", "JP"] = "ZH"
     tts_runtime_dir: str = "./data/tts_runtime"
-    tts_qwen_venv_dir: str = ""
-    tts_qwen_model_mode: Literal["auto", "custom_voice", "base"] = "auto"
-    tts_qwen_speaker: str = ""
-    tts_qwen_model_id: str = ""
-    tts_qwen_base_model_id: str = ""
+    tts_indextts25_backend: Literal["cpu", "vulkan"] = "cpu"
+    tts_indextts25_threads: int = Field(default=4, ge=1, le=32)
+    tts_indextts25_offline_dir: str = ""
+    tts_indextts25_model_url: str = ""
+    tts_indextts25_model_sha256: str = ""
+    tts_indextts25_runtime_url: str = ""
+    tts_indextts25_runtime_sha256: str = ""
+    tts_indextts25_vulkan_runtime_url: str = ""
+    tts_indextts25_vulkan_runtime_sha256: str = ""
+    tts_indextts25_allow_http: bool = False
+    tts_indextts25_seed: int | None = None
     tts_postprocess: dict[str, bool] = Field(
         default_factory=lambda: dict(_DEFAULT_POSTPROCESS_MAP)
     )
@@ -237,7 +269,7 @@ class AudioConfig(BaseModel):
         legacy_engine = migrated.pop("tts_engine", None)
         if legacy_engine is not None and "tts_tier" not in migrated:
             migrated["tts_tier"] = "low"
-        # Silently drop retired Kokoro/ZipVoice keys so existing config.yaml files load cleanly.
+        # Silently drop retired Kokoro/ZipVoice/legacy xhigh keys so existing config.yaml loads cleanly.
         for obsolete in (
             "tts_models_dir",
             "zipvoice_models_dir",
@@ -246,6 +278,8 @@ class AudioConfig(BaseModel):
             "tts_silence_scale",
         ):
             migrated.pop(obsolete, None)
+        for key in [k for k in migrated if isinstance(k, str) and k.startswith("tts_qwen_")]:
+            migrated.pop(key, None)
         return migrated
 
     @field_validator("tts_tier", mode="before")
@@ -254,15 +288,31 @@ class AudioConfig(BaseModel):
         raw = str(value if value is not None else "low").strip().lower()
         return raw if raw in ("low", "medium", "high", "xhigh") else "low"  # type: ignore[return-value]
 
-    @field_validator("tts_qwen_model_mode", mode="before")
+    @field_validator("tts_gpt_sovits_gpu_backend", mode="before")
     @classmethod
-    def _validate_tts_qwen_model_mode(
+    def _validate_tts_gpt_sovits_gpu_backend(
         cls, value: object
-    ) -> Literal["auto", "custom_voice", "base"]:
+    ) -> Literal["auto", "cuda", "rocm", "directml", "cpu"]:
         raw = str(value if value is not None else "auto").strip().lower()
-        if raw in ("auto", "custom_voice", "base"):
+        if raw in ("auto", "cuda", "rocm", "directml", "cpu"):
             return raw  # type: ignore[return-value]
         return "auto"
+
+    @field_validator("tts_indextts25_backend", mode="before")
+    @classmethod
+    def _validate_tts_indextts25_backend(cls, value: object) -> Literal["cpu", "vulkan"]:
+        raw = str(value if value is not None else "cpu").strip().lower()
+        return raw if raw in ("cpu", "vulkan") else "cpu"  # type: ignore[return-value]
+
+    @field_validator("tts_indextts25_seed", mode="before")
+    @classmethod
+    def _validate_tts_indextts25_seed(cls, value: object) -> int | None:
+        if value is None or str(value).strip() == "":
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
 
     @field_validator("tts_device", mode="before")
     @classmethod
@@ -278,7 +328,11 @@ class AudioConfig(BaseModel):
     @classmethod
     def _validate_tts_language(cls, value: object) -> str:
         code = str(value or "ZH").strip().upper()
-        return code if code in ("ZH", "EN", "JP") else "ZH"
+        if code in ("ZH", "EN"):
+            return code
+        if code in ("JP", "JA", "JA-JP", "JA_JP"):
+            return "JP"
+        return "ZH"
 
     @field_validator("tts_postprocess", mode="before")
     @classmethod

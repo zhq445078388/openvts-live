@@ -273,17 +273,6 @@ def test_voice_engine_install_worker_builds_four_tier_commands_and_confirm_copy(
     assert cmd_high[cmd_high.index("-DeviceMode") + 1] == "gpu"
     assert "-WithCosyVoice" in cmd_high
 
-    w_xhigh = VoiceEngineInstallWorker(
-        runtime_dir="C:/rt",
-        python_exe="C:/py/python.exe",
-        cancel_event=threading.Event(),
-        tier="xhigh",
-    )
-    cmd_xhigh = w_xhigh._build_command(Path("C:/app/bootstrap_qwen_tts.ps1"), "C:/py/python.exe")
-    assert "bootstrap_qwen_tts.ps1" in cmd_xhigh[cmd_xhigh.index("-File") + 1]
-    assert cmd_xhigh[cmd_xhigh.index("-DeviceMode") + 1] == "auto"
-    assert cmd_xhigh[cmd_xhigh.index("-MirrorMode") + 1] == "auto"
-    assert "-WithCosyVoice" not in cmd_xhigh
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +301,6 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
     repo = _make_repo(tmp_path)
 
     from openvts_live.storage import hardware as hw_mod
-    from openvts_live.tts import qwen_tts_engine as qe_mod
 
     monkeypatch.setattr(hw_mod, "probe_hardware", lambda **_kw: _all_tiers_allowed_hw())
 
@@ -322,10 +310,9 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
         "cosyvoice_ready": False,
         "missing_deps": [],
     }
-    qwen_state: dict[str, Any] = {"ready": False, "gpu_backend": "", "gpu_name": ""}
+    idx_state: dict[str, Any] = {"ready": False, "status": "missing", "backend": "cpu"}
 
-    monkeypatch.setattr(sd_mod, "voicelab_runtime_status", lambda *_a, **_kw: dict(vl_state))
-    monkeypatch.setattr(qe_mod, "qwen_tts_runtime_status", lambda *_a, **_kw: dict(qwen_state))
+    monkeypatch.setattr(sd_mod, "indextts25_runtime_status", lambda *_a, **_kw: dict(idx_state))
 
     dlg = SettingsDialog(repo)
     try:
@@ -335,44 +322,76 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
             dlg.tts_tier_combo.setCurrentIndex(idx)
             app.processEvents()
 
-        # low: ready -> green
-        _select("low")
-        assert "低档语音：已就绪" in dlg.voicelab_status_badge.text()
-        assert "说话声音" in dlg.voicelab_status_badge.text()
-        assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
+        from unittest.mock import patch
 
-        # medium: ready=True but gpu_available=False -> NOT green
-        _select("medium")
-        assert "未启用显卡加速" in dlg.voicelab_status_badge.text()
-        assert dlg.voicelab_status_badge.styleSheet() == MISSING_BADGE_STYLE
-        assert dlg.voicelab_install_btn.text() == "安装显卡加速组件"
+        moss_state = {
+            "ready": True,
+            "encode_ready": True,
+            "deps": {"ok": True, "missing": []},
+            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
+        }
+        c3_state = {"ready": False, "ggml_backend": "vulkan"}
+        with (
+            patch(
+                "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+                return_value={"ready": True, "weights_ready": True, "code_ready": True},
+            ),
+            patch(
+                "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
+                side_effect=lambda *_a, **_kw: dict(moss_state),
+            ),
+            patch(
+                "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
+                side_effect=lambda *_a, **_kw: dict(c3_state),
+            ),
+        ):
+            # low: GPT-SoVITS v2ProPlus CPU FP32 ready -> green
+            _select("low")
+            dlg._refresh_voicelab_status()
+            assert "标准档语音" in dlg.voicelab_status_badge.text()
+            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.text()
+            assert "已就绪" in dlg.voicelab_status_badge.text()
+            assert "说话声音" in dlg.voicelab_status_badge.text()
+            assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
 
-        # high: ready=True but cosyvoice_ready=False -> NOT green!
-        _select("high")
-        assert "高档语音：尚未安装" in dlg.voicelab_status_badge.text()
-        assert dlg.voicelab_status_badge.styleSheet() == MISSING_BADGE_STYLE
-        assert dlg.voicelab_install_btn.text() == "安装高档语音"
+            # medium: GPT-SoVITS v2ProPlus GPU FP32 ready -> green
+            _select("medium")
+            assert "中档语音" in dlg.voicelab_status_badge.text()
+            assert "GPT-SoVITS v2ProPlus" in dlg.voicelab_status_badge.text()
+            assert "已就绪" in dlg.voicelab_status_badge.text()
+            assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
 
-        # high: cosyvoice_ready=True and gpu_available=True -> green
-        vl_state["cosyvoice_ready"] = True
-        vl_state["gpu_available"] = True
-        dlg._refresh_voicelab_status()
-        assert "高档语音：已就绪" in dlg.voicelab_status_badge.text()
-        assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
+            # high: OV2 bridge ready but CV3 missing -> NOT green!
+            _select("high")
+            assert "尚未安装" in dlg.voicelab_status_badge.text()
+            assert "CosyVoice3 量化版" in dlg.voicelab_status_badge.text()
+            assert dlg.voicelab_status_badge.styleSheet() == MISSING_BADGE_STYLE
+            assert dlg.voicelab_install_btn.text() == "安装高档语音"
+
+            # high: CV3 ready AND OV2 bridge ready -> green
+            c3_state["ready"] = True
+            vl_state["cosyvoice_ready"] = True
+            vl_state["cosyvoice3_ready"] = True
+            vl_state["cosyvoice3_status"] = dict(c3_state)
+            vl_state["gpu_available"] = True
+            dlg._refresh_voicelab_status()
+            assert "高档语音（CosyVoice3 量化版" in dlg.voicelab_status_badge.text()
+            assert "已就绪" in dlg.voicelab_status_badge.text()
+            assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
 
         # xhigh: uninstalled -> NO .ps1 / PowerShell anywhere!
         _select("xhigh")
         assert "超高档语音：尚未安装" in dlg.voicelab_status_badge.text()
         assert dlg.voicelab_status_badge.styleSheet() == MISSING_BADGE_STYLE
-        assert dlg.voicelab_install_btn.text() == "一键安装超高档语音"
+        assert dlg.voicelab_install_btn.text() == "安装 / 导入超高档语音"
         hint = dlg.tts_device_status_label.text()
         assert "powershell" not in hint.lower()
         assert ".ps1" not in hint.lower()
-        assert "一键安装超高档语音" in hint
+        assert "在线安装或离线导入" in hint
 
         # Installing xhigh calls ask_confirm + _start_voicelab_install (no PowerShell popup).
         confirm_calls: list[tuple[str, str]] = []
-        started_tiers: list[str | None] = []
+        started_tiers: list[tuple[str | None, bool]] = []
         monkeypatch.setattr(
             sd_mod,
             "ask_confirm",
@@ -388,18 +407,21 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
         monkeypatch.setattr(
             dlg,
             "_start_voicelab_install",
-            lambda *, tier=None: started_tiers.append(tier),
+            lambda *, tier=None, license_acknowledged=False: started_tiers.append(
+                (tier, bool(license_acknowledged))
+            ),
         )
         dlg._on_voicelab_install_clicked()
         assert len(confirm_calls) == 1
         assert "powershell" not in confirm_calls[0][1].lower()
         assert ".ps1" not in confirm_calls[0][1].lower()
-        assert started_tiers == ["xhigh"]
+        assert started_tiers == [("xhigh", True)]
 
         # xhigh: ready -> green
-        qwen_state["ready"] = True
+        idx_state.update({"ready": True, "status": "pass"})
         dlg._refresh_voicelab_status()
-        assert "超高档语音：已就绪" in dlg.voicelab_status_badge.text()
+        assert "超高档语音（IndexTTS 2.5 Q8_0" in dlg.voicelab_status_badge.text()
+        assert "已就绪" in dlg.voicelab_status_badge.text()
         assert dlg.voicelab_status_badge.styleSheet() == READY_BADGE_STYLE
     finally:
         dlg.close()
@@ -418,8 +440,8 @@ def test_voice_install_progress_dialog_completes_and_refreshes_paths(
     _app()
     refreshed: list[str] = []
     monkeypatch.setattr(
-        "openvts_live.tts.voicemixer_engine.refresh_voicelab_import_paths",
-        lambda rt: refreshed.append(str(rt)),
+        "openvts_live.tts.gpu_runtime.invalidate_gpu_runtime_cache",
+        lambda: refreshed.append("gpu_runtime_cache"),
     )
 
     class _FakeWorker(QObject):
@@ -444,6 +466,11 @@ def test_voice_install_progress_dialog_completes_and_refreshes_paths(
         runtime_dir=str(tmp_path / "rt"),
         worker_factory=lambda **kw: _FakeWorker(**kw),
     )
+    # xhigh must refuse to start until the bilibili license notice is explicitly acknowledged.
+    dlg.start_install()
+    assert dlg.install_ok is False
+    assert dlg.license_ack_checkbox is not None
+    dlg.license_ack_checkbox.setChecked(True)
     dlg.start_install()
     assert dlg.install_ok is True
     assert dlg.install_message == "已就绪"
@@ -1262,7 +1289,7 @@ def test_voice_labels_hide_raw_ids_and_quick_pick_names_match_voices(tmp_path: P
     track_dlg = TrackVoicePickerDialog()
     try:
         assert picker.female_card_btn.text() == "中文女声（默认）"
-        assert picker.male_card_btn.text() == "日语女声"
+        assert picker.male_card_btn.text() == "英文声音"
         labels = [track_dlg.voice_list.item(i).text() for i in range(track_dlg.voice_list.count())]
         assert labels
         assert all("melo_" not in label for label in labels)

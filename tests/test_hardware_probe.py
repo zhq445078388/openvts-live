@@ -46,7 +46,7 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
             cpu_cores=8,
             ram_mb=32768,
         )
-        assert report["recommended_tier"] == "xhigh"
+        assert report["recommended_tier"] == "high"
         assert report["allowed_tiers"] == ("low", "medium", "high", "xhigh")
         assert report["max_tier"] == "xhigh"
         assert report["gpu_supported"] is True
@@ -58,7 +58,7 @@ def test_large_vram_gpus_no_4gb_overflow() -> None:
         assert best["is_discrete"] is True
         assert best["is_virtual_filtered"] is False
         assert f"{vram_gb:.1f} GB" in report["recommendation_text"]
-        assert "Qwen3-TTS 1.7B" in report["recommendation_text"]
+        assert "IndexTTS 2.5" in report["recommendation_text"]
         if "AMD" in name:
             assert "AMD ROCm" in report["recommendation_text"]
         else:
@@ -198,7 +198,7 @@ def test_intel_and_amd_igpu_classification() -> None:
     )
     assert report_arc["best_gpu"]["is_discrete"] is True
     assert report_arc["gpu_supported"] is False
-    assert report_arc["allowed_tiers"] == ("low",)
+    assert report_arc["allowed_tiers"] == ("low", "xhigh")
     assert report_arc["recommended_tier"] == "low"
 
     report_amd_apu = hw.probe_hardware(
@@ -220,13 +220,13 @@ def test_cpu_only_tiers_zipvoice_cpu_and_kokoro_lite() -> None:
     mid = hw.probe_hardware(adapters=[], cpu_cores=4, ram_mb=16384)
     assert mid["best_gpu"] is None
     assert mid["recommended_tier"] == "low"
-    assert "OpenVoice V2" in mid["recommendation_text"]
-    assert "OpenVoice V2" in mid["recommendation_text"]
+    assert "默认低档" in mid["recommendation_text"]
+    assert "IndexTTS 2.5" in mid["recommendation_text"]
 
     low = hw.probe_hardware(adapters=[], cpu_cores=2, ram_mb=4096)
     assert low["best_gpu"] is None
     assert low["recommended_tier"] == "low"
-    assert "OpenVoice V2" in low["recommendation_text"]
+    assert "默认低档" in low["recommendation_text"]
 
 
 def test_non_windows_safe_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -329,11 +329,15 @@ def test_4tier_hardware_vram_hard_gate_matrix(
         cpu_cores=8,
         ram_mb=32768,
     )
+    # With 32 GB system RAM, xhigh (IndexTTS 2.5 CPU baseline) is allowed regardless of GPU.
+    expected_with_ram = (
+        expected_allowed if "xhigh" in expected_allowed else (*expected_allowed, "xhigh")
+    )
     assert report["gpu_supported"] is expected_supported
-    assert report["allowed_tiers"] == expected_allowed
-    assert report["max_tier"] == expected_allowed[-1]
+    assert report["allowed_tiers"] == expected_with_ram
+    assert report["max_tier"] == expected_with_ram[-1]
     for restricted_tier in ("low", "medium", "high", "xhigh"):
-        if restricted_tier not in expected_allowed:
+        if restricted_tier not in expected_with_ram:
             assert restricted_tier in report["tier_restrictions"]
             assert report["tier_restrictions"][restricted_tier]
         else:
@@ -342,11 +346,15 @@ def test_4tier_hardware_vram_hard_gate_matrix(
 
 def test_strix_halo_selection_and_cpu_only_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(hw.HARDWARE_TIER_GATE_OVERRIDE_ENV, raising=False)
-    # CPU-only
+    # CPU-only with >= 8 GB RAM allows low + xhigh (IndexTTS 2.5 CPU baseline)
     cpu_report = hw.probe_hardware(adapters=[], cpu_cores=8, ram_mb=16384)
-    assert cpu_report["allowed_tiers"] == ("low",)
+    assert cpu_report["allowed_tiers"] == ("low", "xhigh")
     assert cpu_report["gpu_supported"] is False
-    assert cpu_report["max_tier"] == "low"
+    assert cpu_report["max_tier"] == "xhigh"
+    # CPU-only with < 8 GB RAM restricts xhigh
+    low_ram_cpu = hw.probe_hardware(adapters=[], cpu_cores=8, ram_mb=4096)
+    assert low_ram_cpu["allowed_tiers"] == ("low",)
+    assert low_ram_cpu["max_tier"] == "low"
 
     # Strix Halo beats unsupported iGPU with larger carveout and uses half shared RAM
     halo_report = hw.probe_hardware(
@@ -404,11 +412,11 @@ def test_recommendation_text_distinguishes_high_and_medium() -> None:
     )
     assert high_report["recommended_tier"] == "high"
     high_rec = str(high_report["recommendation_text"])
-    assert "CosyVoice2-0.5B" in high_rec
+    assert "CosyVoice3-0.5B-2512" in high_rec
     assert "原生情感合成" in high_rec
     assert "中/英双语" in high_rec
     assert "MeloTTS" not in high_rec
-    assert "11.0 GB" in high_rec
+    assert "IndexTTS 2.5" in high_rec
 
     med_report = hw.probe_hardware(
         adapters=[
@@ -423,8 +431,9 @@ def test_recommendation_text_distinguishes_high_and_medium() -> None:
     )
     assert med_report["recommended_tier"] == "medium"
     med_rec = str(med_report["recommendation_text"])
-    assert "OpenVoice V2 + MeloTTS" in med_rec
-    assert "中/英/日三语" in med_rec
-    assert "11.0 GB" in med_rec
+    assert "GPT-SoVITS v2ProPlus" in med_rec
+    assert "MOSS-TTS-Nano" not in med_rec
+    assert "4.5 GB" in med_rec
+    assert "IndexTTS 2.5" in med_rec
 
 

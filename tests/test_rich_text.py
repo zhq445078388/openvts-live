@@ -870,7 +870,7 @@ async def test_route_aware_native_emotion_and_style_capabilities(
 
     from openvts_live.tts import rich_text as rt_mod
     from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
-    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+    from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
     from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine, SynthesizedAudio
 
     dsp_styles: list[str] = []
@@ -952,37 +952,28 @@ async def test_route_aware_native_emotion_and_style_capabilities(
     )
     segs = rt_mod.parse_rich_text("<语气=悄悄话>秘密</><情绪=开心:0.9>开心</>")
 
-    # 1. QwenTTSEngine voice_clone route -> NOT native, DSP must run
-    fake_client = SimpleNamespace(close=lambda: None, is_alive=lambda: True)
-    qwen_eng = QwenTTSEngine(runtime_dir=tmp_path / "rt", language="ZH", worker_client=fake_client)
+    # 1. Indextts25TTSEngine -> native 8-dim emotion vector, speaking_style uses DSP
+    idx_eng = Indextts25TTSEngine(runtime_dir=tmp_path / "rt", language="ZH")
     try:
-        assert qwen_eng.supports_native_emotion_for(voice_profile=clone_profile) is False
+        assert idx_eng.supports_native_emotion_for(voice_profile=clone_profile) is True
         assert (
-            qwen_eng.supports_native_speaking_style_for("whisper", voice_profile=clone_profile)
+            idx_eng.supports_native_speaking_style_for("whisper", voice_profile=clone_profile)
             is False
         )
-        assert qwen_eng.supports_native_emotion_for(voice_profile=None) is True
-        assert qwen_eng.supports_native_speaking_style_for("whisper", voice_profile=None) is True
+        assert idx_eng.supports_native_emotion_for(voice_profile=None) is True
+        assert idx_eng.supports_native_speaking_style_for("whisper", voice_profile=None) is False
 
         dsp_styles.clear()
-        spy_clone = _RecordingSynth(qwen_eng)
+        spy_clone = _RecordingSynth(idx_eng)
         await rt_mod.synthesize_rich_text_segments_async(
             spy_clone, segs, voice_profile=clone_profile
         )
         assert "whisper" in dsp_styles
         assert all(c["speaking_style"] is None for c in spy_clone.calls)
-        assert spy_clone.calls[1]["speed"] != 1.0 or spy_clone.calls[1]["pitch_shift"] != 0.0
-
-        # 2. QwenTTSEngine custom_voice route -> native, DSP skipped
-        dsp_styles.clear()
-        spy_custom = _RecordingSynth(qwen_eng)
-        await rt_mod.synthesize_rich_text_segments_async(spy_custom, segs, voice_profile=None)
-        assert dsp_styles == []
-        assert spy_custom.calls[0]["speaking_style"] == "whisper"
-        assert spy_custom.calls[1]["speed"] == 1.0
-        assert spy_custom.calls[1]["pitch_shift"] == 0.0
+        assert spy_clone.calls[1]["speed"] == 1.0
+        assert spy_clone.calls[1]["pitch_shift"] == 0.0
     finally:
-        qwen_eng.close()
+        idx_eng.close()
 
     # 3. CosyVoiceTTSEngine missing-weights fallback and JP -> NOT native, DSP must run
     cosy_missing = CosyVoiceTTSEngine(runtime_dir=tmp_path / "missing_rt", language="ZH")
@@ -1007,13 +998,41 @@ async def test_route_aware_native_emotion_and_style_capabilities(
     assert all(c["speaking_style"] is None for c in spy_cosy_jp.calls)
     assert spy_cosy_jp.calls[1]["speed"] != 1.0 or spy_cosy_jp.calls[1]["pitch_shift"] != 0.0
 
-    # 4. OpenVoiceMixerTTSEngine (low/medium) -> NOT native, emotion prosody & DSP must run
-    ov_eng = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "ov_rt")
-    assert ov_eng.supports_native_emotion_for() is False
-    assert ov_eng.supports_native_speaking_style_for("whisper") is False
+    # 4. GptSovitsV2ProPlusEngine (0.7.8 low/medium) -> NOT native, emotion prosody & DSP must run
+    from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
+    gsv_eng = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path / "gsv_rt", tier="low")
+    assert gsv_eng.supports_native_emotion_for() is False
+    assert gsv_eng.supports_native_speaking_style_for("whisper") is False
+    assert rt_mod._synthesizer_handles_native_style(gsv_eng, "whisper") is False
     dsp_styles.clear()
-    spy_ov = _RecordingSynth(ov_eng)
-    await rt_mod.synthesize_rich_text_segments_async(spy_ov, segs)
+    spy_gsv = _RecordingSynth(gsv_eng)
+    await rt_mod.synthesize_rich_text_segments_async(spy_gsv, segs)
     assert "whisper" in dsp_styles
-    assert all(c["speaking_style"] is None for c in spy_ov.calls)
-    assert spy_ov.calls[1]["speed"] != 1.0 or spy_ov.calls[1]["pitch_shift"] != 0.0
+    assert all(c["speaking_style"] is None for c in spy_gsv.calls)
+    assert spy_gsv.calls[1]["speed"] != 1.0 or spy_gsv.calls[1]["pitch_shift"] != 0.0
+
+    # 5. Generic **kwargs synthesizer without explicit speaking_style hook must NOT be treated as native
+    class _KwargsOnlySynth:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def synthesize_async(self, text: str, **kwargs: Any) -> SynthesizedAudio:
+            self.calls.append({"text": text, **kwargs})
+            sr = 24000
+            return SynthesizedAudio(
+                samples=np.full(sr // 5, 0.2, dtype=np.float32),
+                sample_rate=sr,
+                duration_sec=0.2,
+                voice_id="",
+                text=text,
+                engine_name="kwargs_only",
+            )
+
+    kw_synth = _KwargsOnlySynth()
+    assert rt_mod._synthesizer_handles_native_style(kw_synth, "whisper") is False
+    assert rt_mod._synthesizer_handles_native_style(kw_synth, "breathy") is False
+    dsp_styles.clear()
+    await rt_mod.synthesize_rich_text_segments_async(kw_synth, segs)
+    assert "whisper" in dsp_styles
+    assert all(c.get("speaking_style") is None for c in kw_synth.calls)

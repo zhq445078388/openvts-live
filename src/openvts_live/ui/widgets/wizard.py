@@ -41,7 +41,7 @@ from openvts_live.models.config import collect_available_llm_models
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.voicemixer_catalog import DEFAULT_FEMALE_VOICE_ID
 from openvts_live.tts.capabilities import normalize_tts_tier
-from openvts_live.tts.voice_features import QWEN_ENGINE_FAMILY
+from openvts_live.tts.voice_features import DEFAULT_ENGINE_FAMILY
 from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
     MUTED_TEXT_STYLE,
@@ -915,15 +915,14 @@ class PresetWizardWidget(QWidget):
             tier, reason = pending
             self._install_retry_attempted = True
             cfg = self.repo.load_config()
-            from openvts_live.storage import qwen_models
-
             install_ok, install_msg = prompt_and_install_voice_engine(
                 self,
                 tier=tier,
                 runtime_dir=cfg.audio.tts_runtime_dir,
                 reason=reason,
-                qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""),
-                qwen_repos=qwen_models.configured_repos(cfg.audio),
+                audio_config=cfg.audio,
+                data_dir=getattr(self.repo, "base_dir", None)
+                or getattr(self.repo, "data_dir", None),
             )
             dialog = self._preview_progress_dialog
             if install_ok:
@@ -1177,7 +1176,7 @@ class PresetWizardWidget(QWidget):
             return
         updated = self.repo.update_voice_pack_frozen_profile(
             voice_id,
-            QWEN_ENGINE_FAMILY,
+            DEFAULT_ENGINE_FAMILY,
             ref_dict,
             expected_recipe_digest=recipe_digest or None,
         )
@@ -1672,11 +1671,14 @@ class PresetWizardWidget(QWidget):
                 raw_pack.name,
                 [item.name for item in self.repo.list_voice_packs()],
             )
+            from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
             staged_voice = VoicePack(
                 id=self.repo.generate_id("voice"),
                 name=unique_voice_name,
                 is_builtin=False,
                 gender=raw_pack.gender,
+                target_vocal_register=getattr(raw_pack, "target_vocal_register", None),
                 description=raw_pack.description,
                 tracks=preserved_tracks,
                 frozen_profiles={
@@ -1684,6 +1686,14 @@ class PresetWizardWidget(QWidget):
                     for k, v in (raw_pack.frozen_profiles or {}).items()
                     if isinstance(v, dict)
                 },
+                engine_vector_profiles=sanitize_engine_vector_profiles(
+                    getattr(raw_pack, "engine_vector_profiles", None)
+                ),
+                icl_anchor=(
+                    dict(raw_pack.icl_anchor)
+                    if isinstance(raw_pack.icl_anchor, dict)
+                    else None
+                ),
             )
             voice_id = STAGED_VOICE_ID
         elif preset_meta.get("voice_pack_id"):

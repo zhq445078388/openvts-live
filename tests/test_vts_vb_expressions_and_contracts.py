@@ -495,7 +495,8 @@ async def test_mcp_tool_contracts_full_descriptions_and_instructions() -> None:
         if name != "tts_speak":
             assert tool.description == description
         else:
-            assert "ZH/EN/JP" in tool.description
+            # Default low tier is MOSS-TTS-Nano (ZH/EN only).
+            assert "ZH/EN" in tool.description
         assert len(description) > 120
         for section in ("Purpose:", "Parameters:", "Returns:"):
             assert section in description, f"{name} description missing {section}"
@@ -634,21 +635,32 @@ async def test_tool_numeric_bounds_match_across_tool_specs_mcp_and_live_agent() 
                 checked += 1
     assert checked >= 30
 
-    # Low-tier MCP schema strictly hides emotion & emotion_intensity; high/xhigh expose them.
+    # Low-tier MCP schema hides emotion & emotion_intensity; high exposes them.
+    # xhigh without an active synthesizer/voice route conservatively hides native emotion.
     low_tts_props = mcp_by_name["tts_speak"].input_schema["properties"]
     assert "emotion" not in low_tts_props
     assert "emotion_intensity" not in low_tts_props
-    for native_tier in ("high", "xhigh"):
-        native_cfg = MCPConfig(server_name=f"test-bounds-{native_tier}")
-        native_server = create_mcp_server(config=native_cfg, tts_tier=native_tier)
-        native_tools = {t.name: t for t in await native_server.list_tools()}
-        native_props = native_tools["tts_speak"].input_schema["properties"]
-        assert "emotion" in native_props
-        assert "emotion_intensity" in native_props
-        assert _extract_numeric_bounds(native_props["emotion_intensity"]) == {
-            "minimum": 0.0,
-            "maximum": 1.0,
-        }
+    high_cfg = MCPConfig(server_name="test-bounds-high")
+    high_server = create_mcp_server(config=high_cfg, tts_tier="high")
+    high_tools = {t.name: t for t in await high_server.list_tools()}
+    high_props = high_tools["tts_speak"].input_schema["properties"]
+    assert "emotion" in high_props
+    assert "emotion_intensity" in high_props
+    assert _extract_numeric_bounds(high_props["emotion_intensity"]) == {
+        "minimum": 0.0,
+        "maximum": 1.0,
+    }
+    xhigh_cfg = MCPConfig(server_name="test-bounds-xhigh")
+    xhigh_server = create_mcp_server(config=xhigh_cfg, tts_tier="xhigh")
+    xhigh_tools = {t.name: t for t in await xhigh_server.list_tools()}
+    xhigh_props = xhigh_tools["tts_speak"].input_schema["properties"]
+    # IndexTTS 2.5 (xhigh) exposes native 8-dim emotion & emotion_intensity [0.0, 1.0].
+    assert "emotion" in xhigh_props
+    assert "emotion_intensity" in xhigh_props
+    assert _extract_numeric_bounds(xhigh_props["emotion_intensity"]) == {
+        "minimum": 0.0,
+        "maximum": 1.0,
+    }
 
     expected_critical_bounds = {
         ("vts_set_emotion", "duration"): {"minimum": 0.0, "maximum": 300.0},

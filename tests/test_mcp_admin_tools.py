@@ -538,8 +538,8 @@ async def test_voice_admin_repository_catalog_crud_and_safety(tmp_path: Path) ->
         catalog = _extract_payload(
             await server.call_tool("voice_list_builtin_catalog", {})
         )
-        assert catalog["count"] == 7
-        assert catalog["total_catalog"] == 7
+        assert catalog["count"] == 6
+        assert catalog["total_catalog"] == 6
 
         filtered = _extract_payload(
             await server.call_tool(
@@ -597,7 +597,7 @@ async def test_voice_admin_repository_catalog_crud_and_safety(tmp_path: Path) ->
                     "gender": "neutral",
                     "tracks": [
                         {"voice_id": "melo_zh_ZH", "weight": 0.7},
-                        {"voice_id": "melo_jp_JP", "weight": 0.3},
+                        {"voice_id": "melo_en_EN-Default", "weight": 0.3},
                     ],
                 },
             )
@@ -638,7 +638,7 @@ async def test_voice_admin_repository_catalog_crud_and_safety(tmp_path: Path) ->
                     },
                 )
             ),
-            "not in the built-in MeloTTS catalog",
+            "not in the supported ZH/EN built-in voice catalog",
         )
         _expect_admin_error(
             _extract_payload(
@@ -746,7 +746,7 @@ async def test_voice_admin_stub_crud_and_builtin_rejection() -> None:
     backend = StubWorkspaceAssetBackend()
     server = create_mcp_server(workspace_backend=backend)
     catalog = _extract_payload(await server.call_tool("voice_list_builtin_catalog", {}))
-    assert catalog["count"] == 7
+    assert catalog["count"] == 6
     created = _extract_payload(
         await server.call_tool(
             "voice_create",

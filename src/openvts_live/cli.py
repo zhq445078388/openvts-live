@@ -78,9 +78,15 @@ def _resolve_saved_tracking_profile(data_dir: str | Path = "./data") -> str:
     return str(_resolve_saved_vts_config(data_dir).tracking_profile)
 
 
-def _probe_audio_and_tts(runtime_dir: str | Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inspect local audio output/input devices and OpenVoice V2 + MeloTTS runtime readiness."""
-    from openvts_live.storage.model_downloader import voicelab_runtime_status
+def _probe_audio_and_tts(
+    runtime_dir: str | Path,
+    *,
+    audio_cfg: Any = None,
+    probe_tts: bool = True,
+    blocked_reason: str = "",
+    migration_hint: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Inspect local audio devices and active 4-tier TTS readiness (GPT-SoVITS / CosyVoice3 / IndexTTS 2.5)."""
     from openvts_live.stt.capture import list_input_devices
     from openvts_live.tts.playback import list_output_devices
 
@@ -119,19 +125,94 @@ def _probe_audio_and_tts(runtime_dir: str | Path) -> tuple[dict[str, Any], dict[
         audio_info["input_error"] = str(exc)
 
     runtime_path = Path(runtime_dir)
-    try:
-        vl = voicelab_runtime_status(runtime_path)
-        ready = bool(vl["ready"])
-        status_text = str(vl["summary_zh"])
-    except Exception as exc:
-        logger.warning("OpenVoice V2 runtime readiness check failed: %s", exc)
-        ready = False
-        status_text = "尚未安装"
+    if not probe_tts:
+        reason_code = blocked_reason or "outside_install_root"
+        tts_info: dict[str, Any] = {
+            "runtime_dir": str(runtime_path),
+            "ready": False,
+            "status": (
+                f"已阻止探测外部语音运行目录（{reason_code}）；"
+                f"{migration_hint or '请运行 --migrate-storage 迁移存储或手动更新配置。'}"
+            ),
+            "blocked": True,
+            "blocked_reason": reason_code,
+            "migration_hint": migration_hint,
+        }
+        return audio_info, tts_info
 
-    tts_info: dict[str, Any] = {
+    gsv_ready = False
+    gsv_status_text = "尚未安装"
+    try:
+        from openvts_live.storage.gpt_sovits_assets import gpt_sovits_runtime_status
+
+        def _gopt(name: str) -> Any:
+            return getattr(audio_cfg, name, None) if audio_cfg is not None else None
+
+        gsv = gpt_sovits_runtime_status(
+            runtime_path,
+            model_dir=_gopt("tts_gpt_sovits_model_dir"),
+            offline_dir=_gopt("tts_gpt_sovits_offline_dir"),
+            code_dir=_gopt("tts_gpt_sovits_code_dir"),
+            python_exe=_gopt("tts_gpt_sovits_python_exe"),
+            pydeps_dir=_gopt("tts_gpt_sovits_pydeps_dir"),
+            verify_sha256=False,
+            check_python_deps=True,
+        )
+        gsv_ready = bool(gsv.get("ready"))
+        gsv_status_text = (
+            "已就绪"
+            if gsv_ready
+            else str(gsv.get("reason_zh") or "GPT-SoVITS v2ProPlus 尚未就绪")
+        )
+    except Exception as exc:
+        logger.warning("GPT-SoVITS v2ProPlus runtime readiness check failed: %s", exc)
+
+    active_tier_probe = str(getattr(audio_cfg, "tts_tier", "low") or "low").strip().lower()
+    active_ready = gsv_ready
+    active_status_text = gsv_status_text
+    if active_tier_probe == "high":
+        try:
+            from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
+
+            c3 = cosyvoice3_runtime_status(runtime_path)
+            active_ready = bool(c3.get("ready"))
+            active_status_text = (
+                "已就绪"
+                if active_ready
+                else str(c3.get("summary_zh") or "高档 CosyVoice3 尚未就绪")
+            )
+        except Exception as exc:
+            logger.warning("CosyVoice3 runtime readiness check failed: %s", exc)
+            active_ready = False
+            active_status_text = "尚未安装"
+    elif active_tier_probe == "xhigh":
+        try:
+            from openvts_live.storage.indextts25_assets import indextts25_runtime_status
+
+            idx_be = str(getattr(audio_cfg, "tts_indextts25_backend", "cpu") or "cpu").strip().lower()
+            idx = indextts25_runtime_status(runtime_path, backend=idx_be)
+            active_ready = bool(idx.get("ready"))
+            active_status_text = (
+                "已就绪"
+                if active_ready
+                else str(idx.get("summary_zh") or "超高档 IndexTTS 2.5 尚未就绪")
+            )
+        except Exception as exc:
+            logger.warning("IndexTTS 2.5 runtime readiness check failed: %s", exc)
+            active_ready = False
+            active_status_text = "尚未安装"
+
+    tts_info = {
         "runtime_dir": str(runtime_path),
-        "ready": ready,
-        "status": status_text,
+        "ready": active_ready,
+        "status": active_status_text,
+        "gpt_sovits_ready": gsv_ready,
+        "gpt_sovits_status": gsv_status_text,
+        "openvoice_ready": False,
+        "openvoice_status": "已移除",
+        "blocked": False,
+        "blocked_reason": "",
+        "migration_hint": migration_hint,
     }
     return audio_info, tts_info
 
@@ -258,6 +339,7 @@ def run_doctor(
     skip_vts: bool = False,
     tracking_profile: str | None = None,
     data_dir: str | Path = "./data",
+    repair_voice_env: bool = False,
 ) -> dict[str, Any]:
     """Collect local environment diagnostics for ``openvts-live doctor``."""
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -289,29 +371,160 @@ def run_doctor(
         }
 
     app_cfg = _resolve_saved_app_config(data_dir)
-    audio_info, tts_info = _probe_audio_and_tts(app_cfg.audio.tts_runtime_dir)
+    from openvts_live.storage.voice_env_guard import (
+        STATUS_PASS,
+        check_voice_environment,
+        repair_voice_environment,
+        resolve_voice_runtime_dir,
+    )
+
+    rt_meta = resolve_voice_runtime_dir(data_dir, audio_config=app_cfg.audio)
+    resolved_runtime_dir = str(rt_meta["path"])
+    rt_blocked = bool(
+        rt_meta.get("blocked")
+        or not rt_meta.get("inside_install_root")
+        or rt_meta.get("unsafe_reparse")
+    )
+    rt_blocked_reason = str(
+        rt_meta.get("blocked_reason") or ("outside_install_root" if rt_blocked else "")
+    )
+    rt_migration_hint = str(rt_meta.get("migration_hint") or "")
+    voice_repair_info: dict[str, Any] | None = None
+    if repair_voice_env:
+        voice_repair_info = repair_voice_environment(
+            data_dir,
+            audio_config=app_cfg.audio,
+            runtime_dir=resolved_runtime_dir,
+        )
+    active_tier = getattr(app_cfg.audio, "tts_tier", None)
+    voice_env_info = check_voice_environment(
+        data_dir,
+        active_tier=active_tier,
+        audio_config=app_cfg.audio,
+        runtime_dir=resolved_runtime_dir,
+        deep=True,
+    )
+    audio_info, tts_info = _probe_audio_and_tts(
+        resolved_runtime_dir,
+        audio_cfg=app_cfg.audio,
+        probe_tts=not rt_blocked,
+        blocked_reason=rt_blocked_reason,
+        migration_hint=rt_migration_hint,
+    )
+
+    priv_py_status = str((voice_env_info.get("private_python") or {}).get("status") or "unverified")
+    overall_status = str(voice_env_info.get("overall_status") or "unverified")
+    active_tier_status = overall_status
+    if active_tier is not None and str(active_tier).strip():
+        tiers_map = voice_env_info.get("tiers")
+        if isinstance(tiers_map, dict):
+            tier_entry = tiers_map.get(str(active_tier).strip().lower())
+            if isinstance(tier_entry, dict) and tier_entry.get("status"):
+                active_tier_status = str(tier_entry["status"])
+
+    private_py_pass = priv_py_status == STATUS_PASS
+    effective_gate_ready = bool(
+        (not rt_blocked)
+        and private_py_pass
+        and overall_status == STATUS_PASS
+        and active_tier_status == STATUS_PASS
+    )
+    effective_gate_status = (
+        STATUS_PASS
+        if effective_gate_ready
+        else (
+            "blocked"
+            if rt_blocked
+            else (priv_py_status if not private_py_pass else active_tier_status)
+        )
+    )
+    active_ready_raw = False if rt_blocked else bool(tts_info.get("ready", False))
+    active_status_raw = str(tts_info.get("status") or "")
+    gpt_sovits_ready = False if rt_blocked else bool(tts_info.get("gpt_sovits_ready", False))
+    gpt_sovits_status = str(tts_info.get("gpt_sovits_status") or "")
+    tts_info["runtime_dir"] = resolved_runtime_dir
+    tts_info["blocked"] = rt_blocked
+    tts_info["blocked_reason"] = rt_blocked_reason
+    tts_info["migration_hint"] = rt_migration_hint
+    tts_info["openvoice_ready"] = False
+    tts_info["openvoice_status"] = "已移除"
+    tts_info["gpt_sovits_ready"] = gpt_sovits_ready
+    tts_info["gpt_sovits_status"] = gpt_sovits_status
+    tts_info["private_python_status"] = priv_py_status
+    tts_info["effective_gate_status"] = effective_gate_status
+    tts_info["effective_gate_ready"] = effective_gate_ready
+    if rt_blocked:
+        tts_info["ready"] = False
+        blocked_msg = (
+            rt_migration_hint
+            or (
+                f"配置的语音运行目录位于当前安装目录之外（{resolved_runtime_dir}），"
+                "请运行 --migrate-storage 迁移存储。"
+            )
+        )
+        tts_info["status"] = f"未就绪（外部语音运行目录已阻断；{blocked_msg}）"
+    elif not effective_gate_ready:
+        tts_info["ready"] = False
+        gate_reasons: list[str] = []
+        if not private_py_pass:
+            gate_reasons.append(f"应用私有 Python 未通过校验（{priv_py_status}）")
+        if overall_status != STATUS_PASS or active_tier_status != STATUS_PASS:
+            gate_reasons.append(f"语音环境门禁未通过（{active_tier_status}）")
+        active_note_ready = gpt_sovits_ready if active_tier in ("low", "medium") else active_ready_raw
+        active_note_status = gpt_sovits_status if active_tier in ("low", "medium") else active_status_raw
+        active_label = (
+            "GPT-SoVITS v2ProPlus"
+            if active_tier in ("low", "medium")
+            else ("CosyVoice3" if active_tier == "high" else "IndexTTS 2.5")
+        )
+        ov_lower = active_note_status.strip().lower()
+        if not active_note_status.strip():
+            ov_note = ""
+        elif active_note_ready or "ready" in ov_lower or "已就绪" in active_note_status:
+            ov_note = f"{active_label} 组件已检出但受门禁阻断"
+        else:
+            ov_note = f"{active_label}：{active_note_status}"
+        detail_parts = [*gate_reasons]
+        if ov_note:
+            detail_parts.append(ov_note)
+        tts_info["status"] = f"未就绪（{'；'.join(detail_parts)}）"
+    else:
+        tts_info["ready"] = gpt_sovits_ready if active_tier in ("low", "medium") else active_ready_raw
+
     stt_info = _probe_stt(app_cfg.audio.stt_models_dir)
     llm_info = _summarize_llm_config(app_cfg)
     danmaku_info = _summarize_danmaku_config(app_cfg)
 
-    return {
+    report: dict[str, Any] = {
         "version": __version__,
         "python": {"version": py_ver, "ok": py_ok},
         "packages": packages,
         "vts": vts_status,
         "audio": audio_info,
         "tts": tts_info,
+        "voice_environment": voice_env_info,
         "stt": stt_info,
         "llm": llm_info,
         "danmaku": danmaku_info,
     }
+    if voice_repair_info is not None:
+        report["voice_environment_repair"] = {
+            "status": voice_repair_info.get("status"),
+            "repaired": bool(voice_repair_info.get("repaired")),
+            "manifest_repaired": bool(voice_repair_info.get("manifest_repaired")),
+            "environment_repaired": bool(voice_repair_info.get("environment_repaired")),
+            "actions": list(voice_repair_info.get("actions") or []),
+            "error": str(voice_repair_info.get("error") or ""),
+            "migration_hint": str(voice_repair_info.get("migration_hint") or ""),
+        }
+    return report
 
 
 def _format_doctor_report(report: dict[str, Any]) -> str:
     py_info = report["python"]
     py_mark = "OK" if py_info["ok"] else "WARN (<3.11)"
     lines = [
-        f"OpenVTS-Live v{report['version']} doctor",
+        f"NakaLive v{report['version']} doctor",
         f"Python: {py_info['version']} [{py_mark}]",
         "Packages:",
     ]
@@ -343,8 +556,35 @@ def _format_doctor_report(report: dict[str, Any]) -> str:
     tts = report.get("tts")
     if isinstance(tts, dict):
         lines.append(
-            f"OpenVoice V2 TTS ({tts.get('runtime_dir', '')}): {tts.get('status', 'unknown')}"
+            f"TTS ({tts.get('runtime_dir', '')}): {tts.get('status', 'unknown')}"
         )
+
+    voice_env = report.get("voice_environment")
+    if isinstance(voice_env, dict):
+        overall = voice_env.get("overall_status", "unknown")
+        priv_py = voice_env.get("private_python") or {}
+        lines.append(
+            "Voice environment: "
+            f"overall={overall}, private_python={priv_py.get('status', 'unknown')}"
+        )
+        tiers = voice_env.get("tiers")
+        if isinstance(tiers, dict):
+            tier_parts = [
+                f"{name}={info.get('status', 'unknown')}({info.get('backend', 'none')})"
+                for name, info in tiers.items()
+                if isinstance(info, dict)
+            ]
+            if tier_parts:
+                lines.append("  tiers: " + ", ".join(tier_parts))
+        candidates = voice_env.get("candidates")
+        if isinstance(candidates, dict):
+            cand_parts = [
+                f"{name}={info.get('status', 'unverified')}(not-integrated)"
+                for name, info in candidates.items()
+                if isinstance(info, dict)
+            ]
+            if cand_parts:
+                lines.append("  candidates: " + ", ".join(cand_parts))
 
     stt = report.get("stt")
     if isinstance(stt, dict):
@@ -575,10 +815,12 @@ async def _run_mcp_command(
             )
         from openvts_live.tts.voice_features import frozen_features_dir
 
+        mcp_repo = AssetRepository(data_dir)
         tts_engine = create_tts_engine(
             audio_cfg,
             hardware_report=hw_report,
             features_dir=frozen_features_dir(data_dir),
+            **mcp_repo.tts_engine_hooks(),
         )
         player = AudioPlayer(
             device=audio_cfg.output_device or None,
@@ -771,15 +1013,15 @@ def run_init(
     ensure_builtin_assets(AssetRepository(base_dir=data_path))
 
     _write_cli_stdout(
-        f"Initialized OpenVTS-Live workspace in {data_path}\n"
+        f"Initialized NakaLive workspace in {data_path}\n"
         f"  - config: {cfg_path} (provider={preset.id}, vts_profile={vts_profile})\n"
         "  - dirs: short_term/, vaults/, tts_runtime/, models/stt/\n"
         "  - built-in starter presets (2 shared-memory pairs): "
         "元气少女 · 小璃, 慵懒夜聊 · 小璃, 沉稳电台 · 阿衡, 热血开黑 · 阿衡\n"
         "Next steps:\n"
         f"  - Edit {cfg_path} to set your LLM api_key (if required).\n"
-        f"  - Run: openvts-live doctor --skip-vts --data-dir {data_path}\n"
-        f"  - Run: openvts-live web --mock-vts --data-dir {data_path}\n"
+        f"  - Run: nakalive doctor --skip-vts --data-dir {data_path} (or openvts-live)\n"
+        f"  - Run: nakalive web --mock-vts --data-dir {data_path}\n"
     )
     return 0
 
@@ -890,12 +1132,15 @@ async def _run_web_command(
                 effective_tier,
                 downgrade_reason,
             )
+        from openvts_live.storage.repository import AssetRepository
         from openvts_live.tts.voice_features import frozen_features_dir
 
+        web_repo = AssetRepository(data_dir)
         tts_engine = create_tts_engine(
             audio_cfg,
             hardware_report=hw_report,
             features_dir=frozen_features_dir(data_dir),
+            **web_repo.tts_engine_hooks(),
         )
         player = AudioPlayer(
             device=audio_cfg.output_device or None,
@@ -1100,8 +1345,8 @@ async def _run_web_command(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="openvts-live",
-        description="OpenVTS-Live local-first AI VTuber runtime CLI",
+        prog="nakalive",
+        description="NakaLive — 你的 AI 中之人（兼容旧命令 openvts-live）",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--log-level", default="WARNING", help="stderr logging level")
@@ -1194,6 +1439,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--skip-vts",
         action="store_true",
         help="Skip VTube Studio WebSocket port probe",
+    )
+    doctor_parser.add_argument(
+        "--repair-voice-env",
+        action="store_true",
+        help="Offline repair for voice dependency directory and portable manifest before checking",
     )
     doctor_parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
 
@@ -1311,6 +1561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             vts_timeout=args.vts_timeout,
             skip_vts=args.skip_vts,
             data_dir=args.data_dir,
+            repair_voice_env=bool(getattr(args, "repair_voice_env", False)),
         )
         if args.json:
             _write_cli_stdout(json.dumps(report, ensure_ascii=False, indent=2) + "\n")

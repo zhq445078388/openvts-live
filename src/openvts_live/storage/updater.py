@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-APP_NAME = "OpenVTS-Live"
+APP_NAME = "NakaLive"
 DEFAULT_REPO = "OpenVTS-Live/OpenVTS-Live"
 DEFAULT_RELEASES_API_URL = f"https://api.github.com/repos/{DEFAULT_REPO}/releases/latest"
 DEFAULT_MANIFEST_URL = (
@@ -54,7 +54,7 @@ MIRROR_MODE_ENV = "OPENVTS_MIRROR_MODE"
 GITHUB_MIRROR_ENV = "OPENVTS_GITHUB_MIRROR"
 UPDATE_URL_ENV = "OPENVTS_UPDATE_URL"
 
-USER_AGENT = "OpenVTS-Live-Updater/0.1"
+USER_AGENT = "NakaLive-Updater/0.1"
 MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_UPDATE_BYTES = 2 * 1024 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 256 * 1024
@@ -681,11 +681,17 @@ def parse_release_payload(payload: Any, *, source_url: str = "") -> ReleaseInfo:
     )
 
 
+def _is_lite_asset(asset: ReleaseAsset) -> bool:
+    name = asset.name.lower()
+    return "lite" in name or asset.kind.lower() == "lite-installer"
+
+
 def _asset_score(
     asset: ReleaseAsset,
     *,
     kind: str | None = None,
     name_hint: str | None = None,
+    prefer_lite: bool | None = None,
 ) -> int:
     name = asset.name.lower()
     if name.endswith((".json", ".sha256", ".sig", ".blockmap", ".txt", ".asc")):
@@ -702,10 +708,13 @@ def _asset_score(
         score = 45
     else:
         score = 10
-    if "lite" in name:
-        # When both the full offline and Lite online installers are published, an
-        # in-app update must prefer the full installer so existing runtimes stay intact.
-        score -= 30
+    is_lite = _is_lite_asset(asset)
+    if prefer_lite is False:
+        # Explicit legacy opt-in to prefer Full offline installers.
+        score += -30 if is_lite else 30
+    else:
+        # Default (and Lite installations) prefer Lite online installers when both exist.
+        score += 30 if is_lite else -30
     if kind and asset.kind == kind:
         score += 20
     if name_hint and name_hint.lower() in name:
@@ -718,12 +727,13 @@ def select_update_asset(
     *,
     kind: str | None = None,
     name_hint: str | None = None,
+    prefer_lite: bool | None = None,
 ) -> ReleaseAsset | None:
     """Select the best Windows installer / portable asset from a release."""
     best: ReleaseAsset | None = None
     best_score = 0
     for asset in assets:
-        score = _asset_score(asset, kind=kind, name_hint=name_hint)
+        score = _asset_score(asset, kind=kind, name_hint=name_hint, prefer_lite=prefer_lite)
         if score > best_score:
             best = asset
             best_score = score
@@ -784,6 +794,7 @@ def check_for_update(
     mode: str | None = None,
     explicit_mirror: str | None = None,
     update_url: str | None = None,
+    prefer_lite: bool | None = None,
     probe_fn: Callable[[str], bool] | None = None,
     fetch_json_fn: Callable[[str], Any] | None = None,
     timeout: float = 10.0,
@@ -834,7 +845,7 @@ def check_for_update(
                 available = compare_versions(info.version, current) > 0
             except ValueError:
                 available = False
-            selected = select_update_asset(info.assets)
+            selected = select_update_asset(info.assets, prefer_lite=prefer_lite)
             base.update(
                 {
                     "status": "update_available" if available else "up_to_date",

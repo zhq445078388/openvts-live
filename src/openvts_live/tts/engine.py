@@ -71,6 +71,9 @@ class SynthesizedAudio:
     device_name: str = ""
     cache_hit: bool | None = None
     warnings: tuple[str, ...] = ()
+    truncated: bool = False
+    raw_samples: np.ndarray | None = None
+    raw_sample_rate: int = 0
 
 
 def _split_syllables(text: str) -> list[tuple[str, float]]:
@@ -176,9 +179,44 @@ class SyntheticFallbackTTSEngine:
         return np.clip(out, -1.0, 1.0).astype(np.float32)
 
 
+SUPPORTED_TTS_LANGUAGES: tuple[str, ...] = ("ZH", "EN")
+LEGACY_UNSUPPORTED_TTS_LANGUAGES: tuple[str, ...] = ("JP",)
+_LEGACY_JP_LANGUAGE_ALIASES: frozenset[str] = frozenset({"JP", "JA", "JA-JP", "JA_JP"})
+UNSUPPORTED_JP_TTS_MESSAGE = (
+    "当前版本（0.7.8）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
+    "请将输出语言切换为中文（ZH）或英语（EN）。"
+)
+
+
+def normalize_tts_language(language: str | None, *, allow_legacy_jp: bool = True) -> str:
+    """Normalize a TTS language code to ``ZH`` / ``EN`` (or legacy ``JP`` when permitted).
+
+    Legacy ``JP`` / ``ja`` / ``ja-JP`` configs are preserved as ``JP`` (never silently
+    coerced to ``ZH``) so callers and engines can surface an explicit unsupported-language error.
+    """
+    code = (language or "ZH").strip().upper()
+    if code in SUPPORTED_TTS_LANGUAGES:
+        return code
+    if allow_legacy_jp and code in _LEGACY_JP_LANGUAGE_ALIASES:
+        return "JP"
+    raise ValueError(
+        f"Unsupported TTS language {language!r}; supported languages are {SUPPORTED_TTS_LANGUAGES}"
+    )
+
+
+def is_unsupported_jp_language(language: str | None) -> bool:
+    """Return ``True`` if ``language`` requests retired/unopened Japanese synthesis."""
+    return str(language or "").strip().upper() in _LEGACY_JP_LANGUAGE_ALIASES
+
+
 __all__ = [
     "DEFAULT_SPEED_MULTIPLIER",
     "ENGINE_NAME_FALLBACK",
+    "LEGACY_UNSUPPORTED_TTS_LANGUAGES",
+    "SUPPORTED_TTS_LANGUAGES",
     "SynthesizedAudio",
     "SyntheticFallbackTTSEngine",
+    "UNSUPPORTED_JP_TTS_MESSAGE",
+    "is_unsupported_jp_language",
+    "normalize_tts_language",
 ]

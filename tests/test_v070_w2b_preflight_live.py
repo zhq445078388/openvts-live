@@ -52,6 +52,12 @@ def _app() -> QApplication:
 
 
 def _make_repo(tmp_path: Path) -> AssetRepository:
+    try:
+        from tests._voice_private_python import install_valid_private_python
+    except ImportError:
+        from _voice_private_python import install_valid_private_python
+
+    install_valid_private_python(tmp_path)
     repo = AssetRepository(base_dir=tmp_path / "data")
     ensure_builtin_assets(repo)
     cfg = repo.load_config()
@@ -187,13 +193,17 @@ def test_preflight_direct_install_and_combined_voice_banner(tmp_path: Path) -> N
 
     # Once TTS is ready (only STT missing), combined banner hides.
     _write_tts_ready(tmp_path / "tts_runtime")
-    panel.recheck(sync=True)
-    assert panel.install_all_voice_banner.isHidden() is True
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        panel.recheck(sync=True)
+        assert panel.install_all_voice_banner.isHidden() is True
 
-    # Once both are ready, combined banner stays hidden.
-    _write_stt_ready(tmp_path / "stt_models")
-    panel.recheck(sync=True)
-    assert panel.install_all_voice_banner.isHidden() is True
+        # Once both are ready, combined banner stays hidden.
+        _write_stt_ready(tmp_path / "stt_models")
+        panel.recheck(sync=True)
+        assert panel.install_all_voice_banner.isHidden() is True
     panel.close()
 
 
@@ -334,6 +344,10 @@ def test_preflight_dialog_buttons_and_all_required_ready(tmp_path: Path) -> None
             return_value=[{"name": "USB Mic"}],
         ),
         patch(
+            "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+            return_value={"ready": True, "weights_ready": True, "code_ready": True},
+        ),
+        patch(
             "openvts_live.ui.widgets.preflight_panel.detect_virtual_cable_devices",
             return_value=[],
         ),
@@ -460,7 +474,11 @@ def test_running_view_p2_1_and_p2_9_improvements(tmp_path: Path) -> None:
     # 「直接念出」 tooltip + auto-uncheck after sending verbatim message.
     assert "自动取消勾选" in rv.speak_verbatim_cb.toolTip()
     _write_tts_ready(tmp_path / "tts_runtime")
-    rv.refresh_status()
+    with patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        rv.refresh_status()
     fake_tts = SimpleNamespace(
         set_speaking_state_callback=lambda _cb: None,
         set_voice_state_callback=lambda _cb: None,

@@ -11,8 +11,10 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
 
 from openvts_live.tts.capabilities import (
     TTSCapabilities,
@@ -23,6 +25,13 @@ from openvts_live.tts.playback import AudioPlayer
 from openvts_live.tts.rich_text import (
     RichTextSegment,
     TimedStageCue,
+    _as_mono_f32,
+    _effective_segment_params,
+    _synthesizer_accepts_emotion,
+    _synthesizer_accepts_kwarg,
+    _synthesizer_handles_native_emotion,
+    _synthesizer_handles_native_style,
+    group_rich_text_segments,
     has_rich_text_markup,
     normalize_spoken_text,
     parse_rich_text,
@@ -40,6 +49,8 @@ from openvts_live.tts.subtitles import SubtitleBroadcaster
 logger = logging.getLogger(__name__)
 _CHUNK_CANCELLED = object()
 _MAX_TRACKED_OUTCOMES = 128
+_WARNING_DEDUP_COOLDOWN_SEC = 30.0
+_MAX_TRACKED_WARNINGS = 32
 
 
 def _wake_chunk_queue(queue: asyncio.Queue[Any] | None) -> None:
@@ -101,6 +112,12 @@ class _PreparedUtterance:
     pitch_shift: float = 0.0
     speaker_name: str = ""
     prebaked: bool = False
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    space_event: asyncio.Event = field(default_factory=asyncio.Event)
+    synth_task: asyncio.Task[Any] | None = None
+    synthesizer: Any = None
+    stream_stop_event: threading.Event = field(default_factory=threading.Event)
+    stream_thread: threading.Thread | None = None
 
 
 class TTSService:
@@ -120,6 +137,7 @@ class TTSService:
         lipsync_callback: Callable[[float], None] | None = None,
         speaking_state_callback: Callable[[bool], None] | None = None,
         voice_state_callback: Callable[[str], None] | None = None,
+        warning_callback: Callable[[str], None] | None = None,
         subtitle_callback: Callable[[str], None] | None = None,
         stage_cue_callback: Callable[[TimedStageCue], Any] | None = None,
         voice_profile: Any | None = None,
@@ -147,6 +165,7 @@ class TTSService:
         self._lipsync_callback = lipsync_callback
         self._speaking_state_callback = speaking_state_callback
         self._voice_state_callback = voice_state_callback
+        self._warning_callback = warning_callback
         self._subtitle_callback = subtitle_callback
         self._stage_cue_callback = stage_cue_callback
         self._voice_profile = voice_profile
@@ -178,6 +197,11 @@ class TTSService:
         self._last_speed: float = 1.0
         self._last_speech_style: SpeechStyle = "normal"
         self._last_engine: str | None = None
+        self._last_warning: str = ""
+        self._warnings_count: int = 0
+        self._emitted_warnings: OrderedDict[str, float] = OrderedDict()
+        self._utterance_warnings: dict[str, list[str]] = {}
+        self._truncated_chunks: set[tuple[str, int]] = set()
         self._stop_count: int = 0
         # Per-utterance final outcomes (incl. ``played_text``) for "what was actually heard".
         self._utterance_outcomes: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -206,6 +230,42 @@ class TTSService:
     def set_voice_state_callback(self, cb: Callable[[str], None] | None) -> None:
         """Attach or clear the granular voice state callback (idle/synthesizing/speaking)."""
         self._voice_state_callback = cb
+
+    def set_warning_callback(self, cb: Callable[[str], None] | None) -> None:
+        """Attach or clear the deduplicated live synthesis warning callback."""
+        self._warning_callback = cb
+
+    def _record_utterance_warning(self, utterance_id: str, warning: str) -> None:
+        cleaned = str(warning or "").strip()
+        if not cleaned:
+            return
+        bucket = self._utterance_warnings.setdefault(utterance_id, [])
+        if cleaned not in bucket:
+            bucket.append(cleaned)
+        self._last_warning = cleaned
+        self._warnings_count += 1
+        now = time.monotonic()
+        last_sent = self._emitted_warnings.get(cleaned)
+        if last_sent is not None and (now - last_sent) < _WARNING_DEDUP_COOLDOWN_SEC:
+            return
+        self._emitted_warnings[cleaned] = now
+        self._emitted_warnings.move_to_end(cleaned)
+        while len(self._emitted_warnings) > _MAX_TRACKED_WARNINGS:
+            self._emitted_warnings.popitem(last=False)
+        logger.warning("TTS synthesis warning (utterance=%s): %s", utterance_id, cleaned)
+        cb = self._warning_callback
+        if cb is not None:
+            with contextlib.suppress(Exception):
+                cb(cleaned)
+
+    def _pop_utterance_warnings(self, utterance_id: str) -> list[str]:
+        return self._utterance_warnings.pop(utterance_id, [])
+
+    def _clear_utterance_diagnostics(self, utterance_id: str) -> None:
+        self._utterance_warnings.pop(utterance_id, None)
+        self._truncated_chunks = {
+            key for key in self._truncated_chunks if key[0] != utterance_id
+        }
 
     def set_tts_tier(self, tier: TTSTier | str) -> TTSCapabilities:
         """Update active capability metadata when settings change at runtime."""
@@ -246,6 +306,7 @@ class TTSService:
         loop never blocks on the cross-engine lock.
         """
         self._generation += 1
+        self._emitted_warnings.clear()
         self._drain_prepared_queue(reason="interrupted")
         synth_task = self._synth_task
         had_active_synth = synth_task is not None and not synth_task.done()
@@ -334,6 +395,7 @@ class TTSService:
         self._voice_profile = profile
         self._pitch_shift = float(pitch_shift)
         self._speaker_name = speaker_name
+        self._emitted_warnings.clear()
         self._generation += 1
         self._drain_queue(reason="interrupted")
         self._drain_prepared_queue(reason="interrupted")
@@ -848,6 +910,8 @@ class TTSService:
             "last_speed": self._last_speed,
             "last_speech_style": self._last_speech_style,
             "last_engine": self._last_engine,
+            "last_warning": self._last_warning,
+            "warnings_count": self._warnings_count,
             "tts_tier": self._tts_capabilities.tier,
             "stop_count": self._stop_count,
             "speaker": self._speaker_name,
@@ -911,8 +975,9 @@ class TTSService:
         ]
         chunk_plain_texts = ["".join(s.text for s in c if s.kind == "text") for c in chunks]
         display_text = strip_rich_text(req.text)
-        # Buffer all chunks of a prefetched utterance without blocking producer on consumer.
-        chunk_queue = asyncio.Queue(maxsize=max(2, len(chunks) + 1))
+        # Bound intra-utterance lookahead to avoid eagerly generating an entire long
+        # utterance ahead of playback while keeping chunk-0 play + chunk-1 prefetch overlap.
+        chunk_queue = asyncio.Queue(maxsize=2)
         return _PreparedUtterance(
             req=req,
             chunks=chunks,
@@ -977,6 +1042,8 @@ class TTSService:
             prepared = self._build_prepared_utterance(req)
             if self.prefetch_maxsize <= 0:
                 self._consumer_busy = True
+            utterance_synth = self._synthesizer
+            prepared.synthesizer = utterance_synth
             self._prepared_queue.append(prepared)
             self._prepared_available_event.set()
 
@@ -985,15 +1052,68 @@ class TTSService:
                 await asyncio.sleep(0)
                 continue
 
-            utterance_synth = self._synthesizer
             for idx, chunk_segs in enumerate(prepared.chunks):
-                if req.generation != self._generation or self._closing:
+                if (
+                    req.generation != self._generation
+                    or self._closing
+                    or prepared.stop_event.is_set()
+                ):
                     _wake_chunk_queue(prepared.chunk_queue)
                     break
+                if self._can_stream_chunk(
+                    utterance_synth,
+                    req=req,
+                    prepared=prepared,
+                    chunk_segs=chunk_segs,
+                ):
+                    synth_call = asyncio.create_task(
+                        self._stream_chunk_to_queue(
+                            chunk_segs,
+                            req,
+                            prepared=prepared,
+                            chunk_idx=idx,
+                            synthesizer=utterance_synth,
+                        ),
+                        name=f"tts-stream-{req.utterance_id}-{idx}",
+                    )
+                    self._synth_task = synth_call
+                    prepared.synth_task = synth_call
+                    try:
+                        await synth_call
+                    except asyncio.CancelledError:
+                        _wake_chunk_queue(prepared.chunk_queue)
+                        if self._closing:
+                            raise
+                        break
+                    except Exception as exc:
+                        if (
+                            req.generation == self._generation
+                            and not self._closing
+                            and not prepared.stop_event.is_set()
+                        ):
+                            await self._put_chunk_if_current(prepared, (idx, None, exc))
+                        else:
+                            _wake_chunk_queue(prepared.chunk_queue)
+                        break
+                    finally:
+                        if self._synth_task is synth_call:
+                            self._synth_task = None
+                        if prepared.synth_task is synth_call:
+                            prepared.synth_task = None
+                    if (
+                        req.generation != self._generation
+                        or self._closing
+                        or prepared.stop_event.is_set()
+                    ):
+                        _wake_chunk_queue(prepared.chunk_queue)
+                        break
+                    continue
+
                 synth_call = asyncio.create_task(
                     self._synthesize_chunk(
                         chunk_segs,
                         req,
+                        chunk_idx=idx,
                         is_rich=prepared.is_rich,
                         synthesizer=utterance_synth,
                         voice_profile=prepared.voice_profile,
@@ -1002,6 +1122,7 @@ class TTSService:
                     name=f"tts-synth-{req.utterance_id}-{idx}",
                 )
                 self._synth_task = synth_call
+                prepared.synth_task = synth_call
                 try:
                     payload = await synth_call
                 except asyncio.CancelledError:
@@ -1010,19 +1131,615 @@ class TTSService:
                         raise
                     break
                 except Exception as exc:
-                    if req.generation == self._generation and not self._closing:
-                        await prepared.chunk_queue.put((idx, None, exc))
+                    if (
+                        req.generation == self._generation
+                        and not self._closing
+                        and not prepared.stop_event.is_set()
+                    ):
+                        await self._put_chunk_if_current(prepared, (idx, None, exc))
                     else:
                         _wake_chunk_queue(prepared.chunk_queue)
                     break
                 finally:
                     if self._synth_task is synth_call:
                         self._synth_task = None
+                    if prepared.synth_task is synth_call:
+                        prepared.synth_task = None
 
-                if req.generation != self._generation or self._closing:
+                if (
+                    req.generation != self._generation
+                    or self._closing
+                    or prepared.stop_event.is_set()
+                ):
                     _wake_chunk_queue(prepared.chunk_queue)
                     break
-                await prepared.chunk_queue.put((idx, payload, None))
+                if not await self._put_chunk_if_current(prepared, (idx, payload, None)):
+                    _wake_chunk_queue(prepared.chunk_queue)
+                    break
+
+    def _abort_prepared_utterance(
+        self, prepared: _PreparedUtterance, *, cancel_synthesizer: bool = True
+    ) -> None:
+        """Stop only this utterance's producer/in-flight chunk without affecting later ones."""
+        already_stopped = prepared.stop_event.is_set()
+        prepared.stop_event.set()
+        prepared.stream_stop_event.set()
+        prepared.space_event.set()
+        task = prepared.synth_task
+        if task is not None and not task.done():
+            task.cancel()
+        if (
+            cancel_synthesizer
+            and not already_stopped
+            and prepared.stream_thread is not None
+            and prepared.synthesizer
+        ):
+            cancel_fn = getattr(prepared.synthesizer, "soft_cancel_inflight", None)
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
+        while not prepared.chunk_queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                prepared.chunk_queue.get_nowait()
+
+    def _can_stream_chunk(
+        self,
+        synthesizer: Any,
+        *,
+        req: _UtteranceRequest,
+        prepared: _PreparedUtterance,
+        chunk_segs: list[RichTextSegment],
+    ) -> bool:
+        """Return True when ``synthesizer`` can stream sub-chunks directly to the player."""
+        _ = chunk_segs
+        if not self._tts_capabilities.supports_streaming:
+            return False
+        if not callable(getattr(synthesizer, "synthesize_stream", None)):
+            return False
+        check_fn = getattr(synthesizer, "supports_incremental_streaming", None)
+        if prepared.is_rich:
+            # Rich-text chunks handle per-group DSP fallback inside _stream_chunk_to_queue.
+            if callable(check_fn):
+                try:
+                    return bool(check_fn(pitch_shift=0.0, speech_style="normal"))
+                except TypeError:
+                    return bool(check_fn())
+            return True
+        if callable(check_fn):
+            try:
+                return bool(
+                    check_fn(
+                        pitch_shift=prepared.pitch_shift,
+                        speech_style=req.speech_style,
+                    )
+                )
+            except TypeError:
+                return bool(check_fn())
+        return abs(prepared.pitch_shift) < 1e-3 and req.speech_style == "normal"
+
+    async def _run_sync_stream_into_queue(
+        self,
+        synthesizer: Any,
+        text: str,
+        synth_kwargs: dict[str, Any],
+        *,
+        prepared: _PreparedUtterance,
+        chunk_idx: int,
+        sub_idx_start: int,
+        gain: float = 1.0,
+        leading_cues: list[TimedStageCue] | None = None,
+        inline_cues: list[tuple[int, RichTextSegment]] | None = None,
+        total_visible_chars: int = 0,
+        is_last_in_chunk: bool = True,
+        default_sr: int = 24000,
+    ) -> tuple[int, int, int, str, str, bool]:
+        """Bridge a synchronous ``synthesize_stream`` iterator into ``chunk_queue``."""
+        req = prepared.req
+        loop = asyncio.get_running_loop()
+        # Bounded handoff queue keeps backpressure tight without blocking the event loop.
+        bridge_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=2)
+        stop_evt = prepared.stream_stop_event
+        gen_token = req.generation
+
+        def _is_cancelled() -> bool:
+            return (
+                stop_evt.is_set()
+                or prepared.stop_event.is_set()
+                or self._closing
+                or gen_token != self._generation
+            )
+
+        def _push(kind: str, val: Any) -> bool:
+            while not _is_cancelled():
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._bounded_bridge_put(bridge_q, (kind, val), prepared),
+                    loop,
+                )
+                try:
+                    return bool(fut.result(timeout=0.5))
+                except TimeoutError:
+                    fut.cancel()
+                    continue
+                except Exception:
+                    return False
+            return False
+
+        def _producer() -> None:
+            try:
+                gen = synthesizer.synthesize_stream(
+                    text,
+                    cancel_check=_is_cancelled,
+                    **synth_kwargs,
+                )
+                for chunk in gen:
+                    if _is_cancelled():
+                        break
+                    if not _push("chunk", chunk):
+                        break
+                _push("done", None)
+            except Exception as exc:
+                if not _is_cancelled():
+                    _push("err", exc)
+                else:
+                    _push("done", None)
+
+        thread = threading.Thread(
+            target=_producer,
+            daemon=True,
+            name=f"tts-stream-src-{req.utterance_id}-{chunk_idx}",
+        )
+        prepared.stream_thread = thread
+        thread.start()
+
+        sub_idx = sub_idx_start
+        last_sr = default_sr
+        emitted_samples = 0
+        engine_name = ""
+        voice_id = req.voice or ""
+        truncated = False
+        pending_cues = list(leading_cues or ())
+        first_emitted = False
+
+        async def _emit_item(
+            item_chunk: Any,
+            *,
+            final_flag: bool,
+        ) -> None:
+            nonlocal sub_idx, last_sr, emitted_samples, engine_name, voice_id, truncated
+            nonlocal pending_cues, first_emitted
+            samples = _as_mono_f32(getattr(item_chunk, "samples", np.zeros(0, dtype=np.float32)))
+            if abs(gain - 1.0) > 1e-3 and samples.size > 0:
+                samples = np.clip(samples * float(gain), -1.0, 1.0).astype(np.float32, copy=False)
+            sr = int(getattr(item_chunk, "sample_rate", last_sr) or last_sr)
+            last_sr = sr
+            dur = float(samples.size) / float(sr) if sr > 0 else 0.0
+            engine_name = str(getattr(item_chunk, "engine_name", "") or engine_name)
+            chunk_truncated = bool(getattr(item_chunk, "truncated", False))
+            if chunk_truncated:
+                truncated = True
+                self._truncated_chunks.add((req.utterance_id, int(chunk_idx)))
+            for warn in tuple(getattr(item_chunk, "warnings", ()) or ()):
+                self._record_utterance_warning(req.utterance_id, str(warn))
+
+            cues_here: list[TimedStageCue] = []
+            if pending_cues:
+                cues_here.extend(pending_cues)
+                pending_cues = []
+            if not first_emitted and inline_cues:
+                # Emit inline cues immediately on first valid chunk with modest ratio delay
+                # so VTS stays responsive during streaming (no waiting for whole sentence).
+                denom = max(1, total_visible_chars)
+                for char_pos, cue_seg in inline_cues:
+                    ratio = max(0.0, min(1.0, float(char_pos) / float(denom)))
+                    est_delay = round(ratio * max(dur, 0.25), 3)
+                    cues_here.append(
+                        TimedStageCue(
+                            offset_sec=est_delay,
+                            kind=cue_seg.cue_kind or "emotion",
+                            name=str(cue_seg.cue_name),
+                            intensity=cue_seg.cue_intensity,
+                            duration=cue_seg.cue_duration,
+                        )
+                    )
+            first_emitted = True
+            emitted_samples += int(samples.size)
+            payload = (
+                samples,
+                sr,
+                dur,
+                engine_name,
+                voice_id,
+                cues_here,
+                len(text) if final_flag else 0,
+            )
+            sub_meta = {
+                "sub_idx": sub_idx,
+                "is_last": final_flag,
+                "stream_truncated": chunk_truncated,
+                "elapsed_sec": float(getattr(item_chunk, "elapsed_sec", 0.0) or 0.0),
+            }
+            sub_idx += 1
+            await self._put_chunk_if_current(prepared, (chunk_idx, payload, None, sub_meta))
+
+        try:
+            while not _is_cancelled():
+                kind, val = await bridge_q.get()
+                if kind == "err":
+                    raise val
+                if kind == "done":
+                    if is_last_in_chunk:
+                        # Guarantee consumer exits chunk loop even if zero audio arrived.
+                        empty_payload = (
+                            np.zeros(0, dtype=np.float32),
+                            last_sr,
+                            0.0,
+                            engine_name,
+                            voice_id,
+                            pending_cues,
+                            0,
+                        )
+                        pending_cues = []
+                        await self._put_chunk_if_current(
+                            prepared,
+                            (
+                                chunk_idx,
+                                empty_payload,
+                                None,
+                                {
+                                    "sub_idx": sub_idx,
+                                    "is_last": True,
+                                    "stream_truncated": truncated,
+                                    "elapsed_sec": 0.0,
+                                },
+                            ),
+                        )
+                        sub_idx += 1
+                    break
+                # Emit each sub-chunk immediately so the player starts before later chunks finish.
+                val_final = bool(getattr(val, "is_final", False)) and is_last_in_chunk
+                await _emit_item(val, final_flag=val_final)
+                if val_final:
+                    break
+        finally:
+            if _is_cancelled():
+                stop_evt.set()
+            # Bounded serial cleanup so the next utterance does not race a winding-down stream.
+            if thread.is_alive():
+                await asyncio.to_thread(thread.join, 2.0)
+            if prepared.stream_thread is thread:
+                prepared.stream_thread = None
+        return sub_idx, last_sr, emitted_samples, engine_name, voice_id, truncated
+
+    async def _bounded_bridge_put(
+        self,
+        bridge_q: asyncio.Queue[tuple[str, Any]],
+        item: tuple[str, Any],
+        prepared: _PreparedUtterance,
+    ) -> bool:
+        while not prepared.stop_event.is_set() and not self._closing:
+            try:
+                bridge_q.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                await asyncio.sleep(0.01)
+        return False
+
+    async def _stream_chunk_to_queue(
+        self,
+        chunk_segs: list[RichTextSegment],
+        req: _UtteranceRequest,
+        *,
+        prepared: _PreparedUtterance,
+        chunk_idx: int,
+        synthesizer: Any,
+    ) -> None:
+        """Stream one plain or rich-text chunk incrementally into ``prepared.chunk_queue``."""
+        active_profile = prepared.voice_profile
+        active_pitch = prepared.pitch_shift
+        gen_token = req.generation
+
+        def _is_cancelled() -> bool:
+            return (
+                gen_token != self._generation
+                or self._closing
+                or prepared.stop_event.is_set()
+                or prepared.stream_stop_event.is_set()
+            )
+
+        if not prepared.is_rich:
+            raw_chunk_text = "".join(seg.text for seg in chunk_segs if seg.kind == "text")
+            spoken_plain = normalize_spoken_text(raw_chunk_text) or raw_chunk_text
+            synth_kwargs: dict[str, Any] = {
+                "voice_profile": active_profile,
+                "voice_id": req.voice,
+                "speed": req.speed,
+                "pitch_shift": active_pitch,
+            }
+            if req.emotion:
+                synth_kwargs["emotion"] = req.emotion
+            if req.emotion_intensity is not None:
+                synth_kwargs["emotion_intensity"] = req.emotion_intensity
+            await self._run_sync_stream_into_queue(
+                synthesizer,
+                spoken_plain,
+                synth_kwargs,
+                prepared=prepared,
+                chunk_idx=chunk_idx,
+                sub_idx_start=0,
+                is_last_in_chunk=True,
+                default_sr=int(getattr(synthesizer, "default_sample_rate", 24000) or 24000),
+            )
+            return
+
+        # Rich-text incremental streaming: preserve exact order of cues, pauses, and groups.
+        grouped = group_rich_text_segments(
+            chunk_segs,
+            synthesizer=synthesizer,
+            voice_profile=active_profile,
+            voice_id=req.voice,
+        )
+        pass_emotion = _synthesizer_accepts_emotion(synthesizer)
+        pass_emotion_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
+        handles_native_emotion = _synthesizer_handles_native_emotion(
+            synthesizer,
+            voice_profile=active_profile,
+            voice_id=req.voice,
+        )
+        check_fn = getattr(synthesizer, "supports_incremental_streaming", None)
+        sub_idx = 0
+        last_sr = int(getattr(synthesizer, "default_sample_rate", 24000) or 24000)
+        pending_cues: list[TimedStageCue] = []
+        last_engine = ""
+
+        # Filter out pure cues into lookahead so we know which item truly ends the chunk.
+        for gi, (item_kind, item_payload) in enumerate(grouped):
+            if _is_cancelled():
+                break
+            is_last_item = gi == len(grouped) - 1
+            if item_kind == "cue":
+                pending_cues.append(
+                    TimedStageCue(
+                        offset_sec=0.0,
+                        kind=item_payload.cue_kind or "emotion",
+                        name=str(item_payload.cue_name),
+                        intensity=item_payload.cue_intensity,
+                        duration=item_payload.cue_duration,
+                    )
+                )
+                if is_last_item:
+                    empty_payload = (
+                        np.zeros(0, dtype=np.float32),
+                        last_sr,
+                        0.0,
+                        last_engine,
+                        req.voice or "",
+                        pending_cues,
+                        0,
+                    )
+                    pending_cues = []
+                    await self._put_chunk_if_current(
+                        prepared,
+                        (
+                            chunk_idx,
+                            empty_payload,
+                            None,
+                            {
+                                "sub_idx": sub_idx,
+                                "is_last": True,
+                                "stream_truncated": False,
+                                "elapsed_sec": 0.0,
+                            },
+                        ),
+                    )
+                    sub_idx += 1
+                continue
+
+            if item_kind == "pause":
+                pause_sec = float(item_payload)
+                n_zero = max(1, int(round(pause_sec * last_sr)))
+                pause_payload = (
+                    np.zeros(n_zero, dtype=np.float32),
+                    last_sr,
+                    pause_sec,
+                    last_engine,
+                    req.voice or "",
+                    pending_cues,
+                    0,
+                )
+                pending_cues = []
+                await self._put_chunk_if_current(
+                    prepared,
+                    (
+                        chunk_idx,
+                        pause_payload,
+                        None,
+                        {
+                            "sub_idx": sub_idx,
+                            "is_last": is_last_item,
+                            "stream_truncated": False,
+                            "elapsed_sec": 0.0,
+                        },
+                    ),
+                )
+                sub_idx += 1
+                continue
+
+            raw_text, seg_style_obj, inline_cues, total_visible_chars = item_payload
+            spoken = normalize_spoken_text(raw_text)
+            if not spoken:
+                for _pos, cue_seg in inline_cues:
+                    pending_cues.append(
+                        TimedStageCue(
+                            offset_sec=0.0,
+                            kind=cue_seg.cue_kind or "emotion",
+                            name=str(cue_seg.cue_name),
+                            intensity=cue_seg.cue_intensity,
+                            duration=cue_seg.cue_duration,
+                        )
+                    )
+                continue
+
+            volume, speed, pitch_shift, seg_style, stress = _effective_segment_params(
+                seg_style_obj,
+                base_speed=req.speed,
+                base_pitch_shift=active_pitch,
+                base_speech_style=req.speech_style,
+                apply_emotion_prosody=not handles_native_emotion,
+            )
+            style_handled_natively = _synthesizer_handles_native_style(
+                synthesizer,
+                seg_style,
+                voice_profile=active_profile,
+                voice_id=req.voice,
+            )
+            dsp_style = "normal" if style_handled_natively else seg_style
+            synth_kwargs = {
+                "voice_profile": active_profile,
+                "voice_id": req.voice,
+                "speed": speed,
+                "pitch_shift": pitch_shift,
+            }
+            if pass_emotion:
+                seg_emotion = seg_style_obj.emotion or req.emotion
+                if seg_emotion:
+                    synth_kwargs["emotion"] = seg_emotion
+            if pass_emotion_intensity:
+                seg_intensity = (
+                    seg_style_obj.emotion_intensity
+                    if seg_style_obj.emotion_intensity is not None
+                    else req.emotion_intensity
+                )
+                if seg_intensity is not None:
+                    synth_kwargs["emotion_intensity"] = seg_intensity
+            if style_handled_natively:
+                synth_kwargs["speaking_style"] = seg_style
+
+            group_streamable = (
+                not stress
+                and abs(pitch_shift) < 1e-3
+                and dsp_style == "normal"
+                and (
+                    bool(check_fn(pitch_shift=pitch_shift, speech_style=dsp_style))
+                    if callable(check_fn)
+                    else True
+                )
+            )
+            if group_streamable:
+                sub_idx, last_sr, _n, eng_name, _vid, trunc = (
+                    await self._run_sync_stream_into_queue(
+                        synthesizer,
+                        spoken,
+                        synth_kwargs,
+                        prepared=prepared,
+                        chunk_idx=chunk_idx,
+                        sub_idx_start=sub_idx,
+                        gain=volume,
+                        leading_cues=pending_cues,
+                        inline_cues=inline_cues,
+                        total_visible_chars=total_visible_chars,
+                        is_last_in_chunk=is_last_item,
+                        default_sr=last_sr,
+                    )
+                )
+                pending_cues = []
+                last_engine = eng_name or last_engine
+                if trunc:
+                    break
+            else:
+                # Buffered fallback for DSP modifiers (pitch shift / speech style / stress)
+                # so we never introduce seam clicks by applying DSP per tiny chunk.
+                self._record_utterance_warning(
+                    req.utterance_id,
+                    "当前富文本段含变调/特效风格/重音，已自动切回整段合成以防逐块接缝杂音。",
+                )
+                audio = await synthesize_rich_text_segments_async(
+                    synthesizer,
+                    [
+                        RichTextSegment(kind="text", text=raw_text, style=seg_style_obj),
+                    ],
+                    voice_profile=active_profile,
+                    voice_id=req.voice,
+                    base_speed=req.speed,
+                    base_pitch_shift=active_pitch,
+                    base_speech_style=req.speech_style,
+                    base_emotion=req.emotion,
+                    base_emotion_intensity=req.emotion_intensity,
+                    cancel_check=_is_cancelled,
+                )
+                for warn in tuple(getattr(audio, "warnings", ()) or ()):
+                    self._record_utterance_warning(req.utterance_id, str(warn))
+                if bool(getattr(audio, "truncated", False)):
+                    self._truncated_chunks.add((req.utterance_id, int(chunk_idx)))
+                last_sr = int(getattr(audio, "sample_rate", last_sr) or last_sr)
+                last_engine = str(getattr(audio, "engine_name", "") or last_engine)
+                dur = float(getattr(audio, "duration_sec", 0.0) or 0.0)
+                cues_here = list(pending_cues)
+                pending_cues = []
+                if inline_cues:
+                    denom = max(1, total_visible_chars)
+                    for char_pos, cue_seg in inline_cues:
+                        ratio = max(0.0, min(1.0, float(char_pos) / float(denom)))
+                        cues_here.append(
+                            TimedStageCue(
+                                offset_sec=round(ratio * max(dur, 0.25), 3),
+                                kind=cue_seg.cue_kind or "emotion",
+                                name=str(cue_seg.cue_name),
+                                intensity=cue_seg.cue_intensity,
+                                duration=cue_seg.cue_duration,
+                            )
+                        )
+                payload = (
+                    audio.samples,
+                    last_sr,
+                    dur,
+                    last_engine,
+                    str(getattr(audio, "voice_id", "") or req.voice or ""),
+                    cues_here,
+                    len(raw_text),
+                )
+                await self._put_chunk_if_current(
+                    prepared,
+                    (
+                        chunk_idx,
+                        payload,
+                        None,
+                        {
+                            "sub_idx": sub_idx,
+                            "is_last": is_last_item,
+                            "stream_truncated": bool(getattr(audio, "truncated", False)),
+                            "elapsed_sec": 0.0,
+                        },
+                    ),
+                )
+                sub_idx += 1
+
+    async def _put_chunk_if_current(
+        self,
+        prepared: _PreparedUtterance,
+        item: tuple[int, Any, BaseException | None],
+    ) -> bool:
+        """Enqueue a synthesized chunk only while this utterance remains active."""
+        while (
+            prepared.req.generation == self._generation
+            and not self._closing
+            and not prepared.stop_event.is_set()
+        ):
+            try:
+                prepared.chunk_queue.put_nowait(item)
+                return True
+            except asyncio.QueueFull:
+                prepared.space_event.clear()
+                if (
+                    prepared.req.generation != self._generation
+                    or self._closing
+                    or prepared.stop_event.is_set()
+                ):
+                    return False
+                if not prepared.chunk_queue.full():
+                    continue
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(prepared.space_event.wait(), timeout=0.05)
+        return False
 
     async def _worker_loop(self) -> None:
         assert self._prepared_available_event is not None
@@ -1048,8 +1765,11 @@ class TTSService:
                 self._prepared_space_event.set()
 
     def _synthesizer_supports_kwarg(self, kwarg: str) -> bool:
+        synth_async = getattr(self._synthesizer, "synthesize_async", None)
+        if not callable(synth_async):
+            return False
         with contextlib.suppress(TypeError, ValueError):
-            sig_params = inspect.signature(self._synthesizer.synthesize_async).parameters
+            sig_params = inspect.signature(synth_async).parameters
             return kwarg in sig_params or any(
                 p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
             )
@@ -1065,6 +1785,7 @@ class TTSService:
         chunk_segs: list[RichTextSegment],
         req: _UtteranceRequest,
         *,
+        chunk_idx: int = 0,
         is_rich: bool,
         synthesizer: TTSSynthesizer | None = None,
         voice_profile: Any = _CHUNK_CANCELLED,
@@ -1076,6 +1797,11 @@ class TTSService:
             self._voice_profile if voice_profile is _CHUNK_CANCELLED else voice_profile
         )
         active_pitch = self._pitch_shift if pitch_shift is None else float(pitch_shift)
+        gen_token = req.generation
+
+        def _is_cancelled() -> bool:
+            return gen_token != self._generation or self._closing
+
         if is_rich:
             audio = await synthesize_rich_text_segments_async(
                 active_synth,
@@ -1087,7 +1813,12 @@ class TTSService:
                 base_speech_style=req.speech_style,
                 base_emotion=req.emotion,
                 base_emotion_intensity=req.emotion_intensity,
+                cancel_check=_is_cancelled,
             )
+            for warn in tuple(getattr(audio, "warnings", ()) or ()):
+                self._record_utterance_warning(req.utterance_id, str(warn))
+            if bool(getattr(audio, "truncated", False)):
+                self._truncated_chunks.add((req.utterance_id, int(chunk_idx)))
             samples = audio.samples
             sample_rate = int(audio.sample_rate)
             duration_sec = float(getattr(audio, "duration_sec", 0.0) or 0.0)
@@ -1109,7 +1840,13 @@ class TTSService:
             synth_kwargs["emotion"] = req.emotion
         if req.emotion_intensity is not None and self._synthesizer_supports_emotion_intensity():
             synth_kwargs["emotion_intensity"] = req.emotion_intensity
+        if self._synthesizer_supports_kwarg("cancel_check"):
+            synth_kwargs["cancel_check"] = _is_cancelled
         audio = await active_synth.synthesize_async(spoken_plain, **synth_kwargs)
+        for warn in tuple(getattr(audio, "warnings", ()) or ()):
+            self._record_utterance_warning(req.utterance_id, str(warn))
+        if bool(getattr(audio, "truncated", False)):
+            self._truncated_chunks.add((req.utterance_id, int(chunk_idx)))
         samples = audio.samples
         sample_rate = int(audio.sample_rate)
         if req.speech_style != "normal":
@@ -1205,145 +1942,68 @@ class TTSService:
             completed_all = True
 
             for chunk_idx in range(len(chunks)):
-                try:
-                    item = await chunk_queue.get()
-                except asyncio.CancelledError:
-                    if self._closing:
-                        raise
-                    interrupted = True
-                    completed_all = False
-                    break
+                sub_loop_active = True
+                sub_idx_seen = 0
+                while sub_loop_active:
+                    try:
+                        item = await chunk_queue.get()
+                        prepared.space_event.set()
+                    except asyncio.CancelledError:
+                        if self._closing:
+                            raise
+                        interrupted = True
+                        completed_all = False
+                        sub_loop_active = False
+                        break
 
-                if item is _CHUNK_CANCELLED:
-                    interrupted = True
-                    completed_all = False
-                    break
+                    if item is _CHUNK_CANCELLED:
+                        interrupted = True
+                        completed_all = False
+                        sub_loop_active = False
+                        break
 
-                _cidx, payload, err = item
-
-                if err is not None:
-                    logger.exception(
-                        "TTS synthesis failed for utterance %s (chunk %d)",
-                        req.utterance_id,
-                        chunk_idx,
-                        exc_info=err,
-                    )
-                    if subtitle_started and broadcaster is not None:
-                        with contextlib.suppress(TimeoutError, Exception):
-                            await asyncio.wait_for(
-                                broadcaster.publish("subtitle_clear"),
-                                timeout=0.5,
-                            )
-                    self._resolve_future(
-                        req.done_future,
-                        {
-                            "ok": False,
-                            "utterance_id": req.utterance_id,
-                            "text": req.text,
-                            "emotion": req.emotion,
-                            "emotion_intensity": req.emotion_intensity,
-                            "voice": voice_id or req.voice,
-                            "speed": req.speed,
-                            "speech_style": req.speech_style,
-                            "error": str(err),
-                            "completed": False,
-                            "interrupted": False,
-                            "status": "error",
-                            "played_text": _played_text_so_far(),
-                        },
-                    )
-                    return
-
-                if req.generation != self._generation or self._closing:
-                    if subtitle_started and not subtitle_cleared and broadcaster is not None:
-                        subtitle_cleared = True
-                        with contextlib.suppress(TimeoutError, Exception):
-                            await asyncio.wait_for(
-                                broadcaster.publish("subtitle_clear"),
-                                timeout=0.5,
-                            )
-                    interrupted = True
-                    completed_all = False
-                    break
-
-                assert payload is not None
-                (
-                    samples,
-                    sample_rate,
-                    chunk_dur,
-                    chunk_engine,
-                    chunk_voice_id,
-                    chunk_cues,
-                    _chunk_plain_len,
-                ) = payload
-                engine_name = chunk_engine or engine_name
-                voice_id = chunk_voice_id or voice_id
-                self._last_engine = engine_name or None
-                if voice_id:
-                    self._last_voice = voice_id
-                total_duration_sec += chunk_dur
-                total_cues_count += len(chunk_cues)
-
-                if (
-                    engine_name == "synthetic-fallback"
-                    and not bool(getattr(self._player, "headless", False))
-                ):
-                    if subtitle_started and broadcaster is not None:
-                        with contextlib.suppress(TimeoutError, Exception):
-                            await asyncio.wait_for(
-                                broadcaster.publish("subtitle_clear"),
-                                timeout=0.5,
-                            )
-                    ready_fn = getattr(self._synthesizer, "is_real_model_ready", None)
-                    model_ready = bool(ready_fn()) if callable(ready_fn) else False
-                    if model_ready:
-                        msg = "语音合成暂时失败，请稍后重试。"
-                        err_status = "error"
+                    if len(item) == 4:
+                        _cidx, payload, err, sub_meta = item
+                        sub_idx_seen = int(sub_meta.get("sub_idx", sub_idx_seen))
+                        is_last_sub = bool(sub_meta.get("is_last", True))
                     else:
-                        msg = "尚未下载或未能加载语音模型，请先下载语音包后再播放语音。"
-                        err_status = "model_missing"
-                    logger.warning(
-                        "Skipping non-speech fallback playback (%s): %s",
-                        err_status,
-                        msg,
-                    )
-                    self._resolve_future(
-                        req.done_future,
-                        {
-                            "ok": False,
-                            "utterance_id": req.utterance_id,
-                            "text": req.text,
-                            "emotion": req.emotion,
-                            "emotion_intensity": req.emotion_intensity,
-                            "voice": voice_id or req.voice,
-                            "speed": req.speed,
-                            "speech_style": req.speech_style,
-                            "engine_name": engine_name,
-                            "error": msg,
-                            "completed": False,
-                            "interrupted": False,
-                            "status": err_status,
-                            "played_text": _played_text_so_far(),
-                        },
-                    )
-                    return
+                        _cidx, payload, err = item
+                        sub_idx_seen = 0
+                        is_last_sub = True
 
-                if chunk_idx == 0:
-                    stable_est_total_dur = (
-                        chunk_dur * (float(total_chars) / float(chunk_char_counts[0]))
-                        if len(chunks) > 1 and chunk_dur > 0.0
-                        else chunk_dur
-                    )
-                    if broadcaster is not None and display_text:
-                        await broadcaster.publish(
-                            "subtitle_start",
-                            text=display_text,
-                            emotion=req.emotion,
-                            speaker=utterance_speaker,
-                            progress=0.0,
-                            duration_sec=stable_est_total_dur,
+                    if err is not None:
+                        logger.exception(
+                            "TTS synthesis failed for utterance %s (chunk %d)",
+                            req.utterance_id,
+                            chunk_idx,
+                            exc_info=err,
                         )
-                        subtitle_started = True
+                        if subtitle_started and broadcaster is not None:
+                            with contextlib.suppress(TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    broadcaster.publish("subtitle_clear"),
+                                    timeout=0.5,
+                                )
+                        self._resolve_future(
+                            req.done_future,
+                            {
+                                "ok": False,
+                                "utterance_id": req.utterance_id,
+                                "text": req.text,
+                                "emotion": req.emotion,
+                                "emotion_intensity": req.emotion_intensity,
+                                "voice": voice_id or req.voice,
+                                "speed": req.speed,
+                                "speech_style": req.speech_style,
+                                "error": str(err),
+                                "completed": False,
+                                "interrupted": False,
+                                "status": "error",
+                                "played_text": _played_text_so_far(),
+                            },
+                        )
+                        return
+
                     if req.generation != self._generation or self._closing:
                         if subtitle_started and not subtitle_cleared and broadcaster is not None:
                             subtitle_cleared = True
@@ -1354,112 +2014,285 @@ class TTSService:
                                 )
                         interrupted = True
                         completed_all = False
+                        sub_loop_active = False
                         break
-                    if display_text:
-                        self._emit_subtitle(display_text)
 
-                chunk_base_chars = chars_completed
-                chunk_weight = chunk_char_counts[chunk_idx]
+                    assert payload is not None
+                    (
+                        samples,
+                        sample_rate,
+                        chunk_dur,
+                        chunk_engine,
+                        chunk_voice_id,
+                        chunk_cues,
+                        _chunk_plain_len,
+                    ) = payload
+                    engine_name = chunk_engine or engine_name
+                    voice_id = chunk_voice_id or voice_id
+                    self._last_engine = engine_name or None
+                    if voice_id:
+                        self._last_voice = voice_id
+                    total_duration_sec += chunk_dur
+                    total_cues_count += len(chunk_cues)
 
-                def _make_progress_cb(
-                    base_chars: int = chunk_base_chars,
-                    weight: int = chunk_weight,
-                    est_dur: float = stable_est_total_dur,
-                ) -> Callable[[float], None]:
-                    def on_progress(fraction: float) -> None:
-                        nonlocal last_pub_time, last_pub_fraction, current_fraction
-                        if req.generation == self._generation:
-                            current_fraction = max(current_fraction, float(fraction))
-                        if (
-                            broadcaster is None
-                            or not display_text
-                            or req.generation != self._generation
-                        ):
-                            return
-                        overall = (float(base_chars) + float(fraction) * float(weight)) / float(
-                            total_chars
+                    if (req.utterance_id, chunk_idx) in self._truncated_chunks:
+                        self._truncated_chunks.discard((req.utterance_id, chunk_idx))
+                        if subtitle_started and not subtitle_cleared and broadcaster is not None:
+                            subtitle_cleared = True
+                            with contextlib.suppress(TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    broadcaster.publish("subtitle_clear"),
+                                    timeout=0.5,
+                                )
+                        trunc_warnings = self._pop_utterance_warnings(req.utterance_id)
+                        trunc_msg = (
+                            "语音生成达到安全长度上限且自动恢复仍被截断，"
+                            "已停止播放残句，请重试或拆分文本。"
                         )
-                        overall = max(0.0, min(1.0, overall))
-                        if overall <= 0.0 or overall >= 1.0:
-                            return
-                        now = time.monotonic()
-                        if (
-                            overall - last_pub_fraction < 0.25
-                            and now - last_pub_time < self._progress_interval_sec
-                        ):
-                            return
-                        last_pub_time = now
-                        last_pub_fraction = overall
-                        task = loop.create_task(
-                            broadcaster.publish(
-                                "subtitle_progress",
+                        if not trunc_warnings:
+                            self._record_utterance_warning(req.utterance_id, trunc_msg)
+                            trunc_warnings = self._pop_utterance_warnings(req.utterance_id)
+                        self._resolve_future(
+                            req.done_future,
+                            {
+                                "ok": False,
+                                "utterance_id": req.utterance_id,
+                                "text": req.text,
+                                "emotion": req.emotion,
+                                "emotion_intensity": req.emotion_intensity,
+                                "voice": voice_id or req.voice,
+                                "speed": req.speed,
+                                "speech_style": req.speech_style,
+                                "engine_name": engine_name,
+                                "error": trunc_msg,
+                                "truncated": True,
+                                "completed": False,
+                                "interrupted": False,
+                                "status": "truncated",
+                                "played_text": _played_text_so_far(),
+                                "warnings": trunc_warnings,
+                                "warning": "；".join(trunc_warnings),
+                            },
+                        )
+                        return
+
+                    if (
+                        engine_name == "synthetic-fallback"
+                        and not bool(getattr(self._player, "headless", False))
+                    ):
+                        if subtitle_started and broadcaster is not None:
+                            with contextlib.suppress(TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    broadcaster.publish("subtitle_clear"),
+                                    timeout=0.5,
+                                )
+                        ready_fn = getattr(self._synthesizer, "is_real_model_ready", None)
+                        model_ready = bool(ready_fn()) if callable(ready_fn) else False
+                        if model_ready:
+                            msg = "语音合成暂时失败，请稍后重试。"
+                            err_status = "error"
+                        else:
+                            msg = "尚未下载或未能加载语音模型，请先下载语音包后再播放语音。"
+                            err_status = "model_missing"
+                        logger.warning(
+                            "Skipping non-speech fallback playback (%s): %s",
+                            err_status,
+                            msg,
+                        )
+                        self._resolve_future(
+                            req.done_future,
+                            {
+                                "ok": False,
+                                "utterance_id": req.utterance_id,
+                                "text": req.text,
+                                "emotion": req.emotion,
+                                "emotion_intensity": req.emotion_intensity,
+                                "voice": voice_id or req.voice,
+                                "speed": req.speed,
+                                "speech_style": req.speech_style,
+                                "engine_name": engine_name,
+                                "error": msg,
+                                "completed": False,
+                                "interrupted": False,
+                                "status": err_status,
+                                "played_text": _played_text_so_far(),
+                            },
+                        )
+                        return
+
+                    if chunk_idx == 0 and sub_idx_seen == 0:
+                        stable_est_total_dur = (
+                            chunk_dur * (float(total_chars) / float(chunk_char_counts[0]))
+                            if len(chunks) > 1 and chunk_dur > 0.0
+                            else max(chunk_dur, float(total_chars) * 0.22)
+                        )
+                        if broadcaster is not None and display_text:
+                            await broadcaster.publish(
+                                "subtitle_start",
                                 text=display_text,
                                 emotion=req.emotion,
                                 speaker=utterance_speaker,
-                                progress=overall,
-                                duration_sec=est_dur,
+                                progress=0.0,
+                                duration_sec=stable_est_total_dur,
                             )
-                        )
-                        progress_tasks.add(task)
-                        task.add_done_callback(progress_tasks.discard)
-
-                    return on_progress
-
-                cues_started = False
-
-                def _make_start_hook(
-                    cues_for_chunk: list[TimedStageCue] = chunk_cues,
-                ) -> Callable[[], None]:
-                    def _on_start() -> None:
-                        nonlocal cues_started, playback_started_once
+                            subtitle_started = True
                         if req.generation != self._generation or self._closing:
-                            return
-                        if not playback_started_once:
-                            playback_started_once = True
-                            self._mark_playback_started(req.utterance_id)
-                            self._set_voice_state("speaking")
-                            self._set_speaking(True)
-                        if cues_started or not cues_for_chunk or self._stage_cue_callback is None:
-                            return
-                        cues_started = True
-                        for cue in cues_for_chunk:
-                            cue_task = loop.create_task(
-                                self._dispatch_stage_cue(cue, req.generation),
-                                name=f"tts-cue-{req.utterance_id}",
+                            if (
+                                subtitle_started
+                                and not subtitle_cleared
+                                and broadcaster is not None
+                            ):
+                                subtitle_cleared = True
+                                with contextlib.suppress(TimeoutError, Exception):
+                                    await asyncio.wait_for(
+                                        broadcaster.publish("subtitle_clear"),
+                                        timeout=0.5,
+                                    )
+                            interrupted = True
+                            completed_all = False
+                            sub_loop_active = False
+                            break
+                        if display_text:
+                            self._emit_subtitle(display_text)
+
+                    chunk_base_chars = chars_completed
+                    chunk_weight = chunk_char_counts[chunk_idx]
+
+                    def _make_progress_cb(
+                        base_chars: int = chunk_base_chars,
+                        weight: int = chunk_weight,
+                        est_dur: float = stable_est_total_dur,
+                        is_stream_sub: bool = len(item) == 4,
+                        base_played_dur: float = max(0.0, total_duration_sec - chunk_dur),
+                        sub_dur: float = chunk_dur,
+                    ) -> Callable[[float], None]:
+                        def on_progress(fraction: float) -> None:
+                            nonlocal last_pub_time, last_pub_fraction, current_fraction
+                            if req.generation == self._generation:
+                                current_fraction = max(current_fraction, float(fraction))
+                            if (
+                                broadcaster is None
+                                or not display_text
+                                or req.generation != self._generation
+                            ):
+                                return
+                            if is_stream_sub and est_dur > 0.0:
+                                played_est = base_played_dur + float(fraction) * sub_dur
+                                overall = max(0.0, min(0.99, played_est / est_dur))
+                            else:
+                                overall = (
+                                    float(base_chars) + float(fraction) * float(weight)
+                                ) / float(total_chars)
+                                overall = max(0.0, min(1.0, overall))
+                            if overall <= 0.0 or overall >= 1.0:
+                                return
+                            now = time.monotonic()
+                            if (
+                                overall - last_pub_fraction < 0.25
+                                and now - last_pub_time < self._progress_interval_sec
+                            ):
+                                return
+                            last_pub_time = now
+                            last_pub_fraction = overall
+                            task = loop.create_task(
+                                broadcaster.publish(
+                                    "subtitle_progress",
+                                    text=display_text,
+                                    emotion=req.emotion,
+                                    speaker=utterance_speaker,
+                                    progress=overall,
+                                    duration_sec=est_dur,
+                                )
                             )
-                            cue_tasks.add(cue_task)
-                            self._active_cue_tasks.add(cue_task)
-                            cue_task.add_done_callback(cue_tasks.discard)
-                            cue_task.add_done_callback(self._active_cue_tasks.discard)
+                            progress_tasks.add(task)
+                            task.add_done_callback(progress_tasks.discard)
 
-                    return _on_start
+                        return on_progress
 
-                on_start_hook = _make_start_hook()
-                play_kwargs: dict[str, Any] = {
-                    "on_lipsync": self._emit_lipsync,
-                    "on_progress": _make_progress_cb(),
-                    "realtime": self._realtime,
-                }
-                if supports_start_hook:
-                    play_kwargs["on_playback_start"] = on_start_hook
-                else:
-                    on_start_hook()
+                    cues_started = False
 
-                current_play_idx = chunk_idx
-                current_fraction = 0.0
-                completed = await self._player.play(
-                    samples,
-                    sample_rate,
-                    **play_kwargs,
-                )
-                chars_completed += chunk_weight
+                    def _make_start_hook(
+                        cues_for_chunk: list[TimedStageCue] = chunk_cues,
+                    ) -> Callable[[], None]:
+                        def _on_start() -> None:
+                            nonlocal cues_started, playback_started_once
+                            if req.generation != self._generation or self._closing:
+                                return
+                            if not playback_started_once:
+                                playback_started_once = True
+                                self._mark_playback_started(req.utterance_id)
+                                self._set_voice_state("speaking")
+                                self._set_speaking(True)
+                            if (
+                                cues_started
+                                or not cues_for_chunk
+                                or self._stage_cue_callback is None
+                            ):
+                                return
+                            cues_started = True
+                            for cue in cues_for_chunk:
+                                cue_task = loop.create_task(
+                                    self._dispatch_stage_cue(cue, req.generation),
+                                    name=f"tts-cue-{req.utterance_id}",
+                                )
+                                cue_tasks.add(cue_task)
+                                self._active_cue_tasks.add(cue_task)
+                                cue_task.add_done_callback(cue_tasks.discard)
+                                cue_task.add_done_callback(self._active_cue_tasks.discard)
 
-                if not completed or req.generation != self._generation or self._closing:
-                    interrupted = True
-                    completed_all = False
+                        return _on_start
+
+                    on_start_hook = _make_start_hook()
+                    play_kwargs: dict[str, Any] = {
+                        "on_lipsync": self._emit_lipsync,
+                        "on_progress": _make_progress_cb(),
+                        "realtime": self._realtime,
+                    }
+                    if supports_start_hook:
+                        play_kwargs["on_playback_start"] = on_start_hook
+                    else:
+                        on_start_hook()
+
+                    current_play_idx = chunk_idx
+                    current_fraction = 0.0
+                    if (
+                        len(item) == 4
+                        and is_last_sub
+                        and sub_idx_seen > 0
+                        and len(samples) == 0
+                        and not chunk_cues
+                    ):
+                        completed = True
+                    else:
+                        try:
+                            completed = await self._player.play(
+                                samples,
+                                sample_rate,
+                                **play_kwargs,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "AudioPlayer.play raised during utterance %s (chunk %d sub %d)",
+                                req.utterance_id,
+                                chunk_idx,
+                                sub_idx_seen,
+                            )
+                            completed = False
+
+                    if not completed or req.generation != self._generation or self._closing:
+                        interrupted = True
+                        completed_all = False
+                        sub_loop_active = False
+                        break
+                    if is_last_sub:
+                        chars_completed += chunk_weight
+                        played_chunk_count = chunk_idx + 1
+                        current_play_idx = None
+                        sub_loop_active = False
+                    else:
+                        sub_idx_seen += 1
+                if not completed_all:
                     break
-                played_chunk_count = chunk_idx + 1
-                current_play_idx = None
 
             if progress_tasks:
                 await asyncio.gather(*list(progress_tasks), return_exceptions=True)
@@ -1478,28 +2311,30 @@ class TTSService:
                             progress=1.0,
                             duration_sec=total_duration_sec,
                         )
-                    self._resolve_future(
-                        req.done_future,
-                        {
-                            "ok": True,
-                            "utterance_id": req.utterance_id,
-                            "text": req.text,
-                            "display_text": display_text,
-                            "emotion": req.emotion,
-                            "emotion_intensity": req.emotion_intensity,
-                            "voice": voice_id or req.voice,
-                            "speed": req.speed,
-                            "speech_style": req.speech_style,
-                            "duration_sec": total_duration_sec,
-                            "engine": engine_name,
-                            "stage_cues_count": total_cues_count,
-                            "chunks_count": len(chunks),
-                            "prebaked": prepared.prebaked,
-                            "completed": True,
-                            "interrupted": False,
-                            "status": "completed",
-                        },
-                    )
+                    ut_warnings = self._pop_utterance_warnings(req.utterance_id)
+                    done_payload: dict[str, Any] = {
+                        "ok": True,
+                        "utterance_id": req.utterance_id,
+                        "text": req.text,
+                        "display_text": display_text,
+                        "emotion": req.emotion,
+                        "emotion_intensity": req.emotion_intensity,
+                        "voice": voice_id or req.voice,
+                        "speed": req.speed,
+                        "speech_style": req.speech_style,
+                        "duration_sec": total_duration_sec,
+                        "engine": engine_name,
+                        "stage_cues_count": total_cues_count,
+                        "chunks_count": len(chunks),
+                        "prebaked": prepared.prebaked,
+                        "completed": True,
+                        "interrupted": False,
+                        "status": "completed",
+                    }
+                    if ut_warnings:
+                        done_payload["warnings"] = ut_warnings
+                        done_payload["warning"] = "；".join(ut_warnings)
+                    self._resolve_future(req.done_future, done_payload)
                 else:
                     interrupted = True
                     self._resolve_future(
@@ -1561,6 +2396,12 @@ class TTSService:
                     },
                 )
         finally:
+            self._abort_prepared_utterance(
+                prepared,
+                cancel_synthesizer=not (
+                    completed_all and not interrupted and not self._closing
+                ),
+            )
             if cue_tasks:
                 for task in list(cue_tasks):
                     if not task.done():
@@ -1572,6 +2413,7 @@ class TTSService:
                 await asyncio.gather(*list(progress_tasks), return_exceptions=True)
             if self._active_chunk_queue is chunk_queue:
                 self._active_chunk_queue = None
+            self._clear_utterance_diagnostics(req.utterance_id)
             self._current_utterance_id = None
             self._emit_lipsync(0.0)
             if interrupted or (not self._queue and not self._prepared_queue) or self._closing:

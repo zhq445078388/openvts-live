@@ -29,21 +29,9 @@ from openvts_live.tts.cosyvoice_prosody import (
     normalize_cosyvoice_emotion,
 )
 from openvts_live.tts.engine import SynthesizedAudio
-from openvts_live.tts.qwen_tts_engine import (
-    _EMOTION_ALIAS_MAP as QWEN_ALIASES,
-)
-from openvts_live.tts.qwen_tts_engine import (
-    _EMOTION_INSTRUCT_EN as QWEN_TEMPLATES_EN,
-)
-from openvts_live.tts.qwen_tts_engine import (
-    _EMOTION_INSTRUCT_JP as QWEN_TEMPLATES_JP,
-)
-from openvts_live.tts.qwen_tts_engine import (
-    _EMOTION_INSTRUCT_ZH as QWEN_TEMPLATES_ZH,
-)
-from openvts_live.tts.qwen_tts_engine import (
-    ENGINE_NAME_QWEN3_TTS,
-    build_qwen_emotion_instruct,
+from openvts_live.tts.indextts25_engine import (
+    ENGINE_NAME_INDEXTTS25,
+    map_live_emotion_to_indextts25,
 )
 from openvts_live.tts.rich_text import (
     _EMOTION_ALIASES as RT_ALIASES,
@@ -216,15 +204,10 @@ SHARED_ZH_EN_ALIASES: list[tuple[str, str]] = [
 
 def test_all_23_canonical_emotions_exist_across_all_layers() -> None:
     expected = set(CANONICAL_23)
-    expected_non_neutral = set(NON_NEUTRAL_22)
 
     assert set(COSY_TEMPLATES_ZH) == expected
     assert set(COSY_TEMPLATES_EN) == expected
     assert set(RT_PROSODY) == expected
-
-    assert set(QWEN_TEMPLATES_ZH) == expected_non_neutral
-    assert set(QWEN_TEMPLATES_EN) == expected_non_neutral
-    assert set(QWEN_TEMPLATES_JP) == expected_non_neutral
 
     for emo in NON_NEUTRAL_22:
         zh_cosy = build_cosyvoice_instruction(emo, language="ZH")
@@ -241,29 +224,30 @@ def test_all_23_canonical_emotions_exist_across_all_layers() -> None:
         assert en_body.count(".") == 1
         assert "不要" not in zh_body and "without " not in en_body.lower()
 
-        zh_qwen = build_qwen_emotion_instruct(emo, language="ZH")
-        en_qwen = build_qwen_emotion_instruct(emo, language="EN")
-        jp_qwen = build_qwen_emotion_instruct(emo, language="JP")
-        assert zh_qwen and QWEN_TEMPLATES_ZH[emo] in zh_qwen
-        assert en_qwen and QWEN_TEMPLATES_EN[emo] in en_qwen
-        assert jp_qwen and QWEN_TEMPLATES_JP[emo] in jp_qwen
+        vec_str, alpha = map_live_emotion_to_indextts25(emo)
+        assert vec_str is not None and len(vec_str.split(",")) == 8
+        assert alpha is not None and 0.0 <= alpha <= 1.0
 
 
 @pytest.mark.parametrize(("alias", "expected"), SHARED_ZH_EN_ALIASES)
-def test_zh_en_alias_parity_across_rich_text_cosyvoice_and_qwen(
+def test_zh_en_alias_parity_across_rich_text_cosyvoice_and_indextts25(
     alias: str, expected: str
 ) -> None:
     assert RT_ALIASES.get(alias.lower()) == expected
     assert COSY_ALIASES.get(alias.lower()) == expected
     assert normalize_cosyvoice_emotion(alias) == expected
-    assert QWEN_ALIASES.get(alias.lower()) == expected
+    vec_str, alpha = map_live_emotion_to_indextts25(alias)
+    if expected == "neutral":
+        assert vec_str is None and alpha is None
+    else:
+        assert vec_str is not None and len(vec_str.split(",")) == 8
+        assert alpha is not None
 
 
 def test_dedicated_emotions_and_calm_unification() -> None:
     for layer_name, table in (
         ("rich_text", RT_ALIASES),
         ("cosyvoice", COSY_ALIASES),
-        ("qwen", QWEN_ALIASES),
     ):
         assert table["平静"] == "calm", layer_name
         assert table["excited"] == "excited", layer_name
@@ -290,25 +274,9 @@ def test_native_whisper_and_breathy_instruct_generation() -> None:
         assert zh is not None and zh_kw in zh and zh.endswith(PROMPT_END_MARKER)
         assert en is not None and en_kw in en and en.endswith(PROMPT_END_MARKER)
 
-    # Qwen3-TTS: neutral/None + whisper/breathy MUST yield non-empty instruct strings (ZH/EN/JP).
-    for style, zh_kw, en_kw, jp_kw in (
-        ("whisper", "耳语", "whisper", "ウィスパー"),
-        ("悄悄话", "耳语", "whisper", "ウィスパー"),
-        ("breathy", "气声", "breathy", "エアリー"),
-        ("气声", "气声", "breathy", "エアリー"),
-    ):
-        zh_q = build_qwen_emotion_instruct(None, language="ZH", speaking_style=style)
-        en_q = build_qwen_emotion_instruct("neutral", language="EN", speaking_style=style)
-        jp_q = build_qwen_emotion_instruct("neutral", language="JP", speaking_style=style)
-        assert zh_kw in zh_q
-        assert en_kw in en_q
-        assert jp_kw in jp_q
-
     # Combining emotion + whisper keeps both cues.
     combo_cosy = build_cosyvoice_instruction("shy", speaking_style="whisper", language="ZH")
     assert combo_cosy is not None and "害羞" in combo_cosy and "耳语" in combo_cosy
-    combo_qwen = build_qwen_emotion_instruct("shy", speaking_style="whisper", language="ZH")
-    assert "害羞" in combo_qwen and "耳语" in combo_qwen
 
 
 def test_rich_text_passes_whisper_breathy_natively_and_skips_dsp_filter(
@@ -394,7 +362,7 @@ def test_rich_text_falls_back_to_dsp_whisper_for_legacy_synth(
                 sample_rate=24000,
                 duration_sec=0.1,
                 text=text,
-                engine_name=ENGINE_NAME_QWEN3_TTS,
+                engine_name=ENGINE_NAME_INDEXTTS25,
             )
 
     asyncio.run(

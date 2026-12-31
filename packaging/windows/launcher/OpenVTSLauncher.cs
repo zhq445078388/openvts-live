@@ -13,21 +13,21 @@ using System.Threading;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
 
-[assembly: AssemblyTitle("OpenVTS-Live")]
-[assembly: AssemblyDescription("OpenVTS-Live 桌面启动器与环境管理")]
-[assembly: AssemblyCompany("OpenVTS-Live Contributors")]
-[assembly: AssemblyProduct("OpenVTS-Live")]
-[assembly: AssemblyCopyright("Copyright (c) OpenVTS-Live Contributors")]
+[assembly: AssemblyTitle("NakaLive")]
+[assembly: AssemblyDescription("NakaLive — 你的 AI 中之人（桌面启动器与环境管理）")]
+[assembly: AssemblyCompany("NakaLive Contributors")]
+[assembly: AssemblyProduct("NakaLive")]
+[assembly: AssemblyCopyright("Copyright (c) NakaLive Contributors")]
 [assembly: ComVisible(false)]
 
 namespace OpenVTS.Launcher
 {
     internal static class NativeMethods
     {
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern IntPtr SendMessageInternal(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", EntryPoint = "ReleaseCapture", ExactSpelling = true)]
         private static extern bool ReleaseCaptureInternal();
 
         [DllImport("kernel32.dll")]
@@ -1723,7 +1723,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.7.7";
+            return "0.7.8";
         }
     }
 
@@ -1796,7 +1796,7 @@ namespace OpenVTS.Launcher
         {
             "--check", "--probe-ready", "--maintain", "--download-models",
             "--check-update", "--download-update", "--model-status", "--set-prefs",
-            "--hardware-probe", "--zipvoice-status", "--set-tts-engine",
+            "--hardware-probe", "--zipvoice-status", "--install-voice-tier", "--voice-tier", "--check-only", "--set-tts-engine",
             "--migrate-storage", "--storage-report", "--cleanup-storage",
             "--cleanup-install-caches"
         };
@@ -1913,6 +1913,12 @@ namespace OpenVTS.Launcher
         public bool Ok;
         public bool AllReady;
         public bool TtsReady;
+        public bool TtsAssetsReady;
+        public bool LanguageSupported = true;
+        public bool JpUnsupported;
+        public string TtsTier = "";
+        public string TtsLanguage = "";
+        public string StatusCode = "ok";
         public bool SttReady;
         public bool VadReady;
         public string TtsStatusZh = "未下载";
@@ -1935,8 +1941,12 @@ namespace OpenVTS.Launcher
         public string RecommendationText = "";
         public string TtsEngine = "low";
         public bool ZipVoiceReady;
-        public int ZipVoiceDownloadMb = 162;
-        public string LicenseNotice = "OpenVoice V2 预训练权重仅限非商用";
+        public bool ZipVoiceAssetsReady;
+        public bool ZipVoiceLanguageSupported = true;
+        public bool ZipVoiceJpUnsupported;
+        public string ZipVoiceSummaryZh = "";
+        public int ZipVoiceDownloadMb = 1100;
+        public string LicenseNotice = "仅支持中/英文语音（日语暂不开放）；模型按需下载，不随安装包分发。";
         public string RawJson = "";
     }
 
@@ -2112,8 +2122,19 @@ namespace OpenVTS.Launcher
             }
             status.Ok = true;
             status.RawJson = json;
+            string statusCode = JsonLite.GetString(json, "status");
+            status.StatusCode = !string.IsNullOrEmpty(statusCode) ? statusCode : "ok";
             status.AllReady = JsonLite.GetBool(json, "all_ready", false);
             status.TtsReady = JsonLite.GetBool(json, "tts_ready", false);
+            status.TtsAssetsReady = JsonLite.GetBool(json, "assets_ready", JsonLite.GetBool(json, "tts_assets_ready", status.TtsReady));
+            bool defaultLangSupported = !string.Equals(status.StatusCode, "unsupported_language", StringComparison.OrdinalIgnoreCase);
+            status.LanguageSupported = JsonLite.GetBool(json, "language_supported", defaultLangSupported);
+            status.JpUnsupported = JsonLite.GetBool(json, "jp_unsupported", false);
+            string tier = JsonLite.GetString(json, "tts_tier");
+            if (string.IsNullOrEmpty(tier)) tier = JsonLite.GetString(json, "tts_engine");
+            if (!string.IsNullOrEmpty(tier)) status.TtsTier = tier;
+            string lang = JsonLite.GetString(json, "tts_language");
+            if (!string.IsNullOrEmpty(lang)) status.TtsLanguage = lang;
             status.SttReady = JsonLite.GetBool(json, "stt_ready", false);
             status.VadReady = JsonLite.GetBool(json, "vad_ready", false);
             string tts = JsonLite.GetString(json, "tts_status_zh");
@@ -2163,7 +2184,7 @@ namespace OpenVTS.Launcher
             if (!string.IsNullOrEmpty(rec)) probe.RecommendationText = rec;
             string engine = JsonLite.GetString(json, "tts_engine");
             if (!string.IsNullOrEmpty(engine)) probe.TtsEngine = engine;
-            int dlMb = (int)JsonLite.GetNumber(json, "zipvoice_download_mb", 162);
+            int dlMb = (int)JsonLite.GetNumber(json, "zipvoice_download_mb", 1100);
             if (dlMb > 0) probe.ZipVoiceDownloadMb = dlMb;
 
             string bestGpuObj = JsonLite.GetObject(json, "best_gpu");
@@ -2179,6 +2200,11 @@ namespace OpenVTS.Launcher
             if (!string.IsNullOrEmpty(zvObj))
             {
                 probe.ZipVoiceReady = JsonLite.GetBool(zvObj, "ready", false);
+                probe.ZipVoiceAssetsReady = JsonLite.GetBool(zvObj, "assets_ready", probe.ZipVoiceReady);
+                probe.ZipVoiceLanguageSupported = JsonLite.GetBool(zvObj, "language_supported", true);
+                probe.ZipVoiceJpUnsupported = JsonLite.GetBool(zvObj, "jp_unsupported", false);
+                string zvSummary = JsonLite.GetString(zvObj, "summary_zh");
+                if (!string.IsNullOrEmpty(zvSummary)) probe.ZipVoiceSummaryZh = zvSummary;
                 string lic = JsonLite.GetString(zvObj, "license_notice");
                 if (!string.IsNullOrEmpty(lic)) probe.LicenseNotice = lic;
             }
@@ -2487,8 +2513,8 @@ namespace OpenVTS.Launcher
             ClientSize = new Size(420, 216);
             BackColor = Color.White;
             ShowInTaskbar = false;
-            TopMost = true;
-            Text = "OpenVTS-Live";
+            Text = "NakaLive";
+            EnableDrag(this);
 
             PictureBox iconBox = new PictureBox();
             iconBox.Size = new Size(52, 52);
@@ -2501,7 +2527,7 @@ namespace OpenVTS.Launcher
             EnableDrag(iconBox);
 
             Label title = new Label();
-            title.Text = "OpenVTS-Live";
+            title.Text = "NakaLive";
             title.Font = Theme.Font(17f, FontStyle.Bold);
             title.ForeColor = Theme.TextPrimary;
             title.BackColor = Color.White;
@@ -2537,6 +2563,7 @@ namespace OpenVTS.Launcher
             lblStatus.Location = new Point(28, 118);
             lblStatus.Size = new Size(364, 24);
             Controls.Add(lblStatus);
+            EnableDrag(lblStatus);
 
             lblDetail = new Label();
             lblDetail.Text = "";
@@ -2547,12 +2574,14 @@ namespace OpenVTS.Launcher
             lblDetail.Location = new Point(28, 146);
             lblDetail.Size = new Size(364, 18);
             Controls.Add(lblDetail);
+            EnableDrag(lblDetail);
 
             progress = new FluentProgressBar();
             progress.Location = new Point(28, 180);
             progress.Size = new Size(364, 6);
             progress.Indeterminate = true;
             Controls.Add(progress);
+            EnableDrag(progress);
 
             pollTimer = new Timer();
             pollTimer.Interval = 100;
@@ -2808,7 +2837,7 @@ namespace OpenVTS.Launcher
             CornerRadius = 16;
             BackColor = Theme.WindowBg;
             ShowInTaskbar = true;
-            Text = "OpenVTS-Live 首次运行准备";
+            Text = "NakaLive 首次运行准备";
             try { Icon = IconLoader.LoadAppIcon(layout); } catch { }
             ClientSize = new Size(540, 300);
 
@@ -2823,7 +2852,7 @@ namespace OpenVTS.Launcher
             EnableDrag(iconBox);
 
             Label title = MakeLabel(
-                "OpenVTS-Live 首次运行准备",
+                "NakaLive 首次运行准备",
                 13.5f,
                 FontStyle.Bold,
                 Theme.TextPrimary,
@@ -3136,6 +3165,26 @@ namespace OpenVTS.Launcher
             thread.Start();
         }
 
+        private string BootstrapDownloadSourceDetail(bool installingDeps)
+        {
+            string mode = LauncherPrefs.NormalizeMirror(mirrorMode);
+            if (mode == "global")
+            {
+                return installingDeps
+                    ? "正在从海外源下载并安装所需组件"
+                    : "正在使用海外官方源下载，请保持网络连接";
+            }
+            if (mode == "cn")
+            {
+                return installingDeps
+                    ? "正在从国内镜像下载并安装所需组件"
+                    : "正在使用国内镜像下载，请保持网络连接";
+            }
+            return installingDeps
+                ? "正在从当前可用下载源安装所需组件"
+                : "自动选择可用下载源，请保持网络连接";
+        }
+
         private void HandleBootstrapLine(string line)
         {
             if (string.IsNullOrEmpty(line)) return;
@@ -3155,7 +3204,7 @@ namespace OpenVTS.Launcher
                 progress.Indeterminate = false;
                 progress.Value = 25;
                 lblHeadline.Text = "正在下载运行环境（约 100–120 MB）...";
-                lblDetail.Text = "自动选择可用的国内镜像，请保持网络连接";
+                lblDetail.Text = BootstrapDownloadSourceDetail(false);
             }
             else if (trimmed.IndexOf("[3/4]", StringComparison.Ordinal) >= 0)
             {
@@ -3171,11 +3220,11 @@ namespace OpenVTS.Launcher
                 progress.Indeterminate = false;
                 progress.Value = 72;
                 lblHeadline.Text = "正在安装运行依赖（首次可能需要几分钟）...";
-                lblDetail.Text = "正在从国内镜像下载并安装所需组件";
+                lblDetail.Text = BootstrapDownloadSourceDetail(true);
             }
             else if (trimmed.IndexOf("正在尝试下载", StringComparison.Ordinal) >= 0)
             {
-                lblDetail.Text = "正在从镜像下载，某个源较慢会自动切换下一个";
+                lblDetail.Text = "正在从下载源下载，某个源较慢会自动切换下一个";
             }
             else if (trimmed.IndexOf("正在安装 pip", StringComparison.Ordinal) >= 0
                 || trimmed.IndexOf("正在准备运行依赖", StringComparison.Ordinal) >= 0)
@@ -3208,7 +3257,7 @@ namespace OpenVTS.Launcher
                     return;
                 }
                 lblHeadline.ForeColor = Theme.SuccessColor;
-                lblHeadline.Text = "运行环境已就绪，正在启动 OpenVTS-Live…";
+                lblHeadline.Text = "运行环境已就绪，正在启动 NakaLive…";
                 lblDetail.Text = "后续启动将直接打开软件";
                 lblFooter.ForeColor = Theme.SuccessColor;
                 lblFooter.Text = "准备完成。";
@@ -3298,10 +3347,10 @@ namespace OpenVTS.Launcher
             }
             catch (Exception ex)
             {
-                BeginFailureAttempt("启动 OpenVTS-Live", "启动主程序");
+                BeginFailureAttempt("启动 NakaLive", "启动主程序");
                 currentAttempt.SetCause(ex.Message);
                 currentAttempt.SetExitCode(-1);
-                ShowFailure("无法启动 OpenVTS-Live：" + ex.Message);
+                ShowFailure("无法启动 NakaLive：" + ex.Message);
             }
         }
 
@@ -3424,6 +3473,9 @@ namespace OpenVTS.Launcher
         private bool taskWasCancelled;
         private bool lastTaskWasCheckOnly;
         private bool zipVoiceLastCheckReady;
+        private bool zipVoiceLastCheckUnsupportedLanguage;
+        private bool zipVoiceLastCheckAssetsReady;
+        private string zipVoiceLastCheckMessage = "";
         private bool closingByCode;
         private readonly object taskLock = new object();
         private volatile bool formClosing = false;
@@ -3445,7 +3497,7 @@ namespace OpenVTS.Launcher
             CornerRadius = 14;
             BackColor = Theme.WindowBg;
             ShowInTaskbar = true;
-            Text = "OpenVTS-Live 环境管理";
+            Text = "NakaLive 环境管理";
             try { Icon = IconLoader.LoadAppIcon(layout); } catch { }
 
             BuildHeader();
@@ -3488,7 +3540,7 @@ namespace OpenVTS.Launcher
             Controls.Add(iconBox);
             EnableDrag(iconBox);
 
-            Label title = MakeLabel("OpenVTS-Live 环境管理", 14f, FontStyle.Bold, Theme.TextPrimary, Theme.WindowBg);
+            Label title = MakeLabel("NakaLive 环境管理", 14f, FontStyle.Bold, Theme.TextPrimary, Theme.WindowBg);
             title.AutoSize = true;
             title.Location = new Point(74, 14);
             Controls.Add(title);
@@ -3764,7 +3816,7 @@ namespace OpenVTS.Launcher
             lblHardwareRec.Size = new Size(600, 30);
             card.Controls.Add(lblHardwareRec);
 
-            lblVoiceTierStatus = MakeLabel("当前说话声音：基础档（默认）· 中档 / 高档：暂未开放", 8.6f, FontStyle.Regular, Theme.TextPrimary, Color.White);
+            lblVoiceTierStatus = MakeLabel("当前说话声音：标准档（GPT-SoVITS v2ProPlus · CPU）", 8.6f, FontStyle.Regular, Theme.TextPrimary, Color.White);
             lblVoiceTierStatus.Location = new Point(20, 80);
             lblVoiceTierStatus.Size = new Size(600, 18);
             card.Controls.Add(lblVoiceTierStatus);
@@ -3779,7 +3831,7 @@ namespace OpenVTS.Launcher
             card.Controls.Add(btnDownloadZipVoice);
 
             btnSwitchKokoro = new RoundedButton();
-            btnSwitchKokoro.Text = "使用默认基础档";
+            btnSwitchKokoro.Text = "使用默认标准档";
             btnSwitchKokoro.Font = Theme.Font(8.5f, FontStyle.Regular);
             btnSwitchKokoro.Location = new Point(342, 102);
             btnSwitchKokoro.Size = new Size(198, 30);
@@ -3795,8 +3847,8 @@ namespace OpenVTS.Launcher
             card.Controls.Add(btnRefreshHardware);
 
             lblZipVoiceDetail = MakeLabel(
-                "使用说明：说话声音模型仅限个人非商业使用。",
-                8.0f, FontStyle.Regular, Theme.WarningColor, Color.White);
+                "仅支持中/英文语音（日语暂不开放）；按当前档位按需下载受支持引擎。",
+                8.0f, FontStyle.Regular, Theme.TextSecondary, Color.White);
             lblZipVoiceDetail.Location = new Point(20, 136);
             lblZipVoiceDetail.Size = new Size(600, 17);
             card.Controls.Add(lblZipVoiceDetail);
@@ -3835,7 +3887,7 @@ namespace OpenVTS.Launcher
             Controls.Add(btnCancelTask);
 
             btnStartApp = new RoundedButton();
-            btnStartApp.Text = "启动 OpenVTS-Live";
+            btnStartApp.Text = "启动 NakaLive";
             btnStartApp.Font = Theme.Font(9.2f, FontStyle.Regular);
             btnStartApp.Accent = true;
             btnStartApp.Size = new Size(170, 36);
@@ -4026,6 +4078,7 @@ namespace OpenVTS.Launcher
         private static string OperationLabel(string kind)
         {
             if (kind == "maintenance") return "运行环境修复";
+            if (kind == "zipvoice-check") return "检查说话声音";
             if (kind == "zipvoice") return "安装说话声音";
             if (kind == "models") return "下载语音模型";
             if (kind == "update-download") return "下载更新包";
@@ -4035,6 +4088,7 @@ namespace OpenVTS.Launcher
         private static string InitialOperationStage(string kind)
         {
             if (kind == "maintenance") return "启动环境维护";
+            if (kind == "zipvoice-check") return "检查说话声音";
             if (kind == "zipvoice") return "准备安装说话声音";
             if (kind == "models") return "准备下载语音模型";
             if (kind == "update-download") return "准备下载更新包";
@@ -4184,15 +4238,56 @@ namespace OpenVTS.Launcher
                 lblSttStatus.Text = "听音识别：检测失败";
                 return;
             }
-            lblTtsStatus.Text = "说话声音：" + (status.TtsReady ? "已就绪" : "尚未安装");
+            bool langUnsupported = !status.LanguageSupported || status.JpUnsupported
+                || string.Equals(status.StatusCode, "unsupported_language", StringComparison.OrdinalIgnoreCase);
+            bool assetsReady = status.TtsAssetsReady;
+            bool ttsReady = status.TtsReady && !langUnsupported;
+            if (lastHardwareProbe != null && lastHardwareProbe.Ok)
+            {
+                if (!lastHardwareProbe.ZipVoiceLanguageSupported || lastHardwareProbe.ZipVoiceJpUnsupported)
+                {
+                    langUnsupported = true;
+                    ttsReady = false;
+                }
+                if (lastHardwareProbe.ZipVoiceAssetsReady)
+                {
+                    assetsReady = true;
+                }
+                if (!langUnsupported && lastHardwareProbe.ZipVoiceReady)
+                {
+                    ttsReady = true;
+                }
+            }
+            if (ttsReady)
+            {
+                lblTtsStatus.Text = "说话声音：已就绪";
+                lblTtsStatus.ForeColor = Theme.SuccessColor;
+            }
+            else if (langUnsupported)
+            {
+                lblTtsStatus.Text = assetsReady
+                    ? "说话声音：模型已安装 · 语言暂不支持"
+                    : "说话声音：尚未安装 · 语言暂不支持";
+                lblTtsStatus.ForeColor = Theme.WarningColor;
+            }
+            else
+            {
+                lblTtsStatus.Text = "说话声音：尚未安装";
+                lblTtsStatus.ForeColor = Theme.TextPrimary;
+            }
             lblSttStatus.Text = "听音识别：" + ((status.SttReady && status.VadReady) ? "已就绪" : "未下载");
-            lblTtsStatus.ForeColor = status.TtsReady ? Theme.SuccessColor : Theme.TextPrimary;
             lblSttStatus.ForeColor = (status.SttReady && status.VadReady) ? Theme.SuccessColor : Theme.TextPrimary;
-            if (status.AllReady)
+            if (status.AllReady && ttsReady)
             {
                 if (string.IsNullOrEmpty(lblTaskDetail.Text)) lblTaskDetail.Text = "语音模型已全部就绪";
             }
-            else if (status.SttReady && status.VadReady && !status.TtsReady)
+            else if (langUnsupported)
+            {
+                lblTaskDetail.Text = assetsReady
+                    ? "说话声音模型资产已具备；当前语言暂不支持，请切换为中文（ZH）或英语（EN）"
+                    : "当前配置语言暂不支持，请切换为中文（ZH）或英语（EN）后再安装";
+            }
+            else if (status.SttReady && status.VadReady && !ttsReady)
             {
                 lblTaskDetail.Text = "听音识别已就绪；说话声音尚未安装";
             }
@@ -4231,12 +4326,20 @@ namespace OpenVTS.Launcher
         // Hardware probe & optional ZipVoice voice tier
         // ------------------------------------------------------------------
 
-        private static string TtsEngineLabel(string engine)
+        private static string NormalizeTtsTier(string engine)
         {
             string normalized = (engine ?? "low").Trim().ToLowerInvariant();
-            if (normalized == "high") return "高档（暂未开放）";
-            if (normalized == "medium") return "中档（暂未开放）";
-            return "基础档（默认）";
+            if (normalized == "medium" || normalized == "high" || normalized == "xhigh") return normalized;
+            return "low";
+        }
+
+        private static string TtsEngineLabel(string engine)
+        {
+            string normalized = NormalizeTtsTier(engine);
+            if (normalized == "xhigh") return "超高档（IndexTTS 2.5 Q8_0）";
+            if (normalized == "high") return "高档（CosyVoice3-0.5B-2512 量化版）";
+            if (normalized == "medium") return "中档（GPT-SoVITS v2ProPlus · GPU 优先）";
+            return "标准档（GPT-SoVITS v2ProPlus · CPU）";
         }
 
         private void RefreshHardwareStatus(Action<HardwareProbeResult> callback)
@@ -4268,7 +4371,7 @@ namespace OpenVTS.Launcher
                 lblHardwareSummary.Text = "硬件信息暂未获取到（不影响正常启动软件）";
                 lblHardwareSummary.ForeColor = Theme.TextSecondary;
                 lblHardwareRec.Text = "点击「重测」可再次检测，不影响正常启动软件。";
-                lblVoiceTierStatus.Text = "当前说话声音：基础档（默认）· 中档 / 高档：暂未开放";
+                lblVoiceTierStatus.Text = "当前说话声音：标准档（GPT-SoVITS v2ProPlus · CPU）";
                 if (btnDownloadZipVoice != null)
                 {
                     btnDownloadZipVoice.Text = "安装说话声音";
@@ -4303,15 +4406,31 @@ namespace OpenVTS.Launcher
                 Math.Max(1, probe.CpuCores),
                 ramGb);
             lblHardwareRec.Text = string.IsNullOrEmpty(probe.RecommendationText)
-                ? "当前使用默认基础档说话声音；中档 / 高档暂未开放。"
+                ? "四档中/英文语音（标准/中档 GPT-SoVITS、高档 CosyVoice3、超高档 IndexTTS 2.5）；日语暂不开放。"
                 : probe.RecommendationText;
 
-            string engineLabel = TtsEngineLabel(probe.TtsEngine);
-            string zvState = probe.ZipVoiceReady ? "已就绪" : "尚未安装";
-            lblVoiceTierStatus.Text = "当前说话声音：" + engineLabel + " · 状态：" + zvState;
-            lblVoiceTierStatus.ForeColor = probe.ZipVoiceReady ? Theme.SuccessColor : Theme.TextPrimary;
-
+            string curTier = NormalizeTtsTier(probe.TtsEngine);
+            string engineLabel = TtsEngineLabel(curTier);
+            bool langUnsupported = !probe.ZipVoiceLanguageSupported || probe.ZipVoiceJpUnsupported;
+            string zvState;
             if (probe.ZipVoiceReady)
+            {
+                zvState = "已就绪";
+                lblVoiceTierStatus.ForeColor = Theme.SuccessColor;
+            }
+            else if (langUnsupported)
+            {
+                zvState = probe.ZipVoiceAssetsReady ? "模型已安装 · 日语（JP）暂不支持" : "尚未安装 · 日语（JP）暂不支持";
+                lblVoiceTierStatus.ForeColor = Theme.WarningColor;
+            }
+            else
+            {
+                zvState = "尚未安装";
+                lblVoiceTierStatus.ForeColor = Theme.TextPrimary;
+            }
+            lblVoiceTierStatus.Text = "当前说话声音：" + engineLabel + " · 状态：" + zvState;
+
+            if (probe.ZipVoiceReady || probe.ZipVoiceAssetsReady || langUnsupported)
             {
                 btnDownloadZipVoice.Text = "重新检查说话声音";
                 btnDownloadZipVoice.Enabled = !busy;
@@ -4321,55 +4440,63 @@ namespace OpenVTS.Launcher
                 btnDownloadZipVoice.Text = "安装说话声音";
                 btnDownloadZipVoice.Enabled = !busy;
             }
-            string curTier = (probe.TtsEngine ?? "low").Trim().ToLowerInvariant();
             btnSwitchKokoro.Enabled = !busy && curTier != "low";
-            lblZipVoiceDetail.ForeColor = Theme.WarningColor;
-            lblZipVoiceDetail.Text = "使用说明：说话声音模型仅限个人非商业使用。";
+            if (langUnsupported && !string.IsNullOrEmpty(probe.ZipVoiceSummaryZh))
+            {
+                lblZipVoiceDetail.ForeColor = Theme.WarningColor;
+                lblZipVoiceDetail.Text = Theme.Truncate(probe.ZipVoiceSummaryZh, 76);
+            }
+            else
+            {
+                lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
+                lblZipVoiceDetail.Text = string.IsNullOrEmpty(probe.LicenseNotice)
+                    ? "仅支持中/英文语音（日语暂不开放）；模型按需下载。"
+                    : Theme.Truncate(probe.LicenseNotice, 76);
+            }
+            if (lastModelStatus != null && lastModelStatus.Ok)
+            {
+                UpdateModelLabels(lastModelStatus);
+            }
         }
 
         private void OnDownloadOrEnableZipVoice()
         {
             if (currentTaskKind != null) return;
-            string appDir = Path.GetDirectoryName(layout.LaunchAppPath) ?? layout.RootDir;
-            string scriptPath = Path.Combine(appDir, "bootstrap_voicelab.ps1");
+            string activeTier = NormalizeTtsTier(lastHardwareProbe != null ? lastHardwareProbe.TtsEngine : "low");
+            string engineLabel = TtsEngineLabel(activeTier);
             string targetDir = Path.Combine(layout.DataDir, "tts_runtime");
-            if (!File.Exists(scriptPath))
+            if (!layout.PythonExists || string.IsNullOrEmpty(layout.LaunchAppPath) || !File.Exists(layout.LaunchAppPath))
             {
-                string missingMessage = "安装文件不完整，请重新下载安装包。";
-                FailureAttempt attempt = BeginPreflightAttempt("安装说话声音", "检查安装文件", missingMessage);
+                string missingMessage = "当前运行环境尚未就绪或缺少安装入口，请先完成基础运行环境准备后，再安装「" + engineLabel + "」。";
+                FailureAttempt attempt = BeginPreflightAttempt("安装说话声音", "检查安装入口", missingMessage);
                 lastZipVoiceFailed = true;
                 lblZipVoiceDetail.ForeColor = Theme.DangerColor;
-                lblZipVoiceDetail.Text = Theme.Truncate("失败阶段：检查安装文件；" + missingMessage, 76);
-                SetFooterError("说话声音安装未开始，请查看日志了解详情。", missingMessage);
+                lblZipVoiceDetail.Text = Theme.Truncate("失败阶段：检查安装入口；" + missingMessage, 76);
+                SetFooterError("当前无可用的说话声音安装路径，请先准备运行环境。", missingMessage);
                 ReportAttempt(attempt, true);
                 return;
             }
-            if (lastHardwareProbe != null && lastHardwareProbe.ZipVoiceReady)
+            bool langUnsupported = lastHardwareProbe != null
+                && (!lastHardwareProbe.ZipVoiceLanguageSupported || lastHardwareProbe.ZipVoiceJpUnsupported);
+            if (lastHardwareProbe != null && (lastHardwareProbe.ZipVoiceReady || lastHardwareProbe.ZipVoiceAssetsReady || langUnsupported))
             {
                 lastTaskWasCheckOnly = true;
                 zipVoiceLastCheckReady = false;
+                zipVoiceLastCheckUnsupportedLanguage = false;
+                zipVoiceLastCheckAssetsReady = false;
+                zipVoiceLastCheckMessage = "";
                 progressZipVoice.Visible = true;
                 progressZipVoice.Value = 50;
                 lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
-                lblZipVoiceDetail.Text = "正在重新检查说话声音组件…";
-                SetFooter("正在检查说话声音组件…");
-                ProcessStartInfo checkPsi = new ProcessStartInfo();
-                checkPsi.FileName = "powershell.exe";
-                checkPsi.Arguments = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -CheckOnly -TargetDir \"{1}\" -PythonExe \"{2}\" -DataRoot \"{3}\"",
-                    scriptPath,
-                    targetDir,
-                    layout.PythonConsoleExe,
-                    layout.DataDir);
-                checkPsi.UseShellExecute = false;
-                checkPsi.CreateNoWindow = true;
-                checkPsi.RedirectStandardOutput = true;
-                checkPsi.RedirectStandardError = true;
-                checkPsi.StandardOutputEncoding = Encoding.UTF8;
-                checkPsi.StandardErrorEncoding = Encoding.UTF8;
-                StoragePolicy.ApplyEnvironment(checkPsi, layout);
-                StartStreamTask("zipvoice", checkPsi, false,
+                lblZipVoiceDetail.Text = "正在重新检查「" + engineLabel + "」…";
+                SetFooter("正在检查「" + engineLabel + "」…");
+                List<string> checkArgs = new List<string>
+                {
+                    layout.LaunchAppPath, "--install-voice-tier", "--voice-tier", activeTier,
+                    "--check-only", "--json-progress", "--data-dir", layout.DataDir
+                };
+                ProcessStartInfo checkPsi = ChildCommands.CreateConsolePsi(layout, checkArgs, mirrorMode);
+                StartStreamTask("zipvoice-check", checkPsi, false,
                     delegate(string line) { HandleZipVoiceLine(line); },
                     delegate(int code) { FinishZipVoiceDownload(code); },
                     null);
@@ -4399,18 +4526,24 @@ namespace OpenVTS.Launcher
                 ReportAttempt(attempt, true);
                 return;
             }
+            int defaultMb = activeTier == "xhigh" ? 3350 : (activeTier == "high" ? 900 : 1100);
             int estMb = (lastHardwareProbe != null && lastHardwareProbe.ZipVoiceDownloadMb > 0)
                 ? lastHardwareProbe.ZipVoiceDownloadMb
-                : 162;
+                : defaultMb;
+            string licenseLine = (lastHardwareProbe != null && !string.IsNullOrEmpty(lastHardwareProbe.LicenseNotice))
+                ? lastHardwareProbe.LicenseNotice
+                : "仅支持中/英文语音（日语暂不开放）；模型按需下载，不随安装包分发。";
             string msg = string.Format(
                 CultureInfo.InvariantCulture,
-                "即将下载并安装说话声音组件（当前下载源：{0}）。\n\n" +
-                "• 预计下载大小：约 {1} MB\n" +
-                "• 预计耗时：约 2–5 分钟（视网速而定）\n" +
-                "• 使用说明：说话声音模型仅限个人非商业使用\n\n" +
+                "即将为当前档位安装受支持的说话声音引擎：{0}（当前下载源：{1}）。\n\n" +
+                "• 预计下载大小：约 {2} MB（支持断点续传，已有校验通过的权重不重复下载）\n" +
+                "• 支持语言：中文 / 英文（日语暂不开放）\n" +
+                "• 许可与说明：{3}\n\n" +
                 "是否现在开始安装？",
+                engineLabel,
                 MirrorLabel(mirrorMode),
-                estMb);
+                estMb,
+                licenseLine);
             DialogResult answer = MessageBox.Show(
                 this,
                 msg,
@@ -4429,29 +4562,21 @@ namespace OpenVTS.Launcher
 
             lastTaskWasCheckOnly = false;
             zipVoiceLastCheckReady = false;
+            zipVoiceLastCheckUnsupportedLanguage = false;
+            zipVoiceLastCheckAssetsReady = false;
+            zipVoiceLastCheckMessage = "";
             lastRawError = "";
             progressZipVoice.Visible = true;
             progressZipVoice.Value = 0;
             lblZipVoiceDetail.ForeColor = Theme.TextSecondary;
-            lblZipVoiceDetail.Text = "正在启动说话声音安装…";
-            SetFooter("正在安装说话声音（" + MirrorLabel(mirrorMode) + "）…");
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = "powershell.exe";
-            psi.Arguments = string.Format(
-                CultureInfo.InvariantCulture,
-                "-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -TargetDir \"{1}\" -PythonExe \"{2}\" -DataRoot \"{4}\" -MirrorMode {3}",
-                scriptPath,
-                targetDir,
-                layout.PythonConsoleExe,
-                mirrorMode,
-                layout.DataDir);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            psi.StandardOutputEncoding = Encoding.UTF8;
-            psi.StandardErrorEncoding = Encoding.UTF8;
-            StoragePolicy.ApplyEnvironment(psi, layout);
+            lblZipVoiceDetail.Text = "正在启动「" + engineLabel + "」安装…";
+            SetFooter("正在安装「" + engineLabel + "」（" + MirrorLabel(mirrorMode) + "）…");
+            List<string> installArgs = new List<string>
+            {
+                layout.LaunchAppPath, "--install-voice-tier", "--voice-tier", activeTier,
+                "--json-progress", "--data-dir", layout.DataDir, "--mirror-mode", mirrorMode
+            };
+            ProcessStartInfo psi = ChildCommands.CreateConsolePsi(layout, installArgs, mirrorMode);
             StartStreamTask("zipvoice", psi, true,
                 delegate(string line) { HandleZipVoiceLine(line); },
                 delegate(int code) { FinishZipVoiceDownload(code); },
@@ -4505,12 +4630,39 @@ namespace OpenVTS.Launcher
             if (line != null && line.TrimStart().StartsWith("{", StringComparison.Ordinal) && line.Contains("\"checkpoints_ready\""))
             {
                 bool checkReady = JsonLite.GetBool(line, "ready", false);
+                bool checkLangSupported = JsonLite.GetBool(line, "language_supported", true);
+                bool checkJpUnsupported = JsonLite.GetBool(line, "jp_unsupported", false);
+                string checkStatus = JsonLite.GetString(line, "status") ?? "";
+                string checkSummary = JsonLite.GetString(line, "summary_zh") ?? "";
+                bool checkAssetsReady = JsonLite.GetBool(line, "assets_ready", JsonLite.GetBool(line, "checkpoints_ready", checkReady));
+                bool isUnsupportedLang = !checkLangSupported || checkJpUnsupported
+                    || string.Equals(checkStatus, "unsupported_language", StringComparison.OrdinalIgnoreCase);
                 zipVoiceLastCheckReady = checkReady;
+                zipVoiceLastCheckUnsupportedLanguage = isUnsupportedLang;
+                zipVoiceLastCheckAssetsReady = checkAssetsReady;
+                zipVoiceLastCheckMessage = checkSummary;
                 progressZipVoice.Value = checkReady ? 100 : 0;
                 lblZipVoiceDetail.ForeColor = checkReady ? Theme.SuccessColor : Theme.WarningColor;
-                lblZipVoiceDetail.Text = checkReady
-                    ? "说话声音检查通过（已就绪）"
-                    : "说话声音尚未完全就绪";
+                if (checkReady)
+                {
+                    lblZipVoiceDetail.Text = "说话声音检查通过（已就绪）";
+                }
+                else if (isUnsupportedLang)
+                {
+                    string langMsg = !string.IsNullOrEmpty(checkSummary)
+                        ? checkSummary
+                        : (checkAssetsReady
+                            ? "模型资产已具备，但当前配置语言（日语 JP）暂不支持，请切换为中文（ZH）或英语（EN）。"
+                            : "当前配置语言（日语 JP）暂不支持，请切换为中文（ZH）或英语（EN）。");
+                    zipVoiceLastCheckMessage = langMsg;
+                    lblZipVoiceDetail.Text = Theme.Truncate(langMsg, 76);
+                }
+                else
+                {
+                    lblZipVoiceDetail.Text = !string.IsNullOrEmpty(checkSummary)
+                        ? Theme.Truncate(checkSummary, 76)
+                        : "说话声音尚未完全就绪";
+                }
                 SetFooter(lblZipVoiceDetail.Text);
                 return;
             }
@@ -4578,8 +4730,14 @@ namespace OpenVTS.Launcher
             FailureAttempt attempt = currentAttempt;
             bool wasCheckOnly = lastTaskWasCheckOnly;
             bool checkReady = zipVoiceLastCheckReady;
+            bool checkUnsupportedLang = zipVoiceLastCheckUnsupportedLanguage;
+            bool checkAssetsReady = zipVoiceLastCheckAssetsReady;
+            string checkMessage = zipVoiceLastCheckMessage;
             lastTaskWasCheckOnly = false;
             zipVoiceLastCheckReady = false;
+            zipVoiceLastCheckUnsupportedLanguage = false;
+            zipVoiceLastCheckAssetsReady = false;
+            zipVoiceLastCheckMessage = "";
             bool success = code == 0 && !taskWasCancelled && (!wasCheckOnly || checkReady);
             if (success)
             {
@@ -4592,22 +4750,40 @@ namespace OpenVTS.Launcher
                 progressZipVoice.Visible = false;
                 SetFooter("已取消说话声音安装或检查。");
             }
+            else if (wasCheckOnly && checkUnsupportedLang)
+            {
+                lastZipVoiceFailed = false;
+                progressZipVoice.Visible = false;
+                progressZipVoice.Value = 0;
+                lastRawError = "";
+                string langMsg = !string.IsNullOrEmpty(checkMessage)
+                    ? checkMessage
+                    : (checkAssetsReady
+                        ? "模型资产已具备，但当前配置语言（日语 JP）暂不支持，请将语音语言切换为中文（ZH）或英语（EN）。"
+                        : "当前配置语言（日语 JP）暂不支持，请将语音语言切换为中文（ZH）或英语（EN）。");
+                lblZipVoiceDetail.ForeColor = Theme.WarningColor;
+                lblZipVoiceDetail.Text = Theme.Truncate(langMsg, 76);
+                SetFooter(langMsg);
+            }
             else if (wasCheckOnly)
             {
                 progressZipVoice.Value = 0;
-                string stage = attempt != null && !string.IsNullOrEmpty(attempt.Stage) ? attempt.Stage : "检查说话声音";
-                string cause = attempt != null ? attempt.EffectiveCause() : "";
+                string stage = "检查说话声音";
+                string cause = !string.IsNullOrEmpty(checkMessage) ? checkMessage : "";
+                if (string.IsNullOrEmpty(cause) && attempt != null) cause = attempt.EffectiveCause();
                 if (string.IsNullOrEmpty(cause)) cause = lastRawError;
-                if (string.IsNullOrEmpty(cause)) cause = "说话声音检查未通过。";
+                if (string.IsNullOrEmpty(cause) || cause.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                {
+                    cause = "说话声音尚未完全就绪，请检查当前档位模型资产。";
+                }
                 if (attempt == null) attempt = BeginPreflightAttempt("检查说话声音", stage, cause);
                 attempt.SetStage(stage);
                 attempt.SetCause(cause);
                 attempt.SetExitCode(code);
-                string friendly = ErrorFormatter.ToFriendlyChinese(cause, "说话声音检查未通过，请重新安装。");
-                lblZipVoiceDetail.ForeColor = Theme.DangerColor;
-                lblZipVoiceDetail.Text = Theme.Truncate("失败阶段：" + stage + "；" + friendly, 76);
-                SetFooterError("说话声音检查未通过，请查看日志了解详情。", cause);
-                ReportAttempt(attempt, true);
+                string friendly = ErrorFormatter.ToFriendlyChinese(cause, "说话声音尚未完全就绪。");
+                lblZipVoiceDetail.ForeColor = Theme.WarningColor;
+                lblZipVoiceDetail.Text = Theme.Truncate(friendly, 76);
+                SetFooter(friendly);
             }
             else
             {
@@ -4641,7 +4817,7 @@ namespace OpenVTS.Launcher
         {
             if (currentTaskKind != null) return;
             string target = (engine ?? "low").Trim().ToLowerInvariant();
-            if (target != "low" && target != "medium" && target != "high") return;
+            if (target != "low" && target != "medium" && target != "high" && target != "xhigh") return;
             SetBusy(true, "tts-switch", false);
             SetFooter("正在切换语音引擎...");
             Thread thread = new Thread(delegate()
@@ -5960,23 +6136,23 @@ namespace OpenVTS.Launcher
         private static void ShowHelp()
         {
             StringBuilder sb = new StringBuilder();
-            sb.AppendLine("OpenVTS-Live 启动器");
+            sb.AppendLine("NakaLive 启动器 — 你的 AI 中之人");
             sb.AppendLine();
             sb.AppendLine("用法：");
-            sb.AppendLine("  OpenVTS-Live.exe                      启动软件（自动检测并准备运行环境）");
-            sb.AppendLine("  OpenVTS-Live.exe --manage             打开环境管理（更新 / 依赖 / 语音模型）");
-            sb.AppendLine("  OpenVTS-Live.exe --check              输出运行环境自检 JSON");
-            sb.AppendLine("  OpenVTS-Live.exe --probe-ready        运行环境就绪时返回 0");
-            sb.AppendLine("  OpenVTS-Live.exe --model-status       输出语音模型状态 JSON");
-            sb.AppendLine("  OpenVTS-Live.exe --hardware-probe     输出 64 位显存与硬件推荐 JSON");
-            sb.AppendLine("  OpenVTS-Live.exe --zipvoice-status    输出低档 OpenVoice V2 运行时状态 JSON");
-            sb.AppendLine("  OpenVTS-Live.exe --set-tts-engine <low|medium|high>  切换语音档位");
-            sb.AppendLine("  OpenVTS-Live.exe --check-update       输出软件更新检查 JSON");
-            sb.AppendLine("  OpenVTS-Live.exe --download-models    下载缺失的语音模型");
-            sb.AppendLine("  OpenVTS-Live.exe --maintain           修复运行依赖");
-            sb.AppendLine("  OpenVTS-Live.exe --mirror-mode <auto|cn|global>  切换下载镜像模式");
-            sb.AppendLine("  OpenVTS-Live.exe --help               显示本帮助");
-            try { MessageBox.Show(sb.ToString(), "OpenVTS-Live", MessageBoxButtons.OK, MessageBoxIcon.Information); } catch { }
+            sb.AppendLine("  NakaLive.exe                      启动软件（自动检测并准备运行环境）");
+            sb.AppendLine("  NakaLive.exe --manage             打开环境管理（更新 / 依赖 / 语音模型）");
+            sb.AppendLine("  NakaLive.exe --check              输出运行环境自检 JSON");
+            sb.AppendLine("  NakaLive.exe --probe-ready        运行环境就绪时返回 0");
+            sb.AppendLine("  NakaLive.exe --model-status       输出语音模型状态 JSON");
+            sb.AppendLine("  NakaLive.exe --hardware-probe     输出 64 位显存与硬件推荐 JSON");
+            sb.AppendLine("  NakaLive.exe --zipvoice-status    输出当前语音档位运行时状态 JSON");
+            sb.AppendLine("  NakaLive.exe --set-tts-engine <low|medium|high|xhigh>  切换语音档位");
+            sb.AppendLine("  NakaLive.exe --check-update       输出软件更新检查 JSON");
+            sb.AppendLine("  NakaLive.exe --download-models    下载缺失的语音模型");
+            sb.AppendLine("  NakaLive.exe --maintain           修复运行依赖");
+            sb.AppendLine("  NakaLive.exe --mirror-mode <auto|cn|global>  切换下载镜像模式");
+            sb.AppendLine("  NakaLive.exe --help               显示本帮助");
+            try { MessageBox.Show(sb.ToString(), "NakaLive", MessageBoxButtons.OK, MessageBoxIcon.Information); } catch { }
         }
     }
 }

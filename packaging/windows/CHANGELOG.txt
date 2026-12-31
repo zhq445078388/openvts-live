@@ -1,5 +1,23 @@
-OpenVTS-Live 更新日志
-====================
+NakaLive（原 OpenVTS-Live）更新日志
+====================================
+
+v0.7.8（2026-12-31）
+--------------------
+- 品牌切换为单一 **NakaLive** 身份（标语「你的 AI 中之人」，不附加中文昵称）：入口程序、安装包、便携包、卸载项、快捷方式、版本资源与命令行统一使用 `NakaLive` / `NakaLive.exe`；保留原 GitHub 仓库与既有配置/数据标识以便识别和迁移，版本号提升至 `0.7.8` 以区分已发布的旧名 `0.7.7`。
+- 移除未获再分发授权的 `vendor/voice-mixer` / OpenVoice V2 运行时依赖：Lite 在线小包与源码交付不再包含 `vendor/voice-mixer`；仅提供四档中英文语音合成（标准 CPU / 中档 GPU = GPT-SoVITS v2ProPlus；高档 = CosyVoice3；超高档 = IndexTTS 2.5），日语语音合成 0.7.8 暂不开放且不静默按中文合成；旧版日语配置与历史用户声音资产均保留只读兼容、不误删。
+- 仅发布 Lite 轻量在线小包并沿用已有运行环境差异更新（既有权重不重下）：安装器在安装前检测本机正式 `OpenVTS-Live` 安装，通过路径与卸载器信任校验、运行占用检查及同盘原子隔离保护全部 `data/`（含配置、声线、人格、记忆库、STT、TTS 运行时、旧废弃引擎及 `.part`/`.state.json` 下载分片）和 `runtime/` 中非官方清单独有权重，仅在确认旧程序卸载成功后原位恢复并逐文件核验 SHA-256；任一预检失败、取消或卸载异常均回滚保留原件。
+- 启动器环境管理与四档安装同步：WinForms 启动器「安装说话声音」按当前语音档位路由到受支持引擎安装（标准/中档 GPT-SoVITS v2ProPlus，高档 CosyVoice3，超高档 IndexTTS 2.5），不再调用旧版 OpenVoice / `bootstrap_voicelab.ps1` 安装流程；无可用安装路径时明确提示；保留启动窗拖动与取消置顶行为。
+- 语音四档安装与复用改进：标准档（`low`）与中档（`medium`）接入 GPT-SoVITS v2ProPlus（SHA-256 校验与可配置源，中档支持 GPU FP32）；高档（`high`）CosyVoice3 与超高档（`xhigh`）IndexTTS 2.5 强化真实权重、本地运行时复用与诚实降级提示（不将 CPU 降级报告为 GPU 就绪），失败回退仅走已就绪受支持引擎或明确报错。未实机覆盖全部显卡/语言/真实长时直播听感。
+- 宿主依赖与打包门禁修复：锁定并门禁 `mcp>=2.0`（区分缺模型与缺依赖）；Lite 启动器通过 `release_manifest.json` 的 `flavor` 字段显式保持 `prefer_lite` 更新匹配；保留 `NakaLive` 与旧版 `OpenVTS-Live` 清单识别能力；修正安装完成页与 `doctor`/UI 版本号一致性。
+- 本次候选验收边界说明：已完成隔离便携解包与自动化回归；**真实本机 `0.7.0` 卸载重装、官网上线与发布操作须在完成独立冷备及最终核准后另行执行**。
+
+v0.7.7（2026-12-30）
+--------------------
+- 保留 `low` / `medium` / `high` / `xhigh` 四档语音结构，将超高档（`xhigh`）后端由 Qwen3-TTS 切换为本地 **IndexTTS 2.5 Q8_0（`audio.cpp`）**，并彻底移除 Qwen3-TTS 运行时、模型、安装脚本与独立虚拟环境路径；配置迁移写回时同步清理遗留 `tts_qwen_*` 键并保留原件与备份。
+- 新增 IndexTTS 2.5 按需下载安装与本地离线目录导入：支持可配置模型/运行时源与镜像（`OPENVTS_INDEXTTS25_*`、`HF_ENDPOINT`、`OPENVTS_GITHUB_MIRROR`、`OPENVTS_MIRROR_MODE`）、文件大小与 SHA-256 完整性校验及失败回滚（显式关闭 `verify_hashes` 且可选摘要缺失时标未核验；已有摘要不匹配一律拒绝）；发布包默认不打包、不分发任何受限模型权重，安装或导入前在界面显眼展示 bilibili 模型使用许可协议声明（非 OSI，MAU > 1 亿或年收入 > 1 亿元人民币需单独商业许可，禁止用输出训练/改进其他商业 AI 模型等；`audio.cpp` 为 Apache-2.0）并要求用户显式确认。
+- 明确能力边界与状态诚实度：支持 22050 Hz 单声道输出、情绪向量与强度调节及段级流式输出；暂不支持原生轻笑/呼吸标签（`<轻笑/>` 仅作表情，`<吸气/>` 丢弃）；默认使用 CPU 后端（中文已验证，单句约 20–30 秒），Vulkan 仅在 R9700 完成冒烟验证、其余显卡标为待验证/候选，英文与日文尚未单独实测；默认保留原始参考采样率直传（不再自动生成 16 kHz 派生副本），安装/升级流程自动从应用私有包补齐 x64 `soxr.dll`（LGPL-2.1-or-later），缺失时仅如实告警；静态 DLL 探测或缺失/降级/未验证状态绝不谎报就绪。
+- 保持旧声线预设完全只读兼容：旧预设中的 `originals/`、`effective/`、`frozen_profiles` 与 `icl_anchor` 不会被删除或覆写，切至 `xhigh` 时直接复用原始/有效参考音频克隆。
+- 四档本地 TTS 推理全面去 HTTP 化：标准档（`low`）MOSS-TTS-Nano FP32 固定 CPU 进程内 ORT；中档（`medium`）同官方 FP32 动态检测 CUDA → 隔离无端口 DirectML 独显子进程（随包内置私有 `runtime/deps/moss_directml/`，FP32 LM GPU + Codec CPU 混合，跳过核显）→ CPU 真实回退；高档（`high`）CosyVoice3 改为独立常驻 `cosyvoice.dll` 子进程 + 二进制匿名管道（并对齐流式与离线响度至 `-20 dBFS`）；超高档（`xhigh`）IndexTTS 2.5 改为官方 C API `lib-` 包 `audiocpp.dll`（CPU 约 20 MB / Vulkan 约 36 MB）独立常驻子进程 + 二进制匿名管道（支持宿主切句分段流式与 `audiocpp_cancel_session` 段内真打断，并披露取消后约 6.8–7.2 s 的 ABI session 重建耗时）。全程零 HTTP/SSE、零 Web Server、零监听端口、零逐句 CLI 冷加载；仅应用本身 TTS 去 HTTP，在线下载/安装/更新保持正常。
 
 v0.7.7（2026-12-29）
 --------------------

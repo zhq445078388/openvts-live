@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import SIGNAL, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -22,8 +23,8 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import InfoBar, InfoBarPosition, PrimaryPushButton, PushButton
 
 from openvts_live.models.assets import CharacterPreset
+from openvts_live.storage.indextts25_assets import indextts25_runtime_status
 from openvts_live.storage.model_downloader import get_voice_model_readiness
-from openvts_live.storage.qwen_models import configured_repos
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.tts.capabilities import get_tts_capabilities
 from openvts_live.tts.speech_style import SPEECH_STYLES, SpeechStyle, normalize_speech_style
@@ -57,7 +58,7 @@ _TIER_SHORT_LABELS: dict[str, str] = {
 _LANG_SHORT_LABELS: dict[str, str] = {
     "ZH": "中文",
     "EN": "英文",
-    "JP": "日文",
+    "JP": "日语（暂不支持）",
 }
 
 
@@ -942,27 +943,72 @@ class RunningViewWidget(QWidget):
     def _refresh_llm_and_voice_chips(self, cfg=None) -> None:
         if cfg is None:
             cfg = self.repo.load_config()
-        if self._effective_tts_tier(cfg) == "xhigh":
-            from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+        data_dir = getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None)
+        gate: dict[str, Any] = {
+            "blocked": False,
+            "blocked_reason": "",
+            "migration_hint": "",
+            "repair_hint": "",
+            "hint_zh": "",
+        }
+        if data_dir:
+            with contextlib.suppress(Exception):
+                from openvts_live.storage.voice_env_guard import resolve_runtime_probe_gate
 
-            qwen_venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip() or None
-            qwen_status = qwen_tts_runtime_status(
-                cfg.audio.tts_runtime_dir, qwen_venv, repos=configured_repos(cfg.audio)
+                gate = resolve_runtime_probe_gate(
+                    data_dir,
+                    audio_config=cfg.audio,
+                    runtime_dir=getattr(cfg.audio, "tts_runtime_dir", None),
+                )
+        if gate.get("blocked"):
+            self._tts_ready = False
+            is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
+            blocked_hint = (
+                str(gate.get("hint_zh") or "").strip()
+                or str(gate.get("repair_hint") or "").strip()
+                or str(gate.get("migration_hint") or "").strip()
             )
-            self._tts_ready = bool(qwen_status.get("ready"))
-        else:
-            readiness = get_voice_model_readiness(
-                cfg.audio.tts_runtime_dir, cfg.audio.stt_models_dir
-            )
-            self._tts_ready = bool(readiness.get("tts_ready"))
-        if self._tts_service is None:
+            if not blocked_hint:
+                blocked_hint = (
+                    "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
+                    if is_private_py
+                    else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
+                )
             self.status_voice.set_state(
-                "说话声音：未启动",
-                "off",
-                tooltip="尚未启动说话声音服务。",
+                "说话声音：需修复环境" if is_private_py else "说话声音：需迁移",
+                "warn",
+                tooltip=blocked_hint,
             )
         else:
-            self._apply_voice_state("idle")
+            if self._effective_tts_tier(cfg) == "xhigh":
+                req_backend = (
+                    str(getattr(cfg.audio, "tts_indextts25_backend", "cpu") or "cpu")
+                    .strip()
+                    .lower()
+                    or "cpu"
+                )
+                idx_status = indextts25_runtime_status(
+                    cfg.audio.tts_runtime_dir, backend=req_backend
+                )
+                self._tts_ready = bool(
+                    idx_status.get("ready")
+                    and str(idx_status.get("status") or "").strip().lower() == "pass"
+                )
+            else:
+                readiness = get_voice_model_readiness(
+                    cfg.audio.tts_runtime_dir,
+                    cfg.audio.stt_models_dir,
+                    audio_config=cfg.audio,
+                )
+                self._tts_ready = bool(readiness.get("tts_ready"))
+            if self._tts_service is None:
+                self.status_voice.set_state(
+                    "说话声音：未启动",
+                    "off",
+                    tooltip="尚未启动说话声音服务。",
+                )
+            else:
+                self._apply_voice_state("idle")
 
         sig = config_llm_signature(cfg)
         if sig != self._last_cfg_llm_sig:

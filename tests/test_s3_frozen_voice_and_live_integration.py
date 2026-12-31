@@ -38,17 +38,19 @@ from openvts_live.storage.storage_policy import USER_DATA_DIRS
 from openvts_live.tts import reference_import as ref_import
 from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
 from openvts_live.tts.engine import ENGINE_NAME_FALLBACK, SynthesizedAudio
+from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 from openvts_live.tts.progress import TTSProgressEvent
-from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
 from openvts_live.tts.service import TTSService
 from openvts_live.tts.voice_features import (
-    QWEN_ENGINE_FAMILY,
     compute_model_fingerprint,
     compute_recipe_digest,
     frozen_feature_path,
     frozen_features_dir,
     save_frozen_feature_atomic,
 )
+
+# Legacy engine_family key retained read-only for backward compatibility.
+QWEN_ENGINE_FAMILY = "qwen3_tts"
 from openvts_live.ui.widgets import voice_picker as vp
 from openvts_live.ui.widgets.wizard import PresetWizardWidget
 
@@ -86,171 +88,6 @@ def _write_dummy_wav(path: Path, seed: int = 1, sr: int = 24000, duration: float
         handle.writeframes(pcm16.tobytes())
     return path
 
-
-class _FakeQwenFreezeClient:
-    """In-process stub implementing synthesize + freeze_voice_feature + preview cache."""
-
-    def __init__(self, base_model_id: str = "stub/qwen-base") -> None:
-        self.base_model_id = base_model_id
-        self.preview_cache: dict[tuple[str, str], np.ndarray] = {}
-        self.freeze_calls: list[dict[str, Any]] = []
-        self.synth_calls: list[dict[str, Any]] = []
-        self.fail_next_freeze: str | None = None
-        self.freeze_block_event: threading.Event | None = None
-        self.freeze_started_event: threading.Event | None = None
-        self._cancelled = False
-
-    def close(self) -> None:
-        pass
-
-    def cancel_inflight(self) -> None:
-        self._cancelled = True
-        if self.freeze_block_event is not None:
-            self.freeze_block_event.set()
-
-    def soft_cancel_inflight(self, grace_sec: float = 5.0) -> bool:
-        del grace_sec
-        self.cancel_inflight()
-        return True
-
-    def request(self, req: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        self.synth_calls.append(dict(req))
-        if req.get("cmd") == "freeze_voice_feature":
-            return self._handle_freeze(req, kwargs.get("progress_event_callback"))
-        return self._handle_synth(req)
-
-    def _handle_synth(self, req: dict[str, Any]) -> dict[str, Any]:
-        import wave
-
-        model_fp = compute_model_fingerprint(str(req.get("model_id") or self.base_model_id))
-        recipe = str(req.get("recipe_digest") or "")
-        frozen_path = str(req.get("frozen_feature_path") or "")
-        if frozen_path:
-            from openvts_live.tts.voice_features import load_and_verify_frozen_feature
-
-            load_and_verify_frozen_feature(
-                frozen_path,
-                expected_model_fingerprint=str(req.get("expected_model_fingerprint") or "") or None,
-                expected_engine_family=QWEN_ENGINE_FAMILY,
-            )
-            frozen_loaded = True
-        else:
-            if recipe:
-                self.preview_cache[(model_fp, recipe)] = np.linspace(
-                    0.1, 0.8, 16, dtype=np.float32
-                )
-            frozen_loaded = False
-
-        out = Path(str(req["output_path"]))
-        sr = 24000
-        sig = (0.2 * np.sin(2.0 * np.pi * 240.0 * np.arange(sr // 5) / sr) * 32767.0).astype(
-            np.int16
-        )
-        with wave.open(str(out), "wb") as handle:
-            handle.setnchannels(1)
-            handle.setsampwidth(2)
-            handle.setframerate(sr)
-            handle.writeframes(sig.tobytes())
-        return {
-            "ok": True,
-            "wav_path": str(out),
-            "sample_rate": sr,
-            "clone_mode": "x_vector_only",
-            "frozen_loaded": frozen_loaded,
-            "cache_hit": frozen_loaded,
-            "preview_feature_ready": bool(recipe and not frozen_loaded),
-            "model_fingerprint": model_fp,
-            "backend": "cpu",
-            "device": "cpu",
-        }
-
-    def _handle_freeze(self, req: dict[str, Any], emit: Any) -> dict[str, Any]:
-        self._cancelled = False
-        self.freeze_calls.append(dict(req))
-        if self.freeze_started_event is not None:
-            self.freeze_started_event.set()
-        if callable(emit):
-            emit(
-                TTSProgressEvent(
-                    stage="reference",
-                    message="正在提取参考音频音色特征…",
-                    progress=0.4,
-                )
-            )
-        if self.freeze_block_event is not None:
-            self.freeze_block_event.wait(timeout=5.0)
-        if self._cancelled:
-            return {"ok": False, "error": "cancelled"}
-        if self.fail_next_freeze is not None:
-            msg = self.fail_next_freeze
-            self.fail_next_freeze = None
-            return {"ok": False, "error": msg}
-
-        model_id = str(req.get("model_id") or self.base_model_id)
-        model_fp = compute_model_fingerprint(model_id)
-        recipe = str(req.get("recipe_digest") or "")
-        cached = self.preview_cache.get((model_fp, recipe))
-        reused = cached is not None
-        emb = cached if cached is not None else np.linspace(0.2, 0.9, 16, dtype=np.float32)
-        ref, dest = save_frozen_feature_atomic(
-            req["output_dir"],
-            ref_spk_embedding=emb,
-            engine_family=QWEN_ENGINE_FAMILY,
-            model_id=str(req.get("logical_model_id") or model_id),
-            model_fingerprint=model_fp,
-            recipe_digest=recipe,
-            clone_mode="x_vector_only",
-            denoise_version=DENOISE_ALGO_VERSION,
-            track_summary=str(req.get("track_summary") or ""),
-        )
-        if callable(emit):
-            emit(
-                TTSProgressEvent(
-                    stage="serialize",
-                    message="正在保存并校验固定声线…",
-                    progress=0.9,
-                )
-            )
-        return {
-            "ok": True,
-            "feature_ref": ref.to_dict(),
-            "feature_path": str(dest),
-            "reused_preview": reused,
-            "model_fingerprint": model_fp,
-            "recipe_digest": recipe,
-            "clone_mode": "x_vector_only",
-            "elapsed_ms": 2.5,
-        }
-
-
-def _make_stub_qwen_engine(
-    tmp_path: Path,
-    client: _FakeQwenFreezeClient,
-    *,
-    base_model_id: str = "stub/qwen-base",
-) -> QwenTTSEngine:
-    return QwenTTSEngine(
-        runtime_dir=tmp_path / "tts_runtime",
-        features_dir=frozen_features_dir(tmp_path),
-        base_model_id=base_model_id,
-        model_mode="auto",
-        worker_client=client,
-    )
-
-
-def _configure_xhigh(repo: AssetRepository, base_model_id: str = "stub/qwen-base") -> AppConfig:
-    cfg = AppConfig(
-        data_dir=str(repo.base_dir),
-        audio=AudioConfig(
-            tts_tier="xhigh",
-            tts_runtime_dir=str(repo.base_dir / "tts_runtime"),
-            tts_qwen_base_model_id=base_model_id,
-            tts_qwen_model_mode="auto",
-            output_device="",
-        ),
-    )
-    repo.save_config(cfg)
-    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -464,339 +301,6 @@ def test_preview_dep_detector_excludes_frozen_and_reference_errors() -> None:
     )
 
 
-def test_mixer_save_reuses_preview_feature_and_no_lora_copy(tmp_path: Path) -> None:
-    _qapp()
-    repo = AssetRepository(tmp_path)
-    _configure_xhigh(repo)
-    wav = _write_dummy_wav(tmp_path / "voice.wav")
-    client = _FakeQwenFreezeClient()
-    engine = _make_stub_qwen_engine(tmp_path, client)
-
-    pack = VoicePack(
-        id="v_mix",
-        name="混音测试",
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(wav)],
-                original_file_paths=[str(wav)],
-                weight=1.0,
-                denoise=False,
-            )
-        ],
-    )
-    # Run preview first so worker caches the preview feature for this recipe
-    preview_res = engine.synthesize("你好测试", voice_profile=pack)
-    assert preview_res.engine_name != ENGINE_NAME_FALLBACK
-
-    dlg = vp.VoiceMixerDialog(
-        repo,
-        initial_pack=pack,
-        synthesizer_provider=lambda: engine,
-    )
-    try:
-        dlg._on_save()
-        # Triggering duplicate save while running must not spawn a second freeze call
-        dlg._on_save()
-        if dlg._freeze_progress_dialog is not None:
-            assert "lora" not in dlg._freeze_progress_dialog.windowTitle().lower()
-            assert "lora" not in dlg._freeze_progress_dialog.stage_label.text().lower()
-            assert "lora" not in dlg._freeze_progress_dialog.hint_label.text().lower()
-        _wait_until(lambda: dlg.saved_pack is not None)
-        assert len(client.freeze_calls) == 1
-        assert "复用" in dlg.freeze_status_message
-        saved = repo.get_voice_pack("v_mix")
-        assert saved is not None
-        assert QWEN_ENGINE_FAMILY in saved.frozen_profiles
-        fid = saved.frozen_profiles[QWEN_ENGINE_FAMILY]["feature_id"]
-        assert frozen_feature_path(repo.frozen_features_dir(), fid).is_file()
-
-        # Move original file away and restart engine -> still synthesizes via frozen feature
-        wav.unlink()
-        restarted_engine = _make_stub_qwen_engine(tmp_path, _FakeQwenFreezeClient())
-        reloaded_pack = AssetRepository(tmp_path).get_voice_pack("v_mix")
-        assert reloaded_pack is not None
-        res_after_move = restarted_engine.synthesize("重启测试", voice_profile=reloaded_pack)
-        assert res_after_move.engine_name != ENGINE_NAME_FALLBACK
-        assert "固定声线" in res_after_move.synthesis_mode_detail
-    finally:
-        dlg.close()
-
-
-def test_mixer_save_changed_weight_denoise_and_different_engine_invalidates_reuse(
-    tmp_path: Path,
-) -> None:
-    _qapp()
-    repo = AssetRepository(tmp_path)
-    _configure_xhigh(repo)
-    wav1 = _write_dummy_wav(tmp_path / "a.wav", seed=1)
-    wav2 = _write_dummy_wav(tmp_path / "b.wav", seed=2)
-    client = _FakeQwenFreezeClient()
-    engine = _make_stub_qwen_engine(tmp_path, client)
-
-    pack = VoicePack(
-        id="v_recipe",
-        name="双轨",
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(wav1)],
-                original_file_paths=[str(wav1)],
-                weight=0.5,
-                denoise=False,
-            ),
-            VoiceTrack(
-                index=1,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(wav2)],
-                original_file_paths=[str(wav2)],
-                weight=0.5,
-                denoise=False,
-            ),
-        ],
-    )
-    # Preview with 50/50
-    engine.synthesize("试听", voice_profile=pack)
-
-    # Change weight -> must NOT reuse preview
-    dlg = vp.VoiceMixerDialog(repo, initial_pack=pack, synthesizer_provider=lambda: engine)
-    try:
-        dlg._tracks[0].weight = 80
-        dlg._tracks[1].weight = 20
-        dlg._on_save()
-        _wait_until(lambda: dlg.saved_pack is not None)
-        assert "复用" not in dlg.freeze_status_message
-    finally:
-        dlg.close()
-
-    # Toggling denoise changes recipe digest
-    d_off = compute_recipe_digest(
-        [{"path": str(wav1), "weight": 1.0, "denoise": False}],
-        denoise_version=DENOISE_ALGO_VERSION,
-    )
-    d_on = compute_recipe_digest(
-        [{"path": str(wav1), "weight": 1.0, "denoise": True}],
-        denoise_version=DENOISE_ALGO_VERSION,
-    )
-    assert d_off != d_on
-
-    # Non-matching preview engine (different base_model_id) must NOT match
-    other_engine = _make_stub_qwen_engine(
-        tmp_path,
-        _FakeQwenFreezeClient(base_model_id="stub/other-base"),
-        base_model_id="stub/other-base",
-    )
-    assert vp._is_matching_qwen_freeze_engine(other_engine, repo.load_config().audio) is False
-
-
-def test_mixer_save_cancel_preserves_old_pack_and_retry_recovers(tmp_path: Path) -> None:
-    _qapp()
-    repo = AssetRepository(tmp_path)
-    _configure_xhigh(repo)
-    wav = _write_dummy_wav(tmp_path / "orig.wav")
-    old_pack = VoicePack(
-        id="v_keep",
-        name="旧名字",
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(wav)],
-                original_file_paths=[str(wav)],
-                weight=1.0,
-                denoise=False,
-            )
-        ],
-    )
-    repo.save_voice_pack(old_pack)
-
-    # 1) Cancel mid-freeze leaves old pack intact on disk
-    client = _FakeQwenFreezeClient()
-    client.freeze_started_event = threading.Event()
-    client.freeze_block_event = threading.Event()
-    engine = _make_stub_qwen_engine(tmp_path, client)
-    dlg = vp.VoiceMixerDialog(repo, initial_pack=old_pack, synthesizer_provider=lambda: engine)
-    try:
-        dlg.name_edit.setText("不应覆盖的名字")
-        dlg._on_save()
-        assert client.freeze_started_event.wait(timeout=3.0)
-        dlg._on_freeze_cancel_requested()
-        _wait_until(lambda: dlg._freeze_worker is None)
-        assert dlg.saved_pack is None
-        on_disk = repo.get_voice_pack("v_keep")
-        assert on_disk is not None and on_disk.name == "旧名字"
-        assert on_disk.frozen_profiles == {}
-    finally:
-        client.freeze_block_event.set()
-        dlg.close()
-
-    # 2) Failure -> Retry succeeds cleanly
-    retry_client = _FakeQwenFreezeClient()
-    retry_client.fail_next_freeze = "模拟临时错误"
-    retry_engine = _make_stub_qwen_engine(tmp_path, retry_client)
-    dlg2 = vp.VoiceMixerDialog(
-        repo, initial_pack=old_pack, synthesizer_provider=lambda: retry_engine
-    )
-    try:
-        dlg2._on_save()
-        _wait_until(
-            lambda: dlg2._freeze_progress_dialog is not None
-            and dlg2._freeze_progress_dialog._failure_mode
-        )
-        assert repo.get_voice_pack("v_keep").frozen_profiles == {}
-        dlg2._freeze_progress_dialog.retry_btn.click()
-        _wait_until(lambda: dlg2.saved_pack is not None)
-        assert QWEN_ENGINE_FAMILY in repo.get_voice_pack("v_keep").frozen_profiles
-    finally:
-        dlg2.close()
-
-
-def test_wizard_step3_next_freezes_and_handles_missing_corrupt_no_model(tmp_path: Path) -> None:
-    _qapp()
-    repo = AssetRepository(tmp_path)
-    _configure_xhigh(repo)
-    wav = _write_dummy_wav(tmp_path / "wiz.wav")
-    pack = VoicePack(
-        id="v_wiz",
-        name="向导声线",
-        tracks=[
-            VoiceTrack(
-                index=0,
-                source_type=VoiceTrackSourceType.FILES,
-                file_paths=[str(wav)],
-                original_file_paths=[str(wav)],
-                weight=1.0,
-                denoise=False,
-            )
-        ],
-    )
-    repo.save_voice_pack(pack)
-
-    client = _FakeQwenFreezeClient()
-    engine = _make_stub_qwen_engine(tmp_path, client)
-    # Preview first
-    engine.synthesize("向导试听", voice_profile=pack)
-
-    wizard = PresetWizardWidget(repo, skip_choice=True)
-    wizard.voice_picker.set_synthesizer_provider(lambda: engine)
-    try:
-        wizard.voice_picker.refresh()
-        wizard.voice_picker.select_voice("v_wiz")
-        wizard._go_to_step(3)
-        wizard._on_next()
-        _wait_until(lambda: wizard._current_step == 4)
-        reloaded = repo.get_voice_pack("v_wiz")
-        assert reloaded is not None and QWEN_ENGINE_FAMILY in reloaded.frozen_profiles
-
-        # Corrupt saved blob payload and remove original file -> step 3 blocks (no silent swap)
-        fid = reloaded.frozen_profiles[QWEN_ENGINE_FAMILY]["feature_id"]
-        blob = frozen_feature_path(repo.frozen_features_dir(), fid)
-        orig_bytes = bytearray(blob.read_bytes())
-        orig_bytes[len(orig_bytes) // 2] ^= 0xFF
-        blob.write_bytes(bytes(orig_bytes))
-        wav.unlink()
-        wizard._go_to_step(3)
-        wizard._on_next()
-        assert wizard._current_step == 3
-
-        # Restore intact blob, then switch to incompatible model fingerprint -> also blocked
-        orig_bytes[len(orig_bytes) // 2] ^= 0xFF
-        blob.write_bytes(bytes(orig_bytes))
-        _configure_xhigh(repo, base_model_id="stub/other")
-        other_engine = _make_stub_qwen_engine(
-            tmp_path,
-            _FakeQwenFreezeClient(base_model_id="stub/other"),
-            base_model_id="stub/other",
-        )
-        wizard.voice_picker.set_synthesizer_provider(lambda: other_engine)
-        wizard._on_next()
-        assert wizard._current_step == 3
-
-        # Restore matching config; editing only name in VoiceMixerDialog preserves frozen_profiles
-        _configure_xhigh(repo, base_model_id="stub/qwen-base")
-        dlg_rename = vp.VoiceMixerDialog(
-            repo,
-            initial_pack=reloaded,
-            synthesizer_provider=lambda: engine,
-        )
-        try:
-            dlg_rename.name_edit.setText("向导声线改名")
-            dlg_rename._on_save()
-            assert dlg_rename.saved_pack is not None
-            assert dlg_rename.saved_pack.name == "向导声线改名"
-            assert dlg_rename.saved_pack.frozen_profiles == reloaded.frozen_profiles
-        finally:
-            dlg_rename.close()
-    finally:
-        wizard.close()
-
-    # Non-xhigh tier & no-model compatibility: advances immediately without error
-    low_repo = AssetRepository(tmp_path / "low_env")
-    low_cfg = AppConfig(
-        data_dir=str(low_repo.base_dir),
-        audio=AudioConfig(tts_tier="low", tts_runtime_dir=str(low_repo.base_dir / "rt")),
-    )
-    low_repo.save_config(low_cfg)
-    low_wav = _write_dummy_wav(tmp_path / "low_env" / "l.wav")
-    low_repo.save_voice_pack(
-        VoicePack(
-            id="v_low",
-            name="低档声线",
-            tracks=[
-                VoiceTrack(
-                    index=0,
-                    source_type=VoiceTrackSourceType.FILES,
-                    file_paths=[str(low_wav)],
-                    original_file_paths=[str(low_wav)],
-                    weight=1.0,
-                    denoise=False,
-                )
-            ],
-        )
-    )
-    wiz_low = PresetWizardWidget(low_repo, skip_choice=True)
-    try:
-        wiz_low.voice_picker.refresh()
-        wiz_low.voice_picker.select_voice("v_low")
-        wiz_low._go_to_step(3)
-        wiz_low._on_next()
-        assert wiz_low._current_step == 4
-    finally:
-        wiz_low.close()
-
-    # No model on xhigh -> skips gracefully without crashing or fabricating frozen_profiles
-    nomodel_repo = AssetRepository(tmp_path / "nomodel")
-    _configure_xhigh(nomodel_repo, base_model_id="missing/model")
-    nm_wav = _write_dummy_wav(tmp_path / "nomodel" / "n.wav")
-    nomodel_repo.save_voice_pack(
-        VoicePack(
-            id="v_nm",
-            name="无模型声线",
-            tracks=[
-                VoiceTrack(
-                    index=0,
-                    source_type=VoiceTrackSourceType.FILES,
-                    file_paths=[str(nm_wav)],
-                    original_file_paths=[str(nm_wav)],
-                    weight=1.0,
-                    denoise=False,
-                )
-            ],
-        )
-    )
-    wiz_nm = PresetWizardWidget(nomodel_repo, skip_choice=True)
-    try:
-        wiz_nm.voice_picker.refresh()
-        wiz_nm.voice_picker.select_voice("v_nm")
-        wiz_nm._go_to_step(3)
-        wiz_nm._on_next()
-        assert wiz_nm._current_step == 4
-        assert nomodel_repo.get_voice_pack("v_nm").frozen_profiles == {}
-    finally:
-        wiz_nm.close()
-
 
 # ---------------------------------------------------------------------------
 # 3. Live integration: first sentence soft cap, ack cache, stale cancel, player close
@@ -970,7 +474,7 @@ def test_factory_and_call_paths_propagate_features_dir_when_runtime_separated(
     from openvts_live.tts.factory import create_tts_engine
 
     data_dir = tmp_path / "custom_data"
-    ext_runtime = tmp_path / "elsewhere" / "my_qwen_rt"
+    ext_runtime = tmp_path / "elsewhere" / "my_xhigh_rt"
     ext_runtime.mkdir(parents=True)
     repo = AssetRepository(data_dir)
     expected_features_dir = repo.frozen_features_dir()
@@ -981,17 +485,15 @@ def test_factory_and_call_paths_propagate_features_dir_when_runtime_separated(
         audio=AudioConfig(
             tts_tier="xhigh",
             tts_runtime_dir=str(ext_runtime),
-            tts_qwen_base_model_id="stub/qwen-base",
-            tts_qwen_model_mode="auto",
         ),
     )
     repo.save_config(cfg)
 
     monkeypatch.setenv("OPENVTS_IGNORE_HARDWARE_TIER_GATE", "1")
-    engine = create_tts_engine(cfg.audio, features_dir=expected_features_dir)
-    assert engine.features_dir == expected_features_dir
-    assert engine._resolve_features_dir() == expected_features_dir
-    assert engine._resolve_features_dir() != frozen_features_dir(ext_runtime.parent)
+    engine = create_tts_engine(cfg.audio, features_dir=expected_features_dir, data_dir=data_dir)
+    assert isinstance(engine, Indextts25TTSEngine)
+    assert engine.data_dir == data_dir
+    assert engine.runtime_dir == ext_runtime
 
     # Preview cache key isolates different features_dir roots
     key_a = vp._build_preview_engine_cache_key(
@@ -1008,36 +510,8 @@ def test_factory_and_call_paths_propagate_features_dir_when_runtime_separated(
     )
     assert key_a != key_b
 
-    # _is_matching_qwen_freeze_engine rejects engine bound to a different features_dir
-    assert (
-        vp._is_matching_qwen_freeze_engine(
-            engine, cfg.audio, features_dir=expected_features_dir
-        )
-        is True
-    )
-    assert (
-        vp._is_matching_qwen_freeze_engine(
-            engine, cfg.audio, features_dir=tmp_path / "other_data" / "voices" / "_features"
-        )
-        is False
-    )
-
-    # Restart with original wav removed and separated runtime dir -> frozen feature still loads
+    # Orchestrator switch_tts_tier propagates repo.frozen_features_dir()
     wav = _write_dummy_wav(data_dir / "ref.wav")
-    real_digest = compute_recipe_digest(
-        [{"path": str(wav), "weight": 1.0, "denoise": False, "ref_text": ""}],
-        denoise_version=DENOISE_ALGO_VERSION,
-    )
-    ref, blob = save_frozen_feature_atomic(
-        expected_features_dir,
-        ref_spk_embedding=np.linspace(0.1, 0.7, 16, dtype=np.float32),
-        engine_family=QWEN_ENGINE_FAMILY,
-        model_id="stub/qwen-base",
-        model_fingerprint=compute_model_fingerprint("stub/qwen-base"),
-        recipe_digest=real_digest,
-        clone_mode="x_vector_only",
-    )
-    assert blob.is_file()
     pack = VoicePack(
         id="v_sep",
         name="分离路径声线",
@@ -1051,21 +525,8 @@ def test_factory_and_call_paths_propagate_features_dir_when_runtime_separated(
                 denoise=False,
             )
         ],
-        frozen_profiles={QWEN_ENGINE_FAMILY: ref.to_dict()},
     )
     repo.save_voice_pack(pack)
-    wav.unlink()
-
-    restarted_engine = create_tts_engine(cfg.audio, features_dir=expected_features_dir)
-    stub_client = _FakeQwenFreezeClient()
-    restarted_engine._injected_client = stub_client
-    restarted_engine._worker_client = stub_client
-    restarted_pack = AssetRepository(data_dir).get_voice_pack("v_sep")
-    res = restarted_engine.synthesize("重启复用", voice_profile=restarted_pack)
-    assert res.engine_name != ENGINE_NAME_FALLBACK
-    assert "固定声线" in res.synthesis_mode_detail
-
-    # Orchestrator switch_tts_tier propagates repo.frozen_features_dir()
     captured: list[Any] = []
     import openvts_live.tts.factory as factory_mod
 

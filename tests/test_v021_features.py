@@ -337,8 +337,18 @@ def test_r2_p2_guards_and_paralinguistic_aliases() -> None:
     bad = {"brow_raise": "abc", "look_up": float("nan"), "tilt_head": True, "nod_think": 25}
     assert pick_thinking_habit(bad) == "nod_think"
 
-    # P2-7: common Chinese cue variants parse as paralinguistic cues (never leak verbatim).
-    for cue in ("微笑", "笑哭", "笑死", "害羞", "哭"):
+    # P2-7: expression-only tags (微笑/害羞) map strictly to VTS emotion cues (no white noise),
+    # while vocal cue variants parse as paralinguistic cues (never leak verbatim).
+    for expr_cue, expected_emo in (("微笑", "smile"), ("害羞", "shy")):
+        segs = parse_rich_text(f"你好<{expr_cue}/>呀")
+        assert any(
+            s.kind == "cue" and s.cue_kind == "emotion" and s.cue_name == expected_emo
+            for s in segs
+        ), f"Missing VTS emotion cue for {expr_cue}"
+        assert not any(s.kind == "paralinguistic" for s in segs)
+        assert strip_rich_text(f"你好<{expr_cue}/>呀") == "你好呀"
+
+    for cue in ("笑哭", "笑死", "哭"):
         segs = parse_rich_text(f"你好<{cue}/>呀")
         assert any(s.kind == "paralinguistic" for s in segs), f"Missing alias for {cue}"
         assert strip_rich_text(f"你好<{cue}/>呀") == "你好呀"

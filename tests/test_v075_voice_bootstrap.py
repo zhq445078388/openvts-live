@@ -178,9 +178,19 @@ def _prepare_voicelab_fixture(
     data_dir = root / "data"
     target_dir = data_dir / "tts_runtime"
     ckpt = target_dir / "checkpoints"
+    nltk_root = target_dir / "nltk_data"
+    for nltk_rel in (
+        "corpora/cmudict",
+        "taggers/averaged_perceptron_tagger",
+        "taggers/averaged_perceptron_tagger_eng",
+    ):
+        nltk_dir = nltk_root / nltk_rel
+        nltk_dir.mkdir(parents=True, exist_ok=True)
+        (nltk_dir / "stub.data").write_bytes(b"nltk-stub")
     _write_checkpoint(ckpt / "converter" / "config.json", 128, magic=False)
     _write_checkpoint(ckpt / "converter" / "checkpoint.pth", 1_000_100, magic=True)
-    _write_checkpoint(ckpt / "base_speakers" / "ses" / "zh.pth", 2048, magic=True)
+    for speaker_file in ("zh.pth", "jp.pth", "en-default.pth", "en-newest.pth"):
+        _write_checkpoint(ckpt / "base_speakers" / "ses" / speaker_file, 2048, magic=True)
 
     python_exe, site_packages = _make_venv(root)
     state_path = tmp_path / "torch_state.json"
@@ -594,166 +604,6 @@ def _dedicated_av_pip_events(events: list[dict[str, Any]]) -> list[dict[str, Any
     ]
 
 
-def _prepare_qwen_fixture(tmp_path: Path, *, state: dict[str, Any]) -> dict[str, Any]:
-    root = tmp_path / "D 盘 超高档 安装 测试"
-    app_dir = root / "runtime" / "app"
-    app_dir.mkdir(parents=True)
-    for name in ("bootstrap_qwen_tts.ps1", "storage_common.ps1"):
-        shutil.copy2(SCRIPTS / name, app_dir / name)
-    data_dir = root / "data"
-    target_dir = data_dir / "tts_runtime"
-    target_dir.mkdir(parents=True)
-    stubs = tmp_path / "qwen stubs 中文 空格"
-    state_path = tmp_path / "qwen_torch_state.json"
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-    pip_log = tmp_path / "qwen_pip_log.jsonl"
-
-    _write_package_file(
-        stubs,
-        "pip/__init__.py",
-        "",
-    )
-    _write_package_file(
-        stubs,
-        "pip/__main__.py",
-        """
-import json
-import os
-import pathlib
-import sys
-
-args = sys.argv[1:]
-state_path = pathlib.Path(os.environ['OPENVTS_TEST_TORCH_STATE'])
-log_path = pathlib.Path(os.environ['OVTS_TEST_PIP_LOG'])
-state = json.loads(state_path.read_text(encoding='utf-8'))
-
-def opt(flag):
-    if flag in args and args.index(flag) + 1 < len(args):
-        return args[args.index(flag) + 1]
-    return ''
-
-constraint_path = opt('-c')
-constraint_content = ''
-if constraint_path and pathlib.Path(constraint_path).is_file():
-    constraint_content = pathlib.Path(constraint_path).read_text(encoding='utf-8')
-with log_path.open('a', encoding='utf-8') as fp:
-    fp.write(json.dumps({
-        'args': args,
-        'constraint_path': constraint_path,
-        'constraint_content': constraint_content,
-    }, ensure_ascii=False) + '\\n')
-if 'install' not in args:
-    raise SystemExit(0)
-names = set()
-for raw in args:
-    low = raw.strip().lower()
-    if low.startswith('torchaudio'):
-        names.add('torchaudio')
-    elif low.startswith('torch'):
-        names.add('torch')
-if 'torch' in names or 'torchaudio' in names:
-    if os.environ.get('OVTS_TEST_PIP_FAIL_TORCH'):
-        raise SystemExit(9)
-    if os.environ.get('OVTS_TEST_PIP_TORCH_MODE', 'auto') == 'noop':
-        raise SystemExit(0)
-    idx = opt('--index-url').lower()
-    target = 'cuda' if ('cu1' in idx or 'cuda' in idx) else (
-        'rocm' if ('rocm' in idx or 'amd.com' in idx) else 'cpu'
-    )
-    force = ('--force-reinstall' in args) or ('--reinstall' in args)
-    if state.get('installed') and not force:
-        raise SystemExit(0)
-    if target == 'cuda':
-        state.update({
-            'installed': True, 'backend': 'cuda',
-            'torch_version': '2.6.0+cu124',
-            'torchaudio_version': '2.6.0+cu124',
-            'cuda_version': '12.4', 'hip_version': '',
-            'gpu_name': 'NVIDIA GeForce RTX 4090',
-        })
-    else:
-        state.update({
-            'installed': True, 'backend': 'cpu',
-            'torch_version': '2.3.1+cpu',
-            'torchaudio_version': '2.3.1+cpu',
-            'cuda_version': '', 'hip_version': '', 'gpu_name': '',
-        })
-    state_path.write_text(json.dumps(state), encoding='utf-8')
-raise SystemExit(0)
-""",
-    )
-    _write_package_file(
-        stubs,
-        "torch/__init__.py",
-        """
-import json
-import os
-import pathlib
-
-_state_path = pathlib.Path(os.environ['OPENVTS_TEST_TORCH_STATE'])
-_state = json.loads(_state_path.read_text(encoding='utf-8'))
-if not _state.get('installed'):
-    raise ImportError("No module named 'torch'")
-__version__ = str(_state.get('torch_version', ''))
-_backend = str(_state.get('backend', 'cpu'))
-
-class _Cuda:
-    @staticmethod
-    def is_available():
-        return _backend in ('cuda', 'rocm')
-    @staticmethod
-    def device_count():
-        return 1 if _backend in ('cuda', 'rocm') else 0
-    @staticmethod
-    def get_device_name(_idx=0):
-        return str(_state.get('gpu_name', ''))
-
-cuda = _Cuda()
-
-class _Version:
-    cuda = _state.get('cuda_version') or None
-    hip = _state.get('hip_version') or None
-
-version = _Version()
-""",
-    )
-    _write_package_file(
-        stubs,
-        "torchaudio/__init__.py",
-        """
-import json
-import os
-import pathlib
-
-_state_path = pathlib.Path(os.environ['OPENVTS_TEST_TORCH_STATE'])
-_state = json.loads(_state_path.read_text(encoding='utf-8'))
-__version__ = str(_state.get('torchaudio_version', ''))
-""",
-    )
-    _write_package_file(stubs, "torchaudio/compliance/__init__.py", "")
-    _write_package_file(stubs, "torchaudio/compliance/kaldi.py", "")
-    _write_package_file(stubs, "transformers.py", "__version__ = '4.57.3'\n")
-    _write_package_file(stubs, "accelerate.py", "__version__ = '1.12.0'\n")
-    _write_package_file(stubs, "qwen_tts.py", "__version__ = '0.1.1'\n")
-    _write_package_file(stubs, "numpy.py", "__version__ = '1.26.4'\n")
-    _write_package_file(stubs, "librosa.py", "")
-    _write_package_file(stubs, "av.py", "")
-    _write_package_file(stubs, "soundfile.py", "")
-    _write_package_file(stubs, "einops.py", "")
-    _write_package_file(stubs, "onnxruntime.py", "")
-    _write_package_file(stubs, "sox.py", "")
-    return {
-        "root": root,
-        "app_dir": app_dir,
-        "script": app_dir / "bootstrap_qwen_tts.ps1",
-        "data_dir": data_dir,
-        "target_dir": target_dir,
-        "python_exe": Path(sys.executable),
-        "stubs": stubs,
-        "state_path": state_path,
-        "pip_log": pip_log,
-        "unidic_dir": tmp_path,
-    }
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -999,256 +849,56 @@ def test_bootstrap_cosyvoice_modelscope_failure_exit_and_log(
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_bootstrap_voicelab_cpu_to_cuda_verifies_backend_and_constraints(
+def test_bootstrap_voicelab_retired_stub_returns_nonzero_and_preserves_assets(
     shell_name: str, tmp_path: Path
 ) -> None:
     shell = _find_shell(shell_name)
     if not shell:
         pytest.skip(f"{shell_name} unavailable")
     fixture = _prepare_voicelab_fixture(tmp_path, state=_cpu_state())
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-        extra_env={
-            "OVTS_TEST_SIMULATE_PIP_OVERWRITE": "1",
-            "OPENVTS_PIP_INDEX": "https://custom-pypi.example/simple",
-        },
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
-    assert state["backend"] == "cuda"
-    stamp = json.loads(
-        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
-    )
-    assert stamp["ready"] is True
-    assert stamp["device_mode"] == "gpu"
-    assert stamp["gpu_available"] is True
-    assert stamp["gpu_backend"] == "cuda"
-    assert stamp["torch_version"] == "2.6.0+cu124"
-    events = _read_jsonl(fixture["pip_log"])
-    torch_events = [e for e in events if "--force-reinstall" in e["args"]]
-    assert torch_events
-    assert "--no-deps" in torch_events[0]["args"]
-    dep_events = [
-        e for e in events if "--force-reinstall" not in e["args"] and "install" in e["args"]
-    ]
-    constrained = [e for e in dep_events if e["constraint_content"]]
-    assert constrained, events
-    assert "torch==2.6.0+cu124" in constrained[-1]["constraint_content"]
-    assert "torchaudio==2.6.0+cu124" in constrained[-1]["constraint_content"]
-    assert any(
-        "custom-pypi.example" in " ".join(e["args"]) for e in dep_events
-    )
-    assert list((fixture["data_dir"] / "temp").glob("torch-constraints-*.txt")) == []
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_voicelab_rejects_python_312_and_logs_reason(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    root = tmp_path / "D 盘 312 拒绝"
-    app_dir = root / "runtime" / "app"
-    app_dir.mkdir(parents=True)
-    for name in ("bootstrap_voicelab.ps1", "storage_common.ps1"):
-        shutil.copy2(SCRIPTS / name, app_dir / name)
-    data_dir = root / "data"
-    python_312 = tmp_path / "python_312.cmd"
-    python_312.write_text("@echo off\r\necho 3.12.16\r\nexit /b 0\r\n", encoding="ascii")
-    env = _clean_env(
-        OPENVTS_APP_ROOT=str(root),
-        OPENVTS_PACKAGED="1",
-        OPENVTS_APP_VERSION="0.7.5-test",
-        OPENVTS_STORAGE_REQUIRED_BYTES="1",
-    )
-    result = subprocess.run(
-        [
-            shell,
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(app_dir / "bootstrap_voicelab.ps1"),
-            "-TargetDir",
-            str(data_dir / "tts_runtime"),
-            "-DataRoot",
-            str(data_dir),
-            "-PythonExe",
-            str(python_312),
-            "-DeviceMode",
-            "cpu",
-            "-MirrorMode",
-            "global",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=90,
-        env=env,
-    )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "requires Python 3.11.x, got 3.12.16" in result.stdout
-    log_path = data_dir / "logs" / "launch.log"
-    assert log_path.is_file()
-    log_text = log_path.read_text(encoding="utf-8", errors="replace")
-    assert "[voicelab]" in log_text
-    assert "requires Python 3.11.x, got 3.12.16" in log_text
-    assert "exit_code=1" in log_text
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_voicelab_gpu_failure_invalidates_stamp_and_retry_succeeds(
-    tmp_path: Path,
-) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(tmp_path, state=_cpu_state())
     stale_stamp = fixture["target_dir"] / ".voicelab_ready.json"
     stale_stamp.write_text(
         json.dumps({"ready": True, "device_mode": "cpu", "gpu_available": False}),
         encoding="utf-8",
     )
-    failed = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-        extra_env={"OVTS_TEST_PIP_TORCH_MODE": "noop"},
-    )
-    assert failed.returncode == 1, failed.stdout + failed.stderr
-    assert not stale_stamp.exists(), "stale ready stamp survived a failed GPU conversion"
-    assert "GPU backend verification failed" in failed.stdout
-    install_log = fixture["target_dir"] / "install.log"
-    assert install_log.is_file()
-    assert "GPU backend verification failed" in install_log.read_text(
-        encoding="utf-8", errors="replace"
-    )
-    launch_log = fixture["data_dir"] / "logs" / "launch.log"
-    launch_text = launch_log.read_text(encoding="utf-8", errors="replace")
-    assert "[voicelab]" in launch_text
-    assert "exit_code=1" in launch_text
-    assert "GPU backend verification failed" in launch_text
+    user_voice = fixture["data_dir"] / "voices" / "custom_legacy" / "ref.wav"
+    user_voice.parent.mkdir(parents=True, exist_ok=True)
+    user_voice.write_bytes(b"RIFF-user-voice")
+    user_cfg = fixture["data_dir"] / "config.json"
+    user_cfg.write_text('{"tts_language": "JP"}', encoding="utf-8")
+    ckpt_file = fixture["target_dir"] / "checkpoints" / "converter" / "checkpoint.pth"
+    ckpt_size = ckpt_file.stat().st_size
 
-    retried = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-    )
-    assert retried.returncode == 0, retried.stdout + retried.stderr
-    stamp = json.loads(stale_stamp.read_text(encoding="utf-8"))
-    assert stamp["ready"] is True
-    assert stamp["gpu_backend"] == "cuda"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_voicelab_gpu_mode_without_gpu_fails_before_torch_install(
-    tmp_path: Path,
-) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(tmp_path, state=_cpu_state())
     result = _run_voicelab_script(
         shell,
         fixture,
         tmp_path,
         device_mode="gpu",
-        hardware=[
-            {
-                "Name": "OrayIddDriver Device",
-                "PNPDeviceID": "ROOT\\DISPLAY\\0000",
-            }
-        ],
+        hardware=_nvidia_hardware(),
+        extra_env={"OPENVTS_PIP_INDEX": "https://127.0.0.1:9/unreachable/simple"},
     )
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "no supported NVIDIA CUDA or AMD ROCm GPU was detected" in result.stdout
-    assert not (fixture["target_dir"] / ".voicelab_ready.json").exists()
-    events = _read_jsonl(fixture["pip_log"])
-    assert not any("torch" in " ".join(e["args"]).lower() for e in events), events
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_voicelab_rocm_custom_index_and_offline_reuse(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(tmp_path, state=_cpu_state())
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_amd_hardware(),
-        extra_env={
-            "OPENVTS_ROCM_ARCH": "gfx1201",
-            "OPENVTS_ROCM_INDEX": "https://custom.example/rocm/simple/",
-        },
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    stamp = json.loads(
-        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
-    )
-    assert stamp["gpu_backend"] == "rocm"
-    assert stamp["gpu_available"] is True
-    events = _read_jsonl(fixture["pip_log"])
-    rocm_events = [e for e in events if "--index-url" in e["args"]]
-    assert any("custom.example" in " ".join(e["args"]) for e in rocm_events)
-    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
-    assert state["backend"] == "rocm"
-
-    fixture["pip_log"].unlink(missing_ok=True)
-    reused = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_amd_hardware(),
-        extra_env={
-            "OPENVTS_ROCM_ARCH": "gfx1201",
-            "OVTS_TEST_PIP_FAIL_TORCH": "1",
-        },
-    )
-    assert reused.returncode == 0, reused.stdout + reused.stderr
-    assert "Keeping existing GPU PyTorch" in reused.stdout
-    reuse_events = _read_jsonl(fixture["pip_log"])
-    assert not any(_pip_requests_torch(e["args"]) for e in reuse_events), reuse_events
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_voicelab_low_tier_cpu_install_remains_ready(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(tmp_path, state=_cpu_state(installed=False))
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="cpu",
-        hardware=[],
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
-    assert state["backend"] == "cpu"
-    stamp = json.loads(
-        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
-    )
-    assert stamp["ready"] is True
-    assert stamp["device_mode"] == "cpu"
-    assert stamp["gpu_available"] is False
+    assert "[ERROR]" in result.stdout
+    assert "0.7.8 移除" in result.stdout
+    # Must never invoke pip or network downloads.
+    assert not fixture["pip_log"].exists()
+    # Must record failure in launch.log when DataRoot is provided.
+    launch_log = fixture["data_dir"] / "logs" / "launch.log"
+    assert launch_log.is_file()
+    launch_text = launch_log.read_text(encoding="utf-8", errors="replace")
+    assert "[voicelab]" in launch_text
+    assert "legacy_retired" in launch_text
+    assert "exit_code=1" in launch_text
+    # Must preserve all pre-existing user assets, configs, stamps, and legacy checkpoints.
+    assert stale_stamp.is_file()
+    assert ckpt_file.is_file() and ckpt_file.stat().st_size == ckpt_size
+    assert user_voice.read_bytes() == b"RIFF-user-voice"
+    assert user_cfg.read_text(encoding="utf-8") == '{"tts_language": "JP"}'
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
 @pytest.mark.parametrize("shell_name", ["powershell.exe", "pwsh"])
-def test_voicelab_checkonly_requires_ready_av_decoder_contrast(
+def test_bootstrap_voicelab_checkonly_retired_json_and_offline_safe(
     shell_name: str,
     tmp_path: Path,
 ) -> None:
@@ -1259,228 +909,42 @@ def test_voicelab_checkonly_requires_ready_av_decoder_contrast(
         tmp_path,
         state={**_cpu_state(), "av_installed": True, "av_version": "12.3.0"},
     )
-    cases = [
-        (
-            "missing",
-            {"av_installed": False, "av_version": "", "av_broken": False},
-            "",
-            "No module named 'av'",
-        ),
-        (
-            "old",
-            {"av_installed": True, "av_version": "11.9.0", "av_broken": False},
-            "11.9.0",
-            "12.0.0",
-        ),
-        (
-            "broken",
-            {"av_installed": True, "av_version": "12.3.0", "av_broken": True},
-            "",
-            "PyAV native decoder failed",
-        ),
-        (
-            "ready",
-            {"av_installed": True, "av_version": "12.3.0", "av_broken": False},
-            "12.3.0",
-            "",
-        ),
-    ]
-    for name, updates, expect_version, expect_error in cases:
-        _write_voicelab_state(fixture, **updates)
-        result = _run_voicelab_check(
-            shell,
-            fixture,
-            extra_env={"OPENVTS_PIP_INDEX": "https://127.0.0.1:9/unreachable/simple"},
-        )
-        assert result.returncode == 0, f"{name}: {result.stderr or result.stdout}"
-        assert result.stderr == "", f"{name}: {result.stderr}"
-        payload = json.loads(result.stdout)
-        expect_ready = name == "ready"
-        assert payload["av_ready"] is expect_ready, name
-        assert payload["deps_ready"] is expect_ready, name
-        assert payload["ready"] is expect_ready, name
-        assert payload["av_version"] == expect_version, name
-        if expect_error:
-            assert expect_error in payload["av_error"], (name, payload["av_error"])
-        else:
-            assert payload["av_error"] == "", name
+    result = _run_voicelab_check(
+        shell,
+        fixture,
+        extra_env={"OPENVTS_PIP_INDEX": "https://127.0.0.1:9/unreachable/simple"},
+    )
+    assert result.returncode == 1, result.stderr or result.stdout
+    assert result.stderr == "", result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ready"] is False
+    assert payload["removed"] is True
+    assert payload["checkpoints_ready"] is False
+    assert "0.7.8 移除" in payload["summary_zh"]
     assert not fixture["pip_log"].exists()
     assert not (fixture["target_dir"] / "install.log").exists()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_voicelab_repair_installs_skipped_av_from_custom_source(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(
-        tmp_path,
-        state={
-            **_cpu_state(),
-            "av_installed": False,
-            "av_version": "",
-            "av_skip_batch": True,
-        },
-    )
-
-    before = _run_voicelab_check(shell, fixture)
-    assert before.returncode == 0, before.stderr or before.stdout
-    before_payload = json.loads(before.stdout)
-    assert before_payload["av_ready"] is False
-    assert before_payload["deps_ready"] is False
-    assert before_payload["ready"] is False
-
-    custom_index = "https://custom.example/simple/"
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="cpu",
-        hardware=[],
-        extra_env={"OPENVTS_PIP_INDEX": custom_index},
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "PyAV M4A decoder is not ready" in result.stdout
-    assert f"Installing PyAV M4A decoder via {custom_index}" in result.stdout
-
-    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
-    assert state["av_installed"] is True
-    assert state["av_version"] == "12.3.0"
-    assert state["av_broken"] is False
-    events = _read_jsonl(fixture["pip_log"])
-    assert any(
-        "av>=12.0.0" in event["args"] and "numpy==1.26.4" in event["args"]
-        for event in events
-    )
-    dedicated = _dedicated_av_pip_events(events)
-    assert len(dedicated) == 1, dedicated
-    assert custom_index in dedicated[0]["args"], dedicated[0]["args"]
-    assert "--force-reinstall" not in dedicated[0]["args"]
-
-    stamp = json.loads(
-        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
-    )
-    assert stamp["ready"] is True
-    assert stamp["av_ready"] is True
-    assert stamp["av_version"] == "12.3.0"
-
-    after = _run_voicelab_check(shell, fixture)
-    assert after.returncode == 0, after.stderr or after.stdout
-    after_payload = json.loads(after.stdout)
-    assert after_payload["av_ready"] is True
-    assert after_payload["deps_ready"] is True
-    assert after_payload["ready"] is True
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_voicelab_repair_force_reinstalls_satisfied_but_broken_av(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(
-        tmp_path,
-        state={
-            **_cpu_state(),
-            "av_installed": True,
-            "av_version": "12.3.0",
-            "av_broken": True,
-        },
-    )
-
-    before = _run_voicelab_check(shell, fixture)
-    assert before.returncode == 0, before.stderr or before.stdout
-    before_payload = json.loads(before.stdout)
-    assert before_payload["av_ready"] is False
-    assert before_payload["deps_ready"] is False
-    assert "PyAV native decoder failed" in before_payload["av_error"]
-
-    custom_index = "https://custom.example/simple/"
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="cpu",
-        hardware=[],
-        extra_env={"OPENVTS_PIP_INDEX": custom_index},
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "forcing reinstall of av>=12.0.0" in result.stdout
-
-    state = json.loads(fixture["state_path"].read_text(encoding="utf-8"))
-    assert state["av_installed"] is True
-    assert state["av_version"] == "12.3.0"
-    assert state["av_broken"] is False
-    events = _read_jsonl(fixture["pip_log"])
-    dedicated = _dedicated_av_pip_events(events)
-    assert len(dedicated) == 2, dedicated
-    assert "--force-reinstall" not in dedicated[0]["args"]
-    force_event = dedicated[1]
-    assert "--force-reinstall" in force_event["args"]
-    assert "--no-deps" in force_event["args"]
-    assert "av>=12.0.0" in force_event["args"]
-    assert custom_index in force_event["args"], force_event["args"]
-    assert not any(_pip_requests_torch(event["args"]) for event in events)
-
-    stamp = json.loads(
-        (fixture["target_dir"] / ".voicelab_ready.json").read_text(encoding="utf-8")
-    )
-    assert stamp["ready"] is True
-    assert stamp["av_ready"] is True
-    assert stamp["av_version"] == "12.3.0"
-
-    after = _run_voicelab_check(shell, fixture)
-    assert after.returncode == 0, after.stderr or after.stdout
-    assert json.loads(after.stdout)["ready"] is True
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_voicelab_install_fails_without_stamp_when_av_repair_cannot_recover(
-    tmp_path: Path,
-) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_voicelab_fixture(
-        tmp_path,
-        state={
-            **_cpu_state(),
-            "av_installed": False,
-            "av_version": "",
-            "av_skip_batch": True,
-            "av_repair_noop": True,
-        },
-    )
-
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="cpu",
-        hardware=[],
-    )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "PyAV M4A decoder" in (result.stdout + result.stderr)
-    assert not (fixture["target_dir"] / ".voicelab_ready.json").exists()
-    events = _read_jsonl(fixture["pip_log"])
-    dedicated = _dedicated_av_pip_events(events)
-    assert len(dedicated) == 2, dedicated
-    assert "--force-reinstall" in dedicated[1]["args"]
-    install_log = fixture["target_dir"] / "install.log"
-    assert install_log.is_file()
-    assert "PyAV M4A decoder" in install_log.read_text(encoding="utf-8", errors="replace")
-
-
-def test_av_decoder_gate_is_scoped_to_unified_voicelab_bootstrap() -> None:
+def test_bootstrap_voicelab_retired_stub_static_contract_and_no_destructive_commands() -> None:
     import tomllib
 
-    voicelab = (SCRIPTS / "bootstrap_voicelab.ps1").read_text(encoding="utf-8-sig")
-    assert "function Get-AvDecoderStatus" in voicelab
-    assert "function Ensure-AvDecoderReady" in voicelab
-    assert "av_ready = $avReady" in voicelab
-    assert "av_ready = $true" in voicelab
+    raw = (SCRIPTS / "bootstrap_voicelab.ps1").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    voicelab = raw.decode("utf-8-sig")
+    assert "#requires -Version 5.1" in voicelab
+    assert "0.7.8 移除" in voicelab
+    assert "exit 1" in voicelab
+    for forbidden in (
+        "Remove-Item",
+        "Invoke-WebRequest",
+        "Start-BitsTransfer",
+        "pip install",
+        "Get-AvDecoderStatus",
+        "Ensure-AvDecoderReady",
+    ):
+        assert forbidden not in voicelab, forbidden
     for name in (
         "bootstrap_portable.ps1",
-        "bootstrap_qwen_tts.ps1",
         "bootstrap_cosyvoice.ps1",
     ):
         text = (SCRIPTS / name).read_text(encoding="utf-8-sig")
@@ -1489,69 +953,6 @@ def test_av_decoder_gate_is_scoped_to_unified_voicelab_bootstrap() -> None:
     data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     audio_deps = [str(dep).lower() for dep in data["project"]["optional-dependencies"]["audio"]]
     assert not any(dep.startswith("av") or "pyav" in dep for dep in audio_deps)
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell bootstrap fixture only")
-def test_bootstrap_qwen_existing_cpu_to_cuda_and_offline_reuse(tmp_path: Path) -> None:
-    shell = _find_shell("powershell.exe")
-    if not shell:
-        pytest.skip("powershell.exe unavailable")
-    fixture = _prepare_qwen_fixture(tmp_path, state=_cpu_state())
-    system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
-    minimal_path = os.pathsep.join(
-        [str(Path(system_root) / "System32"), system_root]
-    )
-    base_env = {
-        "PYTHONPATH": str(fixture["stubs"]),
-        "PATH": minimal_path,
-    }
-    failed = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-        extra_env={**base_env, "OVTS_TEST_PIP_TORCH_MODE": "noop"},
-    )
-    assert failed.returncode == 1, failed.stdout + failed.stderr
-    assert "Failed installing torch + torchaudio" in failed.stdout
-    stamp_path = fixture["target_dir"] / "qwen_tts_venv" / ".qwen_tts_ready.json"
-    assert not stamp_path.exists()
-    result = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-        extra_env=base_env,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-    assert stamp["ready"] is True
-    assert stamp["gpu_backend"] == "cuda"
-    assert stamp["torch_version"] == "2.6.0+cu124"
-    events = _read_jsonl(fixture["pip_log"])
-    assert any(
-        "--force-reinstall" in e["args"] and _pip_requests_torch(e["args"])
-        for e in events
-    )
-    constrained = [e for e in events if e["constraint_content"]]
-    assert constrained
-    assert "torch==2.6.0+cu124" in constrained[-1]["constraint_content"]
-    assert list((fixture["data_dir"] / "temp").glob("qwen-torch-constraints-*.txt")) == []
-
-    fixture["pip_log"].unlink(missing_ok=True)
-    reused = _run_voicelab_script(
-        shell,
-        fixture,
-        tmp_path,
-        device_mode="gpu",
-        hardware=_nvidia_hardware(),
-        extra_env={**base_env, "OVTS_TEST_PIP_FAIL_TORCH": "1"},
-    )
-    assert reused.returncode == 0, reused.stdout + reused.stderr
-    reuse_events = _read_jsonl(fixture["pip_log"])
-    assert not any(_pip_requests_torch(e["args"]) for e in reuse_events), reuse_events
 
 
 _REAL_REQUIRES_DIST: dict[tuple[str, str], tuple[str, ...]] = {
@@ -1593,13 +994,10 @@ def _extract_pins(text: str) -> dict[str, str]:
     return pins
 
 
-def test_voice_bootstrap_pins_match_real_protobuf_google_metadata() -> None:
+def test_bootstrap_cosyvoice_pins_match_real_protobuf_google_metadata() -> None:
     from packaging.requirements import Requirement
     from packaging.version import Version
 
-    voicelab = _extract_pins(
-        (SCRIPTS / "bootstrap_voicelab.ps1").read_text(encoding="utf-8-sig")
-    )
     cosy = _extract_pins(
         (SCRIPTS / "bootstrap_cosyvoice.ps1").read_text(encoding="utf-8-sig")
     )
@@ -1609,10 +1007,7 @@ def test_voice_bootstrap_pins_match_real_protobuf_google_metadata() -> None:
         "google-api-core",
         "proto-plus",
     }
-    assert set(voicelab) == expected_names
     assert set(cosy) == expected_names
-    for name in expected_names:
-        assert Requirement(cosy[name]).specifier == Requirement(voicelab[name]).specifier
 
     selected = {
         "protobuf": Version("4.25.9"),
@@ -1621,14 +1016,14 @@ def test_voice_bootstrap_pins_match_real_protobuf_google_metadata() -> None:
         "proto-plus": Version("1.28.2"),
     }
     for name, version in selected.items():
-        assert Requirement(voicelab[name]).specifier.contains(
+        assert Requirement(cosy[name]).specifier.contains(
             version, prereleases=True
         ), name
     for (name, version_str), requires in _REAL_REQUIRES_DIST.items():
         version = Version(version_str)
         if name in selected:
             if version == selected[name]:
-                assert Requirement(voicelab[name]).specifier.contains(
+                assert Requirement(cosy[name]).specifier.contains(
                     version, prereleases=True
                 )
             else:
@@ -1654,18 +1049,16 @@ def test_high_tier_readiness_and_worker_require_real_gpu() -> None:
         tts_qwen_venv_dir="",
     )
     fake_status = {
-        "ready": True,
+        "ready": False,
         "gpu_available": False,
-        "cosyvoice_ready": True,
+        "cosyvoice_ready": False,
     }
     original = model_downloader.voicelab_runtime_status
-    settings_original = settings_dialog.voicelab_runtime_status
-    model_downloader.voicelab_runtime_status = lambda _rt: fake_status  # type: ignore[assignment]
-    settings_dialog.voicelab_runtime_status = lambda _rt: fake_status  # type: ignore[assignment]
+    model_downloader.voicelab_runtime_status = lambda _rt, **_kw: fake_status  # type: ignore[assignment]
     try:
         ready, reason = preflight_panel.tts_tier_runtime_ready("high", cfg)
         assert ready is False
-        assert "显卡" in reason
+        assert "CosyVoice3" in reason
         fake_dialog = SimpleNamespace(
             _config=SimpleNamespace(
                 audio=SimpleNamespace(tts_runtime_dir="unused", tts_qwen_venv_dir="")
@@ -1675,10 +1068,9 @@ def test_high_tier_readiness_and_worker_require_real_gpu() -> None:
             fake_dialog, "high"
         )
         assert ready_dialog is False
-        assert "显卡" in reason_dialog
+        assert "CosyVoice3" in reason_dialog
     finally:
         model_downloader.voicelab_runtime_status = original  # type: ignore[assignment]
-        settings_dialog.voicelab_runtime_status = settings_original  # type: ignore[assignment]
 
     worker = VoiceEngineInstallWorker(
         runtime_dir="unused",
@@ -1693,8 +1085,13 @@ def test_high_tier_readiness_and_worker_require_real_gpu() -> None:
         last_error="",
     )
     assert ok is False
-    assert "GPU" in msg or "显卡" in msg
+    assert "CosyVoice3" in msg
 
+    fake_medium_status = {
+        "ready": True,
+        "gpu_available": False,
+        "cosyvoice_ready": False,
+    }
     worker_medium = VoiceEngineInstallWorker(
         runtime_dir="unused",
         python_exe=sys.executable,
@@ -1703,7 +1100,7 @@ def test_high_tier_readiness_and_worker_require_real_gpu() -> None:
     )
     ok_medium, _ = worker_medium._evaluate_result(
         code=0,
-        status=fake_status,
+        status=fake_medium_status,
         recent_lines=[],
         last_error="",
     )
@@ -1717,7 +1114,7 @@ def test_high_tier_readiness_and_worker_require_real_gpu() -> None:
     )
     ok_low, _ = worker_low._evaluate_result(
         code=0,
-        status=fake_status,
+        status=fake_medium_status,
         recent_lines=[],
         last_error="",
     )

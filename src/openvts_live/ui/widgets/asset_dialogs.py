@@ -687,6 +687,10 @@ class VoiceMixerPanel(QWidget):
         self._synthesizer_provider = synthesizer_provider
         self._hardware_report = hardware_report
         self._tracks: list[VoiceTrack] = []
+        self._target_vocal_register: Any = None
+        self._frozen_profiles: dict[str, dict[str, Any]] = {}
+        self._engine_vector_profiles: dict[str, dict[str, Any]] = {}
+        self._icl_anchor: dict[str, Any] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -757,9 +761,13 @@ class VoiceMixerPanel(QWidget):
                 name="新声线",
                 is_builtin=False,
                 gender=VoiceGender.FEMALE,
+                target_vocal_register=self._target_vocal_register,
                 tracks=self.tracks(),
+                frozen_profiles=dict(self._frozen_profiles),
+                engine_vector_profiles=dict(self._engine_vector_profiles),
+                icl_anchor=dict(self._icl_anchor) if isinstance(self._icl_anchor, dict) else None,
             )
-            if self._tracks
+            if self._tracks or self._target_vocal_register is not None or self._icl_anchor
             else None
         )
         dialog = _DraftVoiceMixerDialog(
@@ -779,6 +787,17 @@ class VoiceMixerPanel(QWidget):
 
     def _apply_saved_pack(self, pack: VoicePack | None) -> None:
         if pack is not None:
+            self._target_vocal_register = getattr(pack, "target_vocal_register", None)
+            self._frozen_profiles = {
+                str(k): dict(v) for k, v in (pack.frozen_profiles or {}).items()
+            }
+            self._engine_vector_profiles = {
+                str(k): dict(v)
+                for k, v in (getattr(pack, "engine_vector_profiles", None) or {}).items()
+            }
+            self._icl_anchor = (
+                dict(pack.icl_anchor) if isinstance(pack.icl_anchor, dict) else None
+            )
             self.set_tracks(pack.tracks)
 
     def _on_configure(self) -> None:
@@ -801,6 +820,11 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
     ) -> None:
         self.repo = repo
         self.created_voice: VoicePack | None = None
+        self._imported_portable_assets: Any = None
+        self._imported_frozen_profiles: dict[str, Any] = {}
+        self._imported_engine_vector_profiles: dict[str, dict[str, Any]] = {}
+        self._imported_target_vocal_register: Any = None
+        self._imported_icl_anchor: dict[str, Any] | None = None
         super().__init__(parent, skip_choice=skip_choice)
         self.mixer_panel = VoiceMixerPanel(
             repo,
@@ -833,6 +857,23 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
         pack = bundle["pack"]
         self._imported_portable_assets = bundle.get("assets")
         self._imported_frozen_profiles = dict(pack.frozen_profiles or {})
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        self._imported_engine_vector_profiles = sanitize_engine_vector_profiles(
+            getattr(pack, "engine_vector_profiles", None)
+        )
+        self._imported_target_vocal_register = getattr(pack, "target_vocal_register", None)
+        self._imported_icl_anchor = (
+            dict(pack.icl_anchor) if isinstance(pack.icl_anchor, dict) else None
+        )
+        self.mixer_panel._target_vocal_register = self._imported_target_vocal_register
+        self.mixer_panel._frozen_profiles = dict(self._imported_frozen_profiles)
+        self.mixer_panel._engine_vector_profiles = dict(self._imported_engine_vector_profiles)
+        self.mixer_panel._icl_anchor = (
+            dict(self._imported_icl_anchor)
+            if isinstance(self._imported_icl_anchor, dict)
+            else None
+        )
         self.name_edit.setText(pack.name)
         self.gender_combo.setCurrentText(voice_gender_option(pack.gender))
         active_tracks = [
@@ -854,17 +895,39 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
         payload = self.get_payload()
         tracks = self.mixer_panel.tracks()
         frozen_profiles = (
-            dict(getattr(self, "_imported_frozen_profiles", {}) or {})
+            dict(getattr(self.mixer_panel, "_frozen_profiles", {}) or {})
+            or dict(getattr(self, "_imported_frozen_profiles", {}) or {})
             if has_declared_file_tracks(tracks)
             else {}
         )
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        raw_vectors = (
+            getattr(self.mixer_panel, "_engine_vector_profiles", None)
+            or getattr(self, "_imported_engine_vector_profiles", None)
+            or {}
+        )
+        engine_vectors = sanitize_engine_vector_profiles(raw_vectors)
+        panel_reg = getattr(self.mixer_panel, "_target_vocal_register", None)
+        target_reg = (
+            panel_reg
+            if panel_reg is not None
+            else getattr(self, "_imported_target_vocal_register", None)
+        )
+        raw_anchor = getattr(self.mixer_panel, "_icl_anchor", None) or getattr(
+            self, "_imported_icl_anchor", None
+        )
+        icl_anchor = dict(raw_anchor) if isinstance(raw_anchor, dict) else None
         return VoicePack(
             id=self.repo.generate_id("voice"),
             name=payload["name"].strip(),
             is_builtin=False,
             gender=voice_gender_from_label(payload["gender"]),
+            target_vocal_register=target_reg,
             tracks=tracks,
             frozen_profiles=frozen_profiles,
+            engine_vector_profiles=engine_vectors,
+            icl_anchor=icl_anchor,
         )
 
     def accept(self) -> None:
@@ -986,10 +1049,11 @@ class VoiceEditDialog(VoiceMixerDialog):
         if has_assets and self.isVisible():
             include_assets = ask_confirm(
                 self,
-                "导出包含可复用原音与声线特征",
+                "导出包含可复用原音与声线资产",
                 (
-                    "完整导出会包含原始参考录音、有效参考音频与已固化的 Qwen 特征，"
-                    "请仅分享给信任对象。选择「仅导出配置」可只分享配比与参数。"
+                    "完整导出会包含原始参考录音、有效参考音频与历史兼容的声线特征文件（如有），"
+                    "超高档 IndexTTS 2.5 直接使用参考音频克隆无需固化特征。请仅分享给信任对象；"
+                    "选择「仅导出配置」可只分享配比与参数。"
                 ),
                 confirm_text="完整导出（含原音）",
                 cancel_text="仅导出配置",
@@ -2027,10 +2091,11 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
         ):
             include_voice_assets = ask_confirm(
                 self,
-                "预设导出包含可复用原音与声线特征",
+                "预设导出包含可复用原音与声线资产",
                 (
-                    "完整导出会包含所引用声线的原始参考录音、有效参考音频与已固化的 Qwen 特征，"
-                    "可在新设备上直接恢复和重新调整。请仅分享给信任对象。"
+                    "完整导出会包含所引用声线的原始参考录音、有效参考音频与历史兼容的声线特征文件（如有），"
+                    "超高档 IndexTTS 2.5 直接使用参考音频克隆无需固化特征；可在新设备上直接恢复和重新调整。"
+                    "请仅分享给信任对象。"
                 ),
                 confirm_text="完整导出（含原音）",
                 cancel_text="仅导出配置",

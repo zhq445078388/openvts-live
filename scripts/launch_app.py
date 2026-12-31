@@ -110,7 +110,7 @@ INSTANCE_LOCK_REL = Path("runtime") / "instance.json"
 INSTANCE_MARKER = "openvts-live"
 LOG_DISPLAY_PATH = r"data\logs\launch.log"
 
-RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku")
+RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku", "moss-nano")
 EDITABLE_SPEC = ".[" + ",".join(RUNTIME_EXTRAS) + "]"
 REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "openvts_live",
@@ -122,12 +122,26 @@ REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "httpx",
     "websockets",
     "mcp",
+    "mcp.server.mcpserver",
     "numpy",
     "sounddevice",
     "sherpa_onnx",
     "soundfile",
     "aiohttp",
+    "onnxruntime",
+    "sentencepiece",
+    "openvts_live.mcp_server.server",
+    "openvts_live.cli",
 )
+MCP_MIN_MAJOR_VERSION = 2
+_MCP_GATE_MODULES: frozenset[str] = frozenset(
+    {"mcp", "mcp.server.mcpserver", "openvts_live.mcp_server.server"}
+)
+_REQUIRED_ENTRY_ATTRS: dict[str, tuple[str, ...]] = {
+    "mcp.server.mcpserver": ("MCPServer",),
+    "openvts_live.mcp_server.server": ("create_mcp_server",),
+    "openvts_live.cli": ("run_doctor",),
+}
 
 CN_PYPI_MIRRORS: tuple[str, ...] = (
     "https://pypi.tuna.tsinghua.edu.cn/simple",
@@ -247,6 +261,7 @@ _STORAGE_REDIRECT_KEYS: tuple[str, ...] = (
     "PIP_ROOT",
     "PIP_BUILD_TRACKER",
     "PYTHONHOME",
+    "PYTHONPATH",
 )
 _ACTIVE_STORAGE_DATA_DIR: Path | None = None
 
@@ -292,6 +307,7 @@ def _storage_paths_for_data_dir(data_dir: str | Path) -> dict[str, Path]:
         "python_user_base": runtime / "python-user",
         "pip_config_file": cache / "pip" / "pip.ini",
         "tts_runtime_dir": tts_runtime,
+        "voice_deps_dir": tts_runtime / "deps",
         "hf_home": hf_home,
         "hf_hub_cache": hf_home / "hub",
         "nltk_data_dir": tts_runtime / "nltk_data",
@@ -302,6 +318,37 @@ def _storage_paths_for_data_dir(data_dir: str | Path) -> dict[str, Path]:
         "state_path": runtime / "storage_migration.json",
         "lock_path": runtime / "storage_migration.lock",
     }
+
+
+def _minimal_system_path() -> str:
+    """Return a minimal OS system PATH free of external/dev Python directories."""
+    entries: list[str] = []
+    if os.name == "nt":
+        sys_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+        prog_files = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        entries.extend(
+            (
+                os.path.join(sys_root, "System32"),
+                sys_root,
+                os.path.join(sys_root, "System32", "Wbem"),
+                os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0"),
+            )
+        )
+        nvsmi_dir = os.path.join(prog_files, "NVIDIA Corporation", "NVSMI")
+        if os.path.isdir(nvsmi_dir):
+            entries.append(nvsmi_dir)
+    else:
+        entries.extend(("/usr/bin", "/bin"))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in entries:
+        if not item:
+            continue
+        key = os.path.normcase(item)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return os.pathsep.join(deduped)
 
 
 def _storage_env_overrides(data_dir: str | Path) -> dict[str, str]:
@@ -338,8 +385,11 @@ def _storage_env_overrides(data_dir: str | Path) -> dict[str, str]:
         "TRITON_CACHE_DIR": str(paths["triton_cache_dir"]),
         "TORCHINDUCTOR_CACHE_DIR": str(paths["torchinductor_cache_dir"]),
         "PYTHONUSERBASE": str(paths["python_user_base"]),
+        "PYTHONNOUSERSITE": "1",
         "NLTK_DATA": str(paths["nltk_data_dir"]),
         "VOICELAB_CACHE_DIR": str(paths["tts_runtime_dir"] / ".cache"),
+        "OPENVTS_VOICE_DEPS_DIR": str(paths["voice_deps_dir"]),
+        "PATH": _minimal_system_path(),
     }
 
 
@@ -360,6 +410,7 @@ def prepare_storage_layout(
         paths["uv_tool_bin_dir"],
         paths["python_user_base"],
         paths["tts_runtime_dir"],
+        paths["voice_deps_dir"],
         paths["hf_home"],
         paths["hf_hub_cache"],
         paths["nltk_data_dir"],
@@ -1473,6 +1524,59 @@ def _refresh_site_packages_paths() -> None:
             site.addsitedir(str(site_packages))
 
 
+def _installed_dist_version(dist_name: str) -> str | None:
+    """Read distribution version from staged site-packages (packaged) or active env."""
+    import importlib.metadata
+
+    normalized = dist_name.replace("_", "-").lower()
+    try:
+        if IS_PACKAGED:
+            site_root = _packaged_site_packages()
+            if not site_root.is_dir():
+                return None
+            for dist in importlib.metadata.distributions(path=[str(site_root)]):
+                name = str(dist.metadata.get("Name") or "").replace("_", "-").lower()
+                if name == normalized:
+                    return str(dist.version)
+            return None
+        return str(importlib.metadata.version(dist_name))
+    except Exception:
+        return None
+
+
+def incompatible_runtime_dependencies(
+    modules: Iterable[str] = REQUIRED_RUNTIME_MODULES,
+) -> list[str]:
+    """Return human-readable incompatibility errors for version-gated runtime deps.
+
+    Does not check optional TTS/STT model files; missing models are never reported
+    as dependency incompatibilities.
+    """
+    mod_set = set(modules)
+    if not (mod_set & _MCP_GATE_MODULES):
+        return []
+    _refresh_site_packages_paths()
+    importlib.invalidate_caches()
+    issues: list[str] = []
+    mcp_version = _installed_dist_version("mcp")
+    if mcp_version is None:
+        issues.append(
+            f"mcp 未安装或元数据缺失（需要 >={MCP_MIN_MAJOR_VERSION}.0，与模型文件缺失无关）"
+        )
+    else:
+        match = re.match(r"^(\d+)", mcp_version.strip())
+        if match is None:
+            issues.append(
+                f"mcp 版本无法解析：{mcp_version!r}（需要 >={MCP_MIN_MAJOR_VERSION}.0）"
+            )
+        elif int(match.group(1)) < MCP_MIN_MAJOR_VERSION:
+            issues.append(
+                f"mcp=={mcp_version} 不兼容（需要 >={MCP_MIN_MAJOR_VERSION}.0，"
+                "提供 mcp.server.mcpserver.MCPServer；与模型文件缺失无关）"
+            )
+    return issues
+
+
 def missing_required_modules(modules: Iterable[str] = REQUIRED_RUNTIME_MODULES) -> list[str]:
     ensure_src_on_path()
     _refresh_site_packages_paths()
@@ -1492,16 +1596,22 @@ def verify_required_imports(modules: Iterable[str] = REQUIRED_RUNTIME_MODULES) -
     ensure_src_on_path()
     _refresh_site_packages_paths()
     importlib.invalidate_caches()
+    mod_list = list(modules)
     failed: list[str] = []
-    for name in modules:
+    for name in mod_list:
         sink_out = io.StringIO()
         sink_err = io.StringIO()
         try:
             with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
-                importlib.import_module(name)
+                imported = importlib.import_module(name)
         except Exception:
             failed.append(name)
-    return failed
+            continue
+        for attr in _REQUIRED_ENTRY_ATTRS.get(name, ()):
+            if not hasattr(imported, attr):
+                failed.append(f"{name}.{attr}")
+    failed.extend(incompatible_runtime_dependencies(mod_list))
+    return _dedupe(failed)
 
 
 def compute_env_stamp(
@@ -1561,7 +1671,173 @@ def is_env_maintenance_needed(
     if sorted(normalize_extras(stamp.get("extras"))) != sorted(current["extras"]):
         return True
     checker = module_checker or missing_required_modules
-    return bool(checker(required_modules))
+    if checker(required_modules):
+        return True
+    if module_checker is None and incompatible_runtime_dependencies(required_modules):
+        return True
+    return False
+
+
+_MODULE_TO_DIST_MAP: dict[str, str] = {
+    "yaml": "pyyaml",
+    "PIL": "pillow",
+    "cv2": "opencv-python",
+    "bs4": "beautifulsoup4",
+    "dotenv": "python-dotenv",
+    "sklearn": "scikit-learn",
+    "dateutil": "python-dateutil",
+    "win32api": "pywin32",
+    "win32con": "pywin32",
+    "win32gui": "pywin32",
+    "win32com": "pywin32",
+    "PySide6": "pyside6",
+    "faster_whisper": "faster-whisper",
+    "edge_tts": "edge-tts",
+}
+
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$")
+_SPEC_CLAUSE_RE = re.compile(r"^\s*(===|==|~=|!=|>=|<=|>|<)\s*([^,\s]+)\s*$")
+
+
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.+]+", "-", name.strip()).lower()
+
+
+def _parse_requirement_spec(spec: str) -> tuple[str, str, str] | None:
+    raw = str(spec or "").strip()
+    if not raw:
+        return None
+    req_part, marker_part = (raw.split(";", 1) + [""])[:2]
+    match = _REQ_NAME_RE.match(req_part.strip())
+    if match is None:
+        return None
+    dist_name = _normalize_dist_name(match.group(1))
+    specifier = match.group(2).strip()
+    return dist_name, specifier, marker_part.strip()
+
+
+def _marker_matches_current_env(marker: str) -> bool:
+    text = marker.strip()
+    if not text:
+        return True
+    with contextlib.suppress(Exception):
+        from packaging.markers import Marker
+
+        return bool(Marker(text).evaluate())
+    lower = text.lower().replace('"', "'")
+    if "sys_platform == 'win32'" in lower or "os_name == 'nt'" in lower:
+        return sys.platform == "win32"
+    if "sys_platform != 'win32'" in lower or "os_name != 'nt'" in lower:
+        return sys.platform != "win32"
+    if "sys_platform == 'darwin'" in lower:
+        return sys.platform == "darwin"
+    if "sys_platform == 'linux'" in lower:
+        return sys.platform.startswith("linux")
+    return True
+
+
+def _parse_simple_version_tuple(version_str: str) -> tuple[int, ...] | None:
+    match = re.match(r"^\s*(\d+(?:\.\d+)*)", str(version_str or ""))
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def _version_satisfies_spec(installed_version: str, specifier: str) -> bool:
+    spec_text = specifier.strip()
+    if not spec_text:
+        return True
+    with contextlib.suppress(Exception):
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        return bool(SpecifierSet(spec_text).contains(Version(installed_version), prereleases=True))
+    inst_tuple = _parse_simple_version_tuple(installed_version)
+    if inst_tuple is None:
+        return False
+    for raw_clause in spec_text.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        match = _SPEC_CLAUSE_RE.match(clause)
+        if match is None:
+            return False
+        op, target_raw = match.group(1), match.group(2)
+        if target_raw.endswith(".*"):
+            target_prefix = _parse_simple_version_tuple(target_raw[:-2])
+            if target_prefix is None:
+                return False
+            inst_prefix = inst_tuple[: len(target_prefix)]
+            if op in {"==", "==="} and inst_prefix != target_prefix:
+                return False
+            if op == "!=" and inst_prefix == target_prefix:
+                return False
+            continue
+        target_tuple = _parse_simple_version_tuple(target_raw)
+        if target_tuple is None:
+            return False
+        max_len = max(len(inst_tuple), len(target_tuple))
+        a = inst_tuple + (0,) * (max_len - len(inst_tuple))
+        b = target_tuple + (0,) * (max_len - len(target_tuple))
+        if op == ">=" and not (a >= b):
+            return False
+        if op == "<=" and not (a <= b):
+            return False
+        if op == ">" and not (a > b):
+            return False
+        if op == "<" and not (a < b):
+            return False
+        if op in {"==", "==="} and not (a == b):
+            return False
+        if op == "!=" and not (a != b):
+            return False
+        if op == "~=":
+            if not (a >= b):
+                return False
+            if len(target_tuple) >= 2:
+                upper = target_tuple[:-2] + (target_tuple[-2] + 1,)
+                upper_pad = upper + (0,) * (max_len - len(upper))
+                if not (a < upper_pad):
+                    return False
+    return True
+
+
+def filter_unsatisfied_dependency_specs(
+    specs: Iterable[str],
+    *,
+    dist_version_fn: Callable[[str], str | None] | None = None,
+    broken_modules: Iterable[str] = (),
+) -> list[str]:
+    """Return only dependency specs that are missing, broken, or fail version constraints."""
+    lookup = dist_version_fn or _installed_dist_version
+    broken_dists: set[str] = set()
+    for item in broken_modules:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        head = re.split(r"[\s=<>!~]", text, maxsplit=1)[0].strip()
+        top = head.split(".", 1)[0].strip()
+        if top:
+            broken_dists.add(_normalize_dist_name(top))
+            mapped = _MODULE_TO_DIST_MAP.get(top)
+            if mapped:
+                broken_dists.add(_normalize_dist_name(mapped))
+    unsatisfied: list[str] = []
+    for spec in specs:
+        parsed = _parse_requirement_spec(spec)
+        if parsed is None:
+            unsatisfied.append(spec)
+            continue
+        dist_name, specifier_str, marker_str = parsed
+        if marker_str and not _marker_matches_current_env(marker_str):
+            continue
+        if dist_name in broken_dists:
+            unsatisfied.append(spec)
+            continue
+        installed = lookup(dist_name)
+        if installed is None or not _version_satisfies_spec(installed, specifier_str):
+            unsatisfied.append(spec)
+    return _dedupe(unsatisfied)
 
 
 def build_pip_install_command(
@@ -1570,15 +1846,35 @@ def build_pip_install_command(
     python_executable: str | Path | None = None,
     extras: str | Iterable[str] = RUNTIME_EXTRAS,
     pyproject_path: str | Path | None = None,
+    requirements: Iterable[str] | None = None,
 ) -> list[str]:
     extras_list = normalize_extras(extras)
     if "dev" in extras_list:
         raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
     python = str(python_executable or sys.executable)
     pip_cache_dir = str(_storage_paths_for_data_dir(_active_storage_data_dir())["pip_cache_dir"])
+    if requirements is not None:
+        req_list = _dedupe(str(item).strip() for item in requirements if str(item).strip())
+        if not req_list:
+            raise ValueError("没有需要安装的运行依赖。")
+        return [
+            python,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--progress-bar",
+            "off",
+            "--index-url",
+            str(index_url),
+            "--cache-dir",
+            pip_cache_dir,
+            *req_list,
+        ]
     if IS_PACKAGED:
-        requirements = load_dependency_specs(pyproject_path or PYPROJECT_PATH, extras_list)
-        if not requirements:
+        packaged_reqs = load_dependency_specs(pyproject_path or PYPROJECT_PATH, extras_list)
+        if not packaged_reqs:
             raise ValueError("无法从打包配置中读取运行依赖清单。")
         return [
             python,
@@ -1593,7 +1889,7 @@ def build_pip_install_command(
             str(index_url),
             "--cache-dir",
             pip_cache_dir,
-            *requirements,
+            *packaged_reqs,
         ]
     spec = ".[" + ",".join(extras_list) + "]"
     return [
@@ -1960,8 +2256,10 @@ def run_pip_install_with_fallback(
     required_modules: Iterable[str] | None = None,
     verify_fn: Callable[[], list[str]] | None = None,
     python_version: str | None = None,
+    incremental: bool = True,
+    dist_version_fn: Callable[[str], str | None] | None = None,
 ) -> tuple[bool, str]:
-    """Install runtime extras through the mirror fallback chain and write the env stamp."""
+    """Install missing/outdated runtime deps through mirror fallback and write env stamp."""
     extras_list = normalize_extras(extras)
     if "dev" in extras_list:
         raise ValueError("The 'dev' extra is not allowed for end-user runtime maintenance")
@@ -1984,6 +2282,34 @@ def run_pip_install_with_fallback(
         explicit_index if explicit_index is not None else os.environ.get("OPENVTS_PIP_INDEX")
     )
     pyproject_file = Path(pyproject_path) if pyproject_path is not None else PYPROJECT_PATH
+    module_list = (
+        tuple(required_modules)
+        if required_modules is not None
+        else REQUIRED_RUNTIME_MODULES
+    )
+    target_requirements: list[str] | None = None
+    if incremental and (IS_PACKAGED or dist_version_fn is not None):
+        all_specs = load_dependency_specs(pyproject_file, extras_list)
+        if all_specs:
+            pre_broken = (
+                list(verify_fn())
+                if verify_fn is not None
+                else verify_required_imports(module_list)
+            )
+            unsatisfied = filter_unsatisfied_dependency_specs(
+                all_specs,
+                dist_version_fn=dist_version_fn,
+                broken_modules=pre_broken,
+            )
+            if not unsatisfied and not pre_broken:
+                stamp_file = Path(stamp_path) if stamp_path is not None else ENV_STAMP_PATH
+                save_env_stamp(
+                    stamp_file, pyproject_file, extras_list, python_version=python_version
+                )
+                return True, "运行依赖均已满足，无需重新安装"
+            if unsatisfied:
+                target_requirements = unsatisfied
+                say(f"检测到 {len(unsatisfied)} 项缺失或需更新的依赖，仅增量安装：{', '.join(unsatisfied)}")
     indexes = select_pypi_mirrors(
         effective_mode,
         explicit_index=effective_override,
@@ -1998,6 +2324,7 @@ def run_pip_install_with_fallback(
             python_executable=python_executable,
             extras=extras_list,
             pyproject_path=pyproject_file,
+            requirements=target_requirements,
         )
         say(f"正在准备运行依赖（下载源 {position}/{len(indexes)}：{index}）...")
         try:
@@ -2049,7 +2376,10 @@ def run_pip_install_with_fallback(
         else verify_required_imports(module_list)
     )
     if missing:
-        return False, f"依赖安装后仍无法导入：{', '.join(missing)}"
+        return (
+            False,
+            f"运行依赖安装后仍不兼容或无法导入（非语音模型缺失）：{', '.join(missing)}",
+        )
 
     stamp_file = Path(stamp_path) if stamp_path is not None else ENV_STAMP_PATH
     save_env_stamp(stamp_file, pyproject_file, extras_list, python_version=python_version)
@@ -2723,6 +3053,7 @@ def _exec_isolated_storage_module(
     *,
     policy_source: str | None = None,
     policy_origin: str | None = None,
+    extra_modules: dict[str, tuple[str, str]] | None = None,
 ) -> Any:
     """Execute a stdlib-ish storage submodule without importing storage/__init__.
 
@@ -2732,11 +3063,16 @@ def _exec_isolated_storage_module(
     """
     import types
 
-    alias_names = (
+    extra_map = dict(extra_modules or {})
+    alias_names = [
         "openvts_live",
         "openvts_live.storage",
         "openvts_live.storage.storage_policy",
-    )
+    ]
+    for sub_name in extra_map:
+        fq_name = f"openvts_live.storage.{sub_name}"
+        if fq_name not in alias_names:
+            alias_names.append(fq_name)
     saved = {name: sys.modules.get(name, _MISSING_MODULE) for name in alias_names}
     private_name = f"_openvts_isolated_{module_name}"
     policy_name = "_openvts_isolated_storage_policy"
@@ -2758,6 +3094,15 @@ def _exec_isolated_storage_module(
             created_private.append(policy_name)
             sys.modules["openvts_live.storage.storage_policy"] = policy_module
             exec(compile(policy_source, policy_module.__file__, "exec"), policy_module.__dict__)
+        for sub_name, (sub_source, sub_origin) in extra_map.items():
+            sub_private = f"_openvts_isolated_{sub_name}"
+            sub_mod = types.ModuleType(sub_private)
+            sub_mod.__file__ = sub_origin or origin
+            sub_mod.__package__ = "openvts_live.storage"
+            sys.modules[sub_private] = sub_mod
+            created_private.append(sub_private)
+            sys.modules[f"openvts_live.storage.{sub_name}"] = sub_mod
+            exec(compile(sub_source, sub_mod.__file__, "exec"), sub_mod.__dict__)
         module = types.ModuleType(private_name)
         module.__file__ = origin
         module.__package__ = "openvts_live.storage"
@@ -2775,6 +3120,9 @@ def _exec_isolated_storage_module(
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = previous
+
+
+_ISOLATED_STORAGE_PRELOAD_DEPS: tuple[str, ...] = ("download_sources",)
 
 
 def _load_packaged_storage_module(module_name: str) -> Any:
@@ -2807,12 +3155,21 @@ def _load_packaged_storage_module(module_name: str) -> Any:
                     if module_name != "storage_policy" and policy_member in names
                     else None
                 )
+                extra_modules: dict[str, tuple[str, str]] = {}
+                for dep in _ISOLATED_STORAGE_PRELOAD_DEPS:
+                    dep_member = f"openvts_live/storage/{dep}.py"
+                    if module_name != dep and dep_member in names:
+                        extra_modules[dep] = (
+                            archive.read(dep_member).decode("utf-8"),
+                            f"{wheel}!/{dep_member}",
+                        )
             return _exec_isolated_storage_module(
                 module_name,
                 source,
                 f"{wheel}!/{member}",
                 policy_source=policy_source,
                 policy_origin=f"{wheel}!/{policy_member}",
+                extra_modules=extra_modules or None,
             )
         except Exception as exc:
             last_error = exc
@@ -2827,12 +3184,21 @@ def _load_packaged_storage_module(module_name: str) -> Any:
                 if module_name != "storage_policy" and policy_file.is_file()
                 else None
             )
+            extra_modules = {}
+            for dep in _ISOLATED_STORAGE_PRELOAD_DEPS:
+                dep_file = site_file.with_name(f"{dep}.py")
+                if module_name != dep and dep_file.is_file():
+                    extra_modules[dep] = (
+                        dep_file.read_text(encoding="utf-8"),
+                        str(dep_file),
+                    )
             return _exec_isolated_storage_module(
                 module_name,
                 site_file.read_text(encoding="utf-8"),
                 str(site_file),
                 policy_source=policy_source,
                 policy_origin=str(policy_file),
+                extra_modules=extra_modules or None,
             )
         except Exception as exc:
             last_error = exc
@@ -2940,6 +3306,71 @@ def load_tts_engine_mode(data_dir: str | Path) -> str:
     return "low"
 
 
+def load_tts_language(data_dir: str | Path, audio_cfg: Any = None) -> str:
+    """Read ``audio.tts_language`` from loaded audio config or config.yaml (stdlib fallback, default ZH)."""
+    if audio_cfg is not None:
+        raw_val = getattr(audio_cfg, "tts_language", None)
+        if raw_val is not None and str(raw_val).strip():
+            return str(raw_val).strip()
+    config_path = Path(data_dir) / "config.yaml"
+    if not config_path.is_file():
+        return "ZH"
+    with contextlib.suppress(Exception):
+        raw = config_path.read_text(encoding="utf-8", errors="replace")
+        in_audio = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent == 0:
+                in_audio = stripped.startswith("audio:")
+                continue
+            if in_audio:
+                match = re.match(r"^\s+tts_language\s*:\s*(.+?)\s*$", line)
+                if match:
+                    val = _extract_yaml_scalar(match.group(1)).strip()
+                    if val:
+                        return val
+    return "ZH"
+
+
+def _evaluate_voice_tier_language(data_dir: str | Path, audio_cfg: Any = None) -> dict[str, Any]:
+    """Normalize configured ``audio.tts_language`` using the engine's canonical rules."""
+    from openvts_live.tts.engine import (
+        SUPPORTED_TTS_LANGUAGES,
+        UNSUPPORTED_JP_TTS_MESSAGE,
+        is_unsupported_jp_language,
+        normalize_tts_language,
+    )
+
+    raw_lang = load_tts_language(data_dir, audio_cfg=audio_cfg)
+    try:
+        norm_lang = normalize_tts_language(raw_lang, allow_legacy_jp=True)
+    except ValueError:
+        norm_lang = str(raw_lang or "ZH").strip().upper() or "ZH"
+    jp_unsupported = bool(
+        is_unsupported_jp_language(raw_lang) or is_unsupported_jp_language(norm_lang)
+    )
+    language_supported = (not jp_unsupported) and (norm_lang in SUPPORTED_TTS_LANGUAGES)
+    if jp_unsupported:
+        lang_err = UNSUPPORTED_JP_TTS_MESSAGE
+    elif not language_supported:
+        lang_err = (
+            f"当前配置语言（{norm_lang}）暂不支持，仅支持中文（ZH）与英语（EN）。"
+            "请将输出语言切换为中文（ZH）或英语（EN）。"
+        )
+    else:
+        lang_err = ""
+    return {
+        "raw_tts_language": raw_lang,
+        "tts_language": norm_lang,
+        "language_supported": language_supported,
+        "jp_unsupported": jp_unsupported,
+        "language_error_zh": lang_err,
+    }
+
+
 def set_tts_engine_mode(data_dir: str | Path, mode: str) -> dict[str, Any]:
     """Update ``audio.tts_tier`` cleanly via AssetRepository without losing other settings."""
     normalized = str(mode or "").strip().lower()
@@ -2966,46 +3397,183 @@ def set_tts_engine_mode(data_dir: str | Path, mode: str) -> dict[str, Any]:
     }
 
 
-def build_zipvoice_status(data_dir: str | Path) -> dict[str, Any]:
-    """Build read-only status for the low-tier OpenVoice V2 + MeloTTS runtime."""
-    tts_runtime_dir, _ = resolve_model_dirs(data_dir)
-    tts_tier = load_tts_engine_mode(data_dir)
+_VOICE_TIER_META: dict[str, dict[str, Any]] = {
+    "low": {
+        "label_zh": "标准档（GPT-SoVITS v2ProPlus · CPU）",
+        "download_mb": 1100,
+        "license_notice": "GPT-SoVITS v2ProPlus 权重按需下载并强制校验 SHA-256，不随安装包再分发；仅支持中/英文语音（日语暂不开放）。",
+    },
+    "medium": {
+        "label_zh": "中档（GPT-SoVITS v2ProPlus · GPU 优先）",
+        "download_mb": 1100,
+        "license_notice": "GPT-SoVITS v2ProPlus 权重按需下载并强制校验 SHA-256，不随安装包再分发；仅支持中/英文语音（日语暂不开放）。",
+    },
+    "high": {
+        "label_zh": "高档（CosyVoice3-0.5B-2512 量化版）",
+        "download_mb": 900,
+        "license_notice": "Fun-CosyVoice3-0.5B-2512 为 Apache-2.0 许可；仅支持中/英文语音（日语暂不开放）。",
+    },
+    "xhigh": {
+        "label_zh": "超高档（IndexTTS 2.5 Q8_0）",
+        "download_mb": 3350,
+        "license_notice": "IndexTTS 2.5 需遵守 bilibili 模型使用许可协议（audio.cpp 为 Apache-2.0）；仅支持中/英文语音（日语暂不开放）。",
+    },
+}
+
+
+def _normalize_voice_tier_key(raw: str | None) -> str:
+    key = str(raw or "low").strip().lower()
+    return key if key in _VOICE_TIER_META else "low"
+
+
+def _import_voice_tier_status_module(module_name: str) -> Any:
+    """Import a voice-tier asset status module from the real package (preserving sibling/lazy imports)."""
+    if IS_PACKAGED:
+        _prefer_bundled_openvts_wheel()
+    else:
+        ensure_src_on_path()
     try:
-        downloader = _load_storage_module("model_downloader")
-        status = dict(downloader.voicelab_runtime_status(tts_runtime_dir))
+        return importlib.import_module(f"openvts_live.storage.{module_name}")
+    except Exception:
+        return _load_storage_module(module_name)
+
+
+def build_voice_tier_status(data_dir: str | Path, tier: str | None = None) -> dict[str, Any]:
+    """Build read-only status for the active supported 0.7.8 voice tier (ZH/EN only)."""
+    tts_runtime_dir, _ = resolve_model_dirs(data_dir)
+    tts_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
+    meta = _VOICE_TIER_META[tts_tier]
+    if IS_PACKAGED:
+        _prefer_bundled_openvts_wheel()
+    else:
+        ensure_src_on_path()
+    audio_cfg: Any = None
+    if (Path(data_dir) / "config.yaml").is_file():
+        with contextlib.suppress(Exception):
+            from openvts_live.storage.repository import AssetRepository
+
+            audio_cfg = AssetRepository(Path(data_dir)).load_config().audio
+    lang_info = _evaluate_voice_tier_language(data_dir, audio_cfg=audio_cfg)
+    tts_language = str(lang_info["tts_language"])
+    language_supported = bool(lang_info["language_supported"])
+    jp_unsupported = bool(lang_info["jp_unsupported"])
+    language_error_zh = str(lang_info["language_error_zh"])
+    try:
+        if tts_tier in ("low", "medium"):
+            gsv_mod = _import_voice_tier_status_module("gpt_sovits_assets")
+            opt = lambda name: getattr(audio_cfg, name, None) if audio_cfg is not None else None
+            raw_status = dict(
+                gsv_mod.gpt_sovits_runtime_status(
+                    tts_runtime_dir,
+                    model_dir=opt("tts_gpt_sovits_model_dir"),
+                    offline_dir=opt("tts_gpt_sovits_offline_dir"),
+                    code_dir=opt("tts_gpt_sovits_code_dir"),
+                    python_exe=opt("tts_gpt_sovits_python_exe"),
+                    pydeps_dir=opt("tts_gpt_sovits_pydeps_dir"),
+                    verify_sha256=False,
+                )
+            )
+        elif tts_tier == "high":
+            cv3_mod = _import_voice_tier_status_module("cosyvoice3_assets")
+            raw_status = dict(cv3_mod.cosyvoice3_runtime_status(tts_runtime_dir))
+        else:
+            idx_mod = _import_voice_tier_status_module("indextts25_assets")
+            raw_status = dict(idx_mod.indextts25_runtime_status(tts_runtime_dir))
     except Exception as exc:
         return {
             "status": "unavailable",
             "ready": False,
+            "assets_ready": False,
+            "dependency_ready": False,
             "runtime_dir": str(tts_runtime_dir),
-            "summary_zh": "低档语音引擎状态暂不可用",
-            "license_notice": (
-                "OpenVoice V2 pretrained weights (myshell-ai/OpenVoiceV2) may carry "
-                "non-commercial restrictions."
-            ),
+            "summary_zh": f"{meta['label_zh']} 状态暂不可用",
+            "engine_label_zh": meta["label_zh"],
+            "license_notice": meta["license_notice"],
             "download_bytes": 0,
-            "zipvoice_download_mb": 0,
+            "zipvoice_download_mb": int(meta["download_mb"]),
             "tts_tier": tts_tier,
             "tts_engine": tts_tier,
+            "tts_language": tts_language,
+            "language_supported": language_supported,
+            "jp_unsupported": jp_unsupported,
+            "language_error_zh": language_error_zh,
+            "supported_languages": ["ZH", "EN"],
+            "legacy_voicelab_removed": True,
             "error": redact_sensitive_text(str(exc), data_dir=data_dir),
         }
-    status["status"] = "ok"
-    status["download_bytes"] = 0
-    status["zipvoice_download_mb"] = 0
-    status["tts_tier"] = tts_tier
-    status["tts_engine"] = tts_tier
-    return status
+    assets_ready = bool(raw_status.get("ready"))
+    ready = bool(assets_ready and language_supported)
+    status_code = "ok" if language_supported else "unsupported_language"
+    if language_supported:
+        summary_zh = str(raw_status.get("summary_zh") or "").strip() or (
+            f"{meta['label_zh']} 已就绪" if assets_ready else f"{meta['label_zh']} 尚未安装"
+        )
+    elif jp_unsupported:
+        if assets_ready:
+            summary_zh = (
+                f"{meta['label_zh']} 模型资产已具备，但当前配置语言为日语（JP），"
+                "当前版本（0.7.8）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
+        else:
+            base_missing = str(raw_status.get("summary_zh") or "").strip() or (
+                f"{meta['label_zh']} 尚未安装"
+            )
+            summary_zh = (
+                f"{base_missing}；同时当前配置语言为日语（JP），"
+                "当前版本（0.7.8）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
+    else:
+        if assets_ready:
+            summary_zh = (
+                f"{meta['label_zh']} 模型资产已具备，但当前配置语言（{tts_language}）暂不支持，"
+                "请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
+        else:
+            base_missing = str(raw_status.get("summary_zh") or "").strip() or (
+                f"{meta['label_zh']} 尚未安装"
+            )
+            summary_zh = (
+                f"{base_missing}；同时当前配置语言（{tts_language}）暂不支持，"
+                "请将输出语言切换为中文（ZH）或英语（EN）。"
+            )
+    return {
+        "status": status_code,
+        "ready": ready,
+        "assets_ready": assets_ready,
+        "dependency_ready": assets_ready,
+        "runtime_dir": str(tts_runtime_dir),
+        "summary_zh": summary_zh,
+        "engine_label_zh": meta["label_zh"],
+        "license_notice": meta["license_notice"],
+        "download_bytes": 0,
+        "zipvoice_download_mb": int(meta["download_mb"]),
+        "tts_tier": tts_tier,
+        "tts_engine": tts_tier,
+        "tts_language": tts_language,
+        "language_supported": language_supported,
+        "jp_unsupported": jp_unsupported,
+        "language_error_zh": language_error_zh,
+        "supported_languages": ["ZH", "EN"],
+        "legacy_voicelab_removed": True,
+        "tier_status": raw_status,
+    }
+
+
+def build_zipvoice_status(data_dir: str | Path) -> dict[str, Any]:
+    """Compatibility alias returning active 0.7.8 voice-tier status (OpenVoice V2 removed)."""
+    return build_voice_tier_status(data_dir)
 
 
 def build_hardware_probe(data_dir: str | Path) -> dict[str, Any]:
     """Probe 64-bit GPU VRAM, CPU cores, RAM, tier recommendation, and runtime status."""
     hw_mod = _load_storage_module("hardware")
     report = dict(hw_mod.probe_hardware())
-    zv_status = build_zipvoice_status(data_dir)
+    zv_status = build_voice_tier_status(data_dir)
     report["zipvoice_status"] = zv_status
+    report["voice_tier_status"] = zv_status
     report["tts_tier"] = zv_status.get("tts_tier", "low")
     report["tts_engine"] = zv_status.get("tts_engine", "low")
-    report["zipvoice_download_mb"] = 0
+    report["zipvoice_download_mb"] = int(zv_status.get("zipvoice_download_mb", 1100))
     report["data_dir"] = str(Path(data_dir))
     return report
 
@@ -3053,13 +3621,29 @@ def _mirror_mode_label(mode: str | None) -> str:
 
 
 def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) -> dict[str, Any]:
-    """Build the read-only voice model status report."""
+    """Build the read-only voice model status report using active tier and language readiness."""
     downloader = _load_storage_module("model_downloader")
     tts_dir, stt_dir = resolve_model_dirs(data_dir)
-    readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir)
+    try:
+        readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir, probe_tts=False)
+    except TypeError:
+        readiness = downloader.get_voice_model_readiness(tts_dir, stt_dir)
+    tier_status = build_voice_tier_status(data_dir)
+    tts_ready = bool(tier_status.get("ready"))
+    tts_assets_ready = bool(tier_status.get("assets_ready", tts_ready))
+    language_supported = bool(tier_status.get("language_supported", True))
+    jp_unsupported = bool(tier_status.get("jp_unsupported", False))
+    tts_tier = str(tier_status.get("tts_tier") or "low")
+    tts_language = str(tier_status.get("tts_language") or "ZH")
+    tier_status_code = str(
+        tier_status.get("status") or ("ok" if language_supported else "unsupported_language")
+    )
+    stt_ready = bool(readiness.get("stt_ready"))
+    vad_ready = bool(readiness.get("vad_ready"))
+    all_ready = bool(tts_ready and stt_ready and vad_ready)
     ready_map = {
-        "sensevoice": bool(readiness.get("stt_ready")),
-        "silero_vad": bool(readiness.get("vad_ready")),
+        "sensevoice": stt_ready,
+        "silero_vad": vad_ready,
     }
     bundles: list[dict[str, Any]] = []
     missing_download_bytes = 0
@@ -3089,26 +3673,54 @@ def build_model_status(data_dir: str | Path, *, mirror_mode: str | None = None) 
     else:
         pref_mode = load_launcher_prefs(data_dir).get("mirror_mode")
         resolved_mode = _normalize_mirror_mode(os.environ.get("OPENVTS_MIRROR_MODE") or pref_mode)
+    if tts_ready:
+        tts_status_zh = "已就绪"
+    elif not language_supported or jp_unsupported:
+        lang_label = "日语（JP）暂不支持" if jp_unsupported else f"当前语言（{tts_language}）暂不支持"
+        tts_status_zh = (
+            f"模型已安装 · {lang_label}" if tts_assets_ready else f"尚未安装 · {lang_label}"
+        )
+    else:
+        tts_status_zh = "未下载"
+    if all_ready:
+        engine_label = str(tier_status.get("engine_label_zh") or tts_tier)
+        summary_zh = f"语音合成（{engine_label}）与听音识别已就绪"
+    elif not language_supported or jp_unsupported:
+        summary_zh = str(tier_status.get("summary_zh") or "")
+    else:
+        summary_zh = str(tier_status.get("summary_zh") or readiness.get("summary_zh") or "")
+    top_status = "ok" if language_supported else tier_status_code
     return {
-        "status": "ok",
+        "status": top_status,
         "mirror_mode": resolved_mode,
         "mirror_label": _mirror_mode_label(resolved_mode),
         "data_dir": str(Path(data_dir)),
         "tts_dir": str(tts_dir),
         "stt_dir": str(stt_dir),
-        "tts_ready": bool(readiness.get("tts_ready")),
-        "stt_ready": bool(readiness.get("stt_ready")),
-        "vad_ready": bool(readiness.get("vad_ready")),
-        "all_ready": bool(readiness.get("all_ready")),
+        "ready": tts_ready,
+        "tts_ready": tts_ready,
+        "assets_ready": tts_assets_ready,
+        "tts_assets_ready": tts_assets_ready,
+        "tts_tier": tts_tier,
+        "tts_engine": tts_tier,
+        "tts_language": tts_language,
+        "language_supported": language_supported,
+        "jp_unsupported": jp_unsupported,
+        "language_error_zh": str(tier_status.get("language_error_zh") or ""),
+        "tts_status": tier_status_code,
+        "stt_ready": stt_ready,
+        "vad_ready": vad_ready,
+        "all_ready": all_ready,
         "missing_bundles": list(readiness.get("missing_bundles") or []),
-        "summary_zh": readiness.get("summary_zh", ""),
-        "tts_status_zh": readiness.get("tts_status_zh", "未下载"),
+        "summary_zh": summary_zh,
+        "tts_status_zh": tts_status_zh,
         "stt_status_zh": readiness.get("stt_status_zh", "未下载"),
         "bundles": bundles,
         "tts_installed_bytes": tts_bytes,
         "stt_installed_bytes": stt_bytes,
         "installed_bytes": tts_bytes + stt_bytes,
         "missing_download_bytes": missing_download_bytes,
+        "tier_status": tier_status,
         "python": sys.executable,
         "python_version": platform.python_version(),
         "layout": "packaged" if IS_PACKAGED else "source",
@@ -3223,6 +3835,204 @@ def _run_download_models(
     return 0 if report.get("success") else 1
 
 
+def _run_install_voice_tier(
+    data_dir: Path,
+    *,
+    tier: str | None = None,
+    check_only: bool = False,
+    json_progress: bool = False,
+    mirror_mode: str | None = None,
+) -> int:
+    """Install or check the active supported 0.7.8 voice tier without legacy voicelab."""
+    resolved_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
+    resolved_mode = _normalize_mirror_mode(mirror_mode or os.environ.get("OPENVTS_MIRROR_MODE"))
+    meta = _VOICE_TIER_META[resolved_tier]
+    label = str(meta["label_zh"])
+    tts_runtime_dir, _ = resolve_model_dirs(data_dir)
+
+    if check_only:
+        status = build_voice_tier_status(data_dir, tier=resolved_tier)
+        status["checkpoints_ready"] = bool(status.get("assets_ready", status.get("ready")))
+        _print_json_line(status)
+        return 0 if status.get("ready") else 1
+
+    pre_status = build_voice_tier_status(data_dir, tier=resolved_tier)
+    if not bool(pre_status.get("language_supported", True)) or bool(
+        pre_status.get("jp_unsupported", False)
+    ):
+        assets_ready = bool(pre_status.get("assets_ready", False))
+        summary = str(
+            pre_status.get("summary_zh")
+            or pre_status.get("language_error_zh")
+            or f"{label} 当前配置语言暂不支持，请将输出语言切换为中文（ZH）或英语（EN）。"
+        )
+        if json_progress:
+            _print_json_line(
+                {
+                    "type": "done",
+                    "success": False,
+                    "tier": resolved_tier,
+                    "status": str(pre_status.get("status") or "unsupported_language"),
+                    "ready": False,
+                    "assets_ready": assets_ready,
+                    "dependency_ready": assets_ready,
+                    "tts_language": str(pre_status.get("tts_language") or "JP"),
+                    "language_supported": False,
+                    "jp_unsupported": bool(pre_status.get("jp_unsupported", True)),
+                    "message": summary,
+                    "summary_zh": summary,
+                    "mirror_mode": resolved_mode,
+                    "install_skipped": True,
+                }
+            )
+        else:
+            safe_print(summary)
+        return 1
+
+    os.environ["OPENVTS_MIRROR_MODE"] = resolved_mode
+    if json_progress:
+        _print_json_line(
+            {
+                "type": "status",
+                "stage": "starting",
+                "tier": resolved_tier,
+                "message": f"正在安装 {label}（{_mirror_mode_label(resolved_mode)}）…",
+                "mirror_mode": resolved_mode,
+            }
+        )
+    else:
+        safe_print(f"正在安装 {label}（{_mirror_mode_label(resolved_mode)}）…")
+
+    def _emit_tier_progress(*args: Any, **kwargs: Any) -> None:
+        stage = "downloading"
+        percent = 0.0
+        done = 0
+        total = 0
+        msg = ""
+        if args and isinstance(args[0], dict):
+            ev = args[0]
+            stage = str(ev.get("stage") or "downloading")
+            percent = float(ev.get("percent") or 0.0)
+            done = int(ev.get("downloaded") or ev.get("done") or 0)
+            total = int(ev.get("total") or 0)
+            msg = str(ev.get("message") or "")
+        elif len(args) >= 3:
+            stage = str(args[0] or "downloading")
+            done = int(args[1] or 0)
+            total = int(args[2] or 0)
+            msg = str(args[3]) if len(args) > 3 else ""
+            percent = round(min(100.0, done * 100.0 / total), 2) if total > 0 else 0.0
+        else:
+            stage = str(kwargs.get("stage") or "downloading")
+            percent = float(kwargs.get("percent") or 0.0)
+            done = int(kwargs.get("downloaded") or kwargs.get("done") or 0)
+            total = int(kwargs.get("total") or 0)
+            msg = str(kwargs.get("message") or "")
+        if json_progress:
+            if stage in ("downloading", "extracting", "verifying", "installing", "done"):
+                _print_json_line(
+                    {
+                        "type": "progress",
+                        "tier": resolved_tier,
+                        "label": label,
+                        "stage": stage,
+                        "done": done,
+                        "total": total,
+                        "percent": percent,
+                        "mirror_mode": resolved_mode,
+                    }
+                )
+            elif msg:
+                _print_json_line({"type": "status", "tier": resolved_tier, "message": msg})
+        elif msg:
+            safe_print(msg)
+
+    try:
+        if IS_PACKAGED:
+            _prefer_bundled_openvts_wheel()
+        else:
+            ensure_src_on_path()
+        if resolved_tier in ("low", "medium"):
+            from openvts_live.storage.gpt_sovits_installer import install_gpt_sovits_assets
+
+            install_gpt_sovits_assets(
+                tts_runtime_dir,
+                tier=resolved_tier,
+                gpu_backend="cpu" if resolved_tier == "low" else "auto",
+                progress_cb=_emit_tier_progress,
+            )
+        elif resolved_tier == "high":
+            from openvts_live.storage.cosyvoice3_assets import install_cosyvoice3_assets
+
+            install_cosyvoice3_assets(
+                tts_runtime_dir,
+                progress_callback=_emit_tier_progress,
+            )
+        else:
+            from openvts_live.storage.indextts25_assets import install_indextts25_assets
+
+            install_indextts25_assets(
+                tts_runtime_dir,
+                license_acknowledged=True,
+                progress_callback=_emit_tier_progress,
+            )
+    except Exception as exc:
+        message = redact_sensitive_text(str(exc), data_dir=data_dir) or f"{label} 安装失败"
+        if json_progress:
+            _print_json_line({"type": "error", "tier": resolved_tier, "message": message})
+        else:
+            safe_print(f"{label} 安装失败：{message}", stream="stderr")
+        return 1
+
+    final_status = build_voice_tier_status(data_dir, tier=resolved_tier)
+    ready = bool(final_status.get("ready"))
+    assets_ready = bool(final_status.get("assets_ready", ready))
+    language_supported = bool(final_status.get("language_supported", True))
+    jp_unsupported = bool(final_status.get("jp_unsupported", False))
+    summary = str(final_status.get("summary_zh") or (f"{label} 已就绪" if ready else f"{label} 尚未就绪"))
+    if json_progress:
+        _print_json_line(
+            {
+                "type": "done",
+                "success": ready,
+                "tier": resolved_tier,
+                "status": str(final_status.get("status") or ("ok" if ready else "unavailable")),
+                "ready": ready,
+                "assets_ready": assets_ready,
+                "dependency_ready": assets_ready,
+                "tts_language": str(final_status.get("tts_language") or "ZH"),
+                "language_supported": language_supported,
+                "jp_unsupported": jp_unsupported,
+                "message": summary,
+                "summary_zh": summary,
+                "mirror_mode": resolved_mode,
+            }
+        )
+    else:
+        safe_print(summary)
+    return 0 if ready else 1
+
+
+def _detect_install_flavor() -> str:
+    """Return 'lite' or 'full' for update asset flavor matching.
+
+    Prefers the explicit ``flavor`` field written into ``runtime/app/release_manifest.json``
+    so Lite installs remain Lite even after first-run setup downloads ``runtime/python``.
+    Falls back to ``lite`` when packaged without ``runtime/python/python.exe``, else ``full``.
+    """
+    manifest_path = APP_DIR / "release_manifest.json"
+    if manifest_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_flavor = str(data.get("flavor") or "").strip().lower()
+                if raw_flavor in {"lite", "full"}:
+                    return raw_flavor
+    if IS_PACKAGED and not (PORTABLE_DIR / "python.exe").is_file():
+        return "lite"
+    return "full"
+
+
 def _run_check_update(data_dir: Path, *, update_url: str | None = None) -> int:
     try:
         updater = _load_storage_module("updater")
@@ -3240,8 +4050,12 @@ def _run_check_update(data_dir: Path, *, update_url: str | None = None) -> int:
         return 1
     current = current_app_version()
     mode = os.environ.get("OPENVTS_MIRROR_MODE") or "auto"
+    install_flavor = _detect_install_flavor()
+    prefer_lite = install_flavor == "lite"
     try:
-        report = updater.check_for_update(current, mode=mode, update_url=update_url)
+        report = updater.check_for_update(
+            current, mode=mode, update_url=update_url, prefer_lite=prefer_lite
+        )
     except Exception as exc:
         report = {
             "status": "error",
@@ -3252,6 +4066,7 @@ def _run_check_update(data_dir: Path, *, update_url: str | None = None) -> int:
         }
     report.setdefault("current_version", current)
     report["app_version"] = current
+    report["install_flavor"] = install_flavor
     report["layout"] = "packaged" if IS_PACKAGED else "source"
     _print_json_line(report)
     return (
@@ -3284,8 +4099,12 @@ def _run_download_update(
         return 1
     current = current_app_version()
     mode = os.environ.get("OPENVTS_MIRROR_MODE") or "auto"
+    install_flavor = _detect_install_flavor()
+    prefer_lite = install_flavor == "lite"
     _emit({"type": "status", "stage": "checking", "message": "正在检查最新版本..."})
-    info = updater.check_for_update(current, mode=mode, update_url=update_url)
+    info = updater.check_for_update(
+        current, mode=mode, update_url=update_url, prefer_lite=prefer_lite
+    )
     asset = info.get("asset")
     if not info.get("update_available") or not isinstance(asset, dict):
         message = str(info.get("message") or "当前没有可用更新。")
@@ -3617,8 +4436,150 @@ def _print_json_line(payload: dict[str, Any]) -> None:
         target.flush()
 
 
+def _path_within_lexical_and_real(path: str | Path, root: str | Path) -> bool:
+    try:
+        lex_path = os.path.normcase(os.path.abspath(str(path)))
+        lex_root = os.path.normcase(os.path.abspath(str(root)))
+        if os.path.commonpath([lex_path, lex_root]) != lex_root:
+            return False
+        real_path = os.path.normcase(os.path.realpath(str(path)))
+        real_root = os.path.normcase(os.path.realpath(str(root)))
+        return os.path.commonpath([real_path, real_root]) == real_root
+    except (OSError, ValueError):
+        return False
+
+
+def _expected_packaged_python_candidates(install_root: Path | None = None) -> list[Path]:
+    root = Path(install_root).expanduser().absolute() if install_root is not None else ROOT
+    private_root = root / "runtime" / "python"
+    if os.name == "nt":
+        return [
+            private_root / "python.exe",
+            private_root / "pythonw.exe",
+            private_root / "python",
+            private_root / "Scripts" / "python.exe",
+            private_root / "Scripts" / "pythonw.exe",
+        ]
+    return [
+        private_root / "python",
+        private_root / "bin" / "python3",
+        private_root / "bin" / "python",
+        private_root / "Scripts" / "python",
+        private_root / "python.exe",
+    ]
+
+
+def _packaged_interpreter_gate() -> dict[str, Any]:
+    """Validate that packaged-mode readiness checks run under this install's private Python."""
+    if not IS_PACKAGED:
+        return {
+            "enforced": False,
+            "ok": True,
+            "portable_python": bool(_is_portable_interpreter()),
+            "missing_runtime": False,
+            "expected_python": "",
+            "error": "",
+        }
+
+    install_root = Path(ROOT).expanduser().absolute()
+    private_root = install_root / "runtime" / "python"
+    candidates = _expected_packaged_python_candidates(install_root)
+    primary_expected = candidates[0]
+
+    bad_root = _find_reparse_ancestor(private_root)
+    if bad_root is not None:
+        return {
+            "enforced": True,
+            "ok": False,
+            "portable_python": False,
+            "missing_runtime": False,
+            "expected_python": str(primary_expected),
+            "error": f"unsafe_private_python: reparse or symlink path detected ({bad_root})",
+        }
+    if private_root.exists() and not _path_within_lexical_and_real(private_root, install_root):
+        return {
+            "enforced": True,
+            "ok": False,
+            "portable_python": False,
+            "missing_runtime": False,
+            "expected_python": str(primary_expected),
+            "error": (
+                f"unsafe_private_python: private runtime escapes install root ({private_root})"
+            ),
+        }
+
+    found_exe: Path | None = None
+    for cand in candidates:
+        if os.path.lexists(str(cand)):
+            bad_cand = _find_reparse_ancestor(cand)
+            if bad_cand is not None:
+                return {
+                    "enforced": True,
+                    "ok": False,
+                    "portable_python": False,
+                    "missing_runtime": False,
+                    "expected_python": str(cand),
+                    "error": f"unsafe_private_python: reparse or symlink interpreter ({bad_cand})",
+                }
+            if not (
+                cand.is_file()
+                and _path_within_lexical_and_real(cand, private_root)
+                and _path_within_lexical_and_real(cand, install_root)
+            ):
+                return {
+                    "enforced": True,
+                    "ok": False,
+                    "portable_python": False,
+                    "missing_runtime": False,
+                    "expected_python": str(cand),
+                    "error": (
+                        f"unsafe_private_python: interpreter outside packaged runtime ({cand})"
+                    ),
+                }
+            found_exe = cand
+            break
+
+    if found_exe is None:
+        return {
+            "enforced": True,
+            "ok": False,
+            "portable_python": False,
+            "missing_runtime": True,
+            "expected_python": str(primary_expected),
+            "error": (
+                "missing_private_python: packaged private interpreter not found "
+                f"({primary_expected})"
+            ),
+        }
+
+    if not _is_portable_interpreter():
+        return {
+            "enforced": True,
+            "ok": False,
+            "portable_python": False,
+            "missing_runtime": False,
+            "expected_python": str(found_exe),
+            "error": (
+                "external_python: packaged mode requires this installation's private Python "
+                f"({found_exe}), not {sys.executable}"
+            ),
+        }
+
+    return {
+        "enforced": True,
+        "ok": True,
+        "portable_python": True,
+        "missing_runtime": False,
+        "expected_python": str(found_exe),
+        "error": "",
+    }
+
+
 def _runtime_ready() -> bool:
     try:
+        gate = _packaged_interpreter_gate()
+        if not gate["ok"]:
+            return False
         return not is_env_maintenance_needed(
             ENV_STAMP_PATH,
             PYPROJECT_PATH,
@@ -3632,6 +4593,7 @@ def _runtime_ready() -> bool:
 def _run_check_mode(data_dir: Path) -> int:
     ensure_src_on_path()
     config_path = data_dir / "config.yaml"
+    gate = _packaged_interpreter_gate()
     try:
         needed = is_env_maintenance_needed(
             ENV_STAMP_PATH,
@@ -3640,6 +4602,11 @@ def _run_check_mode(data_dir: Path) -> int:
             RUNTIME_EXTRAS,
         )
         missing = missing_required_modules(REQUIRED_RUNTIME_MODULES)
+        incompatible = (
+            incompatible_runtime_dependencies(REQUIRED_RUNTIME_MODULES)
+            if needed
+            else []
+        )
     except Exception as exc:
         payload = {
             "status": "error",
@@ -3651,15 +4618,21 @@ def _run_check_mode(data_dir: Path) -> int:
         _print_json_line(payload)
         return 1
 
-    ready = (not needed) and (not missing)
+    ready = bool(gate["ok"]) and (not needed) and (not missing) and (not incompatible)
     payload: dict[str, Any] = {
         "status": "ok" if ready else "not_ready",
         "ready": ready,
-        "maintenance_needed": needed,
+        "maintenance_needed": bool(needed or gate["missing_runtime"]),
         "missing_modules": missing,
+        "incompatible_dependencies": incompatible,
+        "missing_runtime": bool(gate["missing_runtime"]),
+        "models_required_for_ready": False,
+        "interpreter_ok": bool(gate["ok"]),
+        "interpreter_error": str(gate["error"]),
+        "expected_python": str(gate["expected_python"]),
         "python": sys.executable,
         "python_version": platform.python_version(),
-        "portable_python": _is_portable_interpreter(),
+        "portable_python": bool(gate["portable_python"]),
         "data_dir": str(data_dir),
         "config_path": str(config_path),
         "config_exists": config_path.is_file(),
@@ -3771,7 +4744,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--zipvoice-status",
         action="store_true",
-        help="Print a read-only JSON report of the OpenVoice V2 + MeloTTS low-tier runtime",
+        help="Print a read-only JSON report of the active voice tier runtime status",
+    )
+    parser.add_argument(
+        "--install-voice-tier",
+        action="store_true",
+        help="Install or check the active (or specified) supported 0.7.8 voice tier engine",
+    )
+    parser.add_argument(
+        "--voice-tier",
+        choices=("low", "medium", "high", "xhigh"),
+        default=None,
+        help="Target voice tier for --install-voice-tier (defaults to configured tts_tier)",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Check readiness without downloading (used with --install-voice-tier)",
     )
     parser.add_argument(
         "--set-tts-engine",
@@ -4115,6 +5104,16 @@ def _dispatch_main(args: argparse.Namespace, data_dir: Path, windowless: bool) -
         _print_json_line(report)
         return 0
 
+    if args.install_voice_tier:
+        _prefer_bundled_openvts_wheel()
+        return _run_install_voice_tier(
+            data_dir,
+            tier=args.voice_tier,
+            check_only=bool(args.check_only),
+            json_progress=bool(args.json_progress),
+            mirror_mode=mirror_mode,
+        )
+
     if args.set_tts_engine:
         _prefer_bundled_openvts_wheel()
         try:
@@ -4317,67 +5316,75 @@ def main(argv: Sequence[str] | None = None) -> int:
     global _INHERITED_SYSTEM_TEMP, _ACTIVE_STORAGE_DATA_DIR
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     ensure_src_on_path()
+    previous_cwd: str | None = None
+    with contextlib.suppress(OSError):
+        previous_cwd = os.getcwd()
     os.chdir(ROOT)
-    data_dir = resolve_data_dir(args.data_dir)
-    windowless = is_windowless()
-
-    if args.uninstall_clean_downloads:
-        return _run_uninstall_clean_downloads(data_dir)
-
-    if args.maintain and not _is_portable_interpreter():
-        safe_print(f"请使用便携版 Python 运行维护：{_maintain_hint_command()}", stream="stderr")
-        return 2
-
-    read_only = bool(
-        args.check
-        or args.probe_ready
-        or args.model_status
-        or args.hardware_probe
-        or args.zipvoice_status
-        or args.check_update
-        or args.storage_report
-        or args.shutdown_instance
-        or args.migration_blocker
-    )
-    with contextlib.suppress(Exception):
-        _INHERITED_SYSTEM_TEMP = tempfile.gettempdir()
-    undo: dict[str, str | None] = {}
-    previous_active_data_dir = _ACTIVE_STORAGE_DATA_DIR
     try:
-        undo = apply_storage_environment(
-            data_dir,
-            create=not read_only,
-            purpose="准备安装目录内的存储空间",
+        data_dir = resolve_data_dir(args.data_dir)
+        windowless = is_windowless()
+
+        if args.uninstall_clean_downloads:
+            return _run_uninstall_clean_downloads(data_dir)
+
+        if args.maintain and not _is_portable_interpreter():
+            safe_print(f"请使用便携版 Python 运行维护：{_maintain_hint_command()}", stream="stderr")
+            return 2
+
+        read_only = bool(
+            args.check
+            or args.probe_ready
+            or args.model_status
+            or args.hardware_probe
+            or args.zipvoice_status
+            or args.check_update
+            or args.storage_report
+            or args.shutdown_instance
+            or args.migration_blocker
         )
-        _ACTIVE_STORAGE_DATA_DIR = data_dir
-        if _INHERITED_SYSTEM_TEMP:
-            undo.setdefault(
-                "OPENVTS_INHERITED_SYSTEM_TEMP",
-                os.environ.get("OPENVTS_INHERITED_SYSTEM_TEMP"),
+        with contextlib.suppress(Exception):
+            _INHERITED_SYSTEM_TEMP = tempfile.gettempdir()
+        undo: dict[str, str | None] = {}
+        previous_active_data_dir = _ACTIVE_STORAGE_DATA_DIR
+        try:
+            undo = apply_storage_environment(
+                data_dir,
+                create=not read_only,
+                purpose="准备安装目录内的存储空间",
             )
-            os.environ["OPENVTS_INHERITED_SYSTEM_TEMP"] = _INHERITED_SYSTEM_TEMP
-    except LaunchError as exc:
-        cli_storage_command = (
-            args.maintain
-            or args.migrate_storage
-            or args.cleanup_storage
-            or args.cleanup_install_caches
-        )
-        if cli_storage_command:
-            safe_print(str(exc), stream="stderr")
-            return 1
-        if args.storage_report:
-            _print_json_line(
-                {"status": "error", "message": redact_sensitive_text(str(exc), data_dir=data_dir)}
+            _ACTIVE_STORAGE_DATA_DIR = data_dir
+            if _INHERITED_SYSTEM_TEMP:
+                undo.setdefault(
+                    "OPENVTS_INHERITED_SYSTEM_TEMP",
+                    os.environ.get("OPENVTS_INHERITED_SYSTEM_TEMP"),
+                )
+                os.environ["OPENVTS_INHERITED_SYSTEM_TEMP"] = _INHERITED_SYSTEM_TEMP
+        except LaunchError as exc:
+            cli_storage_command = (
+                args.maintain
+                or args.migrate_storage
+                or args.cleanup_storage
+                or args.cleanup_install_caches
             )
-            return 1
-        return _handle_failure(exc, data_dir=data_dir, windowless=windowless, show_popup=True)
-    try:
-        return _dispatch_main(args, data_dir, windowless)
+            if cli_storage_command:
+                safe_print(str(exc), stream="stderr")
+                return 1
+            if args.storage_report:
+                _print_json_line(
+                    {"status": "error", "message": redact_sensitive_text(str(exc), data_dir=data_dir)}
+                )
+                return 1
+            return _handle_failure(exc, data_dir=data_dir, windowless=windowless, show_popup=True)
+        try:
+            return _dispatch_main(args, data_dir, windowless)
+        finally:
+            _ACTIVE_STORAGE_DATA_DIR = previous_active_data_dir
+            if undo:
+                restore_storage_environment(undo)
     finally:
-        _ACTIVE_STORAGE_DATA_DIR = previous_active_data_dir
-        if undo:
-            restore_storage_environment(undo)
+        if previous_cwd is not None:
+            with contextlib.suppress(OSError):
+                os.chdir(previous_cwd)
 
 
 if __name__ == "__main__":

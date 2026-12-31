@@ -453,12 +453,65 @@ def parse_package_progress_fields(line: str) -> dict[str, int] | None:
     return {"received": received, "total": total}
 
 
+GPT_SOVITS_SOURCE_ENV_VARS: tuple[str, ...] = (
+    "OPENVTS_GPT_SOVITS_MODEL_DIR",
+    "OPENVTS_GPT_SOVITS_OFFLINE_DIR",
+    "OPENVTS_GPT_SOVITS_CODE_DIR",
+    "OPENVTS_GPT_SOVITS_PYTHON_EXE",
+    "OPENVTS_GPT_SOVITS_PYDEPS_DIR",
+    "OPENVTS_GPT_SOVITS_GPU_BACKEND",
+    "OPENVTS_GPT_SOVITS_MIRROR_MODE",
+    "OPENVTS_GPT_SOVITS_BASE_URL",
+    "OPENVTS_GPT_SOVITS_HF_BASE_URL",
+    "OPENVTS_GPT_SOVITS_HF_MIRROR_URL",
+    "OPENVTS_GPT_SOVITS_REPO_ID",
+    "OPENVTS_GPT_SOVITS_REVISION",
+    "OPENVTS_GPT_SOVITS_CODE_REPO",
+    "OPENVTS_GPT_SOVITS_CODE_ARCHIVE_URL",
+    "OPENVTS_GPT_SOVITS_CODE_ARCHIVE_SHA256",
+    "OPENVTS_GPT_SOVITS_CODE_COMMIT",
+    "OPENVTS_GPT_SOVITS_TORCH_INDEX",
+    "OPENVTS_GPT_SOVITS_ALLOW_HTTP",
+    "OPENVTS_ROCM_INDEX",
+)
+
+_GPT_SOVITS_AUDIO_CONFIG_ENV_MAP: tuple[tuple[str, str], ...] = (
+    ("tts_gpt_sovits_model_dir", "OPENVTS_GPT_SOVITS_MODEL_DIR"),
+    ("tts_gpt_sovits_offline_dir", "OPENVTS_GPT_SOVITS_OFFLINE_DIR"),
+    ("tts_gpt_sovits_code_dir", "OPENVTS_GPT_SOVITS_CODE_DIR"),
+    ("tts_gpt_sovits_python_exe", "OPENVTS_GPT_SOVITS_PYTHON_EXE"),
+    ("tts_gpt_sovits_pydeps_dir", "OPENVTS_GPT_SOVITS_PYDEPS_DIR"),
+    ("tts_gpt_sovits_gpu_backend", "OPENVTS_GPT_SOVITS_GPU_BACKEND"),
+)
+
+
+def resolve_gpt_sovits_source_env(
+    audio_config: Any | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return GPT-SoVITS installer environment overrides from AudioConfig and env."""
+    source_env = os.environ if env is None else env
+    out: dict[str, str] = {}
+    for env_name in GPT_SOVITS_SOURCE_ENV_VARS:
+        raw = str(source_env.get(env_name) or "").strip()
+        if raw:
+            out[env_name] = raw
+    if audio_config is not None:
+        for attr, env_name in _GPT_SOVITS_AUDIO_CONFIG_ENV_MAP:
+            val = str(getattr(audio_config, attr, "") or "").strip()
+            if val:
+                out[env_name] = val
+    return out
+
+
 __all__ = [
     "CN_PYPI_MIRRORS",
     "CUSTOM_SOURCE_ENV",
     "CUSTOM_SOURCE_KINDS",
     "CUSTOM_SOURCE_LABELS",
     "DownloadSourceSelection",
+    "GPT_SOVITS_SOURCE_ENV_VARS",
     "InstallProgressSnapshot",
     "MIRROR_LABELS",
     "MIRROR_MODES",
@@ -477,6 +530,7 @@ __all__ = [
     "read_saved_mirror_mode",
     "read_saved_source_selection",
     "redact_source_url",
+    "resolve_gpt_sovits_source_env",
     "sanitize_file_label",
     "save_saved_mirror_mode",
     "save_source_selection",

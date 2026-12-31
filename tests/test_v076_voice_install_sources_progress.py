@@ -21,7 +21,6 @@ from PySide6.QtWidgets import QApplication
 
 from openvts_live.models.assets import VoiceTrackSourceType
 from openvts_live.models.config import AppConfig
-from openvts_live.storage import qwen_models
 from openvts_live.storage.download_sources import (
     DownloadSourceSelection,
     InstallProgressSnapshot,
@@ -626,86 +625,6 @@ def test_legacy_formatted_progress_message_updates_file_details_without_losing_p
         dialog.close()
 
 
-def test_qwen_downloader_emits_structured_known_progress_and_honors_custom_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runtime = tmp_path / "rt"
-    digest = hashlib.sha256(b"model").hexdigest()
-    monkeypatch.setitem(qwen_models.FILES, qwen_models.BASE, {"model.safetensors": (5, digest)})
-    monkeypatch.setattr(qwen_models, "find_model", lambda *_a, **_k: None)
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf-empty"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-empty"))
-    calls: list[str] = []
-
-    def fake_download(client: Any, url: str, dest: Path, **kwargs: Any) -> int:
-        del client
-        calls.append(url)
-        if "fail.example" in url:
-            raise qwen_models.dl.ModelDownloadError("network")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"model")
-        callback = kwargs.get("on_progress")
-        if callable(callback):
-            callback("chunk", 5)
-        return 5
-
-    monkeypatch.setattr(qwen_models.dl, "_download_with_retry", fake_download)
-    legacy: list[tuple[int, str]] = []
-    details: list[InstallProgressSnapshot] = []
-    qwen_models.download_models(
-        runtime,
-        (qwen_models.BASE,),
-        "",
-        threading.Event(),
-        lambda pct, msg: legacy.append((pct, msg)),
-        mirror_mode="cn",
-        custom_endpoint="https://user:pass@custom-hf.example/base?token=secret",
-        selected_source="自定义 HuggingFace 源：https://custom-hf.example/base",
-        progress_detail=details.append,
-    )
-    assert calls and calls[0].startswith("https://user:pass@custom-hf.example/base?token=secret/")
-    assert any("KB/s" in msg for _pct, msg in legacy)
-    progress_events = [
-        event
-        for event in details
-        if event.current_file and event.package_total_bytes == 5
-    ]
-    assert progress_events
-    download_events = [
-        event for event in progress_events if event.stage.startswith("正在下载")
-    ]
-    assert download_events
-    event = download_events[-1]
-    assert event.file_downloaded_bytes == 5
-    assert event.file_total_bytes == 5
-    assert event.file_percent == 100
-    assert event.speed_bps is not None and event.speed_bps > 0
-    assert "model.safetensors" in event.current_file
-    assert event.actual_source == "https://custom-hf.example/base"
-    assert "secret" not in event.actual_source
-    assert "user:pass" not in event.actual_source
-    assert event.selected_source.startswith("自定义 HuggingFace 源")
-
-    failing_runtime = tmp_path / "rt_fail"
-    calls.clear()
-    details.clear()
-    qwen_models.download_models(
-        failing_runtime,
-        (qwen_models.BASE,),
-        "",
-        threading.Event(),
-        lambda *_: None,
-        mirror_mode="cn",
-        custom_endpoint="https://fail.example/hf",
-        progress_detail=details.append,
-    )
-    assert len(calls) >= 2
-    assert calls[0].startswith("https://fail.example/hf/")
-    assert calls[1].startswith(qwen_models.dl.HF_MIRROR_BASE)
-    assert any(
-        event.actual_source == qwen_models.dl.HF_MIRROR_BASE for event in details
-    )
-
 
 class _InstallAwarePreviewWorker(QObject):
     finished_preview = Signal(bool, str)
@@ -979,64 +898,11 @@ def test_settings_install_worker_wrapper_forwards_saved_source_selection(
     assert worker.source_selection.mode == "cn"
 
 
-def test_xhigh_worker_passes_selected_source_to_model_downloader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _app()
-    captured: dict[str, Any] = {}
-
-    def fake_download_models(
-        runtime: Path,
-        repos: tuple[str, ...],
-        endpoint: str,
-        cancel: threading.Event,
-        progress: Any,
-        **kwargs: Any,
-    ) -> None:
-        captured.update(
-            runtime=runtime,
-            repos=repos,
-            endpoint=endpoint,
-            cancel=cancel,
-            progress=progress,
-            **kwargs,
-        )
-
-    monkeypatch.setattr(qwen_models, "download_models", fake_download_models)
-    selection = DownloadSourceSelection(
-        mode="custom",
-        custom_kind="hf",
-        custom_url="https://custom-hf.example/base?token=secret",
-    )
-    worker = vid_mod.VoiceEngineInstallWorker(
-        runtime_dir=str(tmp_path / "data" / "tts_runtime"),
-        python_exe="python",
-        cancel_event=threading.Event(),
-        tier="xhigh",
-        qwen_repos=(qwen_models.BASE,),
-        data_root=str(tmp_path / "data"),
-        source_selection=selection,
-    )
-    worker._check_status = lambda: {"ready": True}  # type: ignore[method-assign]
-    reports: list[dict[str, Any]] = []
-    worker.completed.connect(reports.append)
-    worker._download_qwen_models(
-        {"hf_endpoint": "https://stamp-hf.example"},
-        repair=False,
-    )
-    assert captured["mirror_mode"] == "auto"
-    assert captured["custom_endpoint"] == "https://custom-hf.example/base?token=secret"
-    assert captured["selected_source"] == "自定义 HuggingFace 源：https://custom-hf.example/base"
-    assert "secret" not in captured["selected_source"]
-    assert callable(captured["progress_detail"])
-    assert reports and reports[0]["success"] is True
-
 
 def test_switch_to_official_clears_stale_custom_sources_and_keeps_auto(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     _app()
-    real_download_models = qwen_models.download_models
     base_env = {
         "OPENVTS_PIP_INDEX": "https://old-pip.example/simple",
         "OPENVTS_GITHUB_MIRROR": "https://old-gh.example/",
@@ -1092,214 +958,23 @@ def test_switch_to_official_clears_stale_custom_sources_and_keeps_auto(
     assert custom_env["HF_ENDPOINT"] == "https://old-hf.example"
     assert custom_env["OPENVTS_MIRROR_MODE"] == "auto"
 
-    captured: dict[str, Any] = {}
-
-    def fake_download_models(
-        runtime: Path,
-        repos: tuple[str, ...],
-        endpoint: str,
-        cancel: threading.Event,
-        progress: Any,
-        **kwargs: Any,
-    ) -> None:
-        del runtime, repos, cancel, progress
-        captured.update(endpoint=endpoint, **kwargs)
-
-    monkeypatch.setattr(qwen_models, "download_models", fake_download_models)
-    xhigh = vid_mod.VoiceEngineInstallWorker(
-        runtime_dir=str(tmp_path / "data" / "tts_runtime"),
-        python_exe="python",
-        cancel_event=threading.Event(),
-        tier="xhigh",
-        qwen_repos=(qwen_models.BASE,),
-        data_root=str(tmp_path / "data"),
-        source_selection=DownloadSourceSelection(mode="global"),
-    )
-    xhigh._check_status = lambda: {"ready": True}  # type: ignore[method-assign]
-    xhigh._download_qwen_models({"hf_endpoint": "https://old-hf.example/base"})
-    assert captured["endpoint"] == ""
-    assert captured["mirror_mode"] == "global"
-    assert captured["custom_endpoint"] == ""
-
-    runtime = tmp_path / "rt_global"
-    digest = hashlib.sha256(b"model").hexdigest()
-    monkeypatch.setitem(qwen_models.FILES, qwen_models.BASE, {"model.safetensors": (5, digest)})
-    monkeypatch.setattr(qwen_models, "find_model", lambda *_a, **_k: None)
-    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf-empty"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-empty"))
-    urls: list[str] = []
-
-    def fake_download(client: Any, url: str, dest: Path, **kwargs: Any) -> int:
-        del client
-        urls.append(url)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"model")
-        callback = kwargs.get("on_progress")
-        if callable(callback):
-            callback("chunk", 5)
-        return 5
-
-    monkeypatch.setattr(qwen_models.dl, "_download_with_retry", fake_download)
-    real_download_models(
-        runtime,
-        (qwen_models.BASE,),
-        "https://old-hf.example/base",
-        threading.Event(),
-        lambda *_: None,
-        mirror_mode="global",
-    )
-    assert urls and urls[0].startswith("https://huggingface.co/")
-    assert all("old-hf.example" not in url for url in urls)
-
 
 def test_install_sources_documented_in_powershell_scripts() -> None:
     root = Path(__file__).resolve().parent.parent
     voicelab = (root / "scripts" / "bootstrap_voicelab.ps1").read_text(encoding="utf-8")
-    qwen = (root / "scripts" / "bootstrap_qwen_tts.ps1").read_text(encoding="utf-8")
-    for token in (
-        "[SRC] actual=",
-        "OPENVTS_PIP_INDEX",
-        "OPENVTS_GITHUB_MIRROR",
-        "$urls = @($chinaZips + @($officialZip))",
-        "$safeLogText = Get-OpenVtsRedactedLogText -Text $Text",
-    ):
-        assert token in voicelab, token
-    for token in (
-        "[SRC] actual=",
-        "OPENVTS_PIP_INDEX",
-        "HF_ENDPOINT",
-        "OPENVTS_GITHUB_MIRROR",
-        "Add-QwenActualSource",
-        "Get-OpenVtsRedactedLogText -Text $line",
-        "$(Get-OpenVtsSourceDisplay -Url $IndexUrl)",
-    ):
-        assert token in qwen, token
+    portable = (root / "scripts" / "bootstrap_portable.ps1").read_text(encoding="utf-8")
+    storage_common = (root / "scripts" / "storage_common.ps1").read_text(encoding="utf-8")
 
+    # 0.7.8: bootstrap_voicelab.ps1 is a retired compatibility guard (no legacy download sources).
+    assert "removed = $true" in voicelab
+    assert "legacy_retired" in voicelab
+    assert "[SRC] actual=" not in voicelab
 
-def test_qwen_torch_uv_failure_message_redacts_source_but_pip_keeps_raw_url(
-    tmp_path: Path,
-) -> None:
-    shells = [name for name in ("powershell.exe", "pwsh") if shutil.which(name)]
-    if not shells:
-        pytest.skip("PowerShell unavailable")
-    root = Path(__file__).resolve().parent.parent
-    qwen_script = root / "scripts" / "bootstrap_qwen_tts.ps1"
-    common_script = root / "scripts" / "storage_common.ps1"
-    fixture = tmp_path / "torch_fallback_fixture.ps1"
-    fixture.write_text(
-        r'''param(
-    [Parameter(Mandatory = $true)][string]$QwenScript,
-    [Parameter(Mandatory = $true)][string]$CommonScript,
-    [Parameter(Mandatory = $true)][string]$IndexUrl,
-    [Parameter(Mandatory = $true)][string]$OutPath
-)
-$ErrorActionPreference = 'Stop'
-. $CommonScript
-$tokens = $null
-$errors = $null
-$parserType = [System.Management.Automation.Language.Parser]
-$ast = $parserType::ParseFile($QwenScript, [ref]$tokens, [ref]$errors)
-if ($errors -and $errors.Count -gt 0) { throw ($errors[0].Message) }
-$funcType = [System.Management.Automation.Language.FunctionDefinitionAst]
-$func = $ast.Find({
-    param($node)
-    if ($node -isnot $funcType) { return $false }
-    $node.Name -eq 'Install-TorchFromIndex'
-}, $true)
-if ($null -eq $func) { throw 'Install-TorchFromIndex not found' }
-$useUv = $true
-$uvExePath = 'C:\fake\uv.exe'
-$VenvPython = 'C:\fake\python.exe'
-$script:calls = New-Object System.Collections.ArrayList
-function Invoke-NativeSafe {
-    param(
-        [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $false)][string[]]$Arguments = @(),
-        [switch]$CaptureOnly
-    )
-    $null = $script:calls.Add([pscustomobject]@{
-        FilePath = $FilePath
-        Arguments = @($Arguments)
-    })
-    if ($FilePath -eq $uvExePath) {
-        return [pscustomobject]@{ ExitCode = 1; Stdout = ''; Stderr = 'uv failed' }
-    }
-    return [pscustomobject]@{ ExitCode = 0; Stdout = 'pip ok'; Stderr = '' }
-}
-Invoke-Expression $func.Extent.Text
-$result = Install-TorchFromIndex -IndexUrl $IndexUrl -Pkgs @('torch', 'torchaudio')
-[pscustomobject]@{
-    Calls = @($script:calls)
-    ExitCode = [int]$result.ExitCode
-} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutPath -Encoding utf8
-''',
-        encoding="ascii",
-    )
-
-    def run_fixture(shell: str, script_path: Path, out_path: Path) -> tuple[str, dict[str, Any]]:
-        completed = subprocess.run(
-            [
-                shell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(fixture),
-                "-QwenScript",
-                str(script_path),
-                "-CommonScript",
-                str(common_script),
-                "-IndexUrl",
-                "https://fake-user:fake-pass@mirror.example/whl?token=secret123",
-                "-OutPath",
-                str(out_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-        )
-        assert completed.returncode == 0, completed.stdout + completed.stderr
-        payload = json.loads(out_path.read_text(encoding="utf-8-sig"))
-        return completed.stdout + completed.stderr, payload
-
-    source_text = qwen_script.read_text(encoding="utf-8")
-    fixed_expression = "$(Get-OpenVtsSourceDisplay -Url $IndexUrl)"
-    assert fixed_expression in source_text
-    legacy_script = tmp_path / "legacy_bootstrap_qwen_tts.ps1"
-    legacy_script.write_text(
-        source_text.replace(fixed_expression, "$IndexUrl"),
-        encoding="utf-8",
-    )
-    old_output, old_payload = run_fixture(
-        shells[0], legacy_script, tmp_path / "legacy_result.json"
-    )
-    assert "fake-user" in old_output
-    assert "fake-pass" in old_output
-    assert "token=secret123" in old_output
-    assert old_payload["ExitCode"] == 0
-
-    for index, shell in enumerate(shells):
-        output, payload = run_fixture(
-            shell, qwen_script, tmp_path / f"fixed_result_{index}.json"
-        )
-        assert (
-            "[qwen-tts] uv pip install torch failed via https://mirror.example/whl; "
-            "retrying with python -m pip..."
-        ) in output
-        for secret in ("fake-user", "fake-pass", "token=secret123"):
-            assert secret not in output
-        calls = payload["Calls"]
-        assert len(calls) == 2
-        assert str(calls[0]["FilePath"]).endswith("uv.exe")
-        assert str(calls[1]["FilePath"]).endswith("python.exe")
-        for call in calls:
-            arguments = [str(item) for item in call["Arguments"]]
-            assert "--index-url" in arguments
-            assert arguments[arguments.index("--index-url") + 1] == (
-                "https://fake-user:fake-pass@mirror.example/whl?token=secret123"
-            )
+    # Active PowerShell bootstrap & shared storage scripts preserve mirror/redaction contracts.
+    assert "OPENVTS_PIP_INDEX" in portable
+    assert "OPENVTS_GITHUB_MIRROR" in portable
+    assert "Get-OpenVtsRedactedLogText" in portable
+    assert "function Get-OpenVtsRedactedLogText" in storage_common
 
 
 def test_install_error_extraction_ignores_source_lines_and_redacts_urls(

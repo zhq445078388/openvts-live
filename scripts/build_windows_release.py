@@ -1,4 +1,4 @@
-"""One-command Windows release builder for OpenVTS-Live (portable 4-item package + zip + installer).
+"""One-command Windows release builder for NakaLive (Lite online installer only).
 
 Usage (from the repository root):
 
@@ -6,15 +6,15 @@ Usage (from the repository root):
 
 The builder:
   1. Generates the deterministic multi-size icon into <build>/windows/openvts-live.ico.
-  2. Compiles packaging/windows/launcher/OpenVTSLauncher.cs into OpenVTS-Live.exe
+  2. Compiles packaging/windows/launcher/OpenVTSLauncher.cs into NakaLive.exe
      with the built-in .NET Framework 4.x csc.exe (x64 winexe).
-  3. Stages <output>/OpenVTS-Live/ with strictly 4 root items:
-     OpenVTS-Live.exe, data/, skills/, runtime/.
-  4. Installs openvts_live as a non-editable package into runtime/python and safely
-     trims unused PySide6 / cache bloat from the staged copy only.
-  5. Builds <output>/OpenVTS-Live-<version>-win64-portable.zip.
-  6. Compiles <output>/OpenVTS-Live-Setup-<version>.exe with local NSIS v3.13 (makensis.exe).
-  7. Runs smoke self-checks against <output>/OpenVTS-Live/OpenVTS-Live.exe.
+  3. Stages <output>/NakaLive-Lite/ with strictly 4 root items:
+     NakaLive.exe, data/, skills/, runtime/ (bundled app wheel, no runtime/python,
+     no third-party runtime libraries, no models).
+  4. Builds the pure-Python openvts_live wheel using the current Python interpreter
+     by default (no private/embedded Python source required).
+  5. Compiles <output>/NakaLive-Lite-Setup-<version>.exe with local NSIS v3.13 (makensis.exe).
+  6. Runs headless Lite smoke self-checks against <output>/NakaLive-Lite/NakaLive.exe.
 
 Workspace-wrapper aware: when the parent directory contains workspace/ and AGENTS.md
 (e.g. <root>/openvts-live/), the default output is <root>/release and build
@@ -37,6 +37,8 @@ import sys
 import tempfile
 import time
 import tomllib
+import urllib.parse
+import urllib.request
 import zipfile
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -50,8 +52,9 @@ GENERATE_ICON_SCRIPT = PACKAGING_DIR / "generate_icon.py"
 INSTALLER_SCRIPT = PACKAGING_DIR / "installer" / "OpenVTS-Live.nsi"
 CHANGELOG_FILE = PACKAGING_DIR / "CHANGELOG.txt"
 DEFAULT_REPO = "OpenVTS-Live/OpenVTS-Live"
-RELEASE_FOLDER_NAME = "OpenVTS-Live"
-LITE_FOLDER_NAME = "OpenVTS-Live-Lite"
+RELEASE_FOLDER_NAME = "NakaLive"
+LITE_FOLDER_NAME = "NakaLive-Lite"
+PRIMARY_EXE_NAME = "NakaLive.exe"
 
 
 def detect_workspace_root(repo_root: Path = ROOT) -> Path | None:
@@ -87,8 +90,13 @@ DEFAULT_OUTPUT_DIR = default_output_dir()
 DEFAULT_DIST_DIR = DEFAULT_OUTPUT_DIR
 DEFAULT_BUILD_DIR = default_build_dir()
 DEFAULT_PYTHON_SOURCE = default_python_source()
-RELEASE_ROOT_ITEMS: tuple[str, ...] = ("OpenVTS-Live.exe", "data", "skills", "runtime")
-RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku")
+RELEASE_ROOT_ITEMS: tuple[str, ...] = (
+    PRIMARY_EXE_NAME,
+    "data",
+    "skills",
+    "runtime",
+)
+RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku", "moss-nano")
 REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "openvts_live",
     "PySide6",
@@ -99,14 +107,20 @@ REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "httpx",
     "websockets",
     "mcp",
+    "mcp.server.mcpserver",
     "numpy",
     "sounddevice",
     "sherpa_onnx",
     "soundfile",
     "aiohttp",
+    "onnxruntime",
+    "sentencepiece",
     "PySide6.QtSvg",
     "openvts_live.ui.window",
+    "openvts_live.mcp_server.server",
+    "openvts_live.cli",
 )
+MCP_MIN_MAJOR_VERSION = 2
 PACKAGED_PTH_LINES: tuple[str, ...] = (
     "python311.zip",
     ".",
@@ -464,30 +478,43 @@ def generate_release_manifest(
     build_timestamp: str | None = None,
     python_version: str = "3.11.9",
     layout: str = "packaged",
+    flavor: str = "lite",
     repo: str = DEFAULT_REPO,
     assets: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     timestamp = build_timestamp or datetime.now(UTC).isoformat(timespec="seconds")
     release_base = f"https://github.com/{repo}/releases/download/v{version}"
+    normalized_flavor = "full" if str(flavor or "").strip().lower() == "full" else "lite"
+    update: dict[str, Any] = {
+        "repo": repo,
+        "releases_api_url": f"https://api.github.com/repos/{repo}/releases/latest",
+        "manifest_url": (
+            f"https://github.com/{repo}/releases/latest/download/release_manifest.json"
+        ),
+        "lite_installer_asset": f"{LITE_FOLDER_NAME}-Setup-{version}.exe",
+        "release_base_url": release_base,
+    }
+    if normalized_flavor == "full":
+        update["installer_asset"] = f"{RELEASE_FOLDER_NAME}-Setup-{version}.exe"
+        update["portable_asset"] = f"{RELEASE_FOLDER_NAME}-{version}-win64-portable.zip"
+    elif assets:
+        for asset in assets:
+            kind = asset.get("kind")
+            name = asset.get("name")
+            if kind == "installer" and name:
+                update["installer_asset"] = str(name)
+            elif kind == "portable" and name:
+                update["portable_asset"] = str(name)
     manifest: dict[str, Any] = {
         "schema": 1,
         "name": RELEASE_FOLDER_NAME,
         "version": version,
         "layout": layout,
+        "flavor": normalized_flavor,
         "build_timestamp": timestamp,
         "python_version": python_version,
         "python_executable": "runtime/python/python.exe",
-        "update": {
-            "repo": repo,
-            "releases_api_url": f"https://api.github.com/repos/{repo}/releases/latest",
-            "manifest_url": (
-                f"https://github.com/{repo}/releases/latest/download/release_manifest.json"
-            ),
-            "installer_asset": f"{RELEASE_FOLDER_NAME}-Setup-{version}.exe",
-            "lite_installer_asset": f"{LITE_FOLDER_NAME}-Setup-{version}.exe",
-            "portable_asset": f"{RELEASE_FOLDER_NAME}-{version}-win64-portable.zip",
-            "release_base_url": release_base,
-        },
+        "update": update,
     }
     if assets:
         manifest["assets"] = [dict(asset) for asset in assets]
@@ -542,7 +569,7 @@ def _is_reparse_point(path: Path) -> bool:
 
 def _release_manifest_path_excluded(rel: Path) -> bool:
     posix = rel.as_posix().replace("\\", "/").lower()
-    if posix == "openvts-live.exe":
+    if posix == "nakalive.exe":
         return False
     parts = [part.lower() for part in Path(posix).parts]
     if not parts or parts[0] not in {"runtime", "skills"}:
@@ -563,9 +590,9 @@ def generate_release_file_manifest(release_dir: str | Path) -> dict[str, dict[st
     """Build a relative-path -> size/sha256 manifest of the entry exe, runtime/ and skills/."""
     target = Path(release_dir)
     files: dict[str, dict[str, Any]] = {}
-    entry_exe = target / "OpenVTS-Live.exe"
+    entry_exe = target / PRIMARY_EXE_NAME
     if entry_exe.is_file() and not _is_reparse_point(entry_exe):
-        files["OpenVTS-Live.exe"] = {
+        files[PRIMARY_EXE_NAME] = {
             "size": int(entry_exe.stat().st_size),
             "sha256": sha256_file(entry_exe),
         }
@@ -656,7 +683,7 @@ def write_release_file_manifest(
     files = generate_release_file_manifest(target)
     manifest = {
         "schema": 1,
-        "name": "OpenVTS-Live",
+        "name": RELEASE_FOLDER_NAME,
         "version": str(version or ""),
         "files": files,
     }
@@ -713,17 +740,28 @@ def write_release_metadata(
     dist_dir: Path,
     version: str,
     repo: str = DEFAULT_REPO,
+    lite_only: bool = False,
 ) -> dict[str, Any]:
-    """Write release_manifest.json + SHA256SUMS.txt into both build_dir and the output dir."""
-    candidates: list[tuple[Path, str, str]] = [
-        (dist_dir / f"{RELEASE_FOLDER_NAME}-Setup-{version}.exe", "installer", "installer"),
-        (
-            dist_dir / f"{RELEASE_FOLDER_NAME}-{version}-win64-portable.zip",
-            "portable",
-            "portable",
-        ),
-        (dist_dir / installer_asset_name(version, lite=True), "lite-installer", "lite-installer"),
-    ]
+    """Write release_manifest.json + SHA256SUMS.txt into both build_dir and the output dir.
+
+    When ``lite_only=True`` (used by normal Lite builds), only the Lite online installer
+    is registered even if legacy Full/portable files happen to exist in ``dist_dir``.
+    """
+    candidates: list[tuple[Path, str, str]] = []
+    if not lite_only:
+        candidates.extend(
+            [
+                (dist_dir / f"{RELEASE_FOLDER_NAME}-Setup-{version}.exe", "installer", "installer"),
+                (
+                    dist_dir / f"{RELEASE_FOLDER_NAME}-{version}-win64-portable.zip",
+                    "portable",
+                    "portable",
+                ),
+            ]
+        )
+    candidates.append(
+        (dist_dir / installer_asset_name(version, lite=True), "lite-installer", "lite-installer")
+    )
     assets: list[dict[str, Any]] = []
     for path, kind, _label in candidates:
         if not path.is_file():
@@ -731,7 +769,7 @@ def write_release_metadata(
         assets.append(
             build_asset_entry(path, name=path.name, kind=kind, version=version, repo=repo)
         )
-    manifest = generate_release_manifest(version, repo=repo, assets=assets)
+    manifest = generate_release_manifest(version, flavor="lite", repo=repo, assets=assets)
     manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
     manifest_path = build_dir / "release_manifest.json"
     manifest_path.write_text(manifest_text, encoding="utf-8")
@@ -765,10 +803,6 @@ def verify_release_root(
         problems.append(f"missing root items: {missing}")
     if extra:
         problems.append(f"unexpected root items: {extra}")
-    if (target / "runtime" / "app").is_dir():
-        qwen_bootstrap = target / "runtime" / "app" / "bootstrap_qwen_tts.ps1"
-        if not qwen_bootstrap.is_file():
-            problems.append("missing runtime script: runtime/app/bootstrap_qwen_tts.ps1")
     manifest_path = target / RELEASE_FILE_MANIFEST_REL
     if manifest_path.exists():
         problems.extend(verify_release_file_manifest(target))
@@ -829,6 +863,8 @@ def should_trim(rel_path: str | Path) -> bool:
             return False
     parts = rel.split("/")
     name = parts[-1]
+    if parts and parts[0].lower() == "scripts":
+        return True
     if any(part in TRIM_EXACT_DIR_NAMES for part in parts[:-1]) or name in TRIM_EXACT_DIR_NAMES:
         return True
     suffix = Path(name).suffix.lower()
@@ -1045,6 +1081,87 @@ def _install_openvts_package(
     return wheel.name, wheel
 
 
+def _file_url_to_local_path(url: str) -> Path | None:
+    text = str(url or "").strip()
+    if not text.lower().startswith("file://"):
+        return None
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() != "file":
+        return None
+    raw_path = urllib.request.url2pathname(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw_path = f"\\\\{parsed.netloc}{raw_path}"
+    if not raw_path:
+        return None
+    return Path(os.path.abspath(raw_path))
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        p_norm = os.path.normcase(os.path.abspath(str(path)))
+        r_norm = os.path.normcase(os.path.abspath(str(root)))
+        if p_norm != r_norm and os.path.commonpath([p_norm, r_norm]) != r_norm:
+            return False
+        p_real = os.path.normcase(os.path.realpath(str(path)))
+        r_real = os.path.normcase(os.path.realpath(str(root)))
+        return p_real == r_real or os.path.commonpath([p_real, r_real]) == r_real
+    except (OSError, ValueError):
+        return False
+
+
+def scrub_staged_site_packages_provenance(
+    staged_site_packages: str | Path,
+    *,
+    release_root: str | Path,
+) -> dict[str, list[str]]:
+    """Remove external/editable direct_url provenance and openvts_live editable leftovers."""
+    site_dir = Path(staged_site_packages).expanduser().absolute()
+    root_dir = Path(release_root).expanduser().absolute()
+    removed_direct_url: list[str] = []
+    removed_editable: list[str] = []
+    if not site_dir.is_dir() or _is_reparse_point(site_dir):
+        return {
+            "removed_direct_url": removed_direct_url,
+            "removed_editable": removed_editable,
+        }
+
+    for dist_info in sorted(site_dir.glob("*.dist-info"), key=lambda p: p.name.lower()):
+        if not dist_info.is_dir() or _is_reparse_point(dist_info):
+            continue
+        direct_url = dist_info / "direct_url.json"
+        if not direct_url.is_file() or _is_reparse_point(direct_url):
+            continue
+        try:
+            parsed = json.loads(direct_url.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        dir_info = parsed.get("dir_info")
+        is_editable = isinstance(dir_info, dict) and bool(dir_info.get("editable"))
+        local_target = _file_url_to_local_path(str(parsed.get("url") or ""))
+        points_outside = bool(
+            local_target is not None and not _path_is_within(local_target, root_dir)
+        )
+        if is_editable or points_outside:
+            with contextlib.suppress(OSError):
+                direct_url.unlink()
+                removed_direct_url.append(f"{dist_info.name}/direct_url.json")
+
+    for pattern in ("__editable__.openvts_live*", "__editable___openvts_live*"):
+        for leftover in sorted(site_dir.glob(pattern), key=lambda p: p.name.lower()):
+            if _is_reparse_point(leftover) or not leftover.is_file():
+                continue
+            with contextlib.suppress(OSError):
+                leftover.unlink()
+                removed_editable.append(leftover.name)
+
+    return {
+        "removed_direct_url": removed_direct_url,
+        "removed_editable": removed_editable,
+    }
+
+
 def stage_release(
     *,
     version: str,
@@ -1054,8 +1171,10 @@ def stage_release(
     launcher_exe: Path,
     icon_path: Path,
     trim: bool = True,
+    soxr_dir: Path | None = None,
+    moss_directml_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Stage <output>/OpenVTS-Live/ with strictly 4 root items."""
+    """Stage <output>/NakaLive/ with strictly 4 root items (NakaLive.exe, data, skills, runtime)."""
     dist_dir.mkdir(parents=True, exist_ok=True)
     release_dir = dist_dir / RELEASE_FOLDER_NAME
     if release_dir.exists():
@@ -1083,6 +1202,13 @@ def stage_release(
         version=version,
         build_dir=build_dir,
     )
+    provenance_scrub = scrub_staged_site_packages_provenance(
+        staged_site_packages,
+        release_root=release_dir,
+    )
+    staged_scripts_dir = staged_python / "Scripts"
+    if staged_scripts_dir.is_dir():
+        shutil.rmtree(staged_scripts_dir, ignore_errors=True)
 
     shutil.copy2(ROOT / "scripts" / "launch_app.py", staged_app / "launch_app.py")
     shutil.copy2(ROOT / "scripts" / "storage_common.ps1", staged_app / "storage_common.ps1")
@@ -1091,18 +1217,9 @@ def stage_release(
     shutil.copy2(
         ROOT / "scripts" / "bootstrap_cosyvoice.ps1", staged_app / "bootstrap_cosyvoice.ps1"
     )
-    shutil.copy2(
-        ROOT / "scripts" / "bootstrap_qwen_tts.ps1",
-        staged_app / "bootstrap_qwen_tts.ps1",
-    )
-    vendor_vm_src = ROOT / "vendor" / "voice-mixer"
-    if vendor_vm_src.is_dir():
-        shutil.copytree(
-            vendor_vm_src,
-            staged_app / "vendor" / "voice-mixer",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pt", "*.pth", "*.wav"),
-            dirs_exist_ok=True,
-        )
+    # 0.7.8 起已彻底移除未获再分发授权的 vendor/voice-mixer；
+    # IndexTTS 2.5 (xhigh) 等各档位权重与运行时默认不随发布包打包或分发，
+    # 由用户在应用内确认许可后按需下载或从本地目录导入。
     shutil.copy2(ROOT / "pyproject.toml", staged_app / "pyproject.toml")
     shutil.copy2(wheel_path, staged_app / wheel_name)
 
@@ -1121,7 +1238,7 @@ def stage_release(
         encoding="utf-8",
     )
 
-    manifest = generate_release_manifest(version)
+    manifest = generate_release_manifest(version, flavor="full")
     (staged_app / "release_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1145,6 +1262,59 @@ def stage_release(
     if license_source.is_file():
         shutil.copy2(license_source, staged_assets / "LICENSE")
 
+    # Stage optional app-private native deps under runtime/deps/ (never modifies shared env).
+    staged_deps_info: dict[str, Any] = {}
+    if soxr_dir is not None and soxr_dir.is_dir():
+        dst_soxr = runtime_dir / "deps" / "soxr"
+        dst_soxr.mkdir(parents=True, exist_ok=True)
+        dll_src = soxr_dir / "soxr.dll"
+        if not dll_src.is_file():
+            dll_src = soxr_dir / "bin" / "x64" / "soxr.dll"
+        if not dll_src.is_file():
+            raise RuntimeError(f"--soxr-dir missing x64 soxr.dll: {soxr_dir}")
+        shutil.copy2(dll_src, dst_soxr / "soxr.dll")
+        lic_src = None
+        for cand in (soxr_dir / "licenses" / "soxr.txt", soxr_dir / "soxr.txt"):
+            if cand.is_file():
+                lic_src = cand
+                break
+        if lic_src is not None:
+            (dst_soxr / "licenses").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(lic_src, dst_soxr / "licenses" / "soxr.txt")
+        staged_deps_info["soxr"] = {
+            "dll_sha256": sha256_file(dst_soxr / "soxr.dll"),
+            "dll_bytes": (dst_soxr / "soxr.dll").stat().st_size,
+            "license": "LGPL-2.1-or-later",
+        }
+        print(f"[stage] bundled private soxr.dll ({staged_deps_info['soxr']['dll_bytes']} B)")
+
+    if moss_directml_dir is not None and moss_directml_dir.is_dir():
+        dst_dml = runtime_dir / "deps" / "moss_directml"
+        ort_src = moss_directml_dir / "onnxruntime"
+        if not (ort_src / "capi" / "DirectML.dll").is_file():
+            raise RuntimeError(
+                f"--moss-directml-dir missing onnxruntime/capi/DirectML.dll: {moss_directml_dir}"
+            )
+        dst_dml.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            ort_src,
+            dst_dml / "onnxruntime",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            dirs_exist_ok=True,
+        )
+        for dist_info in moss_directml_dir.glob("onnxruntime_directml-*.dist-info"):
+            if dist_info.is_dir():
+                shutil.copytree(dist_info, dst_dml / dist_info.name, dirs_exist_ok=True)
+        staged_deps_info["moss_directml"] = {
+            "directml_dll_sha256": sha256_file(dst_dml / "onnxruntime" / "capi" / "DirectML.dll"),
+            "size_bytes": directory_size_bytes(dst_dml),
+            "license": "MIT",
+        }
+        print(
+            "[stage] bundled isolated moss_directml "
+            f"({staged_deps_info['moss_directml']['size_bytes'] / 1048576:.1f} MB)"
+        )
+
     trim_stats: dict[str, Any] = {}
     if trim:
         print("[stage] trimming staged runtime/python (PySide6 bloat + caches)...")
@@ -1155,7 +1325,7 @@ def stage_release(
             f"({trim_stats['removed_files']} files, {trim_stats['removed_dirs']} dirs)"
         )
 
-    shutil.copy2(launcher_exe, release_dir / "OpenVTS-Live.exe")
+    shutil.copy2(launcher_exe, release_dir / PRIMARY_EXE_NAME)
 
     file_manifest_info = write_release_file_manifest(release_dir, version=version)
 
@@ -1164,7 +1334,6 @@ def stage_release(
         Path("runtime") / "app" / "storage_common.ps1",
         Path("runtime") / "app" / "bootstrap_voicelab.ps1",
         Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
-        Path("runtime") / "app" / "bootstrap_qwen_tts.ps1",
     ):
         if not (release_dir / required).is_file():
             problems.append(f"missing release runtime file: {required.as_posix()}")
@@ -1178,9 +1347,11 @@ def stage_release(
         "runtime_python_bytes_before_trim": trim_stats.get("before_bytes", python_source_bytes),
         "runtime_python_bytes_after_trim": trim_stats.get("after_bytes", python_source_bytes),
         "trim": trim_stats,
+        "provenance_scrub": provenance_scrub,
         "wheel": wheel_name,
         "manifest": manifest,
         "file_manifest": file_manifest_info,
+        "bundled_deps": staged_deps_info,
         "release_bytes": directory_size_bytes(release_dir),
     }
 
@@ -1193,14 +1364,14 @@ def verify_lite_release(release_dir: str | Path) -> list[str]:
         return problems
     if (target / "runtime" / "python").exists():
         problems.append("lite release must not contain runtime/python")
+    if (target / "runtime" / "app" / "vendor" / "voice-mixer").exists():
+        problems.append("lite release must not bundle runtime/app/vendor/voice-mixer")
     for required in (
         Path("runtime") / "app" / "launch_app.py",
         Path("runtime") / "app" / "storage_common.ps1",
         Path("runtime") / "app" / "bootstrap_portable.ps1",
         Path("runtime") / "app" / "bootstrap_voicelab.ps1",
         Path("runtime") / "app" / "bootstrap_cosyvoice.ps1",
-        Path("runtime") / "app" / "bootstrap_qwen_tts.ps1",
-        Path("runtime") / "app" / "vendor" / "voice-mixer" / "voicelab" / "engine.py",
         Path("runtime") / "app" / "pyproject.toml",
         Path("runtime") / "app" / "release_manifest.json",
         Path("runtime") / "assets" / "openvts-live.ico",
@@ -1216,16 +1387,31 @@ def verify_lite_release(release_dir: str | Path) -> list[str]:
     return problems
 
 
+def resolve_wheel_build_python(python_source: Path | None = None) -> Path:
+    """Return the Python executable used only to build the pure-Python app wheel.
+
+    Normal Lite builds do not require a private/embedded Python source; when omitted,
+    the current interpreter (sys.executable) is used.
+    """
+    if python_source is not None:
+        candidate = Path(python_source).expanduser().resolve()
+        exe = candidate / "python.exe" if candidate.is_dir() else candidate
+        if not exe.is_file():
+            raise FileNotFoundError(f"wheel build Python not found: {exe}")
+        return exe
+    return Path(sys.executable).resolve()
+
+
 def stage_lite_release(
     *,
     version: str,
     dist_dir: Path,
     build_dir: Path,
-    python_source: Path,
+    python_source: Path | None = None,
     launcher_exe: Path,
     icon_path: Path,
 ) -> dict[str, Any]:
-    """Stage <output>/OpenVTS-Live-Lite/ with strictly 4 root items and no runtime/python."""
+    """Stage <output>/NakaLive-Lite/ with strictly 4 root items and no runtime/python."""
     dist_dir.mkdir(parents=True, exist_ok=True)
     release_dir = dist_dir / LITE_FOLDER_NAME
     if release_dir.exists():
@@ -1239,9 +1425,10 @@ def stage_lite_release(
     staged_app.mkdir(parents=True, exist_ok=True)
     staged_assets.mkdir(parents=True, exist_ok=True)
 
+    wheel_python = resolve_wheel_build_python(python_source)
     print("[stage-lite] building openvts_live wheel (no runtime/python staged)...")
     wheel_path = build_openvts_wheel(
-        python_exe=python_source / "python.exe",
+        python_exe=wheel_python,
         version=version,
         build_dir=build_dir,
     )
@@ -1253,22 +1440,12 @@ def stage_lite_release(
     shutil.copy2(
         ROOT / "scripts" / "bootstrap_cosyvoice.ps1", staged_app / "bootstrap_cosyvoice.ps1"
     )
-    shutil.copy2(
-        ROOT / "scripts" / "bootstrap_qwen_tts.ps1",
-        staged_app / "bootstrap_qwen_tts.ps1",
-    )
-    vendor_vm_src = ROOT / "vendor" / "voice-mixer"
-    if vendor_vm_src.is_dir():
-        shutil.copytree(
-            vendor_vm_src,
-            staged_app / "vendor" / "voice-mixer",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pt", "*.pth", "*.wav"),
-            dirs_exist_ok=True,
-        )
+    # 0.7.8 起已彻底移除未获再分发授权的 vendor/voice-mixer，Lite 包不再复制任何 vendor/voice-mixer 文件；
+    # 各档位模型权重与运行时默认不随 Lite 包打包或分发，由用户在应用内按需下载。
     shutil.copy2(ROOT / "pyproject.toml", staged_app / "pyproject.toml")
     shutil.copy2(wheel_path, staged_app / wheel_path.name)
 
-    manifest = generate_release_manifest(version)
+    manifest = generate_release_manifest(version, flavor="lite")
     (staged_app / "release_manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1291,7 +1468,7 @@ def stage_lite_release(
     if data_problems:
         raise RuntimeError(f"Release data directory is not clean: {data_problems}")
 
-    shutil.copy2(launcher_exe, release_dir / "OpenVTS-Live.exe")
+    shutil.copy2(launcher_exe, release_dir / PRIMARY_EXE_NAME)
 
     file_manifest_info = write_release_file_manifest(release_dir, version=version)
 
@@ -1312,22 +1489,51 @@ def stage_lite_release(
 
 
 def verify_staged_imports(release_dir: Path) -> dict[str, Any]:
-    """Verify every required runtime module imports from the staged site-packages."""
+    """Verify every required runtime module and real entry point imports from the stage.
+
+    Distinguishes missing modules from incompatible dependency versions (for example
+    ``mcp < 2.0`` lacking ``mcp.server.mcpserver.MCPServer``) and does not require
+    optional TTS/STT model files to be present.
+    """
     runtime_python = release_dir / "runtime" / "python" / "python.exe"
     code = (
-        "import json, sys\n"
+        "import importlib, importlib.metadata as md, json, re\n"
         "modules = " + repr(list(REQUIRED_RUNTIME_MODULES)) + "\n"
+        "min_mcp_major = " + repr(MCP_MIN_MAJOR_VERSION) + "\n"
         "missing = []\n"
+        "incompatible = []\n"
+        "imported = {}\n"
         "for name in modules:\n"
         "    try:\n"
-        "        __import__(name)\n"
+        "        imported[name] = importlib.import_module(name)\n"
         "    except Exception as exc:\n"
         "        missing.append(name + ': ' + str(exc))\n"
+        "mcp_version = ''\n"
+        "try:\n"
+        "    mcp_version = md.version('mcp')\n"
+        "except Exception as exc:\n"
+        "    incompatible.append('mcp metadata missing: ' + str(exc))\n"
+        "else:\n"
+        "    m = re.match(r'^(\\d+)', str(mcp_version).strip())\n"
+        "    if m is None:\n"
+        "        incompatible.append(f'mcp version unparseable: {mcp_version!r} (requires >={min_mcp_major}.0)')\n"
+        "    elif int(m.group(1)) < min_mcp_major:\n"
+        "        incompatible.append(f'mcp=={mcp_version} is incompatible (requires >={min_mcp_major}.0 with mcp.server.mcpserver.MCPServer)')\n"
+        "mcp_srv = imported.get('mcp.server.mcpserver')\n"
+        "if mcp_srv is not None and not hasattr(mcp_srv, 'MCPServer'):\n"
+        "    incompatible.append('mcp.server.mcpserver missing MCPServer attribute')\n"
+        "app_mcp = imported.get('openvts_live.mcp_server.server')\n"
+        "if app_mcp is not None and not hasattr(app_mcp, 'create_mcp_server'):\n"
+        "    incompatible.append('openvts_live.mcp_server.server missing create_mcp_server attribute')\n"
+        "cli_mod = imported.get('openvts_live.cli')\n"
+        "if cli_mod is not None and not hasattr(cli_mod, 'run_doctor'):\n"
+        "    incompatible.append('openvts_live.cli missing run_doctor attribute')\n"
         "import openvts_live\n"
-        "from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine\n"
-        "vendor_dir = str(OpenVoiceMixerTTSEngine().vendor_dir)\n"
-        "print(json.dumps({'missing': missing, 'openvts_live_file': openvts_live.__file__, "
-        "'vendor_dir': vendor_dir}))\n"
+        "from openvts_live.tts.capabilities import TTS_CAPABILITIES\n"
+        "from openvts_live.tts.factory import create_tts_engine\n"
+        "print(json.dumps({'missing': missing, 'incompatible': incompatible, "
+        "'mcp_version': mcp_version, 'openvts_live_file': openvts_live.__file__, "
+        "'tts_tiers': sorted(TTS_CAPABILITIES.keys())}))\n"
     )
     env = dict(os.environ)
     env["OPENVTS_APP_ROOT"] = str(release_dir)
@@ -1341,18 +1547,18 @@ def verify_staged_imports(release_dir: Path) -> dict[str, Any]:
     _check_result([str(runtime_python), "-c", "verify_imports"], result)
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     payload = json.loads(lines[-1])
+    if payload.get("incompatible"):
+        raise RuntimeError(
+            f"Staged runtime has incompatible dependencies: {payload['incompatible']}"
+        )
     if payload.get("missing"):
         raise RuntimeError(f"Staged runtime is missing modules: {payload['missing']}")
     module_file = Path(payload["openvts_live_file"]).resolve()
     site_root = (release_dir / "runtime" / "python" / "Lib" / "site-packages").resolve()
     if site_root not in module_file.parents:
         raise RuntimeError(f"openvts_live must import from staged site-packages, got {module_file}")
-    resolved_vendor = Path(payload["vendor_dir"]).resolve()
-    expected_engine = resolved_vendor / "voicelab" / "engine.py"
-    if not expected_engine.is_file():
-        raise RuntimeError(
-            f"OpenVoiceMixerTTSEngine vendor_dir missing voicelab/engine.py: {resolved_vendor}"
-        )
+    if (release_dir / "runtime" / "app" / "vendor" / "voice-mixer").exists():
+        raise RuntimeError("Staged release must not bundle runtime/app/vendor/voice-mixer")
     return payload
 
 
@@ -1806,7 +2012,7 @@ def run_smoke_checks(
     skip_gui: bool = False,
 ) -> dict[str, Any]:
     release = Path(release_dir)
-    exe = release / "OpenVTS-Live.exe"
+    exe = release / PRIMARY_EXE_NAME
     report: dict[str, Any] = {"ok": False, "checks": {}}
 
     root_problems = verify_release_root(release)
@@ -1869,7 +2075,7 @@ def run_smoke_checks(
 def run_lite_smoke_checks(release_dir: str | Path) -> dict[str, Any]:
     """Headless smoke checks for the Lite layout (no runtime/python, no network)."""
     release = Path(release_dir)
-    exe = release / "OpenVTS-Live.exe"
+    exe = release / PRIMARY_EXE_NAME
     report: dict[str, Any] = {"ok": False, "checks": {}}
 
     problems = verify_lite_release(release)
@@ -1919,14 +2125,16 @@ def run_lite_smoke_checks(release_dir: str | Path) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build the OpenVTS-Live Windows release")
+    parser = argparse.ArgumentParser(
+        description="Build the NakaLive Windows Lite online installer release"
+    )
     parser.add_argument(
         "--mode",
-        choices=("full", "lite", "all"),
-        default="full",
+        choices=("lite", "full", "all"),
+        default="lite",
         help=(
-            "Build mode: full (offline bundle, default), lite (online installer ~1 MB), "
-            "or all (full + lite)"
+            "Build mode: lite (online installer without runtime/python, default). "
+            "full and all are disabled to avoid shipping large bundled packages."
         ),
     )
     parser.add_argument("--version", default=None, help="Release version (default: pyproject.toml)")
@@ -1943,36 +2151,55 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--python-source",
-        default=str(DEFAULT_PYTHON_SOURCE),
-        help="Portable Python source folder (copied, never modified)",
+        default=None,
+        help=(
+            "Optional Python source directory or python.exe override used only to build "
+            "the pure-Python app wheel (default: current sys.executable; no private Python "
+            "source required)."
+        ),
     )
     parser.add_argument("--makensis", default=None, help="Explicit path to NSIS makensis.exe")
     parser.add_argument(
         "--skip-installer", action="store_true", help="Do not build the NSIS installer"
     )
-    parser.add_argument("--skip-zip", action="store_true", help="Do not build the portable zip")
+    parser.add_argument(
+        "--skip-zip", action="store_true", help="Deprecated no-op (portable full zip disabled)"
+    )
     parser.add_argument("--skip-smoke", action="store_true", help="Do not run smoke self-checks")
     parser.add_argument(
         "--skip-gui-smoke", action="store_true", help="Skip the live GUI smoke launch"
     )
-    parser.add_argument("--no-trim", action="store_true", help="Skip runtime trimming (debug only)")
+    parser.add_argument("--soxr-dir", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--moss-directml-dir", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--no-trim", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
+    mode = str(args.mode)
+    if mode != "lite":
+        print(
+            f"ERROR: --mode {mode} is disabled; normal releases build only the "
+            "Lite online installer (--mode lite) without runtime/python, third-party "
+            "runtime libraries, or models.",
+            file=sys.stderr,
+        )
+        return 2
     started = time.monotonic()
     output_dir = Path(args.output_dir).expanduser().resolve()
     build_dir = Path(args.build_dir).expanduser().resolve()
-    python_source = Path(args.python_source).expanduser().resolve()
+    python_source = Path(args.python_source).expanduser().resolve() if args.python_source else None
     version = args.version or read_project_version(ROOT / "pyproject.toml")
-    mode = str(args.mode)
-    build_full = mode in {"full", "all"}
-    build_lite = mode in {"lite", "all"}
 
-    if not (python_source / "python.exe").is_file():
-        print(f"ERROR: portable Python source not found: {python_source}", file=sys.stderr)
-        return 2
+    if python_source is not None:
+        try:
+            wheel_python = resolve_wheel_build_python(python_source)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    else:
+        wheel_python = Path(sys.executable).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     build_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1982,19 +2209,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "output_dir": str(output_dir),
         "build_dir": str(build_dir),
-        "python_source": str(python_source),
+        "python_source": str(python_source) if python_source is not None else None,
+        "wheel_build_python": str(wheel_python),
     }
 
-    print(f"[1/7] generating icon ({version})...")
+    print(f"[1/5] generating icon ({version})...")
     icon_path = generate_icon(build_dir / "openvts-live.ico")
     report["icon_bytes"] = icon_path.stat().st_size
 
-    print("[2/7] compiling native launcher (csc.exe x64 winexe)...")
+    print("[2/5] compiling native launcher (csc.exe x64 winexe)...")
     csc_path = find_csc()
     built_exe = compile_launcher(
         csc_path=csc_path,
         icon_path=icon_path,
-        output_path=build_dir / "OpenVTS-Live.exe",
+        output_path=build_dir / PRIMARY_EXE_NAME,
         version=version,
         build_dir=build_dir,
     )
@@ -2011,120 +2239,60 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "推荐使用 C:\\Program Files (x86)\\NSIS\\makensis.exe (v3.13)。"
             )
 
-    release_dir: Path | None = None
-    if build_full:
-        print(f"[3/7] staging {RELEASE_FOLDER_NAME} (4 root items) in {output_dir}...")
-        stage_info = stage_release(
-            version=version,
-            dist_dir=output_dir,
-            build_dir=build_dir,
-            python_source=python_source,
-            launcher_exe=built_exe,
+    report["stage"] = None
+    report["imports"] = None
+    report["portable_zip"] = None
+    report["installer"] = None
+    report["smoke"] = None
+
+    print(
+        f"[3/5] staging {LITE_FOLDER_NAME} ({len(RELEASE_ROOT_ITEMS)} root items, "
+        "no runtime/python)..."
+    )
+    lite_stage = stage_lite_release(
+        version=version,
+        dist_dir=output_dir,
+        build_dir=build_dir,
+        python_source=python_source,
+        launcher_exe=built_exe,
+        icon_path=icon_path,
+    )
+    lite_release_dir = Path(lite_stage["release_dir"])
+    report["lite_stage"] = lite_stage
+    print(f"      lite portable dir: {lite_stage['release_bytes'] / 1024:.1f} KB")
+
+    print("[4/5] compiling Lite NSIS installer (makensis.exe)...")
+    if makensis is not None:
+        lite_installer_info = compile_installer(
+            makensis_path=makensis,
+            release_dir=lite_release_dir,
+            output_dir=output_dir,
             icon_path=icon_path,
-            trim=not args.no_trim,
-        )
-        release_dir = Path(stage_info["release_dir"])
-        report["stage"] = stage_info
-
-        print("[4/7] verifying staged runtime imports...")
-        imports_info = verify_staged_imports(release_dir)
-        report["imports"] = imports_info
-
-        print("[5/7] building portable zip...")
-        if not args.skip_zip:
-            zip_path = output_dir / f"{RELEASE_FOLDER_NAME}-{version}-win64-portable.zip"
-            zip_info = build_portable_zip(release_dir, zip_path)
-            zip_problems = verify_portable_zip(zip_path)
-            if zip_problems:
-                raise RuntimeError(f"Portable zip verification failed: {zip_problems}")
-            report["portable_zip"] = zip_info
-            print(f"      portable zip: {zip_info['size_bytes'] / 1048576:.1f} MB")
-        else:
-            report["portable_zip"] = None
-
-        print("[6/7] compiling NSIS installer (makensis.exe)...")
-        if makensis is not None:
-            installer_info = compile_installer(
-                makensis_path=makensis,
-                release_dir=release_dir,
-                output_dir=output_dir,
-                icon_path=icon_path,
-                license_path=ROOT / "LICENSE",
-                version=version,
-            )
-            report["installer"] = installer_info
-            print(f"      installer: {installer_info['size_bytes'] / 1048576:.1f} MB")
-        else:
-            report["installer"] = None
-
-        print("[7/7] running smoke self-checks...")
-        if not args.skip_smoke:
-            smoke = run_smoke_checks(release_dir, version=version, skip_gui=args.skip_gui_smoke)
-            report["smoke"] = smoke
-            for name, item in smoke["checks"].items():
-                print(f"      {name}: {'OK' if item.get('ok') else 'FAIL'}")
-            if not smoke["ok"]:
-                print(json.dumps(smoke, ensure_ascii=False, indent=2), file=sys.stderr)
-                return 1
-        else:
-            report["smoke"] = None
-    else:
-        report["stage"] = None
-        report["imports"] = None
-        report["portable_zip"] = None
-        report["installer"] = None
-        report["smoke"] = None
-
-    if build_lite:
-        print(f"[lite 1/3] staging {LITE_FOLDER_NAME} (4 root items, no runtime/python)...")
-        lite_stage = stage_lite_release(
+            license_path=ROOT / "LICENSE",
             version=version,
-            dist_dir=output_dir,
-            build_dir=build_dir,
-            python_source=python_source,
-            launcher_exe=built_exe,
-            icon_path=icon_path,
+            lite=True,
         )
-        lite_release_dir = Path(lite_stage["release_dir"])
-        report["lite_stage"] = lite_stage
-        print(f"      lite portable dir: {lite_stage['release_bytes'] / 1024:.1f} KB")
-
-        print("[lite 2/3] compiling Lite NSIS installer (makensis.exe)...")
-        if makensis is not None:
-            lite_installer_info = compile_installer(
-                makensis_path=makensis,
-                release_dir=lite_release_dir,
-                output_dir=output_dir,
-                icon_path=icon_path,
-                license_path=ROOT / "LICENSE",
-                version=version,
-                lite=True,
-            )
-            report["lite_installer"] = lite_installer_info
-            print(
-                f"      lite installer: {lite_installer_info['size_bytes'] / 1048576:.2f} MB"
-            )
-        else:
-            report["lite_installer"] = None
-
-        print("[lite 3/3] running lite smoke self-checks...")
-        if not args.skip_smoke:
-            lite_smoke = run_lite_smoke_checks(lite_release_dir)
-            report["lite_smoke"] = lite_smoke
-            for name, item in lite_smoke["checks"].items():
-                print(f"      lite/{name}: {'OK' if item.get('ok') else 'FAIL'}")
-            if not lite_smoke["ok"]:
-                print(json.dumps(lite_smoke, ensure_ascii=False, indent=2), file=sys.stderr)
-                return 1
-        else:
-            report["lite_smoke"] = None
+        report["lite_installer"] = lite_installer_info
+        print(
+            f"      lite installer: {lite_installer_info['size_bytes'] / 1048576:.2f} MB"
+        )
     else:
-        report["lite_stage"] = None
         report["lite_installer"] = None
+
+    print("[5/5] running lite smoke self-checks...")
+    if not args.skip_smoke:
+        lite_smoke = run_lite_smoke_checks(lite_release_dir)
+        report["lite_smoke"] = lite_smoke
+        for name, item in lite_smoke["checks"].items():
+            print(f"      lite/{name}: {'OK' if item.get('ok') else 'FAIL'}")
+        if not lite_smoke["ok"]:
+            print(json.dumps(lite_smoke, ensure_ascii=False, indent=2), file=sys.stderr)
+            return 1
+    else:
         report["lite_smoke"] = None
 
     release_meta = write_release_metadata(
-        build_dir=build_dir, dist_dir=output_dir, version=version
+        build_dir=build_dir, dist_dir=output_dir, version=version, lite_only=True
     )
     report["release_metadata"] = release_meta
     print(
@@ -2134,17 +2302,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     report["elapsed_seconds"] = round(time.monotonic() - started, 1)
-    report_path = build_dir / (
-        "lite_release_report.json" if mode == "lite" else "release_report.json"
-    )
+    report_path = build_dir / "lite_release_report.json"
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(f"Build complete in {report['elapsed_seconds']:.1f}s. Report: {report_path}")
-    if release_dir is not None:
-        print(f"Release directory: {release_dir}")
-    if build_lite:
-        print(f"Lite release directory: {output_dir / LITE_FOLDER_NAME}")
+    print(f"Lite release directory: {output_dir / LITE_FOLDER_NAME}")
     return 0
 
 

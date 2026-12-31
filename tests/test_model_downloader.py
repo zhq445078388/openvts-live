@@ -189,7 +189,7 @@ def test_readiness_reports_missing_then_ready(tmp_path: Path) -> None:
     assert readiness["stt_status_zh"] == "未下载"
     assert "未下载" in readiness["summary_zh"]
 
-    # Zero-byte checkpoint placeholder must not count as ready.
+    # Zero-byte checkpoint placeholder must not count as ready (neither legacy OV2 nor GPT-SoVITS).
     (tts_dir / ".voicelab_ready.json").write_text(
         json.dumps({"ready": True}), encoding="utf-8"
     )
@@ -199,26 +199,36 @@ def test_readiness_reports_missing_then_ready(tmp_path: Path) -> None:
             "checkpoints/converter/config.json": b"{}",
             "checkpoints/converter/checkpoint.pth": b"",
             "checkpoints/base_speakers/ses/zh.pth": b"x",
+            "gpt_sovits_v2proplus/weights/s1v3.ckpt": b"",
         },
     )
     assert md.get_voice_model_readiness(tts_dir, stt_dir)["tts_ready"] is False
 
+    # Legacy OpenVoice V2 ready alone must NOT mark Stage 4 GPT-SoVITS tts_ready=True.
     _write_voicelab_ready(tts_dir, languages=("zh", "jp", "en-default"))
-    readiness = md.get_voice_model_readiness(tts_dir, stt_dir)
-    assert readiness["tts_ready"] is True
-    assert readiness["tts_status_zh"] == "已就绪"
-    assert readiness["all_ready"] is False
-    assert readiness["missing_bundles"] == ["sensevoice", "silero_vad"]
+    assert md.get_voice_model_readiness(tts_dir, stt_dir)["tts_ready"] is False
 
-    _write_payloads(
-        stt_dir,
-        {"model.int8.onnx": b"m", "tokens.txt": b"t", "silero_vad.onnx": b"v"},
-    )
-    readiness = md.get_voice_model_readiness(tts_dir, stt_dir)
-    assert readiness["stt_ready"] is True
-    assert readiness["vad_ready"] is True
-    assert readiness["all_ready"] is True
-    assert readiness["summary_zh"] == "语音合成与听音识别已就绪"
+    from unittest.mock import patch as _patch
+
+    with _patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        readiness = md.get_voice_model_readiness(tts_dir, stt_dir)
+        assert readiness["tts_ready"] is True
+        assert readiness["tts_status_zh"] == "已就绪"
+        assert readiness["all_ready"] is False
+        assert readiness["missing_bundles"] == ["sensevoice", "silero_vad"]
+
+        _write_payloads(
+            stt_dir,
+            {"model.int8.onnx": b"m", "tokens.txt": b"t", "silero_vad.onnx": b"v"},
+        )
+        readiness = md.get_voice_model_readiness(tts_dir, stt_dir)
+        assert readiness["stt_ready"] is True
+        assert readiness["vad_ready"] is True
+        assert readiness["all_ready"] is True
+    assert readiness["summary_zh"] == "语音合成（GPT-SoVITS v2ProPlus）与听音识别已就绪"
     assert readiness["stt_status_zh"] == "已就绪"
     assert readiness["missing_bundles"] == []
 
@@ -808,16 +818,17 @@ def test_cli_parser_exposes_download_models_options() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_voicelab_engine_reload_picks_up_checkpoints(tmp_path: Path) -> None:
+def test_voicelab_engine_stays_retired_even_with_legacy_checkpoints(tmp_path: Path) -> None:
     from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
     engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path)
     assert engine.is_real_model_ready() is False
-    assert engine.reload() is False
+    assert engine.runtime_status()["removed"] is True
 
-    _write_voicelab_ready(tmp_path, languages=("zh", "jp", "en-default"))
-    assert engine.reload() is True
-    assert engine.is_real_model_ready() is True
+    _write_voicelab_ready(tmp_path, languages=("zh", "en-default"))
+    # 0.7.8: retired stub never claims ready and preserves legacy checkpoints on disk.
+    assert engine.is_real_model_ready() is False
+    assert (tmp_path / ".voicelab_ready.json").is_file()
 
 
 async def test_orchestrator_reload_voice_models_after_download(
@@ -827,7 +838,6 @@ async def test_orchestrator_reload_voice_models_after_download(
     from openvts_live.llm.client import DirectLLMClient
     from openvts_live.models.assets import CharacterPreset, RolePersona
     from openvts_live.models.config import AppConfig, AudioConfig, LLMConfig, LLMProtocol
-    from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
     cfg = AppConfig(
         data_dir=str(tmp_path),
@@ -851,7 +861,19 @@ async def test_orchestrator_reload_voice_models_after_download(
         long_term_vault_id="vault-1",
     )
     memory = orch_mod.MemoryService(base_dir=tmp_path)
-    engine = OpenVoiceMixerTTSEngine(runtime_dir=tmp_path / "tts_runtime")
+
+    class _ReloadableEngine:
+        def __init__(self) -> None:
+            self._ready = False
+
+        def is_real_model_ready(self) -> bool:
+            return self._ready
+
+        def reload(self) -> bool:
+            self._ready = True
+            return True
+
+    engine = _ReloadableEngine()
 
     class _TtsStub:
         def __init__(self, synth: Any) -> None:
@@ -881,7 +903,6 @@ async def test_orchestrator_reload_voice_models_after_download(
         assert engine.is_real_model_ready() is False
         assert orch.stt_service.asr.is_ready is False
 
-        _write_voicelab_ready(tmp_path / "tts_runtime", languages=("zh",))
         monkeypatch.setattr(
             orch_mod,
             "get_stt_model_status",
@@ -944,7 +965,7 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：未下载"
-    assert dlg.voicelab_status_badge.text() == "说话声音 · 低档语音：尚未安装"
+    assert "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）" in dlg.voicelab_status_badge.text()
     assert settings_panel.action_btn.isHidden() is False
     assert settings_panel.action_btn.text() == "下载听音识别"
     assert (
@@ -979,20 +1000,28 @@ def test_offscreen_voice_pack_panel_visibility_and_settings_badges(tmp_path: Pat
         {"model.int8.onnx": b"M", "tokens.txt": b"T", "silero_vad.onnx": b"V"},
     )
 
-    panel.refresh_state()
-    assert panel.isHidden() is True
-    assert panel.action_btn.isHidden() is True
+    from unittest.mock import patch as _patch
 
-    running.refresh_status()
-    assert running.voice_pack_panel.isHidden() is True
+    with _patch(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        return_value={"ready": True, "weights_ready": True, "code_ready": True},
+    ):
+        panel.refresh_state()
+        assert panel.isHidden() is True
+        assert panel.action_btn.isHidden() is True
 
-    settings_panel.refresh_state()
-    dlg._refresh_voicelab_status()
+        running.refresh_status()
+        assert running.voice_pack_panel.isHidden() is True
+
+        settings_panel.refresh_state()
+        dlg._refresh_voicelab_status()
     app.processEvents()
     assert settings_panel.isHidden() is False
     assert settings_panel.voice_badge.isHidden() is True
     assert settings_panel.hearing_badge.text() == "听音识别：已就绪"
-    assert dlg.voicelab_status_badge.text() == "说话声音 · 低档语音：已就绪"
+    assert dlg.voicelab_status_badge.text() == (
+        "说话声音 · 标准档语音（GPT-SoVITS v2ProPlus · CPU FP32）：已就绪"
+    )
     assert settings_panel.action_btn.isHidden() is True
     assert (
         settings_panel.badges_widget.width()
@@ -1044,6 +1073,10 @@ def test_offscreen_panel_download_button_runs_worker_and_reloads(
         }
 
     monkeypatch.setattr(vpp, "download_missing_voice_models", fake_download)
+    monkeypatch.setattr(
+        "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
+        lambda *_a, **_kw: {"ready": True, "weights_ready": True, "code_ready": True},
+    )
     panel.action_btn.click()
     worker = panel._worker
     assert worker is not None

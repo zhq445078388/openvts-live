@@ -336,10 +336,8 @@ _PARALINGUISTIC_ALIASES: dict[str, ParalinguisticName] = {
     "笑死": "laugh",
     "laugh": "laugh",
     "轻笑": "chuckle",
-    "微笑": "chuckle",
     "偷笑": "chuckle",
     "窃笑": "chuckle",
-    "害羞": "chuckle",
     "chuckle": "chuckle",
     "叹气": "sigh",
     "轻叹": "sigh",
@@ -353,6 +351,10 @@ _PARALINGUISTIC_ALIASES: dict[str, ParalinguisticName] = {
     "唔": "hum",
     "hum": "hum",
 }
+
+# Pure facial/emotion tags that previously lived in _PARALINGUISTIC_ALIASES and must
+# continue mapping strictly to VTS emotion cues (even without trailing '/').
+_BARE_EXPRESSION_ONLY_ALIASES = frozenset({"微笑", "害羞"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +462,8 @@ class StitchedRichAudio:
     segment_count: int
     engine_name: str = ""
     voice_id: str = ""
+    warnings: tuple[str, ...] = ()
+    truncated: bool = False
 
 
 def _clamp_float(raw: str, lo: float, hi: float, default: float) -> float:
@@ -607,7 +611,9 @@ def _apply_style_attributes(base: RichTextStyle, body: str) -> tuple[RichTextSty
     return updated, matched
 
 
-def _try_parse_self_closing_event(raw_body: str) -> RichTextSegment | None:
+def _try_parse_self_closing_event(
+    raw_body: str, *, is_self_closing: bool = False
+) -> RichTextSegment | None:
     """Parse inline events like ``停顿=0.5``, ``表情=开心``, ``动作=歪头``, or ``笑``."""
     cleaned = raw_body.strip()
     if not cleaned:
@@ -617,6 +623,16 @@ def _try_parse_self_closing_event(raw_body: str) -> RichTextSegment | None:
     para = _PARALINGUISTIC_ALIASES.get(low)
     if para is not None:
         return RichTextSegment(kind="paralinguistic", paralinguistic=para)
+
+    if is_self_closing or low in _BARE_EXPRESSION_ONLY_ALIASES:
+        vts_emo = _VTS_EMOTION_ALIASES.get(low)
+        if vts_emo is not None:
+            return RichTextSegment(
+                kind="cue",
+                cue_kind="emotion",
+                cue_name=vts_emo.value,
+                cue_intensity=0.75,
+            )
 
     if "=" in cleaned:
         raw_key, raw_val = cleaned.split("=", 1)
@@ -719,7 +735,7 @@ def parse_rich_text(text: str) -> list[RichTextSegment]:
         body = raw_body[:-1].strip() if is_self_closing else raw_body
 
         # Try inline event first (pause / VTS emotion / VTS action / paralinguistic cue).
-        event_seg = _try_parse_self_closing_event(body)
+        event_seg = _try_parse_self_closing_event(body, is_self_closing=is_self_closing)
         if event_seg is not None:
             segments.append(event_seg)
             continue
@@ -805,6 +821,13 @@ def _count_spoken_chars(text: str) -> int:
     )
 
 
+DEFAULT_CHUNK_HARD_CAP_CHARS = 60
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "_'-")
+
+
 def _split_text_at_boundaries(
     text: str,
     *,
@@ -814,6 +837,7 @@ def _split_text_at_boundaries(
     first_clause_min_chars: int,
     soft_split_min_chars: int,
     min_tail_chars: int,
+    hard_cap_chars: int | None = DEFAULT_CHUNK_HARD_CAP_CHARS,
 ) -> list[tuple[str, bool]]:
     """Split a text segment into ``(piece, ends_chunk)`` tuples respecting prosody boundaries."""
     if not text:
@@ -824,6 +848,7 @@ def _split_text_at_boundaries(
     acc_spoken = current_spoken_chars
     consumed_in_seg = 0
     first_mode = is_first_chunk
+    hard_cap = max(1, int(hard_cap_chars)) if hard_cap_chars is not None else None
     n = len(text)
     i = 0
 
@@ -835,6 +860,39 @@ def _split_text_at_boundaries(
             if not ch.isspace() and ch not in _TRAILING_CLOSERS and ch not in "：:.（）()":
                 acc_spoken += 1
                 consumed_in_seg += 1
+            remaining_total = (total_in_seg - consumed_in_seg) + remaining_after_segment
+            if (
+                hard_cap is not None
+                and acc_spoken >= hard_cap
+                and remaining_total >= min_tail_chars
+            ):
+                cut_idx = i + 1
+                # Avoid splitting mid-word in ASCII/English text when possible.
+                if cut_idx < n and _is_ascii_word_char(ch) and _is_ascii_word_char(text[cut_idx]):
+                    # Prefer backing up to the most recent space within 20 chars.
+                    space_idx = -1
+                    search_lo = max(start + 1, i - 20)
+                    for k in range(i, search_lo - 1, -1):
+                        if text[k].isspace():
+                            space_idx = k + 1
+                            break
+                    if space_idx > start:
+                        back_removed = _count_spoken_chars(text[space_idx:cut_idx])
+                        cut_idx = space_idx
+                        consumed_in_seg -= back_removed
+                    else:
+                        # Single very long ASCII token: wait up to +24 chars before forced cut.
+                        if acc_spoken < hard_cap + 24:
+                            i += 1
+                            continue
+                piece = text[start:cut_idx]
+                if piece:
+                    pieces.append((piece, True))
+                start = cut_idx
+                i = cut_idx
+                acc_spoken = 0
+                first_mode = False
+                continue
             i += 1
             continue
 
@@ -876,6 +934,7 @@ def split_segments_into_chunks(
     first_clause_min_chars: int = 6,
     soft_split_min_chars: int = 16,
     min_tail_chars: int = 4,
+    hard_cap_chars: int | None = DEFAULT_CHUNK_HARD_CAP_CHARS,
 ) -> list[list[RichTextSegment]]:
     """Group parsed rich-text segments into natural playable sentence chunks.
 
@@ -921,6 +980,7 @@ def split_segments_into_chunks(
             first_clause_min_chars=first_clause_min_chars,
             soft_split_min_chars=soft_split_min_chars,
             min_tail_chars=min_tail_chars,
+            hard_cap_chars=hard_cap_chars,
         )
         for piece, ends_chunk in split_pieces:
             if piece:
@@ -947,6 +1007,7 @@ def split_rich_text_chunks(
     first_clause_min_chars: int = 6,
     soft_split_min_chars: int = 16,
     min_tail_chars: int = 4,
+    hard_cap_chars: int | None = DEFAULT_CHUNK_HARD_CAP_CHARS,
 ) -> list[list[RichTextSegment]]:
     """Parse ``text`` and split it into natural streaming-ready segment chunks."""
     segments = parse_rich_text(text)
@@ -955,6 +1016,7 @@ def split_rich_text_chunks(
         first_clause_min_chars=first_clause_min_chars,
         soft_split_min_chars=soft_split_min_chars,
         min_tail_chars=min_tail_chars,
+        hard_cap_chars=hard_cap_chars,
     )
 
 
@@ -1207,7 +1269,12 @@ def crossfade_concat(
 
 
 def synthesize_paralinguistic_cue(cue: str, sample_rate: int = 24000) -> np.ndarray:
-    """Synthesize a gentle, non-jarring pure-NumPy acoustic cue for non-verbal tags."""
+    """Deprecated pure-NumPy cue generator (no longer used in live/preview playback).
+
+    Kept only for backward compatibility with direct imports/unit tests. Playback
+    uses verified engine-native paralinguistic tokens when available and falls back
+    to VTS expression cues without injecting artificial noise or extra pauses.
+    """
     sr = max(8000, int(sample_rate))
     name = _PARALINGUISTIC_ALIASES.get(cue.lower(), cue.lower())
 
@@ -1310,8 +1377,13 @@ def _effective_segment_params(
     return volume, speed, pitch_shift, resolved_style, stress
 
 
-def _synthesizer_accepts_kwarg(synthesizer: Any, kwarg: str) -> bool:
-    """Return True if ``synthesizer.synthesize_async`` accepts ``kwarg`` or ``**kwargs``."""
+def _synthesizer_accepts_kwarg(
+    synthesizer: Any,
+    kwarg: str,
+    *,
+    allow_var_keyword: bool = True,
+) -> bool:
+    """Return True if ``synthesizer.synthesize_async`` accepts ``kwarg`` (optionally via ``**kwargs``)."""
     fn = getattr(synthesizer, "synthesize_async", None)
     if fn is None:
         return False
@@ -1319,7 +1391,8 @@ def _synthesizer_accepts_kwarg(synthesizer: Any, kwarg: str) -> bool:
         params = inspect.signature(fn).parameters
         if kwarg in params:
             return True
-        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if allow_var_keyword:
+            return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     return False
 
 
@@ -1358,9 +1431,155 @@ def _synthesizer_handles_native_style(
     hook = getattr(synthesizer, "supports_native_speaking_style_for", None)
     if callable(hook):
         return bool(hook(normalized, voice_profile=voice_profile, voice_id=voice_id))
-    return _synthesizer_accepts_emotion(synthesizer) and _synthesizer_accepts_kwarg(
-        synthesizer, "speaking_style"
+    return _synthesizer_handles_native_emotion(
+        synthesizer, voice_profile=voice_profile, voice_id=voice_id
+    ) and _synthesizer_accepts_kwarg(
+        synthesizer, "speaking_style", allow_var_keyword=False
     )
+
+
+def _native_paralinguistic_token(
+    synthesizer: Any,
+    cue_name: str,
+    *,
+    voice_profile: Any | None = None,
+    voice_id: str | None = None,
+) -> str | None:
+    """Return an engine-verified native inline token for ``cue_name``, or ``None``.
+
+    Non-native engines (e.g. OpenVoice V2 + MeloTTS, IndexTTS 2.5 Q8_0,
+    or fallback paths) MUST return ``None`` so bracket tokens are never read aloud
+    and no artificial white noise is injected.
+    """
+    hook = getattr(synthesizer, "native_paralinguistic_token_for", None)
+    if not callable(hook):
+        return None
+    token = hook(cue_name, voice_profile=voice_profile, voice_id=voice_id)
+    if not token:
+        return None
+    cleaned = str(token).strip()
+    return cleaned or None
+
+
+def _paralinguistic_fallback_cue(cue_name: str) -> RichTextSegment | None:
+    """Map a paralinguistic tag to a subtle VTS emotion cue with zero audio noise."""
+    if cue_name in ("laugh", "chuckle"):
+        return RichTextSegment(
+            kind="cue",
+            cue_kind="emotion",
+            cue_name=EmotionName.HAPPY.value,
+            cue_intensity=0.75,
+            cue_duration=1.2,
+        )
+    if cue_name == "sigh":
+        return RichTextSegment(
+            kind="cue",
+            cue_kind="emotion",
+            cue_name=EmotionName.SAD.value,
+            cue_intensity=0.45,
+            cue_duration=1.5,
+        )
+    return None
+
+
+def group_rich_text_segments(
+    segments: list[RichTextSegment],
+    *,
+    synthesizer: Any | None = None,
+    voice_profile: Any | None = None,
+    voice_id: str | None = None,
+) -> list[tuple[str, Any]]:
+    """Coalesce rich-text segments into ordered ``text_group`` / ``pause`` / ``cue`` items.
+
+    Shared single source of truth for both buffered and streaming rich-text synthesis so
+    native paralinguistic tokens never drift across explicit pauses and pure VTS cues
+    never inject artificial noise or extra splits.
+    """
+    grouped_items: list[tuple[str, Any]] = []
+    cur_text_parts: list[str] = []
+    cur_has_speakable = False
+    cur_visible_chars = 0
+    cur_style: RichTextStyle | None = None
+    cur_inline_cues: list[tuple[int, RichTextSegment]] = []
+    pending_prefix_tokens: list[str] = []
+
+    def _flush_text_group() -> None:
+        nonlocal cur_text_parts, cur_has_speakable, cur_visible_chars, cur_style, cur_inline_cues
+        if cur_style is None:
+            return
+        raw_joined = "".join(cur_text_parts)
+        if cur_has_speakable:
+            grouped_items.append(
+                ("text_group", (raw_joined, cur_style, list(cur_inline_cues), cur_visible_chars))
+            )
+        else:
+            for _pos, cue_seg in cur_inline_cues:
+                grouped_items.append(("cue", cue_seg))
+        cur_text_parts = []
+        cur_has_speakable = False
+        cur_visible_chars = 0
+        cur_style = None
+        cur_inline_cues = []
+
+    for seg in segments:
+        if seg.kind == "pause":
+            pause_sec = max(0.0, min(_MAX_PAUSE_SEC, seg.pause_sec))
+            if pause_sec > 0.0:
+                _flush_text_group()
+                # Do not let a prefix native token (e.g. "<笑/><停顿=0.5/>你好")
+                # drift past an explicit pause away from its VTS cue position.
+                pending_prefix_tokens.clear()
+                grouped_items.append(("pause", pause_sec))
+            continue
+
+        if seg.kind == "cue":
+            if seg.cue_kind is not None and seg.cue_name:
+                if cur_style is not None:
+                    cur_inline_cues.append((cur_visible_chars, seg))
+                else:
+                    grouped_items.append(("cue", seg))
+            continue
+
+        if seg.kind == "paralinguistic":
+            cue_name = str(seg.paralinguistic)
+            native_token = _native_paralinguistic_token(
+                synthesizer,
+                cue_name,
+                voice_profile=voice_profile,
+                voice_id=voice_id,
+            )
+            if native_token is not None:
+                if cur_style is not None:
+                    cur_text_parts.append(native_token)
+                else:
+                    pending_prefix_tokens.append(native_token)
+            vts_cue = _paralinguistic_fallback_cue(cue_name)
+            if vts_cue is not None:
+                if cur_style is not None:
+                    cur_inline_cues.append((cur_visible_chars, vts_cue))
+                else:
+                    grouped_items.append(("cue", vts_cue))
+            continue
+
+        if not seg.text:
+            continue
+        if cur_style is not None and seg.style != cur_style:
+            _flush_text_group()
+        if cur_style is None:
+            cur_style = seg.style
+            if pending_prefix_tokens:
+                cur_text_parts.extend(pending_prefix_tokens)
+                pending_prefix_tokens.clear()
+        cur_text_parts.append(seg.text)
+        if normalize_spoken_text(seg.text):
+            cur_has_speakable = True
+        cur_visible_chars += len(seg.text)
+
+    _flush_text_group()
+    # Any trailing native tokens without adjacent speakable text are dropped cleanly
+    # so models never receive standalone bracket tokens (e.g. "[laughter]").
+    pending_prefix_tokens.clear()
+    return grouped_items
 
 
 async def synthesize_rich_text_segments_async(
@@ -1377,6 +1596,7 @@ async def synthesize_rich_text_segments_async(
     default_sample_rate: int = 24000,
     crossfade_ms: float = 15.0,
     trim_silence: bool = True,
+    cancel_check: Any = None,
 ) -> StitchedRichAudio:
     """Synthesize parsed rich-text segments into one stitched PCM buffer + timed stage cues."""
     plain_text = _strip_stage_parens(
@@ -1384,42 +1604,51 @@ async def synthesize_rich_text_segments_async(
     )
     pass_emotion = _synthesizer_accepts_emotion(synthesizer)
     pass_emotion_intensity = _synthesizer_accepts_kwarg(synthesizer, "emotion_intensity")
+    pass_cancel_check = callable(cancel_check) and _synthesizer_accepts_kwarg(
+        synthesizer, "cancel_check"
+    )
     handles_native_emotion = _synthesizer_handles_native_emotion(
         synthesizer,
         voice_profile=voice_profile,
         voice_id=voice_id,
     )
 
-    # First pass: synthesize speech segments so the real synthesizer sample rate is known
-    # before materializing any leading pause or paralinguistic buffers.
+    grouped_items = group_rich_text_segments(
+        segments,
+        synthesizer=synthesizer,
+        voice_profile=voice_profile,
+        voice_id=voice_id,
+    )
+
+    # First pass: synthesize speech groups so the real synthesizer sample rate is known
+    # before materializing any leading pause buffers.
     pending_items: list[tuple[str, Any]] = []
     target_sample_rate = max(8000, int(default_sample_rate))
     sr_known = False
     engine_name = ""
     resolved_voice_id = voice_id or ""
+    collected_warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    any_truncated = False
 
-    for seg in segments:
-        if seg.kind == "cue":
-            if seg.cue_kind is not None and seg.cue_name:
-                pending_items.append(("cue", seg))
+    for item_kind, item_payload in grouped_items:
+        if item_kind == "cue":
+            pending_items.append(("cue", item_payload))
             continue
 
-        if seg.kind == "pause":
-            pause_sec = max(0.0, min(_MAX_PAUSE_SEC, seg.pause_sec))
-            if pause_sec > 0.0:
-                pending_items.append(("pause", pause_sec))
+        if item_kind == "pause":
+            pending_items.append(("pause", item_payload))
             continue
 
-        if seg.kind == "paralinguistic":
-            pending_items.append(("paralinguistic", seg.paralinguistic))
-            continue
-
-        spoken = normalize_spoken_text(seg.text)
+        raw_text, seg_style_obj, inline_cues, total_visible_chars = item_payload
+        spoken = normalize_spoken_text(raw_text)
         if not spoken:
+            for _pos, cue_seg in inline_cues:
+                pending_items.append(("cue", cue_seg))
             continue
 
         volume, speed, pitch_shift, seg_style, stress = _effective_segment_params(
-            seg.style,
+            seg_style_obj,
             base_speed=base_speed,
             base_pitch_shift=base_pitch_shift,
             base_speech_style=base_speech_style,
@@ -1432,13 +1661,13 @@ async def synthesize_rich_text_segments_async(
             "pitch_shift": pitch_shift,
         }
         if pass_emotion:
-            seg_emotion = seg.style.emotion or base_emotion
+            seg_emotion = seg_style_obj.emotion or base_emotion
             if seg_emotion:
                 synth_kwargs["emotion"] = seg_emotion
         if pass_emotion_intensity:
             seg_intensity = (
-                seg.style.emotion_intensity
-                if seg.style.emotion_intensity is not None
+                seg_style_obj.emotion_intensity
+                if seg_style_obj.emotion_intensity is not None
                 else base_emotion_intensity
             )
             if seg_intensity is not None:
@@ -1451,7 +1680,18 @@ async def synthesize_rich_text_segments_async(
         )
         if style_handled_natively:
             synth_kwargs["speaking_style"] = seg_style
+        if pass_cancel_check:
+            if cancel_check():
+                break
+            synth_kwargs["cancel_check"] = cancel_check
         audio = await synthesizer.synthesize_async(spoken, **synth_kwargs)
+        for warn in tuple(getattr(audio, "warnings", ()) or ()):
+            cleaned_warn = str(warn or "").strip()
+            if cleaned_warn and cleaned_warn not in seen_warnings:
+                seen_warnings.add(cleaned_warn)
+                collected_warnings.append(cleaned_warn)
+        if bool(getattr(audio, "truncated", False)):
+            any_truncated = True
         seg_sr = int(getattr(audio, "sample_rate", 0) or 0)
         if seg_sr > 0 and not sr_known:
             target_sample_rate = seg_sr
@@ -1464,10 +1704,17 @@ async def synthesize_rich_text_segments_async(
             resolved_voice_id = str(audio.voice_id)
 
         if raw.size == 0:
+            for _pos, cue_seg in inline_cues:
+                pending_items.append(("cue", cue_seg))
             continue
         effective_sr = seg_sr if seg_sr > 0 else target_sample_rate
         dsp_style: ExtendedSpeechStyle = "normal" if style_handled_natively else seg_style
-        pending_items.append(("speech", (raw, effective_sr, dsp_style, stress, volume)))
+        pending_items.append(
+            (
+                "speech",
+                (raw, effective_sr, dsp_style, stress, volume, inline_cues, total_visible_chars),
+            )
+        )
 
     # Second pass: materialize all buffers at target_sample_rate and compute exact cue offsets.
     chunks: list[tuple[np.ndarray, bool]] = []
@@ -1478,20 +1725,23 @@ async def synthesize_rich_text_segments_async(
     prev_is_speech = False
     rendered_segments = 0
 
-    def _append_chunk(pcm: np.ndarray, is_speech: bool) -> None:
+    def _append_chunk(pcm: np.ndarray, is_speech: bool) -> int:
         nonlocal cumulative_samples, prev_is_speech
         clean = _as_mono_f32(pcm)
         if clean.size == 0:
-            return
+            return cumulative_samples
         if chunks and prev_is_speech and is_speech:
             overlap = min(xfade_target, cumulative_samples // 2, clean.size // 2)
             if overlap <= 1:
                 overlap = 0
+            start_sample = cumulative_samples - overlap
             cumulative_samples += clean.size - overlap
         else:
+            start_sample = cumulative_samples
             cumulative_samples += clean.size
         chunks.append((clean, is_speech))
         prev_is_speech = is_speech
+        return start_sample
 
     for kind, payload in pending_items:
         if kind == "cue":
@@ -1515,39 +1765,21 @@ async def synthesize_rich_text_segments_async(
                 rendered_segments += 1
             continue
 
-        if kind == "paralinguistic":
-            cue_name = str(payload)
-            cue_pcm = synthesize_paralinguistic_cue(cue_name, sample_rate)
-            _append_chunk(cue_pcm, False)
-            rendered_segments += 1
-            if cue_name in ("laugh", "chuckle"):
-                offset = max(0.0, (cumulative_samples - cue_pcm.size) / float(sample_rate))
-                stage_cues.append(
-                    TimedStageCue(
-                        offset_sec=offset,
-                        kind="emotion",
-                        name=EmotionName.HAPPY.value,
-                        intensity=0.75,
-                        duration=1.2,
-                    )
-                )
-            elif cue_name == "sigh":
-                offset = max(0.0, (cumulative_samples - cue_pcm.size) / float(sample_rate))
-                stage_cues.append(
-                    TimedStageCue(
-                        offset_sec=offset,
-                        kind="emotion",
-                        name=EmotionName.SAD.value,
-                        intensity=0.45,
-                        duration=1.5,
-                    )
-                )
-            continue
-
-        raw, seg_sr, seg_style, stress, volume = payload
+        raw, seg_sr, seg_style, stress, volume, inline_cues, total_visible_chars = payload
         if trim_silence:
             raw = trim_segment_silence(raw, seg_sr, threshold=0.008, margin_ms=20.0)
         if raw.size == 0:
+            offset = float(cumulative_samples) / float(sample_rate) if sample_rate > 0 else 0.0
+            for _pos, cue_seg in inline_cues:
+                stage_cues.append(
+                    TimedStageCue(
+                        offset_sec=offset,
+                        kind=cue_seg.cue_kind,
+                        name=cue_seg.cue_name,
+                        intensity=cue_seg.cue_intensity,
+                        duration=cue_seg.cue_duration,
+                    )
+                )
             continue
         if seg_style != "normal":
             raw = apply_extended_speech_style(raw, seg_sr, seg_style)
@@ -1556,7 +1788,21 @@ async def synthesize_rich_text_segments_async(
         if abs(volume - 1.0) > 1e-4:
             raw = raw * np.float32(volume)
 
-        _append_chunk(raw, True)
+        start_sample = _append_chunk(raw, True)
+        seg_dur = float(raw.size) / float(sample_rate) if sample_rate > 0 else 0.0
+        base_offset = float(start_sample) / float(sample_rate) if sample_rate > 0 else 0.0
+        denom = max(1, int(total_visible_chars))
+        for char_pos, cue_seg in inline_cues:
+            frac = max(0.0, min(1.0, float(char_pos) / float(denom)))
+            stage_cues.append(
+                TimedStageCue(
+                    offset_sec=base_offset + seg_dur * frac,
+                    kind=cue_seg.cue_kind,
+                    name=cue_seg.cue_name,
+                    intensity=cue_seg.cue_intensity,
+                    duration=cue_seg.cue_duration,
+                )
+            )
         rendered_segments += 1
 
     stitched = crossfade_concat(chunks, sample_rate, crossfade_ms=crossfade_ms)
@@ -1584,6 +1830,8 @@ async def synthesize_rich_text_segments_async(
         segment_count=rendered_segments,
         engine_name=engine_name,
         voice_id=resolved_voice_id,
+        warnings=tuple(collected_warnings),
+        truncated=any_truncated,
     )
 
 

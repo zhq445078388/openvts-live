@@ -44,10 +44,10 @@ def is_speakable(text: str) -> bool:
 
 
 def has_stage_cues(text: str) -> bool:
-    """Return ``True`` when ``text`` carries a VTS cue or paralinguistic sound (e.g. ``<笑/>``).
+    """Return ``True`` when ``text`` carries a VTS cue or inline expression/paralinguistic tag.
 
     Such a fragment is worth an utterance of its own even without speakable text:
-    ``TTSService`` plays no speech for it but still dispatches its cues / sound effect.
+    ``TTSService`` plays no speech for it but still dispatches its VTS cues.
     """
     return _count_stage_cues(text) > 0
 
@@ -65,12 +65,16 @@ class SentenceSegmenter:
         *,
         soft_cap_chars: int = 40,
         first_sentence_soft_cap_chars: int | None = None,
+        hard_cap_chars: int | None = None,
     ) -> None:
         self.soft_cap_chars = max(1, int(soft_cap_chars))
         self.first_sentence_soft_cap_chars: int | None = (
             max(1, int(first_sentence_soft_cap_chars))
             if first_sentence_soft_cap_chars is not None
             else None
+        )
+        self.hard_cap_chars: int | None = (
+            max(1, int(hard_cap_chars)) if hard_cap_chars is not None else None
         )
         self._buf = ""
         self._visible = 0
@@ -198,6 +202,19 @@ class SentenceSegmenter:
             and is_speakable(self._buf)
         ):
             self._pending = True
+        elif self.hard_cap_chars is not None and self._visible >= max(
+            active_soft_cap, self.hard_cap_chars
+        ):
+            active_hard_cap = max(active_soft_cap, self.hard_cap_chars)
+            is_ascii_word_char = ch.isascii() and (ch.isalnum() or ch in "_'-")
+            # For English/ASCII words, avoid splitting mid-word unless the token itself
+            # stretches well beyond hard_cap_chars.
+            if (
+                ch.isspace()
+                or not is_ascii_word_char
+                or self._visible >= active_hard_cap + 24
+            ) and is_speakable(self._buf):
+                self._emit()
 
     def _emit(self, *, final: bool = False) -> None:
         self._pending = False
@@ -226,10 +243,79 @@ class SentenceSegmenter:
         self._visible = 0
 
 
+def _split_keeping_delims(
+    text: str,
+    delims: frozenset[str],
+    trailing: frozenset[str],
+) -> list[str]:
+    """Split ``text`` right after runs of ``delims`` + ``trailing``, preserving all characters."""
+    parts: list[str] = []
+    start = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] in delims:
+            i += 1
+            while i < n and (text[i] in delims or text[i] in trailing):
+                i += 1
+            parts.append(text[start:i])
+            start = i
+        else:
+            i += 1
+    if start < n:
+        parts.append(text[start:])
+    return parts
+
+
+def _hard_slice(text: str, limit: int) -> list[str]:
+    return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+def split_text_for_tts(text: str, *, max_chars: int = 120) -> list[str]:
+    """Split ``text`` into bounded TTS utterances without dropping content.
+
+    Splits on strong sentence-ending punctuation first (keeping short single
+    sentences with commas intact), then splits any oversized sentence on soft
+    breaks and packs adjacent clauses up to ``max_chars``, finally hard-slicing
+    any remaining unpunctuated clause that still exceeds ``max_chars``.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    limit = max(1, int(max_chars))
+    result: list[str] = []
+    for sentence in _split_keeping_delims(cleaned, SENTENCE_END_CHARS, TRAILING_CLOSERS):
+        if not sentence.strip():
+            continue
+        if len(sentence) <= limit:
+            result.append(sentence)
+            continue
+        buf = ""
+        for clause in _split_keeping_delims(sentence, SOFT_BREAK_CHARS, TRAILING_CLOSERS):
+            if not clause:
+                continue
+            if len(clause) > limit:
+                if buf:
+                    result.append(buf)
+                    buf = ""
+                result.extend(_hard_slice(clause, limit))
+                continue
+            if buf and len(buf) + len(clause) <= limit:
+                buf += clause
+            else:
+                if buf:
+                    result.append(buf)
+                buf = clause
+        if buf:
+            result.append(buf)
+    return result
+
+
 __all__ = [
     "SENTENCE_END_CHARS",
     "SOFT_BREAK_CHARS",
     "SentenceSegmenter",
     "has_stage_cues",
     "is_speakable",
+    "split_text_for_tts",
 ]

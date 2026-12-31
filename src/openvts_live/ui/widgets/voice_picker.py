@@ -9,6 +9,7 @@ import inspect
 import json
 import math
 import os
+import queue
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ from qfluentwidgets import InfoBar, InfoBarPosition, PrimaryPushButton, PushButt
 
 from openvts_live.logging_setup import get_logger
 from openvts_live.models.assets import (
+    TargetVocalRegister,
     VoiceGender,
     VoicePack,
     VoiceTrack,
@@ -73,13 +75,8 @@ from openvts_live.tts.speech_style import (
     normalize_speech_style,
 )
 from openvts_live.tts.voice_features import (
-    QWEN_ENGINE_FAMILY,
-    FrozenFeatureError,
-    compute_model_fingerprint,
-    compute_recipe_digest,
-    frozen_feature_path,
+    DEFAULT_ENGINE_FAMILY,
     frozen_features_dir,
-    load_and_verify_frozen_feature,
 )
 from openvts_live.ui.theme import (
     CHECKABLE_BUTTON_STYLE,
@@ -130,13 +127,14 @@ _PREVIEW_STAGE_CATEGORY: dict[str, str] = {
     "postprocess": "postprocess",
     "playback": "playback",
     "ending": "ending",
+    "heartbeat": "heartbeat",
 }
 _PREVIEW_STAGE_TIMEOUTS_XHIGH: dict[str, float] = {
-    "queue": 120.0,
+    "queue": 65.0,
     "engine": 305.0,
     "model": 310.0,
-    "reference": 125.0,
-    "synthesis": 125.0,
+    "reference": 95.0,
+    "synthesis": 65.0,
     "postprocess": 60.0,
     "playback": 300.0,
 }
@@ -160,6 +158,25 @@ def _preview_log_path(data_dir: str | Path | None) -> Path | None:
 def _preview_stage_category(stage: str) -> str:
     key = str(stage or "").strip().lower()
     return _PREVIEW_STAGE_CATEGORY.get(key, key or "engine")
+
+
+def _merge_warning_detail(mode_detail: str, warnings: list[str]) -> str:
+    """Append unique warnings not already present in ``mode_detail``."""
+    base = str(mode_detail or "").strip()
+    extras: list[str] = []
+    seen: set[str] = set()
+    for raw in warnings:
+        cleaned = str(raw or "").strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        if base and cleaned in base:
+            continue
+        extras.append(cleaned)
+    if not extras:
+        return base
+    warning_note = "；".join(extras)
+    return f"{base}；⚠ {warning_note}" if base else f"⚠ {warning_note}"
 
 
 def _format_preview_device_label(tier: str, facts: Mapping[str, str]) -> str:
@@ -222,14 +239,17 @@ def _build_preview_engine_cache_key(
     speed_multiplier: float,
     hardware_report: Any | None = None,
     features_dir: str | Path | None = None,
+    repo_dir: str | Path | None = None,
 ) -> tuple[Any, ...]:
     norm_features_dir = ""
     if features_dir is not None and str(features_dir).strip():
         norm_features_dir = os.path.normcase(os.path.abspath(str(features_dir)))
+    norm_repo_dir = ""
+    if repo_dir is not None and str(repo_dir).strip():
+        norm_repo_dir = os.path.normcase(os.path.abspath(str(repo_dir)))
     if audio_config is not None:
         tier = normalize_tts_tier(str(getattr(audio_config, "tts_tier", "low") or "low"))
         runtime_dir = str(getattr(audio_config, "tts_runtime_dir", "") or models_dir or "")
-        qwen_venv = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip()
         device_pref = str(
             getattr(audio_config, "tts_device", "")
             or getattr(audio_config, "tts_device_mode", "")
@@ -254,20 +274,39 @@ def _build_preview_engine_cache_key(
             "config",
             tier,
             runtime_dir,
-            qwen_venv,
             norm_features_dir,
             device_pref,
             speed_mul,
             language,
             hw_key,
-            str(getattr(audio_config, "tts_qwen_model_mode", "auto") or "auto"),
-            str(getattr(audio_config, "tts_qwen_speaker", "") or ""),
-            str(getattr(audio_config, "tts_qwen_model_id", "") or ""),
-            str(getattr(audio_config, "tts_qwen_base_model_id", "") or ""),
+            str(getattr(audio_config, "tts_indextts25_backend", "cpu") or "cpu"),
+            int(getattr(audio_config, "tts_indextts25_threads", 4) or 4),
+            str(getattr(audio_config, "tts_indextts25_offline_dir", "") or ""),
+            getattr(audio_config, "tts_indextts25_seed", None),
             getattr(audio_config, "tts_cosyvoice_fp16", None),
+            str(getattr(audio_config, "tts_cosyvoice3_backend", "vulkan") or "vulkan"),
+            int(getattr(audio_config, "tts_cosyvoice3_chunk_tokens", 50) or 0),
+            str(getattr(audio_config, "tts_gpt_sovits_model_dir", "") or ""),
+            str(getattr(audio_config, "tts_gpt_sovits_offline_dir", "") or ""),
+            str(getattr(audio_config, "tts_gpt_sovits_code_dir", "") or ""),
+            str(getattr(audio_config, "tts_gpt_sovits_python_exe", "") or ""),
+            str(getattr(audio_config, "tts_gpt_sovits_pydeps_dir", "") or ""),
+            str(getattr(audio_config, "tts_gpt_sovits_gpu_backend", "auto") or "auto"),
+            int(getattr(audio_config, "tts_gpt_sovits_threads", 0) or 0),
+            int(getattr(audio_config, "tts_gpt_sovits_chunk_length", 16) or 16),
+            42
+            if getattr(audio_config, "tts_gpt_sovits_seed", 42) is None
+            else int(getattr(audio_config, "tts_gpt_sovits_seed", 42)),
+            norm_repo_dir,
             pp_key,
         )
-    return ("direct", "low", str(models_dir or ""), round(float(speed_multiplier), 4))
+    return (
+        "direct",
+        "low",
+        str(models_dir or ""),
+        round(float(speed_multiplier), 4),
+        norm_repo_dir,
+    )
 
 
 def _acquire_cached_preview_engine(
@@ -705,6 +744,83 @@ class _VoicePreviewProgressDialog(QDialog):
         super().closeEvent(event)
 
 
+def _prepare_single_segment_preview_text(
+    raw_text: str,
+    engine: Any,
+    *,
+    voice_profile: Any | None = None,
+) -> tuple[str, str, bool]:
+    """Sanitize rich-text/expression/paralinguistic tags for single-segment preview.
+
+    Returns ``(engine_text, plain_spoken_text, had_rich_markup)``:
+    - Plain text passes through unchanged.
+    - Rich markup strips expression/action/pause tags so literal ``<...>`` never
+      reaches any tier's synthesizer; verified engine-native paralinguistic tokens
+      are kept inline only when ``engine`` supports them and speakable text exists.
+    - Pure-tag input yields ``("", "", True)`` so callers skip synthesis and never
+      save a finalized ICL anchor from tags alone.
+    """
+    from openvts_live.tts.rich_text import (
+        _native_paralinguistic_token,
+        has_rich_text_markup,
+        parse_rich_text,
+        strip_rich_text,
+    )
+
+    raw = raw_text or ""
+    if not has_rich_text_markup(raw):
+        return raw, raw.strip(), False
+    plain_spoken = strip_rich_text(raw).strip()
+    if not plain_spoken:
+        return "", "", True
+    segs = parse_rich_text(raw)
+    parts: list[str] = []
+    pending_tokens: list[str] = []
+    has_text = False
+    for seg in segs:
+        if seg.kind == "text" and seg.text:
+            if pending_tokens:
+                parts.extend(pending_tokens)
+                pending_tokens.clear()
+            parts.append(seg.text)
+            has_text = True
+        elif seg.kind == "paralinguistic":
+            token = _native_paralinguistic_token(
+                engine,
+                str(seg.paralinguistic),
+                voice_profile=voice_profile,
+            )
+            if token is not None:
+                if has_text:
+                    parts.append(token)
+                else:
+                    pending_tokens.append(token)
+        elif seg.kind == "pause" and seg.pause_sec > 0.0:
+            pending_tokens.clear()
+    engine_text = "".join(parts).strip() if has_text else ""
+    return engine_text, plain_spoken, True
+
+
+def _encode_pcm16_wav_bytes(samples: Any, sample_rate: int) -> bytes:
+    """Encode a mono float32 PCM waveform as deterministic PCM16 WAV bytes."""
+    import io
+    import wave
+
+    import numpy as np
+
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sample_rate <= 0 or not np.all(np.isfinite(arr)):
+        raise ValueError("无效的中性试听音频波形。")
+    pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
 class _VoicePreviewWorker(QObject):
     """Non-blocking, interruptible daemon-thread worker for short voice previews."""
 
@@ -735,10 +851,18 @@ class _VoicePreviewWorker(QObject):
         stage_timeouts: Mapping[str, float] | None = None,
         log_path: str | Path | None = None,
         features_dir: str | Path | None = None,
+        repo: Any | None = None,
+        seed: int | None = None,
+        sampling_params: Mapping[str, Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._pack = pack
+        self._repo = repo
+        self._seed: int | None = int(seed) if seed is not None else None
+        self._sampling_params: dict[str, Any] | None = (
+            dict(sampling_params) if isinstance(sampling_params, Mapping) else None
+        )
         self._models_dir = models_dir
         self._features_dir = (
             Path(features_dir).expanduser() if features_dir is not None else None
@@ -760,6 +884,8 @@ class _VoicePreviewWorker(QObject):
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._player: Any | None = None
+        self._active_engine: Any | None = None
+        self._seg_stop_event = threading.Event()
         self._log_path = Path(log_path).expanduser() if log_path is not None else None
         self._stage_timeout_overrides: dict[str, float] = {}
         for key, value in (stage_timeouts or {}).items():
@@ -774,6 +900,8 @@ class _VoicePreviewWorker(QObject):
         self._cancel_reason = ""
         self._timed_out_stage = ""
         self._timed_out_budget: float | None = None
+        self.icl_candidate: dict[str, Any] | None = None
+        self.icl_candidate_blocked_reason: str = ""
         self._stage_lock = threading.Lock()
         self._active_stage = "engine"
         self._active_stage_started: float | None = self._started_at
@@ -861,14 +989,37 @@ class _VoicePreviewWorker(QObject):
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._schedule_stop, player)
 
+    def _cancel_active_engine(self, reason: str) -> None:
+        with self._state_lock:
+            engine = self._active_engine
+        if engine is None:
+            return
+        if reason == "timeout":
+            cancel_fn = getattr(engine, "cancel_inflight", None)
+            if callable(cancel_fn):
+                with contextlib.suppress(Exception):
+                    cancel_fn()
+            return
+        soft_fn = getattr(engine, "soft_cancel_inflight", None)
+        if callable(soft_fn):
+            with contextlib.suppress(Exception):
+                soft_fn(grace_sec=5.0)
+            return
+        cancel_fn = getattr(engine, "cancel_inflight", None)
+        if callable(cancel_fn):
+            with contextlib.suppress(Exception):
+                cancel_fn()
+
     def _request_stop_internal(self, *, reason: str, message: str) -> None:
+        effective_reason = reason or "user"
         with self._stage_lock:
             if self._terminal:
                 return
             if self._cancel_reason != "timeout":
-                self._cancel_reason = reason or "user"
+                self._cancel_reason = effective_reason
             already = self._stop_requested.is_set()
             self._stop_requested.set()
+            self._seg_stop_event.set()
             if not already:
                 now = _monotonic()
                 if self._active_stage_started is not None:
@@ -878,6 +1029,8 @@ class _VoicePreviewWorker(QObject):
                     )
                 self._active_stage = "ending"
                 self._active_stage_started = now
+        if not already or effective_reason == "timeout":
+            self._cancel_active_engine(effective_reason)
         if not already:
             self._emit_event(
                 TTSProgressEvent(stage="ending", message=message),
@@ -921,7 +1074,7 @@ class _VoicePreviewWorker(QObject):
                     self._active_stage = "ending"
                     self._active_stage_started = now
             elif (
-                event.stage != "device"
+                event.stage not in ("device", "heartbeat")
                 and category
                 in (
                     "queue",
@@ -966,7 +1119,7 @@ class _VoicePreviewWorker(QObject):
         self._warning_set.add(text)
         self._warnings.append(text)
         logger.warning(
-            "voice_preview_device_warning tier=%s backend=%s device=%s "
+            "voice_preview_warning tier=%s backend=%s device=%s "
             "requested_device=%s detail=%s",
             self._active_tier,
             self._device_facts.get("backend", "unknown"),
@@ -1191,7 +1344,7 @@ class _VoicePreviewWorker(QObject):
                 return normalize_tts_tier(str(raw))
         if engine is not None:
             cls_name = type(engine).__name__.lower()
-            if "qwen" in cls_name:
+            if "indextts" in cls_name:
                 return "xhigh"
             if "cosy" in cls_name:
                 return "high"
@@ -1255,7 +1408,6 @@ class _VoicePreviewWorker(QObject):
             from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
             from openvts_live.tts.factory import create_tts_engine
             from openvts_live.tts.playback import AudioPlayer
-            from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
             if self._stop_requested.is_set():
                 self._finish_preview(
@@ -1268,18 +1420,29 @@ class _VoicePreviewWorker(QObject):
 
             def _create_preview_engine() -> Any:
                 if self._audio_config is not None:
+                    hooks = (
+                        self._repo.tts_engine_hooks()
+                        if self._repo is not None and hasattr(self._repo, "tts_engine_hooks")
+                        else {}
+                    )
                     if self._hardware_report is not None:
                         return create_tts_engine(
                             self._audio_config,
                             hardware_report=self._hardware_report,
                             features_dir=self._features_dir,
+                            **hooks,
                         )
                     return create_tts_engine(
                         self._audio_config,
                         features_dir=self._features_dir,
+                        **hooks,
                     )
-                return OpenVoiceMixerTTSEngine(
-                    runtime_dir=self._models_dir,
+                from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+
+                return GptSovitsV2ProPlusEngine(
+                    runtime_dir=self._models_dir or "./data/tts_runtime",
+                    tier="low",
+                    device="cpu",
                     speed_multiplier=self._speed_multiplier,
                 )
 
@@ -1293,6 +1456,7 @@ class _VoicePreviewWorker(QObject):
                     speed_multiplier=self._speed_multiplier,
                     hardware_report=self._hardware_report,
                     features_dir=self._features_dir,
+                    repo_dir=(self._repo.base_dir if self._repo is not None else None),
                 )
                 cached_entry = _acquire_cached_preview_engine(
                     cache_key, _create_preview_engine
@@ -1304,6 +1468,8 @@ class _VoicePreviewWorker(QObject):
                 owns_engine = True
             active_tier = self._resolve_active_tier(engine)
             self._set_active_tier(active_tier)
+            with self._state_lock:
+                self._active_engine = engine
             if self._stop_requested.is_set():
                 self._finish_preview(
                     False,
@@ -1313,10 +1479,18 @@ class _VoicePreviewWorker(QObject):
                 )
                 return
 
-            from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
+            from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
+            from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
+            from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 
-            is_qwen = isinstance(engine, QwenTTSEngine)
-            ready_kwargs = {"voice_profile": self._pack} if is_qwen else {}
+            is_indextts25 = isinstance(engine, Indextts25TTSEngine)
+            is_segment_xhigh = is_indextts25 or active_tier == "xhigh"
+            is_cv3 = isinstance(engine, CosyVoice3TTSEngine)
+            is_gpt = isinstance(engine, GptSovitsV2ProPlusEngine)
+            is_icl_engine = is_gpt or (
+                is_cv3 and str(getattr(engine, "language", "ZH") or "ZH").upper() != "JP"
+            )
+            ready_kwargs = {"voice_profile": self._pack} if is_indextts25 else {}
             if not self._headless and not engine.is_real_model_ready(**ready_kwargs):
                 invalidate_cache_on_exit = True
                 tier_label = VOICE_TIER_NAMES_ZH.get(active_tier, "说话声音")
@@ -1330,19 +1504,6 @@ class _VoicePreviewWorker(QObject):
                 )
                 return
 
-            if (
-                isinstance(engine, OpenVoiceMixerTTSEngine)
-                and getattr(engine, "_engine", None) is None
-                and not _has_cached_melotts_chinese(
-                    getattr(engine, "runtime_dir", None) or self._models_dir
-                )
-            ):
-                self._emit_event(
-                    TTSProgressEvent(
-                        stage="reference",
-                        message="首次试听正在下载/加载中文语音模型（约 900 MB），请稍候 1–3 分钟…",
-                    )
-                )
 
             if self._stop_requested.is_set():
                 self._finish_preview(
@@ -1353,14 +1514,310 @@ class _VoicePreviewWorker(QObject):
                 )
                 return
 
+            # Enable bounded segment-by-segment first-playback for xhigh (IndexTTS 2.5),
+            # leaving low/medium/high preview behavior unchanged.
+            preview_segments: list[str] = []
+            if is_segment_xhigh:
+                from openvts_live.tts.rich_text import split_rich_text_chunks
+
+                chunk_groups = split_rich_text_chunks(
+                    self._preview_text,
+                    first_clause_min_chars=12,
+                    soft_split_min_chars=28,
+                    min_tail_chars=8,
+                    hard_cap_chars=70,
+                )
+                for group in chunk_groups:
+                    piece = "".join(
+                        seg.text for seg in group if seg.kind == "text" and seg.text
+                    ).strip()
+                    if piece:
+                        preview_segments.append(piece)
+
+            if is_segment_xhigh and len(preview_segments) > 1:
+                self.icl_candidate = None
+                self.icl_candidate_blocked_reason = (
+                    "当前试听包含多段文本，无法直接定稿；请使用单句纯文本试听后再定稿。"
+                )
+                total_segs = len(preview_segments)
+                seg_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
+                self._seg_stop_event.clear()
+                _SEG_END = object()
+                # Snapshot the voice pack once so every segment uses identical tracks,
+                # weights, frozen feature refs, and routing metadata.
+                model_copy_fn = getattr(self._pack, "model_copy", None)
+                snapshot_pack = (
+                    model_copy_fn(deep=True)
+                    if callable(model_copy_fn)
+                    else self._pack
+                )
+                snapshot_speed = self._speed
+                snapshot_pitch = self._pitch_shift
+
+                def _seg_is_cancelled() -> bool:
+                    return self._stop_requested.is_set() or self._seg_stop_event.is_set()
+
+                def _seg_put(item: Any) -> bool:
+                    while not _seg_is_cancelled():
+                        try:
+                            seg_queue.put(item, timeout=0.05)
+                            return True
+                        except queue.Full:
+                            continue
+                    return False
+
+                def _produce_segments() -> None:
+                    try:
+                        for seg_idx, seg_text in enumerate(preview_segments):
+                            if _seg_is_cancelled():
+                                break
+                            self._emit_event(
+                                TTSProgressEvent(
+                                    stage="synthesis",
+                                    message=(
+                                        f"正在合成试听第 {seg_idx + 1}/{total_segs} 段…"
+                                    ),
+                                    progress=round(seg_idx / float(total_segs), 2),
+                                    **self._event_fields(),
+                                )
+                            )
+                            seg_audio = _call_synthesize_with_controls(
+                                engine,
+                                seg_text,
+                                synth_kwargs={
+                                    "voice_profile": snapshot_pack,
+                                    "speed": snapshot_speed,
+                                    "pitch_shift": snapshot_pitch,
+                                },
+                                cancel_check=_seg_is_cancelled,
+                                progress_callback=self._handle_progress_message,
+                                progress_event_callback=self._emit_event,
+                            )
+                            if _seg_is_cancelled():
+                                break
+                            if not _seg_put((seg_idx, seg_audio, None)):
+                                break
+                            if (
+                                bool(getattr(seg_audio, "truncated", False))
+                                or seg_audio.engine_name == ENGINE_NAME_FALLBACK
+                                or seg_audio.samples.size == 0
+                            ):
+                                break
+                    except Exception as exc:
+                        if not _seg_is_cancelled():
+                            _seg_put((-1, None, exc))
+                    finally:
+                        with contextlib.suppress(queue.Full):
+                            seg_queue.put_nowait(_SEG_END)
+
+                producer_thread = threading.Thread(
+                    target=_produce_segments,
+                    name="openvts-preview-seg-producer",
+                    daemon=True,
+                )
+                producer_thread.start()
+                player = AudioPlayer(device=self._output_device, headless=self._headless)
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                with self._state_lock:
+                    self._loop = loop
+                    self._player = player
+                last_audio: Any = None
+                blend_fallback_reason = ""
+                last_mode_detail = ""
+                try:
+                    for expected_idx in range(total_segs):
+                        item = None
+                        while not self._stop_requested.is_set():
+                            try:
+                                item = seg_queue.get(timeout=0.05)
+                                break
+                            except queue.Empty:
+                                continue
+                        if self._stop_requested.is_set():
+                            handled, _ = self._finish_stopped_or_timed_out(
+                                last_audio,
+                                invalidate_before=not synthesis_succeeded,
+                            )
+                            if handled:
+                                invalidate_cache_on_exit = (
+                                    self._cancel_reason == "timeout" and is_segment_xhigh
+                                )
+                                return
+                        if item is _SEG_END or item is None:
+                            break
+                        _seg_idx, seg_audio, seg_err = item
+                        if seg_err is not None:
+                            raise seg_err
+                        last_audio = seg_audio
+                        self._absorb_audio_metadata(seg_audio)
+                        handled, _ = self._finish_stopped_or_timed_out(
+                            seg_audio,
+                            invalidate_before=not synthesis_succeeded,
+                        )
+                        if handled:
+                            invalidate_cache_on_exit = (
+                                self._cancel_reason == "timeout" and is_segment_xhigh
+                            )
+                            return
+                        if bool(getattr(seg_audio, "truncated", False)):
+                            trunc_msg = (
+                                "试听未完成：语音生成达到安全长度上限且自动恢复仍被截断，"
+                                "已停止播放残句；请重试、拆分文本或切换更稳的采样模式。"
+                            )
+                            self._finish_preview(
+                                False,
+                                trunc_msg,
+                                outcome="failed",
+                                error_kind="truncated",
+                            )
+                            return
+                        if (
+                            seg_audio.engine_name == ENGINE_NAME_FALLBACK
+                            or seg_audio.samples.size == 0
+                        ):
+                            detail = (
+                                seg_audio.synthesis_mode_detail
+                                or "语音模型未能正常加载，请检查语音运行时是否完整。"
+                            )
+                            queue_timeout = "等待前一次" in detail and "超时" in detail
+                            timed_out = "超时" in detail
+                            invalidate_cache_on_exit = not queue_timeout
+                            if self._looks_like_missing_runtime_dep(detail):
+                                self.install_needed.emit(active_tier, detail)
+                            self._finish_preview(
+                                False,
+                                detail,
+                                outcome="timeout" if timed_out else "failed",
+                                error_kind=(
+                                    "queue_timeout"
+                                    if queue_timeout
+                                    else ("timeout" if timed_out else "synthesis_failed")
+                                ),
+                            )
+                            return
+                        seg_samples = seg_audio.samples
+                        synthesis_succeeded = True
+                        if getattr(seg_audio, "blend_fallback_reason", ""):
+                            blend_fallback_reason = str(seg_audio.blend_fallback_reason)
+                        if getattr(seg_audio, "synthesis_mode_detail", ""):
+                            last_mode_detail = str(seg_audio.synthesis_mode_detail)
+                        if self._speech_style != "normal":
+                            seg_samples = apply_speech_style(
+                                seg_samples, seg_audio.sample_rate, self._speech_style
+                            )
+                        seg_dur = float(getattr(seg_audio, "duration_sec", 0.0) or 0.0)
+                        if seg_dur <= 0.0 and seg_audio.sample_rate > 0:
+                            seg_dur = float(seg_samples.size) / float(seg_audio.sample_rate)
+                        self._playback_budget_sec = max(60.0, seg_dur * 2.0 + 30.0)
+                        self._emit_event(
+                            TTSProgressEvent(
+                                stage="playback",
+                                message=(
+                                    f"正在播放试听第 {expected_idx + 1}/{total_segs} 段…"
+                                ),
+                                progress=round(
+                                    (expected_idx + 0.5) / float(total_segs), 2
+                                ),
+                                **self._event_fields(),
+                            )
+                        )
+                        completed = loop.run_until_complete(
+                            player.play(
+                                seg_samples,
+                                seg_audio.sample_rate,
+                                realtime=not self._headless,
+                            )
+                        )
+                        handled, _ = self._finish_stopped_or_timed_out(
+                            seg_audio,
+                            invalidate_before=False,
+                        )
+                        if handled:
+                            return
+                        if not completed:
+                            detail = str(getattr(player, "last_error", "") or "").strip()
+                            message = _AUDIO_OPEN_ERROR_MESSAGE
+                            if detail:
+                                message = f"{_AUDIO_OPEN_ERROR_MESSAGE}（{detail}）"
+                            self._finish_preview(
+                                False,
+                                message,
+                                outcome="failed",
+                                error_kind="audio_open",
+                            )
+                            return
+                finally:
+                    self._seg_stop_event.set()
+                    if self._stop_requested.is_set():
+                        self._cancel_active_engine(self._cancel_reason or "user")
+                    while True:
+                        try:
+                            seg_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                    producer_thread.join(timeout=0.5)
+
+                if blend_fallback_reason:
+                    self._finish_preview(
+                        True,
+                        f"⚠ {blend_fallback_reason}",
+                        outcome="success_warning",
+                        error_kind="blend_fallback",
+                    )
+                    return
+                if self._warnings:
+                    detail = _merge_warning_detail(last_mode_detail, self._warnings)
+                    self._finish_preview(
+                        True,
+                        f"⚠ 试听完成（已分 {total_segs} 段，{detail}）",
+                        outcome="success_warning",
+                        error_kind="device_warning",
+                    )
+                elif last_mode_detail:
+                    self._finish_preview(
+                        True,
+                        f"试听完成（已分 {total_segs} 段，{last_mode_detail}）",
+                        outcome="success",
+                    )
+                else:
+                    self._finish_preview(
+                        True, f"试听完成（已分 {total_segs} 段）", outcome="success"
+                    )
+                return
+
+            preview_engine_text, _preview_plain_text, preview_has_rich = (
+                _prepare_single_segment_preview_text(
+                    self._preview_text,
+                    engine,
+                    voice_profile=self._pack,
+                )
+            )
+            if preview_has_rich and not preview_engine_text:
+                self.icl_candidate = None
+                self.icl_candidate_blocked_reason = (
+                    "试听内容仅包含表情或停顿标记，无法定稿；请使用单句纯文本试听。"
+                )
+                self._finish_preview(
+                    True,
+                    "试听内容仅包含表情或停顿标记，已跳过朗读。",
+                    outcome="success",
+                )
+                return
+
+            synth_kwargs: dict[str, Any] = {
+                "voice_profile": self._pack,
+                "speed": self._speed,
+                "pitch_shift": self._pitch_shift,
+            }
+            if is_gpt and self._seed is not None:
+                synth_kwargs["seed"] = int(self._seed)
+            if is_gpt and self._sampling_params:
+                synth_kwargs["sampling_params"] = dict(self._sampling_params)
             audio = _call_synthesize_with_controls(
                 engine,
-                self._preview_text,
-                synth_kwargs={
-                    "voice_profile": self._pack,
-                    "speed": self._speed,
-                    "pitch_shift": self._pitch_shift,
-                },
+                preview_engine_text,
+                synth_kwargs=synth_kwargs,
                 cancel_check=self._stop_requested.is_set,
                 progress_callback=self._handle_progress_message,
                 progress_event_callback=self._emit_event,
@@ -1371,8 +1828,20 @@ class _VoicePreviewWorker(QObject):
                 invalidate_before=not synthesis_succeeded,
             )
             if handled:
-                invalidate_cache_on_exit = active_tier == "xhigh" or (
-                    self._cancel_reason == "timeout" and is_qwen
+                # Only invalidate cached engine on timeout (hung worker); preserve warm
+                # xhigh worker after a normal user soft-cancel to avoid unnecessary cold starts.
+                invalidate_cache_on_exit = self._cancel_reason == "timeout" and is_segment_xhigh
+                return
+            if bool(getattr(audio, "truncated", False)):
+                trunc_msg = (
+                    "试听未完成：语音生成达到安全长度上限且自动恢复仍被截断，"
+                    "已停止播放残句；请重试、拆分文本或切换更稳的采样模式。"
+                )
+                self._finish_preview(
+                    False,
+                    trunc_msg,
+                    outcome="failed",
+                    error_kind="truncated",
                 )
                 return
             if audio.engine_name == ENGINE_NAME_FALLBACK or audio.samples.size == 0:
@@ -1394,6 +1863,27 @@ class _VoicePreviewWorker(QObject):
                         if queue_timeout
                         else ("timeout" if timed_out else "synthesis_failed")
                     ),
+                )
+                return
+
+            import numpy as np
+
+            samples_arr = np.asarray(audio.samples, dtype=np.float32).reshape(-1)
+            if samples_arr.size == 0 or not bool(np.all(np.isfinite(samples_arr))):
+                self._finish_preview(
+                    False,
+                    "试听未生成有效音频（输出为空或包含异常数值），请检查引擎日志后重试。",
+                    outcome="failed",
+                    error_kind="silent_audio",
+                )
+                return
+            peak_amp = float(np.max(np.abs(samples_arr)))
+            if peak_amp < 1e-4:
+                self._finish_preview(
+                    False,
+                    "试听输出几乎静音（无有效人声），已禁止报告成功；请检查参考音频与模型状态后重试。",
+                    outcome="failed",
+                    error_kind="silent_audio",
                 )
                 return
 
@@ -1469,9 +1959,67 @@ class _VoicePreviewWorker(QObject):
                 )
                 return
             mode_detail = str(getattr(audio, "synthesis_mode_detail", "") or "")
+            if is_icl_engine and not is_gpt:
+                self.icl_candidate = None
+                self.icl_candidate_blocked_reason = (
+                    "捏声定稿候选仅支持 GPT-SoVITS v2ProPlus，已拒绝非 GPT 引擎试听结果。"
+                )
+            elif (
+                is_gpt
+                and str(getattr(audio, "engine_name", "") or "") == "gpt-sovits-v2proplus"
+                and not getattr(audio, "blend_fallback_reason", "")
+            ):
+                import numpy as np
+
+                from openvts_live.tts.rich_text import has_rich_text_markup
+
+                preview_text_clean = (self._preview_text or "").strip()
+                raw_samples = getattr(audio, "raw_samples", None)
+                raw_sr = int(getattr(audio, "raw_sample_rate", 0) or 0)
+                if not preview_text_clean:
+                    self.icl_candidate = None
+                    self.icl_candidate_blocked_reason = "试听文案为空，无法定稿。"
+                elif has_rich_text_markup(self._preview_text):
+                    self.icl_candidate = None
+                    self.icl_candidate_blocked_reason = (
+                        "当前试听包含富文本标签，无法直接定稿；请使用单句纯文本试听后再定稿。"
+                    )
+                elif (
+                    raw_samples is not None
+                    and getattr(raw_samples, "size", 0) > 0
+                    and raw_sr > 0
+                    and bool(np.all(np.isfinite(raw_samples)))
+                ):
+                    last_meta = getattr(engine, "_last_synthesis_meta", None)
+                    actual_seed: int | None = None
+                    actual_sampling: dict[str, Any] = {}
+                    if isinstance(last_meta, Mapping) and last_meta.get("seed") is not None:
+                        actual_seed = int(last_meta["seed"])
+                        if isinstance(last_meta.get("sampling_params"), Mapping):
+                            actual_sampling = dict(last_meta["sampling_params"])
+                    elif self._seed is not None:
+                        actual_seed = int(self._seed)
+                        if self._sampling_params:
+                            actual_sampling = dict(self._sampling_params)
+                    self.icl_candidate = {
+                        "raw_samples": np.ascontiguousarray(raw_samples, dtype=np.float32),
+                        "raw_sample_rate": raw_sr,
+                        "ref_text": preview_text_clean,
+                        "duration_sec": float(raw_samples.size) / float(raw_sr),
+                        "stability_mode": "balanced",
+                        "speech_style": self._speech_style,
+                        "engine_family": "gpt_sovits_v2proplus",
+                        "seed": actual_seed,
+                        "sampling_params": actual_sampling,
+                    }
+                    self.icl_candidate_blocked_reason = ""
+                else:
+                    self.icl_candidate = None
+                    self.icl_candidate_blocked_reason = (
+                        "当前试听未保留原始中性 WAV，无法定稿；请重新试听。"
+                    )
             if self._warnings:
-                warning_note = "；".join(self._warnings)
-                detail = f"{mode_detail}；⚠ {warning_note}" if mode_detail else f"⚠ {warning_note}"
+                detail = _merge_warning_detail(mode_detail, self._warnings)
                 message = f"⚠ 试听完成（{detail}）"
                 self._finish_preview(
                     True,
@@ -1542,6 +2090,7 @@ class _VoicePreviewWorker(QObject):
             elif engine is not None and owns_engine:
                 _close_engine_safe(engine)
             with self._state_lock:
+                self._active_engine = None
                 self._player = None
                 self._loop = None
             if loop is not None:
@@ -1603,19 +2152,53 @@ def _ensure_preview_model(parent: QWidget, audio: Any, pack: VoicePack, label: Q
     headless = getattr(parent, "_is_headless_mode", lambda: False)
     if getattr(audio, "tts_tier", "") != "xhigh" or headless():
         return True
-    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine, qwen_tts_runtime_status
+    repo_obj = getattr(parent, "repo", None) or getattr(parent, "_repo", None)
+    data_dir = (
+        getattr(repo_obj, "base_dir", None) or getattr(repo_obj, "data_dir", None)
+        if repo_obj is not None
+        else None
+    )
+    if data_dir:
+        try:
+            from openvts_live.storage.voice_env_guard import resolve_runtime_probe_gate
 
-    venv = str(getattr(audio, "tts_qwen_venv_dir", "") or "").strip()
-    repo = QwenTTSEngine.preview_model_id(audio, pack)
-    status = qwen_tts_runtime_status(audio.tts_runtime_dir, venv or None, repos=(repo,))
-    if status.get("external_missing"):
-        label.setText(status["model_hint"])
-        return False
-    if status.get("ready"):
+            gate = resolve_runtime_probe_gate(
+                data_dir,
+                audio_config=audio,
+                runtime_dir=getattr(audio, "tts_runtime_dir", None),
+            )
+        except Exception:
+            gate = {"blocked": False}
+        if gate.get("blocked"):
+            is_private_py = str(gate.get("blocked_reason") or "").startswith("private_python_")
+            hint = (
+                str(gate.get("hint_zh") or "").strip()
+                or str(gate.get("repair_hint") or "").strip()
+                or str(gate.get("migration_hint") or "").strip()
+            )
+            if not hint:
+                hint = (
+                    "私有 Python 缺失或无效，请通过应用安装/修复流程恢复 runtime/python。"
+                    if is_private_py
+                    else "外部语音运行目录已阻断；请运行 --migrate-storage 迁移存储。"
+                )
+            label.setText(hint)
+            return False
+    from openvts_live.storage.indextts25_assets import indextts25_runtime_status
+
+    req_backend = (
+        str(getattr(audio, "tts_indextts25_backend", "cpu") or "cpu").strip().lower() or "cpu"
+    )
+    status = indextts25_runtime_status(audio.tts_runtime_dir, backend=req_backend)
+    overall = str(status.get("status") or "missing").strip().lower()
+    if status.get("ready") and overall == "pass":
         return True
     ok, msg = prompt_and_install_voice_engine(
-        parent, tier="xhigh", runtime_dir=audio.tts_runtime_dir,
-        qwen_venv_dir=venv, qwen_repos=(repo,),
+        parent,
+        tier="xhigh",
+        runtime_dir=audio.tts_runtime_dir,
+        audio_config=audio,
+        data_dir=data_dir,
     )
     if ok:
         invalidate_cached_preview_engine()
@@ -1755,7 +2338,7 @@ class TrackVoicePickerDialog(QDialog):
         self.tabs = QTabWidget(self)
         root.addWidget(self.tabs, 1)
 
-        # Tab 1: Built-in 7 speakers
+        # Tab 1: Built-in 6 speakers (ZH / EN)
         builtin_tab = QWidget(self.tabs)
         b_layout = QVBoxLayout(builtin_tab)
         b_layout.setSpacing(8)
@@ -1763,9 +2346,8 @@ class TrackVoicePickerDialog(QDialog):
         lang_row = QHBoxLayout()
         self._lang_buttons: dict[str, PushButton] = {}
         for label, lang_code in (
-            ("全部 (7)", None),
+            ("全部 (6)", None),
             ("中文 (1)", "ZH"),
-            ("日语 (1)", "JP"),
             ("英文 (5)", "EN"),
         ):
             btn = PushButton(label, builtin_tab)
@@ -1779,7 +2361,7 @@ class TrackVoicePickerDialog(QDialog):
         b_layout.addLayout(lang_row)
 
         self.search_input = QLineEdit(builtin_tab)
-        self.search_input.setPlaceholderText("搜索素材声音，例如：中文、日语、美式英语")
+        self.search_input.setPlaceholderText("搜索素材声音，例如：中文、美式英语")
         self.search_input.textChanged.connect(self._refresh_catalog)
         b_layout.addWidget(self.search_input)
 
@@ -1980,6 +2562,7 @@ class TrackVoicePickerDialog(QDialog):
             features_dir=(
                 self._repo.frozen_features_dir() if self._repo is not None else None
             ),
+            repo=self._repo,
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -2124,15 +2707,18 @@ class TrackVoicePickerDialog(QDialog):
             runtime_dir = str(
                 getattr(audio_cfg, "tts_runtime_dir", "") or self._models_dir or ""
             )
-            from openvts_live.storage import qwen_models
-
+            data_dir = (
+                getattr(self._repo, "base_dir", None) or getattr(self._repo, "data_dir", None)
+                if self._repo is not None
+                else None
+            )
             install_ok, install_msg = prompt_and_install_voice_engine(
                 self,
                 tier=tier,
                 runtime_dir=runtime_dir,
                 reason=reason,
-                qwen_venv_dir=str(getattr(audio_cfg, "tts_qwen_venv_dir", "") or ""),
-                qwen_repos=qwen_models.configured_repos(audio_cfg),
+                audio_config=audio_cfg,
+                data_dir=data_dir,
             )
             dialog = self._preview_progress_dialog
             if install_ok:
@@ -2264,7 +2850,7 @@ class TrackVoicePickerDialog(QDialog):
 
     def _set_lang(self, lang: VoiceMixerLanguage | None) -> None:
         self._lang_filter = lang
-        mapping = {"全部": None, "中文": "ZH", "日语": "JP", "英文": "EN"}
+        mapping = {"全部": None, "中文": "ZH", "英文": "EN"}
         for key, btn in self._lang_buttons.items():
             btn.setChecked(mapping[key] == lang)
         self._refresh_catalog()
@@ -2388,91 +2974,6 @@ _FREEZE_STAGE_LABELS_ZH: dict[str, str] = {
 _ACTIVE_FREEZE_WORKERS: set[_VoiceFreezeWorker] = set()
 
 
-def _is_matching_qwen_freeze_engine(
-    engine: Any | None,
-    audio_config: Any,
-    *,
-    features_dir: str | Path | None = None,
-) -> bool:
-    if engine is None or not callable(getattr(engine, "freeze_voice_feature", None)):
-        return False
-    if bool(getattr(engine, "_closed", False)):
-        return False
-    expected_base = str(getattr(audio_config, "tts_qwen_base_model_id", "") or "").strip()
-    actual_base = str(getattr(engine, "base_model_id", "") or "").strip()
-    if expected_base and actual_base and expected_base != actual_base:
-        return False
-    expected_rt = str(getattr(audio_config, "tts_runtime_dir", "") or "").strip()
-    actual_rt = getattr(engine, "runtime_dir", None)
-    if expected_rt and actual_rt is not None:
-        with contextlib.suppress(OSError):
-            if os.path.normcase(os.path.abspath(expected_rt)) != os.path.normcase(
-                os.path.abspath(str(actual_rt))
-            ):
-                return False
-    expected_venv = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip()
-    actual_venv = getattr(engine, "venv_dir", None)
-    if expected_venv and actual_venv is not None:
-        with contextlib.suppress(OSError):
-            if os.path.normcase(os.path.abspath(expected_venv)) != os.path.normcase(
-                os.path.abspath(str(actual_venv))
-            ):
-                return False
-    if features_dir is not None and str(features_dir).strip():
-        actual_feat = getattr(engine, "features_dir", None)
-        if actual_feat is not None:
-            with contextlib.suppress(OSError):
-                if os.path.normcase(os.path.abspath(str(features_dir))) != os.path.normcase(
-                    os.path.abspath(str(actual_feat))
-                ):
-                    return False
-    return True
-
-
-def _acquire_qwen_freeze_engine(
-    audio_config: Any,
-    *,
-    shared_engine: Any | None = None,
-    hardware_report: Any | None = None,
-    features_dir: str | Path | None = None,
-) -> tuple[Any, _CachedPreviewEngineEntry | None, bool]:
-    """Return ``(engine, cached_entry, owns_engine)`` matching ``audio_config`` for xhigh freeze."""
-    if _is_matching_qwen_freeze_engine(
-        shared_engine, audio_config, features_dir=features_dir
-    ):
-        return shared_engine, None, False
-    from openvts_live.tts.factory import create_tts_engine
-
-    target_audio = audio_config.model_copy(update={"tts_tier": "xhigh"})
-    models_dir = str(getattr(target_audio, "tts_runtime_dir", "") or "")
-    speed_mul = float(getattr(target_audio, "tts_speed_multiplier", 1.0))
-    cache_key = _build_preview_engine_cache_key(
-        audio_config=target_audio,
-        models_dir=models_dir,
-        speed_multiplier=speed_mul,
-        hardware_report=hardware_report,
-        features_dir=features_dir,
-    )
-
-    def _create() -> Any:
-        if hardware_report is not None:
-            return create_tts_engine(
-                target_audio,
-                hardware_report=hardware_report,
-                features_dir=features_dir,
-            )
-        return create_tts_engine(target_audio, features_dir=features_dir)
-
-    entry = _acquire_cached_preview_engine(cache_key, _create)
-    if not _is_matching_qwen_freeze_engine(
-        entry.engine, target_audio, features_dir=features_dir
-    ):
-        _release_cached_preview_engine(entry, invalidate=False)
-        engine = _create()
-        return engine, None, True
-    return entry.engine, entry, False
-
-
 def _inspect_frozen_voice_state(
     repo: AssetRepository,
     audio_config: Any,
@@ -2481,11 +2982,12 @@ def _inspect_frozen_voice_state(
     shared_engine: Any | None = None,
     preview_tier_override: str | None = None,
 ) -> dict[str, Any]:
-    """Classify whether ``pack`` needs frozen voice feature extraction on xhigh."""
-    from openvts_live.storage import qwen_models
-    from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
-    from openvts_live.tts.qwen_tts_engine import QwenTTSEngine, qwen_tts_runtime_status
+    """IndexTTS 2.5 (xhigh) clones directly from reference audio without freezing features.
 
+    Legacy ``frozen_profiles`` / ``icl_anchor`` / ``originals`` / ``effective`` fields on
+    existing presets are kept read-only and never deleted or rewritten.
+    """
+    _ = (repo, pack, shared_engine)
     base_tier = normalize_tts_tier(str(getattr(audio_config, "tts_tier", "low") or "low"))
     eff_tier = (
         normalize_tts_tier(preview_tier_override)
@@ -2494,128 +2996,13 @@ def _inspect_frozen_voice_state(
     )
     if eff_tier != "xhigh":
         return {"status": "not_applicable", "reason": "non_xhigh"}
-    if str(getattr(audio_config, "tts_qwen_model_mode", "auto") or "auto") == "custom_voice":
-        return {"status": "not_applicable", "reason": "custom_voice"}
-
-    has_declared_files = has_declared_file_tracks(pack)
-    if not has_declared_files:
-        return {"status": "not_applicable", "reason": "no_file_tracks"}
-    frozen_ref, frozen_err = QwenTTSEngine._extract_frozen_ref(pack)
-
-    tracks = QwenTTSEngine._extract_file_tracks(pack)
-    live_recipe_digest = (
-        compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
-        if tracks
-        else ""
-    )
-    features_dir = frozen_features_dir(repo.base_dir)
-
-    matching_shared = (
-        shared_engine if _is_matching_qwen_freeze_engine(shared_engine, audio_config) else None
-    )
-    target_model_ref = ""
-    if (
-        matching_shared is not None
-        and getattr(matching_shared, "_injected_client", None) is not None
-    ):
-        target_model_ref = str(getattr(matching_shared, "base_model_id", "") or "")
-    else:
-        runtime_dir = str(getattr(audio_config, "tts_runtime_dir", "") or "")
-        venv_dir = str(getattr(audio_config, "tts_qwen_venv_dir", "") or "").strip() or None
-        base_model_id = (
-            str(getattr(audio_config, "tts_qwen_base_model_id", "") or "").strip()
-            or os.getenv("OPENVTS_QWEN_BASE_MODEL_ID")
-            or qwen_models.BASE
-        )
-        runtime_status = qwen_tts_runtime_status(runtime_dir, venv_dir, repos=())
-        folder = (
-            qwen_models.find_model(Path(runtime_dir), base_model_id)
-            if runtime_dir
-            else None
-        )
-        if not runtime_status.get("ready") or folder is None:
-            # If the frozen feature is already intact for this pack's recipe, keep using it.
-            if frozen_ref is not None and (
-                not live_recipe_digest
-                or not frozen_ref.recipe_digest
-                or frozen_ref.recipe_digest == live_recipe_digest
-            ):
-                try:
-                    load_and_verify_frozen_feature(
-                        frozen_feature_path(features_dir, frozen_ref.feature_id),
-                        expected_engine_family=QWEN_ENGINE_FAMILY,
-                    )
-                    return {
-                        "status": "already_frozen",
-                        "recipe_digest": live_recipe_digest,
-                        "feature_ref": frozen_ref,
-                        "features_dir": features_dir,
-                    }
-                except FrozenFeatureError:
-                    pass
-            return {
-                "status": "no_model",
-                "message": (
-                    "当前超高档基础克隆模型尚未安装或未就绪，已跳过固定声线提取；"
-                    "安装完成后再保存或试听即可自动提取。"
-                ),
-                "recipe_digest": live_recipe_digest,
-                "features_dir": features_dir,
-            }
-        target_model_ref = str(folder)
-
-    expected_model_fp = compute_model_fingerprint(target_model_ref) if target_model_ref else ""
-
-    if frozen_ref is not None:
-        recipe_matches = (
-            not live_recipe_digest
-            or not frozen_ref.recipe_digest
-            or frozen_ref.recipe_digest == live_recipe_digest
-        )
-        if recipe_matches:
-            try:
-                load_and_verify_frozen_feature(
-                    frozen_feature_path(features_dir, frozen_ref.feature_id),
-                    expected_model_fingerprint=expected_model_fp or None,
-                    expected_engine_family=QWEN_ENGINE_FAMILY,
-                )
-                return {
-                    "status": "already_frozen",
-                    "recipe_digest": live_recipe_digest,
-                    "model_fingerprint": expected_model_fp,
-                    "feature_ref": frozen_ref,
-                    "features_dir": features_dir,
-                }
-            except FrozenFeatureError as exc:
-                if not tracks:
-                    return {
-                        "status": "unrecoverable_missing_files",
-                        "code": exc.code,
-                        "message": exc.user_message,
-                        "features_dir": features_dir,
-                    }
-    elif frozen_err is not None and not tracks:
-        return {
-            "status": "unrecoverable_missing_files",
-            "code": frozen_err.code,
-            "message": frozen_err.user_message,
-            "features_dir": features_dir,
-        }
-
-    if not tracks:
-        return {
-            "status": "unrecoverable_missing_files",
-            "code": "reference_files_missing",
-            "message": "参考音频原件缺失且未保存可用的固定声线特征，请重新导入参考音频或更换声线。",
-            "features_dir": features_dir,
-        }
-
     return {
-        "status": "needs_freeze",
-        "recipe_digest": live_recipe_digest,
-        "model_fingerprint": expected_model_fp,
-        "features_dir": features_dir,
-        "tracks": tracks,
+        "status": "not_applicable",
+        "reason": "direct_reference_clone",
+        "message": (
+            "超高档（IndexTTS 2.5 Q8_0）直接使用参考音频克隆，无需固化特征"
+            "（旧预设中的历史特征与原音已只读保留）。"
+        ),
     }
 
 
@@ -2836,30 +3223,12 @@ class _VoiceFreezeWorker(QThread):
             if self._cancelled.is_set():
                 self.freeze_finished.emit(False, True, None, "已取消固化")
                 return
-            self.progress_changed.emit(
-                TTSProgressEvent(stage="engine", message="正在准备超高档语音引擎…")
+            self.freeze_finished.emit(
+                False,
+                False,
+                None,
+                "超高档 IndexTTS 2.5 直接使用参考音频克隆，无需固化特征。",
             )
-            engine, cached_entry, owns_engine = _acquire_qwen_freeze_engine(
-                self._audio_config,
-                shared_engine=self._shared_engine,
-                hardware_report=self._hardware_report,
-                features_dir=self._features_dir,
-            )
-            with self._engine_lock:
-                self._active_engine = engine
-            if self._cancelled.is_set():
-                self.freeze_finished.emit(False, True, None, "已取消固化")
-                return
-            result = engine.freeze_voice_feature(
-                self._pack,
-                features_dir=self._features_dir,
-                cancel_check=self._cancelled.is_set,
-                progress_event_callback=self.progress_changed.emit,
-            )
-            if self._cancelled.is_set():
-                self.freeze_finished.emit(False, True, None, "已取消固化")
-                return
-            self.freeze_finished.emit(True, False, dict(result or {}), "")
         except Exception as exc:
             if self._cancelled.is_set() or "cancel" in type(exc).__name__.lower():
                 self.freeze_finished.emit(False, True, None, "已取消固化")
@@ -2896,6 +3265,7 @@ class _MixerTrackState:
     import_stage: str = ""
     import_fraction: float | None = None
     import_detail: str = ""
+    import_warning: str = ""
     import_error: str = ""
     import_error_kind: str = ""
     import_error_detail: str = ""
@@ -2921,6 +3291,7 @@ class _TrackImportWidgets:
 
 class _ReferenceImportThread(QThread):
     progress_changed = Signal(str, int, str, object, str)
+    warning_ready = Signal(str, int, str)
     result_ready = Signal(str, int, str, object, str, str)
 
     def __init__(
@@ -2948,12 +3319,20 @@ class _ReferenceImportThread(QThread):
         self.progress_changed.emit(self.uid, self.generation, stage, fraction, detail)
 
     def run(self) -> None:
+        warnings: list[str] = []
+        call_kwargs: dict[str, Any] = {
+            "progress": self._emit_progress,
+            "cancelled": self._cancelled.is_set,
+        }
+        process_fn = reference_import_mod.process_reference_track
+        with contextlib.suppress(TypeError, ValueError):
+            if "warnings_out" in inspect.signature(process_fn).parameters:
+                call_kwargs["warnings_out"] = warnings
         try:
-            paths = reference_import_mod.process_reference_track(
+            paths = process_fn(
                 self._source_paths,
                 self._cache_dir,
-                progress=self._emit_progress,
-                cancelled=self._cancelled.is_set,
+                **call_kwargs,
             )
         except InterruptedError:
             self.result_ready.emit(
@@ -2983,6 +3362,12 @@ class _ReferenceImportThread(QThread):
                 self.uid, self.generation, "failed", [], str(exc), ""
             )
         else:
+            if warnings:
+                self.warning_ready.emit(
+                    self.uid,
+                    self.generation,
+                    "；".join(warnings),
+                )
             self.result_ready.emit(
                 self.uid,
                 self.generation,
@@ -3172,6 +3557,23 @@ class VoiceMixerDialog(QDialog):
         self._pending_save_provider: Callable[[], Any] | None = None
         self._pending_save_features_dir: Path | None = None
         self._initial_frozen_profiles: dict[str, dict[str, Any]] = {}
+        self._initial_engine_vector_profiles: dict[str, dict[str, Any]] = {}
+        self._target_vocal_register: TargetVocalRegister | None = (
+            getattr(initial_pack, "target_vocal_register", None)
+            if initial_pack is not None
+            else None
+        )
+        self._icl_anchor: dict[str, Any] | None = None
+        self._saved_gpt_audition: dict[str, Any] | None = None
+        self._audition_candidates: list[dict[str, Any]] = []
+        self._selected_audition_id: str | None = None
+        self._last_audition_seed: int | None = None
+        self._updating_audition_combo: bool = False
+        self._replay_player: Any | None = None
+        self._preview_icl_candidate: dict[str, Any] | None = None
+        self._preview_icl_recipe_digest: str = ""
+        self._preview_icl_blocked_reason: str = ""
+        self._pending_icl_recipe_digest: str = ""
         self._editing_id: str | None = initial_pack.id if initial_pack is not None else None
         self._existing_gender: VoiceGender | None = (
             initial_pack.gender if initial_pack is not None else None
@@ -3214,7 +3616,7 @@ class VoiceMixerDialog(QDialog):
 
     def _draft_snapshot(
         self,
-    ) -> tuple[str, tuple[tuple[str, str | None, tuple[str, ...], int, bool], ...]]:
+    ) -> tuple[str, str | None, tuple[tuple[str, str | None, tuple[str, ...], int, bool], ...]]:
         tracks_sig = tuple(
             (
                 t.source_type.value,
@@ -3225,7 +3627,11 @@ class VoiceMixerDialog(QDialog):
             )
             for t in self._tracks
         )
-        return (self.name_edit.text().strip(), tracks_sig)
+        return (
+            self.name_edit.text().strip(),
+            self._selected_target_register(),
+            tracks_sig,
+        )
 
     def has_unsaved_changes(self) -> bool:
         """Return True if the user changed the name, tracks, or weights since opening."""
@@ -3315,9 +3721,33 @@ class VoiceMixerDialog(QDialog):
                 for k, v in (getattr(pack, "frozen_profiles", None) or {}).items()
                 if isinstance(v, Mapping)
             }
-            if has_declared_file_tracks(pack)
+            if has_declared_file_tracks(pack) or getattr(pack, "icl_anchor", None)
             else {}
         )
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        self._initial_engine_vector_profiles = sanitize_engine_vector_profiles(
+            getattr(pack, "engine_vector_profiles", None)
+        )
+        self._set_target_register_combo(getattr(pack, "target_vocal_register", None))
+        from openvts_live.storage.voice_assets import sanitize_icl_anchor_meta
+
+        self._icl_anchor = sanitize_icl_anchor_meta(getattr(pack, "icl_anchor", None))
+        raw_aud = getattr(pack, "gpt_sovits_audition", None)
+        self._saved_gpt_audition = dict(raw_aud) if isinstance(raw_aud, Mapping) else None
+        self._audition_candidates = []
+        self._selected_audition_id = None
+        if (
+            self._saved_gpt_audition is not None
+            and self._saved_gpt_audition.get("seed") is not None
+        ):
+            with contextlib.suppress(TypeError, ValueError):
+                self._last_audition_seed = int(self._saved_gpt_audition["seed"])
+        self._preview_icl_candidate = None
+        self._preview_icl_recipe_digest = ""
+        self._preview_icl_blocked_reason = ""
+        self._refresh_icl_controls()
+        self._refresh_audition_controls()
         self._is_new_mix = False
         self._name_auto_managed = False
         self._tracks = []
@@ -3523,12 +3953,13 @@ class VoiceMixerDialog(QDialog):
         self.ratio_bar = _RatioBarWidget(ratio_card)
         ratio_layout.addWidget(self.ratio_bar)
         self.blend_tip_label = QLabel(
-            "最多混合 12 种声音（12 轨）；只用你自己或已获授权的录音",
+            "最多混合 12 种声音（12 轨）；只用你自己或已获授权的录音；"
+            "捏声试听满意后可点「使用这次试听定稿」生成 24 kHz 参考音供高/超高档复用，再点「保存声音」",
             ratio_card,
         )
         self.blend_tip_label.setToolTip(
-            "底层引擎：OpenVoice V2 + MeloTTS（支持低档 CPU / 中档 GPU 加速，"
-            "最多 12 轨真实声纹混合）"
+            "底层引擎：GPT-SoVITS v2ProPlus（唯一捏声，标准档 CPU FP32 / 中档 GPU FP32 直出，"
+            "最多 12 轨参考声线混合）"
         )
         self.blend_tip_label.setWordWrap(True)
         self.blend_tip_label.setStyleSheet(MUTED_TEXT_STYLE)
@@ -3579,6 +4010,32 @@ class VoiceMixerDialog(QDialog):
         add_row.addWidget(QLabel("试听档位", self))
         add_row.addWidget(self.preview_tier_combo)
         root.addLayout(add_row)
+
+        reg_row = QHBoxLayout()
+        reg_row.setSpacing(8)
+        reg_row.addWidget(QLabel("目标音域", self))
+        self.target_register_combo = QComboBox(self)
+        self.target_register_combo.addItem("自动（默认）", None)
+        self.target_register_combo.addItem("低音域", "low")
+        self.target_register_combo.addItem("中音域", "mid")
+        self.target_register_combo.addItem("高音域", "high")
+        self.target_register_combo.setToolTip(
+            "独立于引擎档位、性别与音调偏移的配方元数据；"
+            "当前不强制固定音高，修改后会更新配方指纹并使不匹配的引擎向量缓存失效。"
+        )
+        self._set_target_register_combo(self._target_vocal_register)
+        self.target_register_combo.currentIndexChanged.connect(
+            self._on_target_register_changed
+        )
+        reg_row.addWidget(self.target_register_combo)
+        reg_hint = QLabel(
+            "配方元数据（与运行档位/性别/音调偏移独立，当前不硬改音高）",
+            self,
+        )
+        reg_hint.setStyleSheet(MUTED_TEXT_STYLE)
+        reg_hint.setWordWrap(True)
+        reg_row.addWidget(reg_hint, 1)
+        root.addLayout(reg_row)
         root.addWidget(self.preview_status_label)
 
         preview_row = QHBoxLayout()
@@ -3593,7 +4050,51 @@ class VoiceMixerDialog(QDialog):
             preview_row.addWidget(btn)
             self._preview_buttons[info.id] = btn
         preview_row.addStretch(1)
+        self.reroll_audition_btn = PushButton("换一种读法", self)
+        self.reroll_audition_btn.setToolTip("重新随机抽取实际种子生成一条新的试听候选。")
+        self.reroll_audition_btn.clicked.connect(self._on_reroll_audition_clicked)
+        preview_row.addWidget(self.reroll_audition_btn)
+        self.replay_audition_btn = PushButton("重听", self)
+        self.replay_audition_btn.setToolTip("复用当前选中候选的原音重听，不重抽、不重新推理。")
+        self.replay_audition_btn.setEnabled(False)
+        self.replay_audition_btn.clicked.connect(self._on_replay_audition_clicked)
+        preview_row.addWidget(self.replay_audition_btn)
         root.addLayout(preview_row)
+
+        history_row = QHBoxLayout()
+        history_row.setSpacing(8)
+        hist_label = QLabel("已听候选：", self)
+        hist_label.setStyleSheet(MUTED_TEXT_STYLE)
+        history_row.addWidget(hist_label)
+        self.audition_history_combo = QComboBox(self)
+        self.audition_history_combo.setToolTip("可找回并选中之前成功试听的候选读法。")
+        self.audition_history_combo.currentIndexChanged.connect(
+            self._on_audition_history_changed
+        )
+        history_row.addWidget(self.audition_history_combo, 1)
+        root.addLayout(history_row)
+        self._refresh_audition_controls()
+
+        icl_row = QHBoxLayout()
+        icl_row.setSpacing(8)
+        self.icl_status_label = QLabel("", self)
+        self.icl_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.icl_status_label.setWordWrap(True)
+        self.finalize_icl_btn = PushButton("使用这次试听定稿", self)
+        self.finalize_icl_btn.setToolTip(
+            "将本次成功试听的原始中性 WAV 与一致文案保存为完整 ICL 定稿；"
+            "保留原参考音频、权重和旧特征，可随时退出定稿。"
+        )
+        self.finalize_icl_btn.setEnabled(False)
+        self.finalize_icl_btn.clicked.connect(self._on_finalize_icl_clicked)
+        self.exit_icl_btn = PushButton("退出定稿", self)
+        self.exit_icl_btn.setToolTip("退出定稿 ICL，恢复使用原参考音频与权重（不删除原件）。")
+        self.exit_icl_btn.clicked.connect(self._on_exit_icl_clicked)
+        icl_row.addWidget(self.icl_status_label, 1)
+        icl_row.addWidget(self.finalize_icl_btn)
+        icl_row.addWidget(self.exit_icl_btn)
+        root.addLayout(icl_row)
+        self._refresh_icl_controls()
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -3750,8 +4251,25 @@ class VoiceMixerDialog(QDialog):
             self._refresh_track_import_ui(track.uid)
 
     def _update_ratios(self) -> None:
+        configured = [t for t in self._tracks if t.source_type != VoiceTrackSourceType.EMPTY]
+        if configured:
+            total = sum(t.weight for t in configured)
+            segments: list[tuple[float, str]] = []
+            for idx, (track, (_, pct_label, _, _)) in enumerate(
+                zip(self._tracks, self._track_widgets, strict=False)
+            ):
+                if track.source_type == VoiceTrackSourceType.EMPTY:
+                    pct_label.setText("占 0%")
+                    segments.append((0.0, TRACK_PALETTE[idx % len(TRACK_PALETTE)]))
+                else:
+                    pct = int(round((track.weight / total) * 100)) if total > 0 else 0
+                    pct_label.setText(f"占 {pct}%")
+                    segments.append((float(track.weight), TRACK_PALETTE[idx % len(TRACK_PALETTE)]))
+            self.ratio_bar.set_segments(segments)
+            return
+
         total = sum(t.weight for t in self._tracks)
-        segments: list[tuple[float, str]] = []
+        segments = []
         for idx, (track, (_, pct_label, _, _)) in enumerate(
             zip(self._tracks, self._track_widgets, strict=False)
         ):
@@ -3763,10 +4281,12 @@ class VoiceMixerDialog(QDialog):
     def _on_weight_changed(self, index: int, value: int) -> None:
         if 0 <= index < len(self._tracks):
             self._tracks[index].weight = value
+            self._invalidate_preview_icl_candidate("轨道权重已变更，请重新试听后再定稿。")
             self._update_ratios()
 
     def _on_add_track(self) -> None:
         self._tracks.append(_MixerTrackState(weight=50))
+        self._invalidate_preview_icl_candidate("轨道已变更，请重新试听后再定稿。")
         self._rebuild_track_rows()
 
     def _reset_preview_buttons(self) -> None:
@@ -3780,6 +4300,7 @@ class VoiceMixerDialog(QDialog):
             return
         removed = self._tracks.pop(index)
         self._cancel_track_import(removed.uid)
+        self._invalidate_preview_icl_candidate("轨道已变更，请重新试听后再定稿。")
         self._rebuild_track_rows()
         self._refresh_auto_voice_name()
 
@@ -3882,6 +4403,7 @@ class VoiceMixerDialog(QDialog):
         track.import_stage = "decode"
         track.import_fraction = None
         track.import_detail = "正在准备参考音频降噪…"
+        track.import_warning = ""
         track.import_error = ""
         track.import_error_kind = ""
         track.import_error_detail = ""
@@ -3903,6 +4425,7 @@ class VoiceMixerDialog(QDialog):
             parent=None,
         )
         worker.progress_changed.connect(self._on_track_import_progress)
+        worker.warning_ready.connect(self._on_track_import_warning)
         worker.result_ready.connect(self._on_track_import_result)
         self._import_threads[uid] = worker
         _retain_import_thread(worker)
@@ -3962,6 +4485,22 @@ class VoiceMixerDialog(QDialog):
             track.import_elapsed = max(0.0, _monotonic() - track.import_started_at)
         self._refresh_track_import_ui(uid)
 
+    def _on_track_import_warning(
+        self,
+        uid: str,
+        generation: int,
+        warning: str,
+    ) -> None:
+        if self._closing or not _qvariant_alive(self):
+            return
+        found = self._find_track(uid)
+        if found is None:
+            return
+        _, track = found
+        if generation != track.import_generation:
+            return
+        track.import_warning = str(warning or "").strip()
+
     def _on_track_import_result(
         self,
         uid: str,
@@ -4010,6 +4549,7 @@ class VoiceMixerDialog(QDialog):
             elif track.denoise and track.source_type == VoiceTrackSourceType.FILES:
                 track.active_paths = []
                 track.import_state = "failed"
+                track.import_warning = ""
                 track.import_error = "降噪输出不是有效的 24kHz 单声道 PCM16 WAV"
                 track.import_error_kind = "other"
                 track.import_detail = "降噪失败"
@@ -4020,6 +4560,7 @@ class VoiceMixerDialog(QDialog):
             track.active_paths = []
             track.import_fraction = None
             track.import_stage = ""
+            track.import_warning = ""
             track.import_error_kind = ""
             track.import_error_detail = ""
             track.decoder_repair_state = "idle"
@@ -4035,6 +4576,7 @@ class VoiceMixerDialog(QDialog):
         else:
             track.active_paths = []
             track.import_state = "failed"
+            track.import_warning = ""
             track.import_error = str(message or "处理失败")
             track.import_error_detail = str(detail or "")
             track.import_fraction = None
@@ -4229,12 +4771,14 @@ class VoiceMixerDialog(QDialog):
             return
         _, track = found
         checked = bool(checked)
+        self._invalidate_preview_icl_candidate("降噪设置已变更，请重新试听后再定稿。")
         if not checked:
             self._cancel_track_import(uid)
             track.denoise = False
             track.active_paths = []
             track.import_stage = ""
             track.import_fraction = None
+            track.import_warning = ""
             track.import_error = ""
             track.import_error_kind = ""
             track.import_error_detail = ""
@@ -4396,8 +4940,14 @@ class VoiceMixerDialog(QDialog):
                 else:
                     status_text = f"{detail} · 忙碌中 · 已用 {track.import_elapsed:.1f} 秒"
             elif track.import_state == "ready":
-                status_text = track.import_detail or "已降噪就绪（24kHz 单声道 WAV）"
-                status_style = "color: #166534;"
+                base_ready = track.import_detail or "已降噪就绪（24kHz 单声道 WAV）"
+                if track.import_warning:
+                    status_text = f"⚠ {base_ready} · {track.import_warning}"
+                    status_tooltip = track.import_warning
+                    status_style = "color: #b45309;"
+                else:
+                    status_text = base_ready
+                    status_style = "color: #166534;"
             elif track.import_state == "failed":
                 status_style = "color: #b45309;"
                 show_retry = bool(track.denoise)
@@ -4480,9 +5030,11 @@ class VoiceMixerDialog(QDialog):
 
     def _on_preview_tier_changed(self, _index: int) -> None:
         self._stop_preview_worker(reason="tier_change")
+        self._invalidate_preview_icl_candidate("")
         self._last_install_needed = None
         self._install_retry_attempted = False
         self._refresh_install_engine_btn()
+        self._refresh_icl_controls()
         self.preview_status_label.setText("仅切换试听档位，直播设置保持不变。")
         self.preview_status_label.setToolTip("")
 
@@ -4509,8 +5061,11 @@ class VoiceMixerDialog(QDialog):
         if chosen is None:
             return
         track = self._tracks[index]
+        was_empty = track.source_type == VoiceTrackSourceType.EMPTY
         self._cancel_track_import(track.uid)
         track.source_type = chosen["source_type"]
+        if was_empty and chosen["source_type"] != VoiceTrackSourceType.EMPTY and track.weight <= 0:
+            track.weight = 50
         track.voice_id = chosen["voice_id"]
         track.file_paths = list(chosen["file_paths"])
         track.active_paths = []
@@ -4535,6 +5090,7 @@ class VoiceMixerDialog(QDialog):
         track.import_started_at = None
         track.import_elapsed = 0.0
         track.label = chosen["label"]
+        self._invalidate_preview_icl_candidate("轨道素材已变更，请重新试听后再定稿。")
         self._rebuild_track_rows()
         self._refresh_auto_voice_name()
         if track.source_type == VoiceTrackSourceType.FILES and track.file_paths:
@@ -4555,7 +5111,9 @@ class VoiceMixerDialog(QDialog):
             return VoiceGender.MALE
         return VoiceGender.MIXED
 
-    def _build_pack_from_state(self, *, voice_id: str, name: str) -> VoicePack | None:
+    def _build_pack_from_state(
+        self, *, voice_id: str, name: str, include_audition: bool = True
+    ) -> VoicePack | None:
         configured = [t for t in self._tracks if t.source_type != VoiceTrackSourceType.EMPTY]
         if not configured:
             return None
@@ -4563,11 +5121,12 @@ class VoiceMixerDialog(QDialog):
         total = sum(t.weight for t in configured)
         model_tracks: list[VoiceTrack] = []
         for idx, t in enumerate(self._tracks):
-            norm_weight = (
-                (t.weight / total)
-                if (total > 0 and t.source_type != VoiceTrackSourceType.EMPTY)
-                else (t.weight / 100.0)
-            )
+            if t.source_type == VoiceTrackSourceType.EMPTY:
+                norm_weight = 0.0
+            elif total > 0:
+                norm_weight = t.weight / total
+            else:
+                norm_weight = 0.0
             if t.source_type == VoiceTrackSourceType.FILES:
                 original_paths = list(t.slot_original_paths or t.file_paths)
                 effective_paths = self._effective_paths_for_track(t)
@@ -4611,9 +5170,13 @@ class VoiceMixerDialog(QDialog):
 
         frozen_profiles = (
             {str(k): dict(v) for k, v in self._initial_frozen_profiles.items()}
-            if has_declared_file_tracks(model_tracks)
+            if has_declared_file_tracks(model_tracks) or self._icl_anchor is not None
             else {}
         )
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        engine_vectors = sanitize_engine_vector_profiles(self._initial_engine_vector_profiles)
+        audition_meta = self._build_audition_meta_for_save() if include_audition else None
         return VoicePack(
             id=voice_id,
             name=name,
@@ -4623,9 +5186,45 @@ class VoiceMixerDialog(QDialog):
                 if self._existing_gender is not None
                 else self._infer_gender(model_tracks)
             ),
+            target_vocal_register=self._selected_target_register(),
             tracks=model_tracks,
             frozen_profiles=frozen_profiles,
+            engine_vector_profiles=engine_vectors,
+            icl_anchor=dict(self._icl_anchor) if isinstance(self._icl_anchor, dict) else None,
+            gpt_sovits_audition=audition_meta,
         )
+
+    def _selected_target_register(self) -> TargetVocalRegister | None:
+        combo = getattr(self, "target_register_combo", None)
+        if combo is None:
+            return self._target_vocal_register
+        val = combo.currentData()
+        if val in ("auto", "low", "mid", "high"):
+            return val  # type: ignore[return-value]
+        return None
+
+    def _set_target_register_combo(self, value: str | None) -> None:
+        clean = str(value).strip().lower() if value else ""
+        if clean not in ("low", "mid", "high"):
+            # Legacy None or "auto" displays as 自动（默认）.
+            self._target_vocal_register = None if not clean else "auto"  # type: ignore[assignment]
+            target_data = None
+        else:
+            self._target_vocal_register = clean  # type: ignore[assignment]
+            target_data = clean
+        combo = getattr(self, "target_register_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        try:
+            idx = combo.findData(target_data)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def _on_target_register_changed(self, _index: int = 0) -> None:
+        self._target_vocal_register = self._selected_target_register()
+        self._invalidate_preview_icl_candidate("目标音域已变更，请重新试听后再定稿。")
 
     def _is_headless_mode(self) -> bool:
         return os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
@@ -4652,11 +5251,13 @@ class VoiceMixerDialog(QDialog):
         speech_style: SpeechStyle = "normal",
         *,
         _is_retry: bool = False,
+        force_reroll: bool = False,
     ) -> None:
         target_style = normalize_speech_style(speech_style)
         if not _is_retry:
             self._install_retry_attempted = False
         self._pending_install_needed = None
+        self._stop_replay()
         if self._preview_worker is not None:
             if self._preview_worker.isRunning():
                 dialog = self._preview_progress_dialog
@@ -4703,6 +5304,12 @@ class VoiceMixerDialog(QDialog):
         self.preview_status_label.setToolTip("")
         self._preview_generation += 1
         generation = self._preview_generation
+        cur_digest = self._current_icl_recipe_digest()
+        self._pending_icl_recipe_digest = cur_digest
+        req_seed, req_sampling = self._resolve_preview_seed_for_request(
+            force_reroll=force_reroll,
+            recipe_digest=cur_digest,
+        )
         shared_engine = (
             provider()
             if callable(provider)
@@ -4720,6 +5327,9 @@ class VoiceMixerDialog(QDialog):
             hardware_report=self._hardware_report,
             log_path=log_path,
             features_dir=frozen_features_dir(self._data_dir),
+            repo=self.repo,
+            seed=req_seed,
+            sampling_params=req_sampling,
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -4829,36 +5439,21 @@ class VoiceMixerDialog(QDialog):
         self._last_install_needed = self._pending_install_needed
         self.install_engine_btn.setVisible(True)
 
-    def _preview_repos(self, audio: Any) -> tuple[str, ...]:
-        from openvts_live.storage import qwen_models
-        from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
-
-        pack = self._build_pack_from_state(voice_id="preview_voice", name="试听声音")
-        if pack is None:
-            return qwen_models.configured_repos(audio)
-        pack = self.repo.resolve_voice_pack_references(pack)
-        return (QwenTTSEngine.preview_model_id(audio, pack),)
 
     def _engine_runtime_ready(self) -> bool:
         """Best-effort readiness of the configured tier's voice runtime (no model load)."""
         try:
             cfg = self.repo.load_config()
-            tier = self.preview_tier_combo.currentData()
-            runtime_dir = str(getattr(cfg.audio, "tts_runtime_dir", "") or "")
-            if tier == "xhigh":
-                from openvts_live.tts.qwen_tts_engine import qwen_tts_runtime_status
+            tier = str(self.preview_tier_combo.currentData() or "low")
+            from openvts_live.ui.widgets.preflight_panel import tts_tier_runtime_ready
 
-                venv = str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip()
-                status = qwen_tts_runtime_status(
-                    runtime_dir, venv or None, repos=self._preview_repos(cfg.audio)
-                )
-                return bool(status.get("ready"))
-            from openvts_live.storage.model_downloader import voicelab_runtime_status
-
-            st = voicelab_runtime_status(runtime_dir)
-            if tier == "high":
-                return bool(st.get("ready") and st.get("cosyvoice_ready"))
-            return bool(st.get("ready"))
+            ready, _reason = tts_tier_runtime_ready(
+                tier,
+                cfg.audio,
+                data_dir=getattr(self.repo, "base_dir", None)
+                or getattr(self.repo, "data_dir", None),
+            )
+            return bool(ready)
         except Exception:
             logger.debug("Voice runtime readiness probe failed", exc_info=True)
             return True
@@ -4874,14 +5469,13 @@ class VoiceMixerDialog(QDialog):
         else:
             tier = self.preview_tier_combo.currentData()
             reason = ""
-        kwargs = {"qwen_repos": self._preview_repos(cfg.audio)} if tier == "xhigh" else {}
         install_ok, install_msg = prompt_and_install_voice_engine(
             self,
             tier=tier,
             runtime_dir=cfg.audio.tts_runtime_dir,
             reason=reason,
-            qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or "").strip(),
-            **kwargs,
+            audio_config=cfg.audio,
+            data_dir=getattr(self.repo, "base_dir", None) or getattr(self.repo, "data_dir", None),
         )
         self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
         if install_ok:
@@ -4928,9 +5522,9 @@ class VoiceMixerDialog(QDialog):
                 tier=tier,
                 runtime_dir=cfg.audio.tts_runtime_dir,
                 reason=reason,
-                qwen_venv_dir=str(
-                    getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""
-                ).strip(),
+                audio_config=cfg.audio,
+                data_dir=getattr(self.repo, "base_dir", None)
+                or getattr(self.repo, "data_dir", None),
             )
             if install_ok:
                 invalidate_cached_preview_engine()
@@ -4945,12 +5539,49 @@ class VoiceMixerDialog(QDialog):
             self.preview_status_label.setToolTip("")
             self.preview_status_label.setText(
                 install_msg
-                if install_msg and "失败" in install_msg
+                if install_msg
+                and ("失败" in install_msg or "迁移" in install_msg or "外部" in install_msg)
                 else "已取消安装。需要时点右侧「安装 / 修复语音组件」即可。"
             )
             self.install_engine_btn.setVisible(True)
             return
         display_text, tooltip_detail = _split_preview_status(message)
+        if ok and worker is not None:
+            cand = getattr(worker, "icl_candidate", None)
+            blocked = str(getattr(worker, "icl_candidate_blocked_reason", "") or "")
+            pending_digest = str(getattr(self, "_pending_icl_recipe_digest", "") or "")
+            cur_digest = self._current_icl_recipe_digest()
+            if pending_digest and cur_digest and pending_digest != cur_digest:
+                # Recipe changed while synthesis was running: ignore stale candidate
+                # without overwriting any newly selected valid candidate.
+                self._refresh_audition_controls()
+            elif (
+                isinstance(cand, dict)
+                and str(cand.get("engine_family") or "") == "gpt_sovits_v2proplus"
+                and getattr(self, "_preview_tier_hint", "low")
+                in ("low", "medium", "high", "xhigh")
+            ):
+                import uuid
+                from datetime import UTC, datetime
+
+                cand_copy = dict(cand)
+                cand_copy.setdefault("id", f"cand_{uuid.uuid4().hex[:8]}")
+                cand_copy["recipe_digest"] = pending_digest or cur_digest
+                cand_copy.setdefault(
+                    "created_at", datetime.now(UTC).isoformat(timespec="seconds")
+                )
+                self._preview_icl_candidate = cand_copy
+                self._preview_icl_recipe_digest = str(cand_copy["recipe_digest"])
+                self._preview_icl_blocked_reason = ""
+                if cand_copy.get("seed") is not None:
+                    self._last_audition_seed = int(cand_copy["seed"])
+                self._audition_candidates.append(cand_copy)
+                self._selected_audition_id = str(cand_copy["id"])
+            elif blocked and not self._selected_audition_candidate():
+                self._invalidate_preview_icl_candidate(blocked)
+        # On failure or cancel: intentionally preserve previously selected succeeded candidate!
+        self._refresh_icl_controls()
+        self._refresh_audition_controls()
         if display_text.startswith("⚠"):
             self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
         else:
@@ -5069,6 +5700,7 @@ class VoiceMixerDialog(QDialog):
         super().done(result)
 
     def accept(self) -> None:  # noqa: N802
+        self._stop_replay()
         self._shutdown_import_tasks()
         self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
@@ -5078,6 +5710,7 @@ class VoiceMixerDialog(QDialog):
         super().accept()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_replay()
         self._shutdown_import_tasks()
         self._stop_freeze_worker()
         self._stop_preview_worker(reason="window_close")
@@ -5092,9 +5725,15 @@ class VoiceMixerDialog(QDialog):
         self.freeze_status_message = status_message
         self._initial_frozen_profiles = (
             {str(k): dict(v) for k, v in (pack.frozen_profiles or {}).items()}
-            if has_declared_file_tracks(pack)
+            if has_declared_file_tracks(pack) or getattr(pack, "icl_anchor", None)
             else {}
         )
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        self._initial_engine_vector_profiles = sanitize_engine_vector_profiles(
+            getattr(pack, "engine_vector_profiles", None)
+        )
+        self._set_target_register_combo(getattr(pack, "target_vocal_register", None))
         self._initial_snapshot = self._draft_snapshot()
         self.save_btn.setEnabled(True)
         self.accept()
@@ -5231,7 +5870,7 @@ class VoiceMixerDialog(QDialog):
             return
         reused = bool(result.get("reused_preview", False))
         next_profiles = dict(pack.frozen_profiles or {})
-        next_profiles[QWEN_ENGINE_FAMILY] = dict(ref_dict)
+        next_profiles[DEFAULT_ENGINE_FAMILY] = dict(ref_dict)
         frozen_pack = pack.model_copy(update={"frozen_profiles": next_profiles})
         self._pending_save_pack = None
         self._pending_save_audio = None
@@ -5246,6 +5885,466 @@ class VoiceMixerDialog(QDialog):
             else "已提取并固化固定声线。"
         )
         self._finish_save_pack(frozen_pack, status_message=msg)
+
+    def _current_icl_recipe_digest(self) -> str:
+        """Return a stable signature across ALL track types, weights, denoise, and register."""
+        from openvts_live.storage.voice_vectors import compute_preset_recipe_digest
+        from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+
+        pack = self._build_pack_from_state(
+            voice_id=self._editing_id or "__draft_icl__",
+            name=self.name_edit.text().strip() or "draft",
+            include_audition=False,
+        )
+        if pack is None:
+            return ""
+        return compute_preset_recipe_digest(pack, preprocess_version=DENOISE_ALGO_VERSION)
+
+    def _stop_replay(self) -> None:
+        player = getattr(self, "_replay_player", None)
+        self._replay_player = None
+        if player is not None:
+            with contextlib.suppress(Exception):
+                player.stop()
+
+    def _current_audition_candidates(self) -> list[dict[str, Any]]:
+        cur_digest = self._current_icl_recipe_digest()
+        return [
+            c
+            for c in getattr(self, "_audition_candidates", [])
+            if str(c.get("recipe_digest") or "") == cur_digest
+        ]
+
+    def _selected_audition_candidate(self) -> dict[str, Any] | None:
+        sel_id = getattr(self, "_selected_audition_id", None)
+        if not sel_id:
+            return None
+        for cand in self._current_audition_candidates():
+            if str(cand.get("id") or "") == str(sel_id):
+                return cand
+        return None
+
+    def _resolve_preview_seed_for_request(
+        self,
+        *,
+        force_reroll: bool,
+        recipe_digest: str,
+    ) -> tuple[int | None, dict[str, Any] | None]:
+        from openvts_live.tts.gpt_sovits_engine import (
+            draw_random_gpt_seed,
+            normalize_gpt_sampling_params,
+        )
+
+        if force_reroll:
+            new_seed = draw_random_gpt_seed(exclude=self._last_audition_seed)
+            return new_seed, normalize_gpt_sampling_params(None)
+        sel = self._selected_audition_candidate()
+        if sel is not None and sel.get("seed") is not None:
+            return int(sel["seed"]), normalize_gpt_sampling_params(sel.get("sampling_params"))
+        saved = self._saved_gpt_audition
+        if isinstance(saved, Mapping) and saved.get("seed") is not None:
+            saved_digest = str(saved.get("recipe_digest") or "")
+            if not saved_digest or saved_digest == recipe_digest:
+                return int(saved["seed"]), normalize_gpt_sampling_params(
+                    saved.get("sampling_params") or saved
+                )
+        new_seed = draw_random_gpt_seed(exclude=self._last_audition_seed)
+        return new_seed, normalize_gpt_sampling_params(None)
+
+    def _build_audition_meta_for_save(self) -> dict[str, Any] | None:
+        from openvts_live.tts.gpt_sovits_engine import normalize_gpt_sampling_params
+
+        cur_digest = self._current_icl_recipe_digest()
+        # Invariant (Item 4): if a finalized icl_anchor is already present, ordinary
+        # Save must NEVER pair an unfinalized candidate B's seed/sampling/ref_text
+        # with candidate A's finalized WAV. Always keep audition metadata aligned
+        # with the finalized anchor unless finalize_icl_from_candidate() is invoked.
+        anchor = self._icl_anchor if isinstance(self._icl_anchor, Mapping) else None
+        if anchor is not None and bool(anchor.get("enabled", True)):
+            anchor_seed = anchor.get("seed")
+            saved = self._saved_gpt_audition
+            if (
+                isinstance(saved, Mapping)
+                and saved.get("seed") is not None
+                and (anchor_seed is None or int(saved["seed"]) == int(anchor_seed))
+            ):
+                # Preserve finalized anchor A's exact seed, non-default sampling_params,
+                # ref_text, and original recipe_digest even if track weights were edited
+                # before an ordinary Save (never reset A's sampling params to defaults).
+                return dict(saved)
+            if anchor_seed is not None:
+                return {
+                    "engine_family": str(
+                        anchor.get("engine_family") or "gpt_sovits_v2proplus"
+                    ),
+                    "seed": int(anchor_seed),
+                    "sampling_params": normalize_gpt_sampling_params(
+                        anchor.get("sampling_params")
+                    ),
+                    "recipe_digest": str(anchor.get("anchor_recipe_digest") or cur_digest),
+                    "ref_text": str(anchor.get("ref_text") or ""),
+                    "speech_style": "normal",
+                    "updated_at": str(anchor.get("confirmed_at") or ""),
+                }
+            return None
+
+        sel = self._selected_audition_candidate()
+        if (
+            sel is not None
+            and sel.get("seed") is not None
+            and str(sel.get("engine_family") or "") == "gpt_sovits_v2proplus"
+        ):
+            params = normalize_gpt_sampling_params(sel.get("sampling_params"))
+            return {
+                "engine_family": "gpt_sovits_v2proplus",
+                "seed": int(sel["seed"]),
+                "sampling_params": params,
+                "recipe_digest": cur_digest,
+                "ref_text": str(sel.get("ref_text") or ""),
+                "speech_style": str(sel.get("speech_style") or "normal"),
+                "updated_at": str(sel.get("created_at") or ""),
+            }
+        saved = self._saved_gpt_audition
+        if isinstance(saved, Mapping) and saved.get("seed") is not None:
+            saved_digest = str(saved.get("recipe_digest") or "")
+            if not saved_digest or saved_digest == cur_digest:
+                return dict(saved)
+        return None
+
+    def _refresh_audition_controls(self) -> None:
+        combo = getattr(self, "audition_history_combo", None)
+        replay_btn = getattr(self, "replay_audition_btn", None)
+        if combo is None or not _qvariant_alive(combo):
+            return
+        cands = self._current_audition_candidates()
+        sel_id = getattr(self, "_selected_audition_id", None)
+        self._updating_audition_combo = True
+        try:
+            combo.clear()
+            if not cands:
+                saved = self._saved_gpt_audition
+                cur_digest = self._current_icl_recipe_digest()
+                if (
+                    isinstance(saved, Mapping)
+                    and saved.get("seed") is not None
+                    and (
+                        not saved.get("recipe_digest")
+                        or str(saved.get("recipe_digest")) == cur_digest
+                    )
+                ):
+                    combo.addItem(f"已保存读法 · 种子 {int(saved['seed'])}", "__saved__")
+                else:
+                    combo.addItem("尚未生成试听候选", "")
+                combo.setEnabled(False)
+            else:
+                sel_idx = 0
+                for idx, cand in enumerate(cands):
+                    seed_s = (
+                        str(int(cand["seed"]))
+                        if cand.get("seed") is not None
+                        else "未知"
+                    )
+                    dur = float(cand.get("duration_sec") or 0.0)
+                    label = f"候选 {idx + 1} · 种子 {seed_s} · {dur:.2f}s"
+                    combo.addItem(label, str(cand.get("id") or ""))
+                    if sel_id and str(cand.get("id") or "") == str(sel_id):
+                        sel_idx = idx
+                combo.setCurrentIndex(sel_idx)
+                combo.setEnabled(True)
+        finally:
+            self._updating_audition_combo = False
+        if replay_btn is not None and _qvariant_alive(replay_btn):
+            replay_btn.setEnabled(self._selected_audition_candidate() is not None)
+
+    def _on_reroll_audition_clicked(self) -> None:
+        self._on_preview(self._speech_style, force_reroll=True)
+
+    def _on_replay_audition_clicked(self) -> None:
+        cand = self._selected_audition_candidate()
+        if cand is None:
+            return
+        self._stop_replay()
+        seed_val = cand.get("seed")
+        seed_text = str(int(seed_val)) if seed_val is not None else "未知"
+        if self._is_headless_mode():
+            self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setText(
+                f"已重听当前候选（种子 {seed_text}，复用原音未重抽）。"
+            )
+            return
+        samples = cand.get("raw_samples")
+        sr = int(cand.get("raw_sample_rate") or 0)
+        if samples is None or sr <= 0:
+            return
+        from openvts_live.tts.playback import AudioPlayer
+
+        audio, _provider = self._preview_audio()
+        player = AudioPlayer(device=audio.output_device or None, headless=False)
+        self._replay_player = player
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.preview_status_label.setText(
+            f"正在重听当前候选（种子 {seed_text}，复用原音未重抽）…"
+        )
+
+        def _bg_play() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(player.play(samples, sr, realtime=True))
+            finally:
+                loop.close()
+                if self._replay_player is player:
+                    self._replay_player = None
+
+        threading.Thread(target=_bg_play, name="ovts-audition-replay", daemon=True).start()
+
+    def _on_audition_history_changed(self, index: int) -> None:
+        if getattr(self, "_updating_audition_combo", False):
+            return
+        combo = getattr(self, "audition_history_combo", None)
+        if combo is None or index < 0:
+            return
+        cid = str(combo.itemData(index) or "")
+        if not cid or cid == "__saved__":
+            return
+        for cand in self._current_audition_candidates():
+            if str(cand.get("id") or "") == cid:
+                self._selected_audition_id = cid
+                self._preview_icl_candidate = cand
+                self._preview_icl_recipe_digest = str(cand.get("recipe_digest") or "")
+                self._preview_icl_blocked_reason = ""
+                if cand.get("seed") is not None:
+                    self._last_audition_seed = int(cand["seed"])
+                self._refresh_icl_controls()
+                replay_btn = getattr(self, "replay_audition_btn", None)
+                if replay_btn is not None and _qvariant_alive(replay_btn):
+                    replay_btn.setEnabled(True)
+                seed_text = str(int(cand["seed"])) if cand.get("seed") is not None else "未知"
+                self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+                self.preview_status_label.setText(
+                    f"已切回候选（种子 {seed_text}），可重听或保存。"
+                )
+                return
+
+    def _invalidate_preview_icl_candidate(self, reason: str = "") -> None:
+        self._preview_icl_candidate = None
+        self._preview_icl_recipe_digest = ""
+        self._preview_icl_blocked_reason = str(reason or "")
+        self._selected_audition_id = None
+        if hasattr(self, "finalize_icl_btn") and _qvariant_alive(self.finalize_icl_btn):
+            self.finalize_icl_btn.setEnabled(False)
+        self._refresh_audition_controls()
+
+    def _refresh_icl_controls(self) -> None:
+        if not hasattr(self, "finalize_icl_btn") or not _qvariant_alive(self.finalize_icl_btn):
+            return
+        tier = (
+            str(self.preview_tier_combo.currentData() or "low")
+            if hasattr(self, "preview_tier_combo")
+            else "low"
+        )
+        has_anchor = isinstance(self._icl_anchor, dict) and bool(
+            self._icl_anchor.get("enabled", True)
+        )
+        show_row = True
+        self.icl_status_label.setVisible(show_row)
+        self.finalize_icl_btn.setVisible(tier != "xhigh" or has_anchor)
+        self.exit_icl_btn.setVisible(has_anchor)
+        cand_fresh = (
+            isinstance(self._preview_icl_candidate, dict)
+            and self._preview_icl_recipe_digest == self._current_icl_recipe_digest()
+            and str(self._preview_icl_candidate.get("engine_family") or "")
+            == "gpt_sovits_v2proplus"
+        )
+        self.finalize_icl_btn.setEnabled(bool(tier != "xhigh" and cand_fresh))
+        if tier == "xhigh":
+            extra_anchor = "（已只读保留旧预设的定稿数据）" if has_anchor else ""
+            self.icl_status_label.setText(
+                "超高档（IndexTTS 2.5 Q8_0）直接使用参考音频克隆，无需固化特征；"
+                "支持句/段级分段输出与原生情绪向量，不支持原生笑声/吸气。" + extra_anchor
+            )
+        elif has_anchor:
+            mode = str(self._icl_anchor.get("stability_mode") or "balanced")
+            dur = float(self._icl_anchor.get("duration_sec") or 0.0)
+            self.icl_status_label.setText(
+                f"已定稿完整 ICL（{mode}，{dur:.2f}s），保留原参考音频与权重，可随时退出定稿。"
+            )
+        elif cand_fresh:
+            dur = float(self._preview_icl_candidate.get("duration_sec") or 0.0)
+            self.icl_status_label.setText(
+                f"本次试听可定稿为完整 ICL（中性 WAV {dur:.2f}s + 一致文案，不叠加变调/语速）。"
+            )
+        elif self._preview_icl_blocked_reason:
+            self.icl_status_label.setText(self._preview_icl_blocked_reason)
+        else:
+            self.icl_status_label.setText("")
+
+    def finalize_icl_from_candidate(self) -> VoicePack | None:
+        """Persist the current verified neutral preview candidate as finalized full ICL."""
+        import uuid
+
+        cand = self._preview_icl_candidate
+        if not isinstance(cand, dict):
+            self._refresh_icl_controls()
+            return None
+        cand_family = str(cand.get("engine_family") or "").strip()
+        if cand_family != "gpt_sovits_v2proplus":
+            self._invalidate_preview_icl_candidate(
+                "捏声定稿仅支持 GPT-SoVITS v2ProPlus 试听候选。"
+            )
+            self._refresh_icl_controls()
+            return None
+        current_digest = self._current_icl_recipe_digest()
+        if self._preview_icl_recipe_digest != current_digest:
+            self._invalidate_preview_icl_candidate("素材或配比已修改，请重新试听后再定稿。")
+            self._refresh_icl_controls()
+            return None
+        pack = self._build_pack_from_state(
+            voice_id=self._editing_id or f"voice_{uuid.uuid4().hex[:8]}",
+            name=self.name_edit.text().strip() or self._suggest_default_voice_name() or "新声音",
+            include_audition=False,
+        )
+        if pack is None:
+            self._invalidate_preview_icl_candidate("请先添加至少一条有效参考音频再定稿。")
+            self._refresh_icl_controls()
+            return None
+        from openvts_live.tts.gpt_sovits_engine import (
+            GPT_SOVITS_ANCHOR_SAMPLE_RATE,
+            normalize_gpt_sampling_params,
+            resample_32k_to_24k_rawgain,
+        )
+
+        cand_seed = int(cand["seed"]) if cand.get("seed") is not None else None
+        cand_sampling = normalize_gpt_sampling_params(cand.get("sampling_params"))
+        cand_audition_meta: dict[str, Any] | None = (
+            {
+                "engine_family": "gpt_sovits_v2proplus",
+                "seed": cand_seed,
+                "sampling_params": cand_sampling,
+                "recipe_digest": current_digest,
+                "ref_text": str(cand["ref_text"]),
+                "speech_style": str(cand.get("speech_style") or "normal"),
+                "updated_at": str(cand.get("created_at") or ""),
+            }
+            if cand_seed is not None
+            else None
+        )
+        pack = pack.model_copy(update={"gpt_sovits_audition": cand_audition_meta})
+
+        src_sr = int(cand["raw_sample_rate"])
+        wav24, resample_method = resample_32k_to_24k_rawgain(cand["raw_samples"], src_sr=src_sr)
+        wav_bytes = _encode_pcm16_wav_bytes(wav24, GPT_SOVITS_ANCHOR_SAMPLE_RATE)
+        updated = self.repo.save_icl_anchor_to_voice_pack(
+            pack,
+            wav_bytes=wav_bytes,
+            ref_text=str(cand["ref_text"]),
+            sample_rate=GPT_SOVITS_ANCHOR_SAMPLE_RATE,
+            duration_sec=float(wav24.size) / float(GPT_SOVITS_ANCHOR_SAMPLE_RATE),
+            stability_mode=str(cand.get("stability_mode") or "balanced"),
+            engine_family="gpt_sovits_v2proplus",
+            seed=cand_seed,
+            source_sample_rate=src_sr,
+            resample_method=resample_method,
+            source_recipe_digest=current_digest,
+        )
+        raw_aud = getattr(updated, "gpt_sovits_audition", None)
+        self._saved_gpt_audition = dict(raw_aud) if isinstance(raw_aud, Mapping) else None
+        self._editing_id = updated.id
+        self._icl_anchor = (
+            dict(updated.icl_anchor) if isinstance(updated.icl_anchor, dict) else None
+        )
+        self._initial_frozen_profiles = {
+            str(k): dict(v) for k, v in (updated.frozen_profiles or {}).items()
+        }
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
+        self._initial_engine_vector_profiles = sanitize_engine_vector_profiles(
+            getattr(updated, "engine_vector_profiles", None)
+        )
+        self._initial_snapshot = self._draft_snapshot()
+        self.saved_pack = updated
+        self._invalidate_preview_icl_candidate("")
+        self._refresh_icl_controls()
+        self._start_anchor_prewarm_bg(updated)
+        return updated
+
+    def _start_anchor_prewarm_bg(self, pack: VoicePack) -> None:
+        """Best-effort cancellable background prewarm for finalized anchor prompts."""
+        provider = self._synthesizer_provider
+        if not callable(provider):
+            return
+        with contextlib.suppress(Exception):
+            engine = provider()
+            prewarm_fn = getattr(engine, "prewarm_anchor_prompt", None)
+            if not callable(prewarm_fn):
+                return
+            cancel_evt = threading.Event()
+            old_evt = getattr(self, "_anchor_prewarm_cancel", None)
+            if isinstance(old_evt, threading.Event):
+                old_evt.set()
+            self._anchor_prewarm_cancel = cancel_evt
+
+            def _run() -> None:
+                res = prewarm_fn(pack, cancel_check=cancel_evt.is_set)
+                if self._closing or cancel_evt.is_set():
+                    return
+                msg = str((res or {}).get("message") or "")
+                if msg:
+                    QTimer.singleShot(
+                        0,
+                        lambda m=msg: self.icl_status_label.setText(m)
+                        if _qvariant_alive(self.icl_status_label)
+                        else None,
+                    )
+
+            threading.Thread(
+                target=_run, name="ovts-anchor-prewarm", daemon=True
+            ).start()
+
+    def _on_finalize_icl_clicked(self) -> None:
+        if not isinstance(self._preview_icl_candidate, dict):
+            self._refresh_icl_controls()
+            return
+        if not self._is_headless_mode():
+            from PySide6.QtWidgets import QMessageBox
+
+            reply = QMessageBox.question(
+                self,
+                "使用这次试听定稿",
+                "将把本次试听的原始中性 WAV 与一致文案保存为完整 ICL 定稿（balanced）。\n\n"
+                "• 保留原有参考音频、各轨权重、可编辑参数与旧固定特征\n"
+                "• 之后试听与直播将复用完整 ICL，无需重新录音\n"
+                "• 随时可点击「退出定稿」恢复原模式\n\n"
+                "是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            updated = self.finalize_icl_from_candidate()
+        except Exception as exc:
+            self.preview_status_label.setStyleSheet("color: #b45309; font-size: 12px;")
+            self.preview_status_label.setText(f"定稿失败（原预设未改动）：{exc}")
+            return
+        if updated is not None:
+            self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+            self.preview_status_label.setText("已使用本次试听定稿为完整 ICL（balanced）。")
+
+    def _on_exit_icl_clicked(self) -> None:
+        if not isinstance(self._icl_anchor, dict):
+            return
+        self._icl_anchor = None
+        self._initial_engine_vector_profiles.pop("cosyvoice3_anchor_prompt", None)
+        self._initial_engine_vector_profiles.pop("moss_nano_prompt_codes", None)
+        if self._editing_id:
+            existing = self.repo.get_voice_pack(self._editing_id)
+            if existing is not None:
+                cleared = self.repo.clear_icl_anchor_from_voice_pack(existing)
+                self.saved_pack = cleared
+        self._invalidate_preview_icl_candidate("")
+        self._refresh_icl_controls()
+        self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
+        self.preview_status_label.setText("已退出定稿，保留原有参考音频、权重与旧特征。")
 
     def _on_save(self) -> None:
         if self._freeze_worker is not None and self._freeze_worker.isRunning():
@@ -5434,7 +6533,7 @@ class VoicePickerWidget(QWidget):
         self.female_card_btn.clicked.connect(lambda: self.select_voice("builtin_female"))
         base_row.addWidget(self.female_card_btn)
 
-        self.male_card_btn = PushButton("日语女声", card)
+        self.male_card_btn = PushButton("英文声音", card)
         self.male_card_btn.setCheckable(True)
         self.male_card_btn.setStyleSheet(CHECKABLE_BUTTON_STYLE)
         self.male_card_btn.clicked.connect(lambda: self.select_voice("builtin_male"))
@@ -5591,6 +6690,7 @@ class VoicePickerWidget(QWidget):
             hardware_report=self._hardware_report,
             log_path=log_path,
             features_dir=self.repo.frozen_features_dir(),
+            repo=self.repo,
             parent=None,
         )
         _ACTIVE_PREVIEW_WORKERS.add(worker)
@@ -5730,15 +6830,15 @@ class VoicePickerWidget(QWidget):
             tier, reason = pending
             self._install_retry_attempted = True
             cfg = self.repo.load_config()
-            from openvts_live.storage import qwen_models
 
             install_ok, install_msg = prompt_and_install_voice_engine(
                 self,
                 tier=tier,
                 runtime_dir=cfg.audio.tts_runtime_dir,
                 reason=reason,
-                qwen_venv_dir=str(getattr(cfg.audio, "tts_qwen_venv_dir", "") or ""),
-                qwen_repos=qwen_models.configured_repos(cfg.audio),
+                audio_config=cfg.audio,
+                data_dir=getattr(self.repo, "base_dir", None)
+                or getattr(self.repo, "data_dir", None),
             )
             dialog = self._preview_progress_dialog
             if install_ok:
@@ -6094,8 +7194,8 @@ class VoicePickerWidget(QWidget):
                 self,
                 "导出包含可复用原音与声线特征",
                 (
-                    "完整导出会包含原始参考录音、有效参考音频与已固化的 Qwen 特征，"
-                    "可在新设备上直接恢复和重新调整。请仅分享给信任对象。\n"
+                    "完整导出会包含原始参考录音、有效参考音频与历史兼容声线特征，"
+                    "IndexTTS 2.5（xhigh）会直接复用参考音频。请仅分享给信任对象。\n"
                     "选择「仅导出配置」可只分享音色配比与参数。"
                 ),
                 confirm_text="完整导出（含原音）",

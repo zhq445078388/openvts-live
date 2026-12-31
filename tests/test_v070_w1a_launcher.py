@@ -164,15 +164,19 @@ def test_splash_slow_load_hint_and_failure_autorepair_prompt(launcher_src: str) 
 
 def test_voice_install_confirm_dialog_simplified(launcher_src: str) -> None:
     method = _extract_method(launcher_src, "private void OnDownloadOrEnableZipVoice()")
-    assert "仅限个人非商业使用" in method
+    assert "--install-voice-tier" in method
+    assert "--voice-tier" in method
+    assert "bootstrap_voicelab.ps1" not in method
+    assert "bootstrap_voicelab.ps1" not in launcher_src
     assert "预计下载大小" in method
-    assert "预计耗时" in method
+    assert "支持语言：中文 / 英文（日语暂不开放）" in method
     assert "MessageBoxButtons.YesNo" in method
-    assert "安装文件不完整，请重新下载安装包" in method
+    assert "当前运行环境尚未就绪或缺少安装入口" in method
     assert "未找到安装脚本 bootstrap_voicelab.ps1" not in launcher_src
     assert "UniDic" not in method
     assert "MIT" not in method
     assert "Python 3.11.9" not in method
+    assert "OpenVoice V2" not in launcher_src
 
 
 def test_terminology_cleanup_pip_filtering_and_error_copy_button(launcher_src: str) -> None:
@@ -186,7 +190,7 @@ def test_terminology_cleanup_pip_filtering_and_error_copy_button(launcher_src: s
         "安装说话声音",
         "正在安装组件（{0}/{1}）",
         "复制错误信息",
-        "安装文件不完整，请重新下载安装包",
+        "当前运行环境尚未就绪或缺少安装入口",
     ):
         assert required in launcher_src, f"Missing required text: {required}"
 
@@ -229,3 +233,73 @@ def test_csc_compiles_launcher_cleanly(tmp_path: Path) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert result.returncode == 0, f"csc failed:\n{result.stdout}\n{result.stderr}"
     assert out_exe.is_file()
+
+
+def test_native_methods_drag_pinvoke_entry_points(launcher_src: str) -> None:
+    native_block = _extract_method(launcher_src, "internal static class NativeMethods")
+
+    def _get_dll_import_attr(method_name: str) -> str:
+        match = re.search(
+            rf"\[DllImport\s*\((.*?)\)\]\s*private\s+static\s+extern\s+[\w.]+\s+{method_name}\s*\(",
+            native_block,
+            flags=re.DOTALL,
+        )
+        assert match is not None, f"DllImport attribute not found for {method_name}"
+        return match.group(1)
+
+    send_attr = _get_dll_import_attr("SendMessageInternal")
+    assert re.search(r'"user32\.dll"', send_attr)
+    assert re.search(r'EntryPoint\s*=\s*"SendMessageW"', send_attr)
+    assert re.search(r"CharSet\s*=\s*CharSet\.Unicode", send_attr)
+    assert re.search(r"ExactSpelling\s*=\s*true", send_attr)
+
+    release_attr = _get_dll_import_attr("ReleaseCaptureInternal")
+    assert re.search(r'"user32\.dll"', release_attr)
+    assert re.search(r'EntryPoint\s*=\s*"ReleaseCapture"', release_attr)
+    assert re.search(r"ExactSpelling\s*=\s*true", release_attr)
+
+
+def test_splash_form_not_topmost_and_no_focus_or_position_reset(launcher_src: str) -> None:
+    fluent_ctor = _extract_method(launcher_src, "public FluentForm()")
+    assert re.search(r"StartPosition\s*=\s*FormStartPosition\.CenterScreen\s*;", fluent_ctor)
+
+    splash_block = _extract_method(launcher_src, "internal sealed class SplashForm : FluentForm")
+    assert "TopMost" not in splash_block
+    forbidden_patterns = (
+        r"\bStartPosition\s*=",
+        r"(?<!\.)\bLocation\s*=",
+        r"\bthis\.Location\s*=",
+        r"\bActivate\s*\(",
+        r"\bBringToFront\s*\(",
+        r"\bFocus\s*\(",
+        r"\bSelect\s*\(",
+    )
+    for pattern in forbidden_patterns:
+        assert not re.search(pattern, splash_block), f"Unexpected SplashForm pattern: {pattern}"
+
+    set_status = _extract_method(
+        splash_block, "private void SetStatus(string message, string detail, double percent)"
+    )
+    assert "TopMost" not in set_status
+    for pattern in forbidden_patterns:
+        assert not re.search(pattern, set_status), f"Unexpected SetStatus pattern: {pattern}"
+
+
+def test_splash_form_enable_drag_targets_and_left_button_only(launcher_src: str) -> None:
+    splash_ctor = _extract_method(
+        launcher_src,
+        "public SplashForm(AppLayout layout, LauncherOptions options, LauncherPrefs prefs, string mirrorMode)",
+    )
+    for target in ("this", "iconBox", "title", "version", "lblStatus", "lblDetail", "progress"):
+        assert re.search(rf"\bEnableDrag\s*\(\s*{target}\s*\)\s*;", splash_ctor), (
+            f"Missing EnableDrag({target}) in SplashForm constructor"
+        )
+    assert not re.search(r"\bEnableDrag\s*\(\s*closeButton\s*\)", splash_ctor)
+
+    enable_drag = _extract_method(launcher_src, "protected void EnableDrag(Control target)")
+    assert re.search(r"e\.Button\s*==\s*MouseButtons\.Left", enable_drag)
+    assert re.search(r"NativeMethods\.ReleaseCapture\s*\(\s*\)\s*;", enable_drag)
+    assert re.search(
+        r"NativeMethods\.SendMessage\s*\(\s*Handle\s*,\s*0xA1\s*,\s*\(IntPtr\)\s*0x2\s*,\s*IntPtr\.Zero\s*\)\s*;",
+        enable_drag,
+    )

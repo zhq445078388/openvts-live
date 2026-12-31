@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -380,6 +380,7 @@ def _sanitize_voice_pack_for_transfer(
     """
     from openvts_live.storage.voice_assets import (
         sanitize_frozen_profile_meta,
+        sanitize_icl_anchor_meta,
         sanitize_managed_media_entry,
     )
 
@@ -402,13 +403,21 @@ def _sanitize_voice_pack_for_transfer(
 
     updates: dict[str, Any] = {"tracks": sanitized_tracks}
     if include_assets:
+        from openvts_live.storage.voice_vectors import sanitize_engine_vector_profiles
+
         updates["frozen_profiles"] = {
             str(k): sanitize_frozen_profile_meta(v)
             for k, v in (pack.frozen_profiles or {}).items()
             if isinstance(v, dict)
         }
+        updates["engine_vector_profiles"] = sanitize_engine_vector_profiles(
+            getattr(pack, "engine_vector_profiles", None)
+        )
+        updates["icl_anchor"] = sanitize_icl_anchor_meta(getattr(pack, "icl_anchor", None))
     else:
         updates["frozen_profiles"] = {}
+        updates["engine_vector_profiles"] = {}
+        updates["icl_anchor"] = None
     if force_custom:
         updates["is_builtin"] = False
     return pack.model_copy(update=updates)
@@ -484,6 +493,8 @@ class AssetRepository:
     """Local filesystem repository managing Personas, Voices, Vaults, Presets, and Config."""
 
     def __init__(self, base_dir: str | Path = "data") -> None:
+        import threading
+
         self.base_dir = Path(base_dir)
         self.config_path = self.base_dir / "config.yaml"
         self.presets_path = self.base_dir / "presets.json"
@@ -491,7 +502,42 @@ class AssetRepository:
         self.voices_dir = self.base_dir / "voices"
         self.vaults_dir = self.base_dir / "vaults"
         self.short_term_dir = self.base_dir / "short_term"
+        self._voice_locks_guard = threading.Lock()
+        self._voice_locks: dict[str, threading.RLock] = {}
         self._ensure_layout()
+
+    def _voice_lock(self, voice_id: str) -> Any:
+        """Return a reentrant per-voice lock protecting bundle RMW and GC."""
+        import threading
+
+        key = str(voice_id or "").strip()
+        with self._voice_locks_guard:
+            lock = self._voice_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._voice_locks[key] = lock
+            return lock
+
+    def tts_engine_hooks(self) -> dict[str, Any]:
+        """Return all repo-bound anchor/vector resolver & saver hooks for TTS engines."""
+        cv3_resolver, cv3_saver = self.make_engine_vector_hooks("cosyvoice3_prompt")
+        anc_resolver, anc_saver = self.make_anchor_vector_hooks("cosyvoice3_anchor_prompt")
+        moss_resolver, moss_saver = self.make_anchor_vector_hooks("moss_nano_prompt_codes")
+        ov2_resolver, ov2_saver = self.make_engine_vector_hooks("openvoice_v2")
+        gpt_ge_resolver, gpt_ge_saver = self.make_engine_vector_hooks("gpt_sovits_v2pp_ge")
+        return {
+            "icl_anchor_resolver": self.resolve_icl_anchor_path,
+            "vector_resolver": cv3_resolver,
+            "vector_saver": cv3_saver,
+            "anchor_vector_resolver": anc_resolver,
+            "anchor_vector_saver": anc_saver,
+            "ov2_vector_resolver": ov2_resolver,
+            "ov2_vector_saver": ov2_saver,
+            "moss_codes_resolver": moss_resolver,
+            "moss_codes_saver": moss_saver,
+            "gpt_ge_resolver": gpt_ge_resolver,
+            "gpt_ge_saver": gpt_ge_saver,
+        }
 
     def _ensure_layout(self) -> None:
         for directory in (
@@ -513,8 +559,8 @@ class AssetRepository:
     def _project_bundle_features_to_runtime(self, pack: VoicePack) -> None:
         """Ensure confirmed features stored inside ``voices/<id>/features/`` are readable.
 
-        Restores any missing projection under ``voices/_features/`` so the S2
-        ``QwenTTSEngine`` finds the frozen feature even if the global directory
+        Restores any missing projection under ``voices/_features/`` so the TTS
+        engine finds the frozen feature even if the global directory
         was cleared or does not exist on a fresh machine.
         """
         if not pack.frozen_profiles:
@@ -869,7 +915,9 @@ class AssetRepository:
 
         has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
         has_frozen = bool(pack.frozen_profiles)
-        if not has_files and not has_frozen:
+        has_vectors = bool(getattr(pack, "engine_vector_profiles", None))
+        has_anchor = bool(getattr(pack, "icl_anchor", None))
+        if not has_files and not has_frozen and not has_vectors and not has_anchor:
             return pack, []
 
         bundle_dir = self.voice_bundle_dir(pack.id)
@@ -1233,10 +1281,81 @@ class AssetRepository:
                         continue
                 warnings.append(f"固定声线特征文件缺失：{fid}")
 
-            updated_pack = pack.model_copy(update={"tracks": new_tracks})
+            # Keep active finalized ICL anchor relative path and frozen feature ID safe from GC,
+            # and report missing/corrupt anchor WAVs explicitly (never silently lose them).
+            clean_anchor = None
+            raw_anchor = getattr(pack, "icl_anchor", None)
+            if isinstance(raw_anchor, dict):
+                from openvts_live.storage.voice_assets import (
+                    file_sha256,
+                    sanitize_icl_anchor_meta,
+                )
+
+                clean_anchor = sanitize_icl_anchor_meta(raw_anchor)
+                if clean_anchor is None:
+                    msg = "定稿 ICL 元数据无效或已损坏。"
+                    if strict_media:
+                        fatal_errors.append(msg)
+                    else:
+                        warnings.append(msg)
+                else:
+                    ref_rels.add(clean_anchor["rel_path"])
+                    anchor_fid = str(clean_anchor.get("feature_id") or "").strip().lower()
+                    if anchor_fid:
+                        ref_fids.add(anchor_fid)
+                    anchor_fp = bundle_dir / clean_anchor["rel_path"]
+                    if not anchor_fp.is_file() or anchor_fp.is_symlink():
+                        msg = f"定稿 ICL 音频缺失：{clean_anchor['rel_path']}"
+                        if strict_media:
+                            fatal_errors.append(msg)
+                        else:
+                            warnings.append(msg)
+                    elif clean_anchor.get("sha256") and (
+                        file_sha256(anchor_fp) != clean_anchor["sha256"]
+                    ):
+                        msg = f"定稿 ICL 音频完整性校验失败：{clean_anchor['rel_path']}"
+                        if strict_media:
+                            fatal_errors.append(msg)
+                        else:
+                            warnings.append(msg)
+
+            # Keep engine-isolated vector/prompt artifacts safe from GC and verify integrity.
+            ref_vector_rels: set[str] = set()
+            from openvts_live.storage.voice_vectors import (
+                sanitize_engine_vector_profiles,
+                verify_engine_vector_file,
+            )
+
+            clean_vectors = sanitize_engine_vector_profiles(
+                getattr(pack, "engine_vector_profiles", None)
+            )
+            for space_key, vmeta in clean_vectors.items():
+                vrel = str(vmeta.get("artifact_rel_path") or "")
+                if not vrel:
+                    continue
+                ref_vector_rels.add(vrel)
+                if verify_engine_vector_file(bundle_dir, vmeta) is None:
+                    msg = f"引擎向量缓存缺失或已损坏（{space_key}）：{vrel}"
+                    if strict_media:
+                        fatal_errors.append(msg)
+                    else:
+                        warnings.append(msg)
+
+            if strict_media and fatal_errors:
+                raise ValueError(
+                    "声线音频未能完整入包（原索引与已有资产未改动）：" + "；".join(fatal_errors)
+                )
+
+            updated_pack = pack.model_copy(
+                update={
+                    "tracks": new_tracks,
+                    "icl_anchor": clean_anchor,
+                    "engine_vector_profiles": clean_vectors,
+                }
+            )
             if not read_only:
                 if bundle_dir.is_dir():
-                    gc_orphan_bundle_files(bundle_dir, ref_rels, ref_fids)
+                    gc_orphan_bundle_files(bundle_dir, ref_rels, ref_fids, ref_vector_rels)
                 sanitized_manifest = _sanitize_voice_pack_for_transfer(
                     updated_pack, include_assets=True
                 )
@@ -1269,7 +1388,12 @@ class AssetRepository:
         if pack is None:
             return None, False, [f"找不到声线：{voice_id}"]
         has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
-        if not has_files and not pack.frozen_profiles:
+        if (
+            not has_files
+            and not pack.frozen_profiles
+            and not getattr(pack, "engine_vector_profiles", None)
+            and not getattr(pack, "icl_anchor", None)
+        ):
             return pack, False, []
         migrated_pack, warnings = self._materialize_voice_bundle(pack, strict_media=False)
         changed = migrated_pack != pack
@@ -1282,32 +1406,38 @@ class AssetRepository:
         return migrated_pack, changed, warnings
 
     def save_voice_pack(self, pack: VoicePack, *, materialize_bundle: bool = True) -> Path:
-        if pack.id in BUILTIN_VOICE_IDS and not pack.is_builtin:
-            raise BuiltinAssetError(
-                f"基础内置声线「{pack.name}」保存时必须保留内置标记。"
+        with self._voice_lock(pack.id):
+            if pack.id in BUILTIN_VOICE_IDS and not pack.is_builtin:
+                raise BuiltinAssetError(
+                    f"基础内置声线「{pack.name}」保存时必须保留内置标记。"
+                )
+            existing = self.get_voice_pack(pack.id)
+            if existing is not None and existing.is_builtin and not pack.is_builtin:
+                raise BuiltinAssetError(
+                    f"内置声线「{existing.name}」保存时必须保留内置标记。"
+                )
+            target_pack = pack
+            has_bundle = (
+                any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
+                or bool(pack.frozen_profiles)
+                or bool(getattr(pack, "engine_vector_profiles", None))
+                or bool(getattr(pack, "icl_anchor", None))
             )
-        existing = self.get_voice_pack(pack.id)
-        if existing is not None and existing.is_builtin and not pack.is_builtin:
-            raise BuiltinAssetError(
-                f"内置声线「{existing.name}」保存时必须保留内置标记。"
+            if materialize_bundle and has_bundle:
+                target_pack, _warnings = self._materialize_voice_bundle(pack, strict_media=True)
+            path = self._voice_path(target_pack.id)
+            payload = json.dumps(
+                target_pack.model_dump(mode="json"), ensure_ascii=False, indent=2
             )
-        target_pack = pack
-        has_bundle = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks) or bool(
-            pack.frozen_profiles
-        )
-        if materialize_bundle and has_bundle:
-            target_pack, _warnings = self._materialize_voice_bundle(pack, strict_media=True)
-        path = self._voice_path(target_pack.id)
-        payload = json.dumps(target_pack.model_dump(mode="json"), ensure_ascii=False, indent=2)
-        saved_path = _atomic_write_text(path, payload)
-        if materialize_bundle and not has_bundle:
-            from openvts_live.storage.voice_assets import remove_voice_bundle_dir
+            saved_path = _atomic_write_text(path, payload)
+            if materialize_bundle and not has_bundle:
+                from openvts_live.storage.voice_assets import remove_voice_bundle_dir
 
-            safe_id = _validate_asset_id(target_pack.id, "voice")
-            remove_voice_bundle_dir(self.voices_dir / safe_id)
-            with contextlib.suppress(Exception):
-                self.gc_orphan_frozen_features()
-        return saved_path
+                safe_id = _validate_asset_id(target_pack.id, "voice")
+                remove_voice_bundle_dir(self.voices_dir / safe_id)
+                with contextlib.suppress(Exception):
+                    self.gc_orphan_frozen_features()
+            return saved_path
 
     def remove_voice_pack_override(self, voice_id: str) -> bool:
         """Remove a saved user override for a base built-in voice pack."""
@@ -1381,10 +1511,34 @@ class AssetRepository:
             return None
         if expected_recipe_digest:
             from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
-            from openvts_live.tts.qwen_tts_engine import QwenTTSEngine
             from openvts_live.tts.voice_features import compute_recipe_digest
 
-            tracks = QwenTTSEngine._extract_file_tracks(pack)
+            tracks: list[dict[str, Any]] = []
+            for tr in getattr(pack, "tracks", ()) or ():
+                src_type = str(getattr(tr, "source_type", "") or "").lower()
+                if src_type and src_type != "files":
+                    continue
+                weight = float(getattr(tr, "weight", 0.0) or 0.0)
+                if weight <= 0.0:
+                    continue
+                file_paths = list(
+                    getattr(tr, "file_paths", ()) or getattr(tr, "files", ()) or ()
+                )
+                if not file_paths:
+                    continue
+                denoise_on = bool(getattr(tr, "denoise", True))
+                ref_text = str(
+                    getattr(tr, "reference_text", "") or getattr(tr, "ref_text", "") or ""
+                ).strip()
+                for fp in file_paths:
+                    tracks.append(
+                        {
+                            "path": str(fp),
+                            "weight": weight,
+                            "denoise": denoise_on,
+                            "ref_text": ref_text,
+                        }
+                    )
             live_digest = (
                 compute_recipe_digest(tracks, denoise_version=DENOISE_ALGO_VERSION)
                 if tracks
@@ -1446,8 +1600,10 @@ class AssetRepository:
         )
 
         has_files = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
-        if not has_files and not pack.frozen_profiles:
-            return pack, {"media": [], "features": []}, False
+        has_vectors = bool(getattr(pack, "engine_vector_profiles", None))
+        has_anchor = bool(getattr(pack, "icl_anchor", None))
+        if not has_files and not pack.frozen_profiles and not has_vectors and not has_anchor:
+            return pack, {"media": [], "features": [], "vectors": []}, False
 
         rollback_cbs: list[Any] = []
         materialized, _warnings = self._materialize_voice_bundle(
@@ -1506,6 +1662,52 @@ class AssetRepository:
                         media_item["slot_index"] = int(raw_slot)
                     media_items.append(media_item)
 
+            # Collect finalized ICL anchor neutral WAV (anchors/<sha256>.wav) if present.
+            anchor_meta = getattr(materialized, "icl_anchor", None)
+            if isinstance(anchor_meta, dict):
+                from openvts_live.storage.voice_assets import (
+                    sanitize_icl_anchor_meta,
+                    validate_archive_member_path,
+                )
+
+                clean_anchor = sanitize_icl_anchor_meta(anchor_meta)
+                if clean_anchor is not None:
+                    a_rel = validate_archive_member_path(
+                        clean_anchor["rel_path"], expected_prefix="anchors"
+                    )
+                    if a_rel not in seen_rels:
+                        a_path = bundle_dir / a_rel
+                        if not a_path.is_file() or a_path.is_symlink():
+                            raise ValueError(
+                                f"完整导出失败：定稿 ICL 音频缺失（{a_rel}）。"
+                            )
+                        a_sha = file_sha256(a_path)
+                        if clean_anchor["sha256"] and a_sha != clean_anchor["sha256"]:
+                            raise ValueError(
+                                f"完整导出失败：定稿 ICL 音频完整性校验失败（{a_rel}）。"
+                            )
+                        raw_a = a_path.read_bytes()
+                        total_bytes += len(raw_a)
+                        if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                            raise ValueError(
+                                f"声线导出包总大小超过上限（{MAX_PORTABLE_BUNDLE_BYTES} 字节）。"
+                            )
+                        seen_rels.add(a_rel)
+                        media_items.append(
+                            {
+                                "rel_path": a_rel,
+                                "role": "anchor",
+                                "blob_id": a_sha,
+                                "ext": clean_anchor["ext"],
+                                "sha256": a_sha,
+                                "size_bytes": len(raw_a),
+                                "source_name": f"icl_anchor{clean_anchor['ext']}",
+                                "denoise_applied": False,
+                                "source_sha256": a_sha,
+                                "bytes": raw_a,
+                            }
+                        )
+
             feature_items: list[dict[str, Any]] = []
             seen_fids: set[str] = set()
             bundle_feat_dir = bundle_dir / "features"
@@ -1543,15 +1745,59 @@ class AssetRepository:
                         "bytes": raw,
                     }
                 )
-            has_any = bool(media_items or feature_items)
+            vector_items: list[dict[str, Any]] = []
+            seen_vrels: set[str] = set()
+            from openvts_live.storage.voice_vectors import (
+                sanitize_engine_vector_profiles,
+                verify_engine_vector_file,
+            )
+
+            clean_vectors = sanitize_engine_vector_profiles(
+                getattr(materialized, "engine_vector_profiles", None)
+            )
+            for space_key, vmeta in clean_vectors.items():
+                vrel = str(vmeta.get("artifact_rel_path") or "")
+                if not vrel or vrel in seen_vrels:
+                    continue
+                vp = verify_engine_vector_file(bundle_dir, vmeta)
+                if vp is None:
+                    raise ValueError(
+                        f"完整导出失败：引擎向量文件缺失或已损坏（{space_key}：{vrel}）。"
+                    )
+                try:
+                    raw_v = vp.read_bytes()
+                except OSError as exc:
+                    raise ValueError(
+                        f"完整导出失败：无法读取引擎向量文件（{vrel}）：{exc}"
+                    ) from exc
+                total_bytes += len(raw_v)
+                if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                    raise ValueError(
+                        f"声线导出包总大小超过上限（{MAX_PORTABLE_BUNDLE_BYTES} 字节）。"
+                    )
+                seen_vrels.add(vrel)
+                vector_items.append(
+                    {
+                        **vmeta,
+                        "rel_path": vrel,
+                        "bytes": raw_v,
+                    }
+                )
+            has_any = bool(media_items or feature_items or vector_items)
             if not has_any and (
-                has_declared_file_tracks(materialized) or materialized.frozen_profiles
+                has_declared_file_tracks(materialized)
+                or materialized.frozen_profiles
+                or clean_vectors
             ):
                 raise ValueError(
                     "完整导出失败：当前声线缺少可导出的参考音频与固定特征；"
                     "请补齐素材或显式选择「仅导出配置」。"
                 )
-            return materialized, {"media": media_items, "features": feature_items}, has_any
+            return (
+                materialized,
+                {"media": media_items, "features": feature_items, "vectors": vector_items},
+                has_any,
+            )
         finally:
             for cb in rollback_cbs:
                 cb()
@@ -1561,8 +1807,11 @@ class AssetRepository:
         pack = self.get_voice_pack(voice_id)
         if pack is None:
             return False
-        return bool(pack.frozen_profiles) or any(
-            t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks
+        return (
+            bool(pack.frozen_profiles)
+            or bool(getattr(pack, "engine_vector_profiles", None))
+            or bool(getattr(pack, "icl_anchor", None))
+            or any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
         )
 
     def _serialize_portable_assets_b64(
@@ -1590,6 +1839,15 @@ class AssetRepository:
                 | {"data_b64": encode_b64(item["bytes"])}
                 for item in assets.get("features", [])
             ],
+            "vectors": [
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k != "bytes"
+                }
+                | {"data_b64": encode_b64(item["bytes"])}
+                for item in assets.get("vectors", [])
+            ],
         }
 
     def _validate_portable_assets_b64(
@@ -1603,14 +1861,19 @@ class AssetRepository:
         )
 
         if raw_assets is None:
-            return {"media": [], "features": []}
+            return {"media": [], "features": [], "vectors": []}
         if not isinstance(raw_assets, dict):
             raise ValueError("内嵌声线资源格式无效。")
         media_raw = raw_assets.get("media") or []
         feat_raw = raw_assets.get("features") or []
-        if not isinstance(media_raw, list) or not isinstance(feat_raw, list):
+        vec_raw = raw_assets.get("vectors") or []
+        if (
+            not isinstance(media_raw, list)
+            or not isinstance(feat_raw, list)
+            or not isinstance(vec_raw, list)
+        ):
             raise ValueError("内嵌声线资源列表格式无效。")
-        if len(media_raw) + len(feat_raw) > MAX_BUNDLE_ENTRIES:
+        if len(media_raw) + len(feat_raw) + len(vec_raw) > MAX_BUNDLE_ENTRIES:
             raise ValueError("内嵌声线资源数量超过上限。")
 
         total_bytes = 0
@@ -1650,8 +1913,30 @@ class AssetRepository:
                 }
             )
 
-        self._verify_portable_asset_blobs({"media": media_out, "features": feat_out})
-        return {"media": media_out, "features": feat_out}
+        vec_out: list[dict[str, Any]] = []
+        for item in vec_raw:
+            if not isinstance(item, dict):
+                raise ValueError("内嵌向量条目无效。")
+            rel = validate_archive_member_path(
+                str(item.get("rel_path") or item.get("artifact_rel_path") or ""),
+                expected_prefix="vectors",
+            )
+            payload = decode_b64_checked(item.get("data_b64"))
+            total_bytes += len(payload)
+            if total_bytes > MAX_PORTABLE_BUNDLE_BYTES:
+                raise ValueError("内嵌声线资源总大小超过上限。")
+            vec_out.append(
+                {
+                    **{k: v for k, v in item.items() if k != "data_b64"},
+                    "rel_path": rel,
+                    "bytes": payload,
+                }
+            )
+
+        self._verify_portable_asset_blobs(
+            {"media": media_out, "features": feat_out, "vectors": vec_out}
+        )
+        return {"media": media_out, "features": feat_out, "vectors": vec_out}
 
     @staticmethod
     def _verify_portable_asset_blobs(assets: dict[str, list[dict[str, Any]]]) -> None:
@@ -1695,13 +1980,39 @@ class AssetRepository:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
 
+        from openvts_live.storage.voice_vectors import (
+            validate_vector_payload_bytes,
+            validate_vector_rel_path,
+        )
+
+        for item in assets.get("vectors", []):
+            rel = validate_vector_rel_path(
+                str(item.get("rel_path") or item.get("artifact_rel_path") or "")
+            )
+            space = rel.split("/")[1]
+            data = item.get("bytes")
+            if not isinstance(data, (bytes, bytearray)) or not data:
+                raise ValueError(f"导出包向量文件为空：{rel}")
+            actual_sha = hashlib.sha256(data).hexdigest()
+            expected_sha = str(item.get("sha256") or "").strip().lower()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValueError(f"导出包向量完整性校验失败：{rel}")
+            expected_size = item.get("size_bytes")
+            if expected_size is not None and int(expected_size) != len(data):
+                raise ValueError(f"导出包向量大小不匹配：{rel}")
+            validate_vector_payload_bytes(space, bytes(data))
+
     def install_portable_voice_assets(
         self,
         pack: VoicePack,
         assets: dict[str, list[dict[str, Any]]] | None,
     ) -> VoicePack:
         """Install verified portable media and features into ``voices/<pack.id>/``."""
-        if not assets or (not assets.get("media") and not assets.get("features")):
+        if not assets or (
+            not assets.get("media")
+            and not assets.get("features")
+            and not assets.get("vectors")
+        ):
             return pack
         from openvts_live.storage.voice_assets import (
             VOICE_BUNDLE_SUBDIRS,
@@ -1767,7 +2078,12 @@ class AssetRepository:
         try:
             for item in assets.get("media", []):
                 rel = validate_archive_member_path(str(item["rel_path"]))
-                role = "effective" if rel.startswith("effective/") else "original"
+                if rel.startswith("effective/"):
+                    role = "effective"
+                elif rel.startswith("anchors/"):
+                    role = "anchor"
+                else:
+                    role = "original"
                 ext = str(item.get("ext") or Path(rel).suffix)
                 raw_slot = item.get("slot_index")
                 slot_val = (
@@ -1806,6 +2122,16 @@ class AssetRepository:
                 runtime_dest = frozen_feature_path(runtime_feat_dir, fid)
                 copy_or_hardlink_file(dest, runtime_dest)
                 _record_created(runtime_dest)
+            from openvts_live.storage.voice_vectors import validate_vector_rel_path
+
+            for item in assets.get("vectors", []):
+                rel = validate_vector_rel_path(
+                    str(item.get("rel_path") or item.get("artifact_rel_path") or "")
+                )
+                dest = bundle_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(dest, bytes(item["bytes"]))
+                _record_created(dest)
         except Exception:
             _rollback_install()
             raise
@@ -1886,6 +2212,662 @@ class AssetRepository:
             )
         return pack.model_copy(update={"tracks": new_tracks})
 
+    def resolve_icl_anchor_path(self, pack: VoicePack) -> Path | None:
+        """Resolve and verify the bundled neutral WAV for ``pack.icl_anchor``."""
+        raw_anchor = getattr(pack, "icl_anchor", None)
+        if not isinstance(raw_anchor, dict):
+            return None
+        from openvts_live.storage.voice_assets import file_sha256, sanitize_icl_anchor_meta
+
+        clean = sanitize_icl_anchor_meta(raw_anchor)
+        if clean is None or not clean.get("enabled", True):
+            return None
+        try:
+            bundle_dir = self.voice_bundle_dir(pack.id)
+        except ValueError:
+            return None
+        path = bundle_dir / clean["rel_path"]
+        if not path.is_file() or path.is_symlink():
+            return None
+        if clean["sha256"] and file_sha256(path) != clean["sha256"]:
+            return None
+        return path
+
+    def save_icl_anchor_to_voice_pack(
+        self,
+        pack: VoicePack,
+        *,
+        wav_bytes: bytes,
+        ref_text: str,
+        sample_rate: int = 24000,
+        duration_sec: float = 0.0,
+        stability_mode: str = "balanced",
+        engine_family: str = "gpt_sovits_v2proplus",
+        seed: int | None = None,
+        source_sample_rate: int | None = None,
+        resample_method: str = "",
+        feature_ref_dict: Mapping[str, Any] | None = None,
+        source_recipe_digest: str = "",
+        confirmed_at: str = "",
+    ) -> VoicePack:
+        """Atomically store a neutral synthesized WAV + exact transcript as finalized full ICL.
+
+        Preserves original reference tracks, track weights, editable parameters, and
+        any existing non-anchor ``frozen_profiles`` entries untouched.
+        """
+        from datetime import UTC, datetime
+
+        from openvts_live.storage.voice_assets import (
+            bundle_rel_path,
+            sanitize_frozen_profile_meta,
+            sanitize_icl_anchor_meta,
+            store_bundle_media_bytes_atomic,
+            validate_neutral_pcm_wav_bytes,
+        )
+        from openvts_live.tts.denoise import DENOISE_ALGO_VERSION
+        from openvts_live.tts.voice_features import compute_recipe_digest
+
+        clean_text = (ref_text or "").strip()
+        if not clean_text:
+            raise ValueError("定稿 ICL 需要准确一致的朗读文本。")
+        if not wav_bytes:
+            raise ValueError("定稿 ICL 需要有效的中性试听 WAV 音频。")
+        # Validate WAV structure, frames, and integrity BEFORE touching disk or preset.
+        validated_sr, _n_frames, validated_dur = validate_neutral_pcm_wav_bytes(wav_bytes)
+        _ = sample_rate, duration_sec
+
+        import hashlib
+
+        wav_sha = hashlib.sha256(bytes(wav_bytes)).hexdigest()
+        anchor_text_sha = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+        anchor_recipe_digest = compute_recipe_digest(
+            [
+                {
+                    "source_sha256": wav_sha,
+                    "weight": 1.0,
+                    "denoise": False,
+                    "ref_text": clean_text,
+                }
+            ],
+            denoise_version=DENOISE_ALGO_VERSION,
+        )
+
+        bundle_dir = self.voice_bundle_dir(pack.id)
+        expected_dest = bundle_dir / bundle_rel_path("anchor", wav_sha, ".wav")
+        existed_before = expected_dest.is_file()
+        entry, dest_path = store_bundle_media_bytes_atomic(
+            bundle_dir,
+            wav_bytes,
+            role="anchor",
+            ext=".wav",
+            source_name="icl_anchor.wav",
+            denoise_applied=False,
+        )
+
+        # Always drop any previous anchor-derived prompt entries
+        # (*_icl_anchor, icl_anchor_frozen, cosyvoice3_anchor_prompt, moss_nano_prompt_codes)
+        # so re-finalizing with a new WAV/text NEVER reuses a stale derived prompt cache
+        # while keeping mix-recipe openvoice_v2 / cosyvoice3_prompt vectors completely intact.
+        next_profiles = {
+            str(k): dict(v)
+            for k, v in (pack.frozen_profiles or {}).items()
+            if not str(k).endswith("_icl_anchor") and str(k) != "icl_anchor_frozen"
+        }
+        next_engine_vectors = {
+            str(k): dict(v)
+            for k, v in (getattr(pack, "engine_vector_profiles", None) or {}).items()
+            if str(k) not in ("cosyvoice3_anchor_prompt", "moss_nano_prompt_codes")
+        }
+        anchor_fid = ""
+        if isinstance(feature_ref_dict, Mapping):
+            sanitized_feat = sanitize_frozen_profile_meta(feature_ref_dict)
+            feat_text_sha = str(sanitized_feat.get("ref_text_sha256") or "").strip().lower()
+            feat_recipe = str(sanitized_feat.get("recipe_digest") or "").strip().lower()
+            if (
+                sanitized_feat.get("clone_mode") == "icl"
+                and sanitized_feat.get("feature_id")
+                and feat_text_sha == anchor_text_sha
+                and feat_recipe == anchor_recipe_digest
+            ):
+                next_profiles["icl_anchor_frozen"] = sanitized_feat
+                anchor_fid = str(sanitized_feat["feature_id"]).strip().lower()
+
+        raw_anchor: dict[str, Any] = {
+            "schema_version": 1,
+            "anchor_kind": "neutral_wav_and_text",
+            "enabled": True,
+            "rel_path": entry["rel_path"],
+            "sha256": entry["sha256"],
+            "ext": ".wav",
+            "size_bytes": len(wav_bytes),
+            "sample_rate": int(validated_sr),
+            "duration_sec": round(max(0.0, float(validated_dur)), 3),
+            "ref_text": clean_text,
+            "ref_text_sha256": anchor_text_sha,
+            "anchor_recipe_digest": anchor_recipe_digest,
+            "engine_family": str(engine_family or "gpt_sovits_v2proplus").strip() or "gpt_sovits_v2proplus",
+            "stability_mode": str(stability_mode or "balanced").strip().lower() or "balanced",
+            "confirmed_at": confirmed_at or datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        if seed is not None:
+            raw_anchor["seed"] = int(seed)
+        if source_sample_rate is not None:
+            raw_anchor["source_sample_rate"] = int(source_sample_rate)
+        if resample_method:
+            raw_anchor["resample_method"] = str(resample_method).strip()
+        if anchor_fid:
+            raw_anchor["feature_id"] = anchor_fid
+        if source_recipe_digest:
+            raw_anchor["source_recipe_digest"] = str(source_recipe_digest).strip().lower()
+        clean_anchor = sanitize_icl_anchor_meta(raw_anchor)
+        if clean_anchor is None:
+            if not existed_before:
+                with contextlib.suppress(OSError):
+                    dest_path.unlink(missing_ok=True)
+            raise ValueError("定稿 ICL 元数据校验失败。")
+
+        updated = pack.model_copy(
+            update={
+                "icl_anchor": clean_anchor,
+                "frozen_profiles": next_profiles,
+                "engine_vector_profiles": next_engine_vectors,
+            }
+        )
+        try:
+            self.save_voice_pack(updated)
+        except Exception:
+            if not existed_before:
+                with contextlib.suppress(OSError):
+                    dest_path.unlink(missing_ok=True)
+            raise
+        self._notify_anchor_finalized(updated, clean_anchor)
+        return updated
+
+    def register_anchor_finalized_listener(self, listener: Any) -> None:
+        """Subscribe a reusable callback ``(pack, anchor_meta)`` for finalized anchor events."""
+        listeners = getattr(self, "_anchor_finalized_listeners", None)
+        if listeners is None:
+            listeners = []
+            self._anchor_finalized_listeners = listeners
+        if listener not in listeners:
+            listeners.append(listener)
+
+    def _notify_anchor_finalized(self, pack: VoicePack, anchor_meta: Mapping[str, Any]) -> None:
+        for listener in list(getattr(self, "_anchor_finalized_listeners", ()) or ()):
+            with contextlib.suppress(Exception):
+                listener(pack, dict(anchor_meta))
+
+    def clear_icl_anchor_from_voice_pack(self, pack: VoicePack) -> VoicePack:
+        """Exit finalized full ICL while keeping original tracks, weights, and old features."""
+        next_profiles = {
+            str(k): dict(v)
+            for k, v in (pack.frozen_profiles or {}).items()
+            if not str(k).endswith("_icl_anchor") and str(k) != "icl_anchor_frozen"
+        }
+        next_engine_vectors = {
+            str(k): dict(v)
+            for k, v in (getattr(pack, "engine_vector_profiles", None) or {}).items()
+            if str(k) not in ("cosyvoice3_anchor_prompt", "moss_nano_prompt_codes")
+        }
+        updated = pack.model_copy(
+            update={
+                "icl_anchor": None,
+                "frozen_profiles": next_profiles,
+                "engine_vector_profiles": next_engine_vectors,
+            }
+        )
+        self.save_voice_pack(updated)
+        return updated
+
+    def resolve_dry_stem_paths(self, pack: VoicePack) -> list[dict[str, Any]]:
+        """Resolve ordered verified dry-stem files from ``voices/<id>/`` (duplicates kept)."""
+        from openvts_live.storage.voice_assets import verify_bundle_media
+
+        bundle_dir = self.voice_bundle_dir(pack.id)
+        out: list[dict[str, Any]] = []
+        for pos, track in enumerate(pack.tracks):
+            if track.source_type != VoiceTrackSourceType.FILES:
+                continue
+            denoise_on = bool(getattr(track, "denoise", True))
+            managed = list(track.managed_media or ())
+            eff_by_slot: dict[int, tuple[dict[str, Any], Path]] = {}
+            orig_by_slot: dict[int, tuple[dict[str, Any], Path]] = {}
+            next_eff = 0
+            next_orig = 0
+            for raw_entry in managed:
+                if not isinstance(raw_entry, dict):
+                    continue
+                role = str(raw_entry.get("role") or "effective").strip().lower()
+                verified = verify_bundle_media(bundle_dir, raw_entry)
+                if verified is None:
+                    continue
+                slot = _entry_slot_index(raw_entry, next_eff if role == "effective" else next_orig)
+                if role == "effective":
+                    eff_by_slot[slot] = (raw_entry, verified)
+                    next_eff = max(next_eff + 1, slot + 1)
+                elif role == "original":
+                    orig_by_slot[slot] = (raw_entry, verified)
+                    next_orig = max(next_orig + 1, slot + 1)
+            all_slots = sorted(set(eff_by_slot) | set(orig_by_slot))
+            for slot in all_slots:
+                chosen = eff_by_slot.get(slot) if denoise_on else (
+                    orig_by_slot.get(slot) or eff_by_slot.get(slot)
+                )
+                if chosen is None:
+                    chosen = orig_by_slot.get(slot)
+                if chosen is None:
+                    continue
+                entry, path = chosen
+                out.append(
+                    {
+                        "track_pos": pos,
+                        "track_index": int(track.index),
+                        "slot_index": slot,
+                        "weight": float(track.weight),
+                        "denoise": denoise_on,
+                        "stem_id": str(entry.get("sha256") or entry.get("blob_id") or ""),
+                        "path": path,
+                    }
+                )
+        return out
+
+    def save_engine_vector_profile(
+        self,
+        voice_id: str,
+        *,
+        engine_space: str,
+        payload: bytes,
+        model_version: str,
+        preprocess_version: str = "v2",
+        ext: str | None = None,
+        expected_recipe_digest: str | None = None,
+    ) -> VoicePack | None:
+        """Persist an engine-specific vector without overwriting any other engine space."""
+        from openvts_live.storage.voice_vectors import (
+            collect_ordered_stem_ids,
+            compute_preset_recipe_digest,
+            store_engine_vector_atomic,
+        )
+
+        with self._voice_lock(voice_id):
+            pack = self.get_voice_pack(voice_id)
+            if pack is None:
+                return None
+            live_digest = compute_preset_recipe_digest(pack, preprocess_version=preprocess_version)
+            if expected_recipe_digest and live_digest != expected_recipe_digest:
+                logger.info(
+                    "Skipping stale engine vector write-back for voice %s space=%s",
+                    voice_id,
+                    engine_space,
+                )
+                return None
+            bundle_dir = self.voice_bundle_dir(pack.id)
+            meta, dest = store_engine_vector_atomic(
+                bundle_dir,
+                engine_space=engine_space,
+                payload=payload,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+                recipe_digest=live_digest,
+                target_vocal_register=getattr(pack, "target_vocal_register", None),
+                source_stem_ids=collect_ordered_stem_ids(pack),
+                ext=ext,
+            )
+            next_vectors = {
+                str(k): dict(v)
+                for k, v in (getattr(pack, "engine_vector_profiles", None) or {}).items()
+            }
+            next_vectors[meta["engine_space"]] = meta
+            updated = pack.model_copy(update={"engine_vector_profiles": next_vectors})
+            try:
+                self.save_voice_pack(updated, materialize_bundle=True)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+                raise
+            return updated
+
+    def resolve_engine_vector(
+        self,
+        voice_id: str,
+        *,
+        engine_space: str,
+        model_version: str,
+        preprocess_version: str = "v2",
+    ) -> tuple[Path | None, str]:
+        """Look up a compatible persisted vector for ``engine_space`` only."""
+        from openvts_live.storage.voice_vectors import resolve_compatible_engine_vector
+
+        pack = self.get_voice_pack(voice_id)
+        if pack is None:
+            return None, "voice_not_found"
+        return resolve_compatible_engine_vector(
+            self.voice_bundle_dir(pack.id),
+            pack,
+            engine_space=engine_space,
+            model_version=model_version,
+            preprocess_version=preprocess_version,
+        )
+
+    def make_engine_vector_hooks(
+        self,
+        engine_space: str,
+    ) -> tuple[Any, Any]:
+        """Build ``(vector_resolver, vector_saver)`` hooks bound to ``engine_space``.
+
+        Safe for preview/draft profiles (returns ``(None, 'ephemeral')`` and skips
+        persistence). ``vector_saver`` enforces ``expected_recipe_digest`` so late
+        async extractions never overwrite a modified or switched voice pack.
+        """
+        from openvts_live.storage.voice_vectors import (
+            compute_preset_recipe_digest,
+            resolve_compatible_engine_vector,
+        )
+
+        def _is_persisted(vp: Any) -> str | None:
+            pid = str(getattr(vp, "id", "") or "").strip()
+            if not pid or pid.startswith(("preview_", "draft_")):
+                return None
+            if self.get_voice_pack(pid) is None:
+                return None
+            return pid
+
+        def _resolver(
+            voice_profile: Any,
+            model_version: str,
+            preprocess_version: str = "v2",
+        ) -> tuple[Path | None, str]:
+            pid = _is_persisted(voice_profile)
+            if pid is None:
+                return None, "ephemeral_profile"
+            stored = self.get_voice_pack(pid)
+            if stored is None:
+                return None, "voice_not_found"
+            # Verify against live caller recipe so unsaved edits never hit stale cache.
+            live_digest = compute_preset_recipe_digest(
+                voice_profile, preprocess_version=preprocess_version
+            )
+            stored_digest = compute_preset_recipe_digest(
+                stored, preprocess_version=preprocess_version
+            )
+            if live_digest != stored_digest:
+                return None, "unsaved_recipe_change"
+            return resolve_compatible_engine_vector(
+                self.voice_bundle_dir(stored.id),
+                stored,
+                engine_space=engine_space,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+            )
+
+        def _saver(
+            voice_profile: Any,
+            payload: bytes,
+            model_version: str,
+            preprocess_version: str = "v2",
+            expected_recipe_digest: str | None = None,
+        ) -> VoicePack | None:
+            pid = _is_persisted(voice_profile)
+            if pid is None:
+                return None
+            return self.save_engine_vector_profile(
+                pid,
+                engine_space=engine_space,
+                payload=payload,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+                expected_recipe_digest=expected_recipe_digest,
+            )
+
+        return _resolver, _saver
+
+    def save_anchor_vector_profile(
+        self,
+        voice_id: str,
+        *,
+        engine_space: str = "cosyvoice3_anchor_prompt",
+        payload: bytes,
+        model_version: str,
+        preprocess_version: str = "v2",
+        expected_anchor_digest: str | None = None,
+    ) -> VoicePack | None:
+        """Persist a finalized-anchor prompt artifact separately from mix-recipe vectors."""
+        from openvts_live.storage.voice_vectors import (
+            compute_anchor_recipe_digest,
+            store_engine_vector_atomic,
+        )
+
+        with self._voice_lock(voice_id):
+            pack = self.get_voice_pack(voice_id)
+            if pack is None:
+                return None
+            anchor = getattr(pack, "icl_anchor", None)
+            live_digest = compute_anchor_recipe_digest(
+                anchor, preprocess_version=preprocess_version
+            )
+            if not live_digest:
+                return None
+            if expected_anchor_digest and live_digest != expected_anchor_digest:
+                return None
+            bundle_dir = self.voice_bundle_dir(pack.id)
+            meta, dest = store_engine_vector_atomic(
+                bundle_dir,
+                engine_space=engine_space,
+                payload=payload,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+                recipe_digest=live_digest,
+                target_vocal_register=None,
+                source_stem_ids=(
+                    [str(anchor.get("sha256") or "")] if isinstance(anchor, dict) else []
+                ),
+            )
+            next_vectors = {
+                str(k): dict(v)
+                for k, v in (getattr(pack, "engine_vector_profiles", None) or {}).items()
+            }
+            next_vectors[meta["engine_space"]] = meta
+            updated = pack.model_copy(update={"engine_vector_profiles": next_vectors})
+            try:
+                self.save_voice_pack(updated, materialize_bundle=True)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    dest.unlink(missing_ok=True)
+                raise
+            return updated
+
+    def make_anchor_vector_hooks(
+        self,
+        engine_space: str = "cosyvoice3_anchor_prompt",
+    ) -> tuple[Any, Any]:
+        """Build ``(anchor_resolver, anchor_saver)`` hooks strictly for finalized anchors."""
+        from openvts_live.storage.voice_vectors import (
+            compute_anchor_recipe_digest,
+            sanitize_engine_vector_meta,
+            verify_engine_vector_file,
+        )
+
+        def _resolver(
+            voice_profile: Any,
+            model_version: str,
+            preprocess_version: str = "v2",
+        ) -> tuple[Path | None, str]:
+            pid = str(getattr(voice_profile, "id", "") or "").strip()
+            if not pid:
+                return None, "missing_voice_id"
+            stored = self.get_voice_pack(pid)
+            if stored is None:
+                return None, "voice_not_found"
+            live_anchor = getattr(voice_profile, "icl_anchor", None)
+            stored_anchor = getattr(stored, "icl_anchor", None)
+            live_digest = compute_anchor_recipe_digest(
+                live_anchor, preprocess_version=preprocess_version
+            )
+            stored_digest = compute_anchor_recipe_digest(
+                stored_anchor, preprocess_version=preprocess_version
+            )
+            if not stored_digest or (live_digest and live_digest != stored_digest):
+                return None, "anchor_digest_mismatch"
+            profiles = getattr(stored, "engine_vector_profiles", None) or {}
+            raw_meta = profiles.get(engine_space)
+            clean = sanitize_engine_vector_meta(raw_meta, expected_space=engine_space)
+            if clean is None:
+                return None, "missing_anchor_vector"
+            if clean["model_version"] != str(model_version).strip():
+                return None, "model_version_mismatch"
+            if clean["preprocess_version"] != str(preprocess_version).strip():
+                return None, "preprocess_version_mismatch"
+            if clean["recipe_digest"] != stored_digest:
+                return None, "anchor_recipe_mismatch"
+            verified = verify_engine_vector_file(self.voice_bundle_dir(stored.id), clean)
+            if verified is None:
+                return None, "artifact_missing_or_corrupt"
+            return verified, "hit"
+
+        def _saver(
+            voice_profile: Any,
+            payload: bytes,
+            model_version: str,
+            preprocess_version: str = "v2",
+            expected_anchor_digest: str | None = None,
+        ) -> VoicePack | None:
+            pid = str(getattr(voice_profile, "id", "") or "").strip()
+            if not pid:
+                return None
+            return self.save_anchor_vector_profile(
+                pid,
+                engine_space=engine_space,
+                payload=payload,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+                expected_anchor_digest=expected_anchor_digest,
+            )
+
+        return _resolver, _saver
+
+    def resolve_or_rebuild_engine_vector(
+        self,
+        voice_id: str,
+        *,
+        engine_space: str,
+        model_version: str,
+        preprocess_version: str = "v2",
+        builder: Any | None = None,
+        ext: str | None = None,
+        require_exit_finalized_anchor: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve an engine-isolated vector, or rebuild strictly from bundled dry stems."""
+        from openvts_live.storage.voice_vectors import (
+            compute_preset_recipe_digest,
+            resolve_compatible_engine_vector,
+        )
+
+        pack = self.get_voice_pack(voice_id)
+        if pack is None:
+            return {
+                "status": "error",
+                "space": engine_space,
+                "path": None,
+                "reason": "voice_not_found",
+                "warning": f"找不到声线包：{voice_id}",
+                "pack": None,
+            }
+        anchor = getattr(pack, "icl_anchor", None)
+        if require_exit_finalized_anchor and isinstance(anchor, dict) and anchor.get("enabled"):
+            return {
+                "status": "finalized_anchor_conflict",
+                "space": engine_space,
+                "path": None,
+                "reason": "finalized_anchor_active",
+                "warning": (
+                    "当前声线已启用定稿锚点；如需调整权重/音域或重建混音向量，请先退出定稿。"
+                ),
+                "pack": pack,
+            }
+        hit_path, reason = resolve_compatible_engine_vector(
+            self.voice_bundle_dir(pack.id),
+            pack,
+            engine_space=engine_space,
+            model_version=model_version,
+            preprocess_version=preprocess_version,
+        )
+        if hit_path is not None:
+            return {
+                "status": "hit",
+                "space": engine_space,
+                "path": hit_path,
+                "reason": "hit",
+                "warning": "",
+                "pack": pack,
+            }
+        stems = self.resolve_dry_stem_paths(pack)
+        has_file_tracks = any(t.source_type == VoiceTrackSourceType.FILES for t in pack.tracks)
+        if has_file_tracks and not stems:
+            return {
+                "status": "missing_stems",
+                "space": engine_space,
+                "path": None,
+                "reason": reason,
+                "warning": "缺少随包预处理干声文件，无法重建当前档位向量；已保留原声线状态。",
+                "pack": pack,
+            }
+        if builder is None:
+            return {
+                "status": "missing_env",
+                "space": engine_space,
+                "path": None,
+                "reason": reason,
+                "warning": "当前档位运行环境或提取接口未就绪；已保留原声线状态。",
+                "pack": pack,
+            }
+        expected_digest = compute_preset_recipe_digest(pack, preprocess_version=preprocess_version)
+        try:
+            payload = builder(stems, pack)
+            if not isinstance(payload, (bytes, bytearray)) or not payload:
+                raise ValueError("引擎向量构建器返回了空数据。")
+            updated = self.save_engine_vector_profile(
+                pack.id,
+                engine_space=engine_space,
+                payload=bytes(payload),
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+                ext=ext,
+                expected_recipe_digest=expected_digest,
+            )
+            if updated is None:
+                return {
+                    "status": "error",
+                    "space": engine_space,
+                    "path": None,
+                    "reason": "recipe_changed_during_rebuild",
+                    "warning": "重建期间声线配方已变化，已丢弃过期结果。",
+                    "pack": self.get_voice_pack(pack.id),
+                }
+            new_path, _ = resolve_compatible_engine_vector(
+                self.voice_bundle_dir(updated.id),
+                updated,
+                engine_space=engine_space,
+                model_version=model_version,
+                preprocess_version=preprocess_version,
+            )
+            return {
+                "status": "rebuilt",
+                "space": engine_space,
+                "path": new_path,
+                "reason": reason,
+                "warning": "",
+                "pack": updated,
+            }
+        except Exception as exc:
+            return {
+                "status": "error",
+                "space": engine_space,
+                "path": None,
+                "reason": f"rebuild_failed:{type(exc).__name__}",
+                "warning": f"重建 {engine_space} 向量失败：{exc}（已保留原声线状态与其余档向量）。",
+                "pack": self.get_voice_pack(pack.id),
+            }
+
     def export_voice_pack(
         self,
         voice_id: str,
@@ -1903,7 +2885,7 @@ class AssetRepository:
         pack = self.get_voice_pack(voice_id)
         if pack is None:
             raise FileNotFoundError(f"找不到声线包：{voice_id}")
-        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": [], "vectors": []}
         has_assets = False
         if include_assets:
             pack, assets, has_assets = self._collect_portable_voice_assets(pack)
@@ -1916,7 +2898,9 @@ class AssetRepository:
             manifest_obj["includes_voice_assets"] = True
             manifest_obj["assets_manifest"] = [
                 {k: v for k, v in item.items() if k != "bytes"}
-                for item in (assets["media"] + assets["features"])
+                for item in (
+                    assets["media"] + assets["features"] + assets.get("vectors", [])
+                )
             ]
 
         target = Path(dest_path)
@@ -1946,6 +2930,8 @@ class AssetRepository:
                         zf.writestr(item["rel_path"], item["bytes"])
                     for item in assets["features"]:
                         zf.writestr(item["rel_path"], item["bytes"])
+                    for item in assets.get("vectors", []):
+                        zf.writestr(item["rel_path"], item["bytes"])
             os.replace(tmp_name, target)
         except Exception:
             with contextlib.suppress(OSError):
@@ -1972,7 +2958,7 @@ class AssetRepository:
             raise ValueError(
                 f"导入文件过大（{size} 字节，超过上限 {MAX_PORTABLE_TEXT_FILE_BYTES} 字节）。"
             )
-        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": [], "vectors": []}
         try:
             if zipfile.is_zipfile(source):
                 with zipfile.ZipFile(source, "r") as zf:
@@ -2022,10 +3008,13 @@ class AssetRepository:
                         data = zf.read(name)
                         if safe_rel.startswith("features/"):
                             assets["features"].append({**meta, "rel_path": safe_rel, "bytes": data})
+                        elif safe_rel.startswith("vectors/"):
+                            assets["vectors"].append({**meta, "rel_path": safe_rel, "bytes": data})
                         else:
                             assets["media"].append({**meta, "rel_path": safe_rel, "bytes": data})
                     present_rels = {
-                        i["rel_path"] for i in (assets["media"] + assets["features"])
+                        i["rel_path"]
+                        for i in (assets["media"] + assets["features"] + assets["vectors"])
                     }
                     missing = expected_rels - present_rels
                     if missing:
@@ -2042,7 +3031,7 @@ class AssetRepository:
                     raise ValueError(
                         f"导入文件过大（{size} 字节，超过上限 {MAX_IMPORT_FILE_BYTES} 字节）。"
                     )
-            has_assets = bool(assets["media"] or assets["features"])
+            has_assets = bool(assets["media"] or assets["features"] or assets.get("vectors"))
             pack_raw = {
                 k: v
                 for k, v in raw.items()
@@ -2086,7 +3075,7 @@ class AssetRepository:
             base_id = f"custom_{pack.id}" if pack.id in builtin_ids else pack.id
             candidate = _next_available_id(base_id, blocked)
             pack = pack.model_copy(update={"id": candidate, "is_builtin": False})
-        if assets.get("media") or assets.get("features"):
+        if assets.get("media") or assets.get("features") or assets.get("vectors"):
             try:
                 pack = self.install_portable_voice_assets(pack, assets)
                 self.save_voice_pack(pack, materialize_bundle=True)
@@ -3019,7 +4008,11 @@ class AssetRepository:
         raw_preset = raw.get("preset")
         if not isinstance(raw_preset, dict):
             raise ValueError("预设文件缺少 preset 字段。")
-        portable_voice_assets: dict[str, list[dict[str, Any]]] = {"media": [], "features": []}
+        portable_voice_assets: dict[str, list[dict[str, Any]]] = {
+            "media": [],
+            "features": [],
+            "vectors": [],
+        }
         if raw.get("portable_voice_assets") is not None:
             portable_voice_assets = self._validate_portable_assets_b64(
                 raw.get("portable_voice_assets")
@@ -3075,7 +4068,9 @@ class AssetRepository:
         voice_payload: dict[str, Any] | None = None
         if raw.get("voice_pack") is not None:
             has_voice_assets = bool(
-                portable_voice_assets.get("media") or portable_voice_assets.get("features")
+                portable_voice_assets.get("media")
+                or portable_voice_assets.get("features")
+                or portable_voice_assets.get("vectors")
             )
             try:
                 voice_pack = _sanitize_voice_pack_for_transfer(
