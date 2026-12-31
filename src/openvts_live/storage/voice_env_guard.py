@@ -2797,6 +2797,7 @@ def _record_deep_probe(
 
 _TORCH_DIST_INFO_RE = re.compile(r"^torch-(.+)\.dist-info$", re.IGNORECASE)
 _TORCH_DIRECTML_DIST_RE = re.compile(r"^torch[-_]directml-.+\.dist-info$", re.IGNORECASE)
+_TORCH_EXT_MODULE_RE = re.compile(r"^torch(?:\.[^/\\]+)?\.(?:pyd|so)$", re.IGNORECASE)
 _TORCH_STATIC_READ_LIMIT = 64 * 1024
 _TORCH_RECORD_READ_LIMIT = 512 * 1024
 
@@ -2931,6 +2932,44 @@ def _inspect_torch_native_libs(search_dir: Path, dist_info: Path | None) -> str:
     return ""
 
 
+def _has_importable_torch_module(sdir: Path) -> bool:
+    """Return True if ``sdir`` provides a regular importable ``torch`` package or module."""
+    init_py = sdir / "torch" / "__init__.py"
+    if init_py.is_file() and _find_reparse_ancestor(init_py) is None:
+        return True
+    torch_py = sdir / "torch.py"
+    if torch_py.is_file() and _find_reparse_ancestor(torch_py) is None:
+        return True
+    with contextlib.suppress(OSError):
+        for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+            if (
+                entry.is_file()
+                and _TORCH_EXT_MODULE_RE.match(entry.name)
+                and _find_reparse_ancestor(entry) is None
+            ):
+                return True
+    return False
+
+
+def _resolve_importable_torch_dir(search_dirs: Sequence[Path]) -> Path | None:
+    """Locate the first search directory that actually provides an importable ``torch``.
+
+    Mirrors Python's import precedence (PEP 420): regular packages (``torch/__init__.py``)
+    and single-file / extension modules (``torch.py``, ``torch*.pyd``, ``torch*.so``)
+    anywhere on ``sys.path`` take precedence over namespace-only ``torch/version.py``
+    layouts, while orphan ``torch-*.dist-info`` directories without a ``torch`` package
+    are ignored.
+    """
+    for sdir in search_dirs:
+        if _has_importable_torch_module(sdir):
+            return sdir
+    for sdir in search_dirs:
+        version_py = sdir / "torch" / "version.py"
+        if version_py.is_file() and _find_reparse_ancestor(version_py) is None:
+            return sdir
+    return None
+
+
 def _inspect_private_torch_wheel(
     install_root: Path,
     runtime_dir: Path,
@@ -2958,146 +2997,148 @@ def _inspect_private_torch_wheel(
         if has_directml:
             break
 
-    for sdir in search_dirs:
-        torch_dir = sdir / "torch"
-        version_py = torch_dir / "version.py"
-        init_py = torch_dir / "__init__.py"
-        has_version_py = version_py.is_file() and _find_reparse_ancestor(version_py) is None
-        has_init_py = init_py.is_file() and _find_reparse_ancestor(init_py) is None
-
-        torch_dist_info: Path | None = None
-        dist_info_ver = ""
-        metadata_ver = ""
-        with contextlib.suppress(OSError):
-            for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
-                if not entry.is_dir() or _is_reparse_or_symlink(entry):
-                    continue
-                m = _TORCH_DIST_INFO_RE.match(entry.name)
-                if not m:
-                    continue
-                meta_file = entry / "METADATA"
-                if meta_file.is_file() and _find_reparse_ancestor(meta_file) is None:
-                    raw_meta = meta_file.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
-                        "utf-8", errors="ignore"
-                    )
-                    pkg_name = ""
-                    pkg_ver = ""
-                    for line in raw_meta.splitlines():
-                        if not line.strip():
-                            break
-                        low = line.lower()
-                        if low.startswith("name:"):
-                            pkg_name = line.split(":", 1)[1].strip().lower()
-                        elif low.startswith("version:"):
-                            pkg_ver = line.split(":", 1)[1].strip()
-                    if pkg_name and pkg_name != "torch":
-                        continue
-                    torch_dist_info = entry
-                    dist_info_ver = m.group(1).strip()
-                    metadata_ver = pkg_ver
-                    break
-                torch_dist_info = entry
-                dist_info_ver = m.group(1).strip()
-                break
-
-        if not (has_version_py or has_init_py or torch_dist_info is not None):
-            continue
-
-        version_py_ver = ""
-        cuda_declared = False
-        hip_declared = False
-        cuda_val = ""
-        hip_val = ""
-        if has_version_py:
-            with contextlib.suppress(OSError):
-                vtext = version_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
-                    "utf-8", errors="ignore"
-                )
-                assigns = _extract_static_python_str_assignments(vtext)
-                if "__version__" in assigns and assigns["__version__"][1]:
-                    version_py_ver = str(assigns["__version__"][1]).strip()
-                if "cuda" in assigns:
-                    cuda_declared = True
-                    raw_c = assigns["cuda"][1]
-                    cuda_val = str(raw_c).strip() if raw_c else ""
-                    if cuda_val.lower() == "none":
-                        cuda_val = ""
-                if "hip" in assigns:
-                    hip_declared = True
-                    raw_h = assigns["hip"][1]
-                    hip_val = str(raw_h).strip() if raw_h else ""
-                    if hip_val.lower() == "none":
-                        hip_val = ""
-
-        init_ver = ""
-        if has_init_py and not (version_py_ver or cuda_val or hip_val):
-            with contextlib.suppress(OSError):
-                itext = init_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
-                    "utf-8", errors="ignore"
-                )
-                iassigns = _extract_static_python_str_assignments(itext)
-                if "__version__" in iassigns and iassigns["__version__"][1]:
-                    init_ver = str(iassigns["__version__"][1]).strip()
-                if not cuda_declared and "cuda" in iassigns:
-                    cuda_declared = True
-                    raw_c = iassigns["cuda"][1]
-                    cuda_val = str(raw_c).strip() if raw_c else ""
-                    if cuda_val.lower() == "none":
-                        cuda_val = ""
-                if not hip_declared and "hip" in iassigns:
-                    hip_declared = True
-                    raw_h = iassigns["hip"][1]
-                    hip_val = str(raw_h).strip() if raw_h else ""
-                    if hip_val.lower() == "none":
-                        hip_val = ""
-
-        version_str = version_py_ver or metadata_ver or init_ver or dist_info_ver
-        ver_low = version_str.lower()
-
-        if hip_val or "+rocm" in ver_low or "+hip" in ver_low:
-            detected_be = "rocm"
-            evidence = "rocm_wheel"
-        elif cuda_val or "+cu" in ver_low:
-            detected_be = "cuda"
-            evidence = "cuda_wheel"
-        elif "+cpu" in ver_low:
-            detected_be = "cpu"
-            evidence = "cpu_only_wheel"
-        elif has_version_py and cuda_declared and hip_declared and not cuda_val and not hip_val:
-            detected_be = "cpu"
-            evidence = "cpu_only_version_py"
-        else:
-            lib_be = _inspect_torch_native_libs(sdir, torch_dist_info)
-            if lib_be in ("rocm", "cuda"):
-                detected_be = lib_be
-                evidence = f"{lib_be}_native_libs"
-            elif torch_dist_info is not None and version_str:
-                detected_be = "cpu"
-                evidence = "cpu_only_metadata"
-            else:
-                detected_be = "unknown"
-                evidence = "unverified_torch_metadata"
-
+    resolved_dir = _resolve_importable_torch_dir(search_dirs)
+    if resolved_dir is None:
         return {
-            "found": True,
-            "backend": detected_be,
-            "version": version_str,
-            "cuda_version": cuda_val,
-            "hip_version": hip_val,
+            "found": False,
+            "backend": "missing",
+            "version": "",
+            "cuda_version": "",
+            "hip_version": "",
             "has_directml": has_directml,
-            "evidence": evidence,
-            "source": str(sdir),
+            "evidence": "torch_not_found",
+            "source": "",
         }
 
+    sdir = resolved_dir
+    torch_dir = sdir / "torch"
+    version_py = torch_dir / "version.py"
+    init_py = torch_dir / "__init__.py"
+    torch_py = sdir / "torch.py"
+    has_version_py = version_py.is_file() and _find_reparse_ancestor(version_py) is None
+    has_init_py = init_py.is_file() and _find_reparse_ancestor(init_py) is None
+    has_torch_py = torch_py.is_file() and _find_reparse_ancestor(torch_py) is None
+
+    torch_dist_info: Path | None = None
+    dist_info_ver = ""
+    metadata_ver = ""
+    with contextlib.suppress(OSError):
+        for entry in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_dir() or _is_reparse_or_symlink(entry):
+                continue
+            m = _TORCH_DIST_INFO_RE.match(entry.name)
+            if not m:
+                continue
+            meta_file = entry / "METADATA"
+            if meta_file.is_file() and _find_reparse_ancestor(meta_file) is None:
+                raw_meta = meta_file.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                    "utf-8", errors="ignore"
+                )
+                pkg_name = ""
+                pkg_ver = ""
+                for line in raw_meta.splitlines():
+                    if not line.strip():
+                        break
+                    low = line.lower()
+                    if low.startswith("name:"):
+                        pkg_name = line.split(":", 1)[1].strip().lower()
+                    elif low.startswith("version:"):
+                        pkg_ver = line.split(":", 1)[1].strip()
+                if pkg_name and pkg_name != "torch":
+                    continue
+                torch_dist_info = entry
+                dist_info_ver = m.group(1).strip()
+                metadata_ver = pkg_ver
+                break
+            torch_dist_info = entry
+            dist_info_ver = m.group(1).strip()
+            break
+
+    version_py_ver = ""
+    cuda_declared = False
+    hip_declared = False
+    cuda_val = ""
+    hip_val = ""
+    if has_version_py:
+        with contextlib.suppress(OSError):
+            vtext = version_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                "utf-8", errors="ignore"
+            )
+            assigns = _extract_static_python_str_assignments(vtext)
+            if "__version__" in assigns and assigns["__version__"][1]:
+                version_py_ver = str(assigns["__version__"][1]).strip()
+            if "cuda" in assigns:
+                cuda_declared = True
+                raw_c = assigns["cuda"][1]
+                cuda_val = str(raw_c).strip() if raw_c else ""
+                if cuda_val.lower() == "none":
+                    cuda_val = ""
+            if "hip" in assigns:
+                hip_declared = True
+                raw_h = assigns["hip"][1]
+                hip_val = str(raw_h).strip() if raw_h else ""
+                if hip_val.lower() == "none":
+                    hip_val = ""
+
+    init_ver = ""
+    entry_py = init_py if has_init_py else (torch_py if has_torch_py else None)
+    if entry_py is not None and not (version_py_ver or cuda_val or hip_val):
+        with contextlib.suppress(OSError):
+            itext = entry_py.read_bytes()[:_TORCH_STATIC_READ_LIMIT].decode(
+                "utf-8", errors="ignore"
+            )
+            iassigns = _extract_static_python_str_assignments(itext)
+            if "__version__" in iassigns and iassigns["__version__"][1]:
+                init_ver = str(iassigns["__version__"][1]).strip()
+            if not cuda_declared and "cuda" in iassigns:
+                cuda_declared = True
+                raw_c = iassigns["cuda"][1]
+                cuda_val = str(raw_c).strip() if raw_c else ""
+                if cuda_val.lower() == "none":
+                    cuda_val = ""
+            if not hip_declared and "hip" in iassigns:
+                hip_declared = True
+                raw_h = iassigns["hip"][1]
+                hip_val = str(raw_h).strip() if raw_h else ""
+                if hip_val.lower() == "none":
+                    hip_val = ""
+
+    version_str = version_py_ver or metadata_ver or init_ver or dist_info_ver
+    ver_low = version_str.lower()
+
+    if hip_val or "+rocm" in ver_low or "+hip" in ver_low:
+        detected_be = "rocm"
+        evidence = "rocm_wheel"
+    elif cuda_val or "+cu" in ver_low:
+        detected_be = "cuda"
+        evidence = "cuda_wheel"
+    elif "+cpu" in ver_low:
+        detected_be = "cpu"
+        evidence = "cpu_only_wheel"
+    elif has_version_py and cuda_declared and hip_declared and not cuda_val and not hip_val:
+        detected_be = "cpu"
+        evidence = "cpu_only_version_py"
+    else:
+        lib_be = _inspect_torch_native_libs(sdir, torch_dist_info)
+        if lib_be in ("rocm", "cuda"):
+            detected_be = lib_be
+            evidence = f"{lib_be}_native_libs"
+        elif torch_dist_info is not None and version_str:
+            detected_be = "cpu"
+            evidence = "cpu_only_metadata"
+        else:
+            detected_be = "unknown"
+            evidence = "unverified_torch_metadata"
+
     return {
-        "found": False,
-        "backend": "missing",
-        "version": "",
-        "cuda_version": "",
-        "hip_version": "",
+        "found": True,
+        "backend": detected_be,
+        "version": version_str,
+        "cuda_version": cuda_val,
+        "hip_version": hip_val,
         "has_directml": has_directml,
-        "evidence": "torch_not_found",
-        "source": "",
+        "evidence": evidence,
+        "source": str(sdir),
     }
 
 

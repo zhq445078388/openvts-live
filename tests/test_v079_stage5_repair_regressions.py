@@ -2217,3 +2217,268 @@ def test_defect2_3_r2_chunk0_fp32_downgrade_failure_aborts_honestly(tmp_path: Pa
     assert holder.corrupted is True
     assert holder.precision == "fp16"
     assert holder.gpu_audit["precision"] == "fp16"
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 Round 3: Defect 5 orphan pydeps GPU dist-info vs CPU site-packages
+# ---------------------------------------------------------------------------
+
+
+def _write_orphan_torch_dist_info(target_dir: Path, *, kind: str) -> Path:
+    """Write ONLY an orphan ``torch-*.dist-info/METADATA`` (no ``torch/`` package)."""
+    torch_dir = target_dir / "torch"
+    if torch_dir.exists():
+        shutil.rmtree(torch_dir)
+    for old_di in list(target_dir.glob("torch-*.dist-info")):
+        shutil.rmtree(old_di)
+    ver = "2.11.0+rocm10.0.0" if kind == "rocm" else "2.6.0+cu126"
+    dist_info = target_dir / f"torch-{ver}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: torch\nVersion: {ver}\n",
+        encoding="utf-8",
+    )
+    return dist_info
+
+
+@pytest.mark.parametrize(
+    ("host_kind", "expected_gpu_be"),
+    [
+        ("amd", "rocm"),
+        ("nvidia", "cuda"),
+    ],
+    ids=["amd_rocm", "nvidia_cuda"],
+)
+def test_defect5_r3_orphan_pydeps_gpu_dist_info_never_shadows_cpu_site_packages_or_missing_torch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    expected_gpu_be: str,
+) -> None:
+    import builtins
+
+    from openvts_live import cli as cli_mod
+    from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
+
+    reports = _make_hw_reports()
+    host_rep = reports[host_kind]
+    monkeypatch.setattr(hardware, "probe_hardware", lambda *_a, **_k: dict(host_rep))
+    monkeypatch.setattr(
+        hardware,
+        "compute_hardware_fingerprint",
+        lambda _r=None: host_rep["hardware_fingerprint"],
+    )
+
+    install_root = tmp_path / f"NakaLive_r3_{host_kind}"
+    data_dir = install_root / "data"
+    rt_dir = data_dir / "tts_runtime"
+    pydeps_dir = rt_dir / "gpt_sovits_v2proplus" / "pydeps"
+    py_dir = install_root / "runtime" / "python"
+    site_packages = py_dir / "Lib" / "site-packages"
+    pydeps_dir.mkdir(parents=True, exist_ok=True)
+    site_packages.mkdir(parents=True, exist_ok=True)
+    private_py = py_dir / "python.exe"
+    private_py.write_bytes(b"MZ")
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_check_private_python",
+        lambda _ir, python_executable=None: {
+            "status": voice_env_guard.STATUS_PASS,
+            "valid": True,
+            "exists": True,
+            "state": "valid",
+            "path": str(private_py),
+            "relative_base": "install_root",
+            "relative_path": "runtime/python/python.exe",
+            "reason_zh": "",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_gpt_sovits_status",
+        lambda _rt, audio_config=None: {
+            "ready": True,
+            "weights_ready": True,
+            "code_ready": True,
+            "python_exe": str(private_py),
+            "pydeps_dir": str(pydeps_dir),
+            "reason_zh": "ok",
+        },
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_cosyvoice3_status",
+        lambda _rt: {"ready": False},
+    )
+    monkeypatch.setattr(
+        voice_env_guard,
+        "_safe_call_indextts25_status",
+        lambda _rt, audio_config=None: {"ready": False},
+    )
+    monkeypatch.setattr(
+        cli_mod,
+        "_probe_audio_and_tts",
+        lambda *_a, **_k: (
+            {"output_devices": 1, "input_devices": 1},
+            {"ready": True, "status": "ok", "gpt_sovits_ready": True, "gpt_sovits_status": "ok"},
+        ),
+    )
+
+    cfg_med = AudioConfig(
+        tts_tier="medium",
+        tts_runtime_dir=str(rt_dir),
+        tts_gpt_sovits_gpu_backend="auto",
+    )
+    cfg_low = cfg_med.model_copy(update={"tts_tier": "low"})
+    voice_env_guard.write_voice_dependency_manifest(
+        data_dir,
+        install_root=install_root,
+        audio_config=cfg_med,
+    )
+    repo = AssetRepository(base_dir=data_dir)
+
+    def _run_fast_check_no_torch_import(ac: AudioConfig) -> dict[str, Any]:
+        real_import = builtins.__import__
+
+        def _guard_import(name: str, *a: Any, **kw: Any) -> Any:
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("deep=False fast check must NEVER import torch")
+            return real_import(name, *a, **kw)
+
+        monkeypatch.setattr(builtins, "__import__", _guard_import)
+        try:
+            return voice_env_guard.check_voice_environment(
+                data_dir,
+                active_tier=ac.tts_tier,
+                install_root=install_root,
+                audio_config=ac,
+                deep=False,
+            )
+        finally:
+            monkeypatch.setattr(builtins, "__import__", real_import)
+
+    dlg_worker_med = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="medium",
+        data_root=str(data_dir),
+        audio_config=cfg_med,
+    )
+    dlg_worker_low = VoiceEngineInstallWorker(
+        runtime_dir=str(rt_dir),
+        python_exe=str(private_py),
+        cancel_event=threading.Event(),
+        tier="low",
+        data_root=str(data_dir),
+        audio_config=cfg_low,
+    )
+
+    # --- A. Orphan GPU dist-info in pydeps with NO torch package anywhere -> missing/unverified ---
+    _write_orphan_torch_dist_info(pydeps_dir, kind=expected_gpu_be)
+    _write_fake_torch_wheel(site_packages, kind="none")
+
+    fast_orphan_only = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_orphan_only["manifest"]["valid"] is True
+    assert fast_orphan_only["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_orphan_only["tiers"]["medium"]["status"] == voice_env_guard.STATUS_UNVERIFIED
+    assert fast_orphan_only["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_orphan_only["tiers"]["medium"]["detail"]["gpu_backend_status"] == "unverified"
+    assert fast_orphan_only["ready_tiers"] == ["low"]
+    assert "medium" not in fast_orphan_only["ready_tiers"]
+
+    attached_orphan_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_orphan_med["ready"] is False
+    assert attached_orphan_med["guard"]["status"] == voice_env_guard.STATUS_UNVERIFIED
+    assert attached_orphan_med["guard"]["backend"] == "cpu"
+    assert dlg_worker_low._attach_guard_summary({"ready": True})["ready"] is True
+
+    # --- B. Exact counterexample: orphan same-vendor GPU dist-info in pydeps + CPU torch in site-packages ---
+    _write_fake_torch_wheel(site_packages, kind="cpu")
+
+    fast_shadowed = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_shadowed["manifest"]["valid"] is True
+    assert fast_shadowed["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_shadowed["tiers"]["medium"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert fast_shadowed["tiers"]["medium"]["backend"] == "cpu"
+    assert fast_shadowed["tiers"]["medium"]["detail"]["gpu_backend_status"] == "cpu_only"
+    assert fast_shadowed["ready_tiers"] == ["low"]
+    assert "medium" not in fast_shadowed["ready_tiers"]
+
+    attached_shadowed_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_shadowed_med["ready"] is False
+    assert attached_shadowed_med["guard"]["status"] == voice_env_guard.STATUS_DEGRADED
+    assert attached_shadowed_med["guard"]["backend"] == "cpu"
+    assert dlg_worker_low._attach_guard_summary({"ready": True})["ready"] is True
+
+    monkeypatch.setattr(
+        voice_env_guard,
+        "probe_python_runtime",
+        lambda *_a, **_k: {
+            "ok": True,
+            "modules": {
+                "torch": "2.6.0+cpu",
+                "numpy": "1.26.4",
+                "soundfile": "0.13.1",
+                "transformers": "4.49.0",
+            },
+            "module_files": {},
+            "module_paths": {},
+            "origin_errors": {},
+            "errors": {},
+            "providers": [],
+            "torch_gpu": {
+                "available": False,
+                "backend": "cpu",
+                "cuda_available": False,
+                "hip_version": "",
+                "cuda_version": "",
+            },
+            "returncode": 0,
+            "sys_executable": str(private_py),
+        },
+    )
+    repo.save_config(AppConfig(data_dir=str(data_dir), audio=cfg_med))
+    doc_shadowed_med = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+    assert doc_shadowed_med["voice_environment"]["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert (
+        doc_shadowed_med["voice_environment"]["tiers"]["medium"]["status"]
+        == voice_env_guard.STATUS_DEGRADED
+    )
+    assert doc_shadowed_med["voice_environment"]["tiers"]["medium"]["backend"] == "cpu"
+    assert doc_shadowed_med["voice_environment"]["ready_tiers"] == ["low"]
+    assert "medium" not in doc_shadowed_med["voice_environment"]["ready_tiers"]
+    assert doc_shadowed_med["tts"]["ready"] is False
+    assert doc_shadowed_med["tts"]["effective_gate_ready"] is False
+
+    repo.save_config(AppConfig(data_dir=str(data_dir), audio=cfg_low))
+    doc_shadowed_low = cli_mod.run_doctor(skip_vts=True, data_dir=data_dir)
+    assert doc_shadowed_low["tts"]["ready"] is True
+    assert doc_shadowed_low["tts"]["effective_gate_ready"] is True
+
+    worker_cpu = probe_gpt_sovits_gpu_device(
+        requested_device="gpu",
+        requested_backend="auto",
+        torch_module=types.SimpleNamespace(
+            version=types.SimpleNamespace(hip=None, cuda=None),
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            float32="float32",
+        ),
+    )
+    assert worker_cpu["actual_backend"] == "cpu"
+    assert worker_cpu["used_cpu_fallback"] is True
+
+    # --- C. Positive control: real same-vendor GPU torch package in pydeps takes precedence ---
+    _write_fake_torch_wheel(pydeps_dir, kind=expected_gpu_be)
+    fast_real_pydeps = _run_fast_check_no_torch_import(cfg_med)
+    assert fast_real_pydeps["tiers"]["low"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_real_pydeps["tiers"]["medium"]["status"] == voice_env_guard.STATUS_PASS
+    assert fast_real_pydeps["tiers"]["medium"]["backend"] == expected_gpu_be
+    assert fast_real_pydeps["tiers"]["medium"]["detail"]["gpu_backend_status"] == "verified_static"
+    assert "low" in fast_real_pydeps["ready_tiers"]
+    assert "medium" in fast_real_pydeps["ready_tiers"]
+    attached_real_med = dlg_worker_med._attach_guard_summary({"ready": True})
+    assert attached_real_med["ready"] is True
+    assert attached_real_med["guard"]["status"] == voice_env_guard.STATUS_PASS
+    assert attached_real_med["guard"]["backend"] == expected_gpu_be
