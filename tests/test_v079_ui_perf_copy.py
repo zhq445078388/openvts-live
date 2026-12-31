@@ -166,7 +166,9 @@ def test_ui_readiness_never_probes_retired_moss_nano(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _app()
-    from openvts_live.storage import gpt_sovits_assets, moss_nano_assets
+    import sys
+
+    from openvts_live.storage import gpt_sovits_assets
     from openvts_live.storage.repository import AssetRepository
     from openvts_live.ui.voice_readiness import get_ui_voice_model_readiness
     from openvts_live.ui.widgets.running_view import RunningViewWidget
@@ -179,12 +181,6 @@ def test_ui_readiness_never_probes_retired_moss_nano(
     (stt_dir / "model.int8.onnx").write_bytes(b"m")
     (stt_dir / "tokens.txt").write_text("t", encoding="utf-8")
     (stt_dir / "silero_vad.onnx").write_bytes(b"v")
-    moss_called: list[str] = []
-    monkeypatch.setattr(
-        moss_nano_assets,
-        "moss_nano_runtime_status",
-        lambda *_a, **_k: (moss_called.append("moss"), {"ready": True})[1],
-    )
     monkeypatch.setattr(
         gpt_sovits_assets,
         "gpt_sovits_runtime_status",
@@ -194,7 +190,7 @@ def test_ui_readiness_never_probes_retired_moss_nano(
     assert readiness["tts_ready"] is True
     assert readiness["stt_all_ready"] is True
     assert readiness["all_ready"] is True
-    assert moss_called == []
+    assert "openvts_live.storage.moss_nano_assets" not in sys.modules
 
     repo = AssetRepository(base_dir=tmp_path / "data")
     cfg = repo.load_config()
@@ -214,7 +210,7 @@ def test_ui_readiness_never_probes_retired_moss_nano(
     finally:
         rv.close()
         rv.deleteLater()
-    assert moss_called == []
+    assert "openvts_live.storage.moss_nano_assets" not in sys.modules
 
 
 def test_preflight_worker_cancels_early_and_stop_is_nonblocking(

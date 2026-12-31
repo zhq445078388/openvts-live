@@ -14,9 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import json
-import os
-import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -34,7 +31,6 @@ from openvts_live.tts.reference_import import (
     _LAST_TRANSCODE_REPORT,
     decode_pyav_audio_to_samples,
     is_valid_transcoded_wav,
-    transcode_audio_to_wav,
     transcode_audio_to_wav_with_report,
 )
 from openvts_live.tts.segmenter import split_text_for_tts
@@ -51,7 +47,6 @@ NOT_READY_MESSAGE = (
 )
 
 _GLOBAL_ENGINE_LOCK = threading.RLock()
-_AUTO_INJECTED_HF_ENDPOINT: str | None = None
 
 
 def _normalize_language(language: str | None) -> str:
@@ -60,78 +55,6 @@ def _normalize_language(language: str | None) -> str:
 
 def clear_melo_bert_device_caches() -> None:
     """No-op compatibility stub (MeloTTS has been removed)."""
-
-
-def _configure_voicelab_env(runtime_dir: str | Path) -> dict[str, Path]:
-    """Pure-Python runtime cache/env helper (never imports removed vendor/voice-mixer)."""
-    global _AUTO_INJECTED_HF_ENDPOINT
-    rt = Path(runtime_dir).expanduser().resolve()
-    dirs: dict[str, Path] = {
-        "runtime_dir": rt,
-        "checkpoints": rt / "checkpoints",
-        "voices": rt / "voices",
-        "synthetic": rt / "synthetic",
-        "cache": rt / "cache",
-        "hf_home": rt / "cache" / "huggingface",
-        "nltk_data": rt / "nltk_data",
-    }
-    for path in dirs.values():
-        path.mkdir(parents=True, exist_ok=True)
-
-    os.environ["VOICELAB_CHECKPOINTS_DIR"] = str(dirs["checkpoints"])
-    os.environ["VOICELAB_VOICES_DIR"] = str(dirs["voices"])
-    os.environ["VOICELAB_SYNTHETIC_DIR"] = str(dirs["synthetic"])
-    os.environ["VOICELAB_CACHE_DIR"] = str(dirs["cache"])
-    os.environ["HF_HOME"] = str(dirs["hf_home"])
-    os.environ["HF_HUB_DISABLE_XET"] = "1"
-    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
-    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
-    os.environ["NLTK_DATA"] = str(dirs["nltk_data"])
-    os.environ["NLTK_ALLOW_PROXIED_URLOPEN"] = "1"
-
-    nltk_mod = sys.modules.get("nltk")
-    if nltk_mod is not None:
-        nltk_data_obj = getattr(nltk_mod, "data", None)
-        if nltk_data_obj is not None and hasattr(nltk_data_obj, "path"):
-            nltk_data_obj.path = [str(dirs["nltk_data"])]
-
-    stamp_path = rt / READY_STAMP_FILENAME
-    stamp_endpoint = ""
-    if stamp_path.is_file():
-        with contextlib.suppress(Exception):
-            payload = json.loads(stamp_path.read_text(encoding="utf-8-sig"))
-            if isinstance(payload, dict):
-                stamp_endpoint = str(payload.get("hf_endpoint") or "").strip().rstrip("/")
-
-    if stamp_endpoint:
-        current_ep = str(os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-        if not current_ep or (_AUTO_INJECTED_HF_ENDPOINT and current_ep == _AUTO_INJECTED_HF_ENDPOINT):
-            os.environ["HF_ENDPOINT"] = stamp_endpoint
-            _AUTO_INJECTED_HF_ENDPOINT = stamp_endpoint
-            for mod_name in ("huggingface_hub.constants", "huggingface_hub.file_download"):
-                mod = sys.modules.get(mod_name)
-                if mod is not None:
-                    setattr(mod, "ENDPOINT", stamp_endpoint)
-                    setattr(
-                        mod,
-                        "HUGGINGFACE_CO_URL_TEMPLATE",
-                        f"{stamp_endpoint}/{{repo_id}}/resolve/{{revision}}/{{filename}}",
-                    )
-            hf_api_mod = sys.modules.get("huggingface_hub.hf_api")
-            if hf_api_mod is not None:
-                setattr(hf_api_mod, "ENDPOINT", stamp_endpoint)
-                api_obj = getattr(hf_api_mod, "api", None)
-                if api_obj is not None and hasattr(api_obj, "endpoint"):
-                    api_obj.endpoint = stamp_endpoint
-            tf_hub_mod = sys.modules.get("transformers.utils.hub")
-            if tf_hub_mod is not None:
-                setattr(tf_hub_mod, "HUGGINGFACE_CO_RESOLVE_ENDPOINT", stamp_endpoint)
-                setattr(
-                    tf_hub_mod,
-                    "HUGGINGFACE_CO_PREFIX",
-                    f"{stamp_endpoint}/{{model_id}}/resolve/{{revision}}/{{filename}}",
-                )
-    return dirs
 
 
 def refresh_voicelab_import_paths(runtime_dir: str | Path | None = None) -> None:
@@ -308,10 +231,8 @@ __all__ = [
     "OpenVoiceMixerTTSEngine",
     "READY_STAMP_FILENAME",
     "SUPPORTED_LANGUAGES",
-    "_AUTO_INJECTED_HF_ENDPOINT",
     "_GLOBAL_ENGINE_LOCK",
     "_LAST_TRANSCODE_REPORT",
-    "_configure_voicelab_env",
     "_normalize_language",
     "clear_melo_bert_device_caches",
     "has_voicelab_python_deps",

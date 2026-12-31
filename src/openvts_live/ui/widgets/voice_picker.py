@@ -1,4 +1,4 @@
-"""Reusable Voice Library picker, multi-track Voice Mixer, and MeloTTS selector dialogs."""
+"""Reusable Voice Library picker and multi-track Voice Mixer dialogs."""
 
 from __future__ import annotations
 
@@ -347,7 +347,7 @@ def _build_preview_engine_cache_key(
             getattr(audio_config, "tts_indextts25_seed", None),
             getattr(audio_config, "tts_cosyvoice_fp16", None),
             str(getattr(audio_config, "tts_cosyvoice3_backend", "vulkan") or "vulkan"),
-            int(getattr(audio_config, "tts_cosyvoice3_chunk_tokens", 50) or 0),
+            int(getattr(audio_config, "tts_cosyvoice3_chunk_tokens", 20) or 0),
             str(getattr(audio_config, "tts_gpt_sovits_model_dir", "") or ""),
             str(getattr(audio_config, "tts_gpt_sovits_offline_dir", "") or ""),
             str(getattr(audio_config, "tts_gpt_sovits_code_dir", "") or ""),
@@ -554,24 +554,6 @@ def drain_active_preview_workers(timeout_ms: int = 3000) -> int:
         except RuntimeError:
             _ACTIVE_PREVIEW_WORKERS.discard(worker)
     return remaining
-
-
-def _has_cached_melotts_chinese(runtime_dir: str | Path | None) -> bool:
-    """Best-effort check for cached MeloTTS-Chinese weights in ``hf_cache``."""
-    if not runtime_dir:
-        return False
-    hub_dir = Path(runtime_dir) / "hf_cache" / "hub"
-    if not hub_dir.is_dir():
-        return False
-    for entry in hub_dir.iterdir():
-        if not entry.is_dir():
-            continue
-        low = entry.name.lower()
-        if "melotts" in low and "chinese" in low:
-            snaps = entry / "snapshots"
-            if snaps.is_dir() and any(snaps.iterdir()):
-                return True
-    return False
 
 
 class _VoicePreviewProgressDialog(QDialog):

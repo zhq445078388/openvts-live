@@ -108,12 +108,6 @@ def _patch_all_tier_statuses(
         "python_exe": "",
         "reason_zh": "GPT-SoVITS v2ProPlus missing",
     }
-    default_moss = {
-        "ready": False,
-        "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        "reason_zh": "MOSS missing",
-    }
-    default_vl = {"ready": False, "summary_zh": "OpenVoice missing"}
     default_c3 = {
         "ready": False,
         "runtime_ready": False,
@@ -136,16 +130,6 @@ def _patch_all_tier_statuses(
         lambda runtime_dir, audio_config=None: dict(
             gpt_sovits if gpt_sovits is not None else default_gsv
         ),
-    )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda runtime_dir, audio_config=None: dict(moss if moss is not None else default_moss),
-    )
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_voicelab_status",
-        lambda runtime_dir: dict(voicelab if voicelab is not None else default_vl),
     )
     monkeypatch.setattr(
         veg,

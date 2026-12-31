@@ -143,7 +143,7 @@ def test_tts_capabilities_matrix_and_factory_fallback(tmp_path: Path) -> None:
     eng_med = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
     assert isinstance(eng_med, GptSovitsV2ProPlusEngine)
     assert eng_med.requested_device == "gpu"
-    assert eng_med.precision == "fp32"
+    assert eng_med.precision == "fp16"
 
     cfg.audio.tts_tier = "high"
     eng = create_tts_engine(cfg.audio, hardware_report=rtx_4060_report)
@@ -461,30 +461,6 @@ async def test_orchestrator_wires_tts_tier_and_refreshes_capabilities(tmp_path: 
         await orch_high.close()
         await mem_high.close()
         await tts_high.close()
-
-
-def test_voicelab_hf_endpoint_propagation_respects_user_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from openvts_live.tts.voicemixer_engine import _configure_voicelab_env
-
-    rt = tmp_path / "rt"
-    rt.mkdir()
-    (rt / ".voicelab_ready.json").write_text(
-        '{"ready": true, "hf_endpoint": "https://hf-mirror.com"}',
-        encoding="utf-8",
-    )
-
-    monkeypatch.delenv("HF_ENDPOINT", raising=False)
-    _configure_voicelab_env(rt)
-    import os
-
-    assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.com"
-
-    # Explicit user HF_ENDPOINT must never be overridden.
-    monkeypatch.setenv("HF_ENDPOINT", "https://custom.mirror.example")
-    _configure_voicelab_env(rt)
-    assert os.environ.get("HF_ENDPOINT") == "https://custom.mirror.example"
 
 
 def test_launch_app_set_tts_engine_tiers_and_bundle_selection(

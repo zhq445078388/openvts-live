@@ -110,7 +110,7 @@ INSTANCE_LOCK_REL = Path("runtime") / "instance.json"
 INSTANCE_MARKER = "openvts-live"
 LOG_DISPLAY_PATH = r"data\logs\launch.log"
 
-RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku", "moss-nano")
+RUNTIME_EXTRAS: tuple[str, ...] = ("desktop", "audio", "danmaku")
 EDITABLE_SPEC = ".[" + ",".join(RUNTIME_EXTRAS) + "]"
 REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "openvts_live",
@@ -128,8 +128,6 @@ REQUIRED_RUNTIME_MODULES: tuple[str, ...] = (
     "sherpa_onnx",
     "soundfile",
     "aiohttp",
-    "onnxruntime",
-    "sentencepiece",
     "openvts_live.mcp_server.server",
     "openvts_live.cli",
 )
@@ -4618,11 +4616,9 @@ def _run_check_mode(data_dir: Path) -> int:
             RUNTIME_EXTRAS,
             module_checker=lambda _mods: missing,
         )
-        incompatible = (
-            incompatible_runtime_dependencies(REQUIRED_RUNTIME_MODULES)
-            if needed
-            else []
-        )
+        incompatible = incompatible_runtime_dependencies(REQUIRED_RUNTIME_MODULES)
+        if incompatible:
+            needed = True
     except Exception as exc:
         payload = {
             "status": "error",

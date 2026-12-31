@@ -15,6 +15,7 @@ paired with GGML ``b12359`` DLLs. Strictly isolated in its own subprocess so:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import os
@@ -377,11 +378,8 @@ def main(argv: list[str] | None = None) -> int:
                         # Trigger cooperative stop from a separate thread so we never deadlock reader_loop
                         # if cosyvoice_request_stop waits for the active worker.
                         def _stop_async() -> None:
-                            with ctx_stop_lock:
-                                try:
-                                    lib.cosyvoice_request_stop(ctx)
-                                except Exception:
-                                    pass
+                            with ctx_stop_lock, contextlib.suppress(Exception):
+                                lib.cosyvoice_request_stop(ctx)
 
                         threading.Thread(target=_stop_async, daemon=True).start()
                 write_ipc_frame(
@@ -542,7 +540,13 @@ def main(argv: list[str] | None = None) -> int:
                 text_b = text.encode("utf-8")
 
                 @AUDIO_CALLBACK
-                def on_audio(data_ptr: Any, n_samples: int, _ud: int | None) -> bool:
+                def on_audio(
+                    data_ptr: Any,
+                    n_samples: int,
+                    _ud: int | None,
+                    _req_id: str = req_id,
+                    _t_start: float = t_start,
+                ) -> bool:
                     nonlocal first_chunk_s, total_audio_s, chunks_emitted, cancelled
                     if active_cancel_flag.is_set() or stop_ev.is_set():
                         cancelled = True
@@ -554,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                     arr = np.ascontiguousarray(arr, dtype="<f4")
                     now = time.monotonic()
                     if first_chunk_s is None:
-                        first_chunk_s = now - t_start
+                        first_chunk_s = now - _t_start
                     seg_dur = float(arr.size) / float(sample_rate)
                     total_audio_s += seg_dur
                     idx = chunks_emitted
@@ -564,13 +568,13 @@ def main(argv: list[str] | None = None) -> int:
                         out_lock,
                         {
                             "type": "chunk",
-                            "req_id": req_id,
+                            "req_id": _req_id,
                             "chunk_idx": idx,
                             "sample_rate": sample_rate,
                             "channels": 1,
                             "frames": int(arr.size),
                             "audio_s": round(seg_dur, 4),
-                            "since_req_start_s": round(now - t_start, 4),
+                            "since_req_start_s": round(now - _t_start, 4),
                         },
                         arr.tobytes(),
                     )
@@ -647,10 +651,8 @@ def main(argv: list[str] | None = None) -> int:
         prompt_cache.clear()
         lib.cosyvoice_frontend_free(frontend)
         lib.cosyvoice_free(ctx)
-        try:
+        with contextlib.suppress(Exception):
             write_ipc_frame(out_stream, out_lock, {"type": "bye"})
-        except Exception:
-            pass
     return 0
 
 

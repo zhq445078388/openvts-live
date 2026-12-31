@@ -10,6 +10,7 @@ native crashes/aborts never bring down the host application.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -372,10 +373,8 @@ class NativePipeClient:
         cur = threading.current_thread()
         for th in (getattr(self, "_stdout_thread", None), getattr(self, "_stderr_thread", None)):
             if th is not None and th is not cur and th.is_alive():
-                try:
+                with contextlib.suppress(Exception):
                     th.join(timeout=0.5)
-                except Exception:
-                    pass
 
     def close(self, *, graceful_timeout_sec: float = 5.0) -> None:
         if self._closed:
@@ -392,17 +391,13 @@ class NativePipeClient:
         finally:
             for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
                 if stream is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         stream.close()
-                    except Exception:
-                        pass
             self._frame_q.put(("eof", None))
             self._join_reader_threads()
             if self._log_fp is not None:
-                try:
+                with contextlib.suppress(Exception):
                     self._log_fp.close()
-                except Exception:
-                    pass
                 self._log_fp = None
 
     def kill(self) -> None:
@@ -410,17 +405,13 @@ class NativePipeClient:
         terminate_process_tree(self.proc, timeout_sec=3.0)
         for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             if stream is not None:
-                try:
+                with contextlib.suppress(Exception):
                     stream.close()
-                except Exception:
-                    pass
         self._frame_q.put(("eof", None))
         self._join_reader_threads()
         if self._log_fp is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._log_fp.close()
-            except Exception:
-                pass
             self._log_fp = None
 
 

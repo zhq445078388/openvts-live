@@ -15,6 +15,7 @@ Cancellation contract (ABI 0.8.0 ``audiocpp.h``):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import os
 import queue
@@ -682,10 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         lib.audiocpp_model_free(model)
         lib.audiocpp_registry_free(reg)
         lib.audiocpp_log_set(_LOG_CB(0), None)
-        try:
+        with contextlib.suppress(Exception):
             write_ipc_frame(out_stream, out_lock, {"type": "bye"})
-        except Exception:
-            pass
     return 0
 
 

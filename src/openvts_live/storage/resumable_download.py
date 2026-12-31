@@ -638,6 +638,9 @@ def download_file_resumable(
                             try:
                                 with part_path.open(mode) as out_f:
                                     for chunk in resp.iter_bytes(_DEFAULT_READ_SIZE):
+                                        if chunk:
+                                            out_f.write(chunk)
+                                            received += len(chunk)
                                         if cancel_event is not None and cancel_event.is_set():
                                             out_f.flush()
                                             _write_resume_state(
@@ -653,8 +656,6 @@ def download_file_resumable(
                                             raise ResumableDownloadCancelled()
                                         if not chunk:
                                             continue
-                                        out_f.write(chunk)
-                                        received += len(chunk)
                                         now = time.monotonic()
                                         if (
                                             received - last_state_flush >= _STATE_FLUSH_BYTES

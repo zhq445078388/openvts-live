@@ -230,6 +230,7 @@ def test_cpu_only_tiers_zipvoice_cpu_and_kokoro_lite() -> None:
 
 
 def test_non_windows_safe_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    hw.clear_hardware_probe_cache()
     monkeypatch.setattr(hw, "enumerate_dxgi_adapters", lambda: [])
     monkeypatch.setattr(hw, "enumerate_registry_gpu_adapters", lambda: [])
     monkeypatch.setattr(hw, "detect_cpu_cores", lambda: 4)

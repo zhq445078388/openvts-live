@@ -847,7 +847,7 @@ class VoiceWizardDialog(VoiceMiniWizardDialog):
             return base_error
         if step == 1:
             name = self.name_edit.text().strip().lower()
-            for existing in self.repo.list_voice_packs():
+            for existing in self.repo.list_voice_pack_summaries():
                 if existing.name.strip().lower() == name:
                     return f"已存在同名声音「{existing.name}」，请换一个名字避免混淆。"
         return None
@@ -1024,7 +1024,7 @@ class VoiceEditDialog(VoiceMixerDialog):
                 parent=self,
             )
             return
-        for existing in self.repo.list_voice_packs():
+        for existing in self.repo.list_voice_pack_summaries():
             if existing.id != self.pack.id and existing.name.strip().lower() == name.lower():
                 InfoBar.warning(
                     title="名称重复",
@@ -1815,7 +1815,7 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
         self.voice_combo = QComboBox(card)
         voices = [
             (item.id, f"{item.name}（内置）" if item.is_builtin else item.name)
-            for item in self.repo.list_voice_packs()
+            for item in self.repo.list_voice_pack_summaries()
         ]
         _select_or_add(self.voice_combo, voices, preset.voice_pack_id)
         layout.addWidget(self.voice_combo)
@@ -2154,7 +2154,7 @@ class PresetEditDialog(_DiscardGuardMixin, QDialog):
         _select_or_add(self.persona_combo, personas, preset.persona_id)
         voices = [
             (item.id, f"{item.name}（内置）" if item.is_builtin else item.name)
-            for item in self.repo.list_voice_packs()
+            for item in self.repo.list_voice_pack_summaries()
         ]
         _select_or_add(self.voice_combo, voices, preset.voice_pack_id)
         vaults = [(item.id, item.filename) for item in self.repo.list_long_term_vaults()]

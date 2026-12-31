@@ -16,10 +16,6 @@ from openvts_live.tts.capabilities import (
     format_tts_prompt_guidance,
     get_tts_capabilities,
 )
-from openvts_live.tts.cosyvoice_engine import (
-    CosyVoiceTTSEngine,
-    _strip_cosyvoice_special_tokens,
-)
 from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 from openvts_live.tts.rich_text import (
@@ -30,7 +26,6 @@ from openvts_live.tts.rich_text import (
     synthesize_rich_text_async,
 )
 from openvts_live.tts.service import TTSService
-from openvts_live.tts.voicemixer_engine import OpenVoiceMixerTTSEngine
 
 
 class _RecordingSynth:
@@ -247,58 +242,6 @@ def test_real_engine_native_paralinguistic_declarations_and_fallback_strip(
         assert gsv.native_paralinguistic_token_for(cue) is None
         assert idx.native_paralinguistic_token_for(cue) is None
 
-    cosy = CosyVoiceTTSEngine(runtime_dir=tmp_path / "cosy", language="ZH")
-    # Not ready -> must report None (fallback mode).
-    monkeypatch.setattr(cosy, "is_real_model_ready", lambda: False)
-    assert cosy.native_paralinguistic_token_for("laugh") is None
-    assert cosy.native_paralinguistic_token_for("inhale") is None
-
-    # Ready ZH -> exposes upstream-verified [laughter] and [breath], not unverified sigh/hum.
-    monkeypatch.setattr(cosy, "is_real_model_ready", lambda: True)
-    assert cosy.native_paralinguistic_token_for("laugh") == "[laughter]"
-    assert cosy.native_paralinguistic_token_for("chuckle") == "[laughter]"
-    assert cosy.native_paralinguistic_token_for("inhale") == "[breath]"
-    assert cosy.native_paralinguistic_token_for("sigh") is None
-    assert cosy.native_paralinguistic_token_for("hum") is None
-
-    # JP / closed -> must report None.
-    cosy_jp = CosyVoiceTTSEngine(runtime_dir=tmp_path / "cosy", language="JP")
-    monkeypatch.setattr(cosy_jp, "is_real_model_ready", lambda: True)
-    assert cosy_jp.native_paralinguistic_token_for("laugh") is None
-
-    # Runtime fallback sanitizer strips native CosyVoice2 tokens before forwarding to OpenVoice.
-    assert (
-        _strip_cosyvoice_special_tokens("你好[laughter]今天[breath]开心<laughter>吧</laughter>")
-        == "你好今天开心吧"
-    )
-
-    seen_fb_text: list[str] = []
-
-    class _FakeFallback:
-        def synthesize(self, text: str, **kwargs: Any) -> SynthesizedAudio:
-            _ = kwargs
-            seen_fb_text.append(text)
-            return SynthesizedAudio(
-                samples=np.zeros(2205, dtype=np.float32),
-                sample_rate=22050,
-                duration_sec=0.1,
-                voice_id="fb",
-                text=text,
-                engine_name="openvoice-v2-melo",
-            )
-
-    monkeypatch.setattr(cosy, "_get_fallback_engine", lambda language=None: _FakeFallback())
-    cosy._fallback_synthesize(
-        "你好[laughter]呀[breath]",
-        voice_profile=None,
-        voice_id=None,
-        speed=1.0,
-        pitch_shift=0.0,
-        emotion=None,
-        reason="test fallback",
-    )
-    assert seen_fb_text == ["你好呀"]
-
 
 @pytest.mark.asyncio
 async def test_tts_service_subtitles_and_capabilities_descriptions() -> None:
@@ -363,43 +306,6 @@ async def test_dev5_prefix_native_token_does_not_cross_explicit_pause() -> None:
     )
     # Explicit 0.5s pause + 0.25s speech clip preserved.
     assert res.duration_sec == pytest.approx(0.75, abs=0.05)
-
-
-def test_dev5_cosyvoice_fallback_pure_special_token_returns_empty_no_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """verify/4 #1: pure '[laughter]' / '[laughter][breath]' fallback must not call OpenVoice."""
-    cosy = CosyVoiceTTSEngine(runtime_dir=tmp_path / "cosy", language="ZH")
-    called: list[str] = []
-
-    class _FakeFallback:
-        def synthesize(self, text: str, **kwargs: Any) -> SynthesizedAudio:
-            _ = kwargs
-            called.append(text)
-            return SynthesizedAudio(
-                samples=np.zeros(100, dtype=np.float32),
-                sample_rate=22050,
-                duration_sec=0.01,
-                voice_id="fb",
-                text=text,
-                engine_name="openvoice-v2-melo",
-            )
-
-    monkeypatch.setattr(cosy, "_get_fallback_engine", lambda language=None: _FakeFallback())
-    for raw in ("[laughter]", "[laughter][breath] ", "<laughter></laughter>"):
-        res = cosy._fallback_synthesize(
-            raw,
-            voice_profile=None,
-            voice_id="v1",
-            speed=1.0,
-            pitch_shift=0.0,
-            emotion=None,
-            reason="test pure token fallback",
-        )
-        assert res.samples.size == 0
-        assert res.duration_sec == 0.0
-        assert res.text == ""
-    assert called == []
 
 
 def test_dev5_single_segment_preview_strips_tags_across_tiers() -> None:

@@ -6,7 +6,7 @@ import io
 import threading
 from pathlib import Path
 
-from openvts_live.storage import cosyvoice3_assets, indextts25_assets, moss_nano_assets
+from openvts_live.storage import cosyvoice3_assets, indextts25_assets
 from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
 from openvts_live.tts.native_ipc import (
     float32_pcm_from_bytes,
@@ -38,22 +38,6 @@ def test_is_valid_speakable_text_guards_empty_and_punct() -> None:
     assert not is_valid_speakable_text(None)
     assert is_valid_speakable_text("等会儿")
     assert is_valid_speakable_text("Hello 123")
-
-
-def test_select_best_directml_adapter_skips_igpu_and_software() -> None:
-    adapters = [
-        {"dxgi_device_id": 0, "description": "Intel(R) Graphics", "vendor_id": "0x8086", "dedicated_vram_mib": 128.0, "is_software": False},
-        {"dxgi_device_id": 1, "description": "AMD Radeon AI PRO R9700", "vendor_id": "0x1002", "dedicated_vram_mib": 32476.7, "is_software": False},
-        {"dxgi_device_id": 2, "description": "Microsoft Basic Render Driver", "vendor_id": "0x1414", "dedicated_vram_mib": 0.0, "is_software": True},
-    ]
-    best = moss_nano_assets.select_best_directml_adapter(adapters)
-    assert best is not None
-    assert best["dxgi_device_id"] == 1
-    assert "R9700" in best["description"]
-
-    # Returns None when only integrated / software adapters exist.
-    only_igpu = [adapters[0], adapters[2]]
-    assert moss_nano_assets.select_best_directml_adapter(only_igpu) is None
 
 
 def test_cv3_and_index_assets_do_not_require_http_servers() -> None:

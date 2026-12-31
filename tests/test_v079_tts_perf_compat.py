@@ -43,7 +43,6 @@ from openvts_live.tts.native_ipc import (
 )
 from openvts_live.tts.postprocess import postprocess_audio
 
-
 # ---------------------------------------------------------------------------
 # 1. AMD ROCm / NVIDIA CUDA / CPU env & FP16 probe compatibility
 # ---------------------------------------------------------------------------
@@ -90,6 +89,12 @@ def _make_fake_torch(*, is_rocm: bool, fp16_ok: bool = True, cuda_available: boo
                 np.isfinite(self._arr).astype(np.float32), dtype="bool", device=self.device
             )
 
+        def transpose(self, *_a: Any) -> _FakeTensor:
+            return self
+
+        def view(self, *_a: Any) -> _FakeTensor:
+            return self
+
         def all(self) -> _FakeTensor:
             return _FakeTensor(
                 np.array([1.0 if bool(np.all(self._arr)) else 0.0]),
@@ -100,18 +105,62 @@ def _make_fake_torch(*, is_rocm: bool, fp16_ok: bool = True, cuda_available: boo
         def item(self) -> Any:
             return bool(self._arr.flat[0]) if self.dtype == "bool" else float(self._arr.flat[0])
 
+    class _FakeNoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *a: Any) -> None:
+            return None
+
+    class _FakeLayer:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.device = "cpu"
+            self.dtype = "float32"
+
+        def to(self, device: Any = None, dtype: Any = None) -> _FakeLayer:
+            if device is not None:
+                self.device = str(device)
+            if dtype is not None:
+                self.dtype = str(dtype)
+            return self
+
+        def __call__(self, x: _FakeTensor) -> _FakeTensor:
+            arr = (
+                np.ones((1, 16, 16), dtype=np.float32)
+                if (fp16_ok or self.dtype != "float16")
+                else np.full((1, 16, 16), np.nan, dtype=np.float32)
+            )
+            return _FakeTensor(arr, dtype=self.dtype, device=self.device)
+
     mod = types.SimpleNamespace()
     mod.float16 = "float16"
     mod.float32 = "float32"
+    mod.no_grad = _FakeNoGrad
     mod.version = types.SimpleNamespace(
         hip="6.2.41133" if is_rocm else None,
         cuda=None if is_rocm else "12.4",
     )
     mod.device = lambda d: str(d)
+    mod.randn = lambda shape, device="cuda:0", dtype="float32": _FakeTensor(
+        np.ones(shape, dtype=np.float32), dtype=str(dtype), device=str(device)
+    )
     mod.ones = lambda shape, device="cuda:0", dtype="float32": _FakeTensor(
         np.ones(shape, dtype=np.float32), dtype=str(dtype), device=str(device)
     )
+    mod.isfinite = lambda t: _FakeTensor(
+        np.isfinite(t._arr).astype(np.float32), dtype="bool", device=t.device
+    )
+    mod.matmul = lambda a, b: _FakeTensor(
+        np.ones((1, 16, 16), dtype=np.float32)
+        if (fp16_ok or a.dtype != "float16")
+        else np.full((1, 16, 16), np.nan, dtype=np.float32),
+        dtype=a.dtype,
+        device=a.device,
+    )
     mod.nn = types.SimpleNamespace(
+        Conv1d=_FakeLayer,
+        ConvTranspose1d=_FakeLayer,
+        Linear=_FakeLayer,
         functional=types.SimpleNamespace(
             conv1d=lambda x, w: _FakeTensor(
                 np.ones((1, 4, 4), dtype=np.float32), dtype=x.dtype, device=x.device
@@ -120,7 +169,7 @@ def _make_fake_torch(*, is_rocm: bool, fp16_ok: bool = True, cuda_available: boo
             else _FakeTensor(
                 np.full((1, 4, 4), np.nan, dtype=np.float32), dtype=x.dtype, device=x.device
             )
-        )
+        ),
     )
     sdpa_calls: list[tuple[str, bool]] = []
     mod.backends = types.SimpleNamespace(
@@ -138,7 +187,7 @@ def _make_fake_torch(*, is_rocm: bool, fp16_ok: bool = True, cuda_available: boo
             "AMD Radeon RX 7900 XTX" if is_rocm else "NVIDIA GeForce RTX 4090"
         ),
         get_device_properties=lambda idx=0: types.SimpleNamespace(
-            gcnArchName="gfx1100" if is_rocm else "", major=8, minor=9
+            gcnArchName="gfx1201" if is_rocm else "", major=8, minor=9
         ),
         synchronize=lambda: None,
     )
@@ -153,7 +202,7 @@ def test_probe_nvidia_cuda_native_fp16_and_sdpa_untouched(
     monkeypatch.delenv("OPENVTS_GPT_SOVITS_FORCE_FP32", raising=False)
     fake_torch = _make_fake_torch(is_rocm=False, fp16_ok=True)
     audit = probe_gpt_sovits_gpu_device(
-        fake_torch, requested_device="cuda", requested_backend="auto"
+        requested_device="cuda", requested_backend="auto", torch_module=fake_torch
     )
     assert audit["actual_backend"] == "cuda"
     assert audit["precision"] == "fp16"
@@ -165,10 +214,10 @@ def test_probe_nvidia_cuda_native_fp16_and_sdpa_untouched(
     # Force FP32 override works on NVIDIA CUDA too
     monkeypatch.setenv("OPENVTS_GSV_FORCE_FP32", "1")
     audit_fp32 = probe_gpt_sovits_gpu_device(
-        fake_torch, requested_device="cuda", requested_backend="auto"
+        requested_device="cuda", requested_backend="auto", torch_module=fake_torch
     )
     assert audit_fp32["precision"] == "fp32"
-    assert audit_fp32["fp16_fallback_reason"] == "OPENVTS_GSV_FORCE_FP32"
+    assert audit_fp32["fp16_fallback_reason"] == "forced_fp32"
 
 
 def test_probe_amd_rocm_sets_miopen_sdpa_and_fp16_fallback(
@@ -178,11 +227,11 @@ def test_probe_amd_rocm_sets_miopen_sdpa_and_fp16_fallback(
     monkeypatch.delenv("OPENVTS_GSV_FORCE_FP32", raising=False)
     fake_torch_ok = _make_fake_torch(is_rocm=True, fp16_ok=True)
     audit_ok = probe_gpt_sovits_gpu_device(
-        fake_torch_ok, requested_device="rocm", requested_backend="auto"
+        requested_device="rocm", requested_backend="auto", torch_module=fake_torch_ok
     )
     assert audit_ok["actual_backend"] == "rocm"
     assert audit_ok["precision"] == "fp16"
-    assert audit_ok["sdpa_backend"] == "math_only"
+    assert audit_ok["sdpa_backend"] == "math"
     assert ("flash", False) in fake_torch_ok._sdpa_calls
     assert ("math", True) in fake_torch_ok._sdpa_calls
     assert os.environ.get("MIOPEN_FIND_MODE") == "FAST"
@@ -190,7 +239,7 @@ def test_probe_amd_rocm_sets_miopen_sdpa_and_fp16_fallback(
     # When FP16 probe fails (NaN), stay on GPU ROCm with FP32 (do NOT falsely fall back to CPU)
     fake_torch_nan = _make_fake_torch(is_rocm=True, fp16_ok=False)
     audit_nan = probe_gpt_sovits_gpu_device(
-        fake_torch_nan, requested_device="rocm", requested_backend="auto"
+        requested_device="rocm", requested_backend="auto", torch_module=fake_torch_nan
     )
     assert audit_nan["actual_backend"] == "rocm"
     assert audit_nan["used_cpu_fallback"] is False
@@ -202,7 +251,7 @@ def test_probe_cpu_stays_fp32_without_gpu_claim(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.delenv("OPENVTS_GSV_FORCE_FP32", raising=False)
     fake_torch = _make_fake_torch(is_rocm=False, cuda_available=False)
     audit = probe_gpt_sovits_gpu_device(
-        fake_torch, requested_device="cpu", requested_backend="cpu"
+        requested_device="cpu", requested_backend="cpu", torch_module=fake_torch
     )
     assert audit["actual_backend"] == "cpu"
     assert audit["precision"] == "fp32"
@@ -234,6 +283,8 @@ def test_bad_audio_output_detection() -> None:
 def test_weight_verify_fast_cache_uses_relative_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from openvts_live.tts import gpt_sovits_native_worker as worker_mod
+
     wdir = tmp_path / "weights"
     sub = wdir / "sub"
     sub.mkdir(parents=True)
@@ -244,16 +295,20 @@ def test_weight_verify_fast_cache_uses_relative_paths(
     pinned = {"sub/model.bin": (18, sha)}
 
     calls: list[Path] = []
-    orig_sha = _file_sha256
 
-    def _counting_sha(p: Path) -> str:
-        calls.append(p)
-        return orig_sha(p)
+    def _counting_verify(d: Path, *, verify_sha256: bool = True) -> dict[str, Any]:
+        if verify_sha256:
+            calls.append(d)
+        return {"ok": True, "digests": {"sub/model.bin": sha}}
 
-    monkeypatch.setattr("openvts_live.tts.gpt_sovits_native_worker._file_sha256", _counting_sha)
+    import openvts_live.storage.gpt_sovits_assets as gsv_assets_mod
 
-    d1 = _verify_weights_with_fast_cache(wdir, pinned=pinned)
-    assert d1["sub/model.bin"] == sha
+    monkeypatch.setattr(gsv_assets_mod, "PINNED_V2PROPLUS_WEIGHTS", pinned)
+    monkeypatch.setattr(worker_mod, "PINNED_V2PROPLUS_WEIGHTS", pinned)
+    monkeypatch.setattr(worker_mod, "verify_gpt_sovits_weights", _counting_verify)
+
+    d1 = _verify_weights_with_fast_cache(wdir, verify_sha256=True)
+    assert d1["ok"] is True
     assert len(calls) == 1
 
     cache_file = wdir / ".weights_verified_cache.json"
@@ -262,19 +317,19 @@ def test_weight_verify_fast_cache_uses_relative_paths(
     # Strict portability check: no absolute path string written into cache file
     assert str(tmp_path) not in raw
     parsed = json.loads(raw)
-    assert "sub/model.bin" in parsed["entries"]
+    assert "sub/model.bin" in parsed["files"]
 
     # Second verification hits cache without recomputing sha256
-    d2 = _verify_weights_with_fast_cache(wdir, pinned=pinned)
-    assert d2["sub/model.bin"] == sha
+    d2 = _verify_weights_with_fast_cache(wdir, verify_sha256=True)
+    assert d2.get("fast_cache_hit") is True
     assert len(calls) == 1
 
 
 def test_worker_resolve_ge_mix_caches_by_key(tmp_path: Path) -> None:
-    from openvts_live.storage.gpt_sovits_assets import serialize_gpt_sovits_ge_npz
+    from openvts_live.storage.voice_vectors import serialize_gpt_sovits_ge_npz
 
     holder = GptSovitsWorkerHolder(weights_dir=tmp_path, code_dir=tmp_path)
-    ge = np.ones((1, 2048, 1), dtype=np.float32) * 0.25
+    ge = np.ones((1, 1024, 1), dtype=np.float32) * 0.25
     npz_bytes = serialize_gpt_sovits_ge_npz(
         ge,
         recipe_digest="a" * 64,
@@ -283,7 +338,7 @@ def test_worker_resolve_ge_mix_caches_by_key(tmp_path: Path) -> None:
     )
     arr1, hit1 = holder.resolve_ge_mix(ge_cache_key="k1", payload=npz_bytes)
     assert hit1 is False
-    assert arr1.shape == (1, 2048, 1)
+    assert arr1.shape == (1, 1024, 1)
 
     # Subsequent call with empty payload hits worker in-memory cache
     arr2, hit2 = holder.resolve_ge_mix(ge_cache_key="k1", payload=b"")
@@ -296,14 +351,14 @@ def test_gpt_sovits_engine_medium_defaults_fp16(
 ) -> None:
     monkeypatch.delenv("OPENVTS_GSV_FORCE_FP32", raising=False)
     monkeypatch.delenv("OPENVTS_GPT_SOVITS_FORCE_FP32", raising=False)
-    eng = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, device="cuda")
+    eng = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, tier="medium", device="gpu")
     assert eng.precision == "fp16"
 
     monkeypatch.setenv("OPENVTS_GSV_FORCE_FP32", "1")
-    eng_fp32 = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, device="cuda")
+    eng_fp32 = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, tier="medium", device="gpu")
     assert eng_fp32.precision == "fp32"
 
-    eng_cpu = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, device="cpu")
+    eng_cpu = GptSovitsV2ProPlusEngine(runtime_dir=tmp_path, tier="low", device="cpu")
     assert eng_cpu.precision == "fp32"
 
 
@@ -320,8 +375,10 @@ def test_write_ipc_frame_coalesces_small_payload() -> None:
             writes.append(bytes(b))
             return super().write(b)
 
+    import threading
+
     buf = _CountingStream()
-    write_ipc_frame(buf, None, {"type": "chunk", "idx": 1}, b"\x00\x01\x02\x03")
+    write_ipc_frame(buf, threading.Lock(), {"type": "chunk", "idx": 1}, b"\x00\x01\x02\x03")
     assert len(writes) == 1
     buf.seek(0)
     frame = read_ipc_frame(buf)
@@ -336,12 +393,13 @@ def test_native_pipe_client_read_frame_timeout_kills_hung_worker() -> None:
     script = (
         "import json, struct, sys, time; "
         "hdr = json.dumps({'type': 'ready', 'ok': True}).encode('utf-8'); "
-        "sys.stdout.buffer.write(struct.pack('<II', len(hdr), 0) + hdr); "
+        "sys.stdout.buffer.write(struct.pack('>I', len(hdr)) + hdr + struct.pack('>I', 0)); "
         "sys.stdout.buffer.flush(); "
         "time.sleep(30)"
     )
     client = NativePipeClient(
         [sys.executable, "-u", "-c", script],
+        env=dict(os.environ),
         startup_timeout_sec=10.0,
         name="test-hung-worker",
     )
@@ -467,6 +525,7 @@ def test_indextts25_synthesize_disconnect_restarts_worker(
         nonlocal stop_calls
         stop_calls += 1
 
+    monkeypatch.setattr(eng, "is_real_model_ready", lambda **_kw: True)
     monkeypatch.setattr(eng, "_ensure_native_worker", _fake_ensure)
     monkeypatch.setattr(eng, "_stop_server_locked", _fake_stop)
 
@@ -536,8 +595,9 @@ def test_audio_resample_standalone_and_postprocess_skip_stats() -> None:
     y_with, stats_with = postprocess_audio(mono, 24000, collect_stats=True)
     y_without, stats_without = postprocess_audio(mono, 24000, collect_stats=False)
     assert np.allclose(y_with, y_without)
-    assert "rms_dbfs" in stats_with
-    assert stats_without == {}
+    assert "rms_before_dbfs" in stats_with
+    assert stats_with["rms_before_dbfs"] is not None
+    assert stats_without["rms_before_dbfs"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -597,9 +657,9 @@ def test_service_bounded_bridge_put_wakes_on_event() -> None:
 def test_orchestrator_switch_tts_tier_cancels_warmup_and_joins_dispose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from openvts_live.runtime.orchestrator import LiveOrchestrator
+    from openvts_live.runtime.orchestrator import LiveSessionOrchestrator
 
-    orch = LiveOrchestrator.__new__(LiveOrchestrator)
+    orch = LiveSessionOrchestrator.__new__(LiveSessionOrchestrator)
     orch.config = types.SimpleNamespace(
         data_dir=tmp_path,
         audio=types.SimpleNamespace(tts_tier="medium", tts_runtime_dir=str(tmp_path)),

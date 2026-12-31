@@ -30,7 +30,6 @@ from openvts_live.storage.gpt_sovits_assets import (
     PINNED_LEAN_CODE_FILES,
     REQUIRED_GPT_SOVITS_PYTHON_MODULES,
     REQUIRED_LEAN_CODE_FILES,
-    GptSovitsFileSpec,
     GptSovitsSourceConfig,
     gpt_sovits_root_dir,
     gpt_sovits_runtime_status,
@@ -75,7 +74,7 @@ def _build_lean_code_zip(
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(f"{prefix}/LICENSE", b"MIT License\n")
         for rel in REQUIRED_LEAN_CODE_FILES:
-            zf.writestr(f"{prefix}/{rel}", f"# lean stub: {rel}\n".encode("utf-8"))
+            zf.writestr(f"{prefix}/{rel}", f"# lean stub: {rel}\n".encode())
         for rel, content in (extra_entries or {}).items():
             zf.writestr(rel, content)
         if symlink_entry is not None:
@@ -100,7 +99,7 @@ def _populate_valid_local_gsv(
     for spec in DEFAULT_GPT_SOVITS_FILES:
         dst = weights_dir / spec.rel_path
         dst.parent.mkdir(parents=True, exist_ok=True)
-        payload = f"valid-weight:{spec.rel_path}".encode("utf-8")
+        payload = f"valid-weight:{spec.rel_path}".encode()
         dst.write_bytes(payload)
         sha_overrides[spec.rel_path] = _sha256_bytes(payload)
         size_overrides[spec.rel_path] = len(payload)
@@ -265,17 +264,19 @@ def test_download_file_resumable_cancel_preserves_part_and_resumes(tmp_path: Pat
 
             return httpx.Response(status, headers=headers, stream=_ChunkedStream(), request=request)
 
-    with httpx.Client(transport=_CancelMidwayTransport()) as client:
-        with pytest.raises(GptSovitsInstallCancelled):
-            download_file_resumable(
-                ["https://mirror1.example.invalid/sample.bin"],
-                dest,
-                expected_size=len(payload),
-                expected_sha256=expected_sha,
-                cancel_event=cancel_ev,
-                client=client,
-                max_workers=1,
-            )
+    with (
+        httpx.Client(transport=_CancelMidwayTransport()) as client,
+        pytest.raises(GptSovitsInstallCancelled),
+    ):
+        download_file_resumable(
+            ["https://mirror1.example.invalid/sample.bin"],
+            dest,
+            expected_size=len(payload),
+            expected_sha256=expected_sha,
+            cancel_event=cancel_ev,
+            client=client,
+            max_workers=1,
+        )
 
     assert not dest.exists()
     assert part_path.is_file()
@@ -342,16 +343,18 @@ def test_download_file_resumable_mirror_failover_and_bad_sha_rejection(tmp_path:
     assert dest.read_bytes() == good
 
     # All mirrors corrupt -> fails without damaging existing valid file.
-    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
-        with pytest.raises(GptSovitsInstallError):
-            download_file_resumable(
-                ["https://mirror-bad-sha.example.invalid/model.ckpt"],
-                dest,
-                expected_size=len(good),
-                expected_sha256=good_sha,
-                client=client,
-                max_workers=1,
-            )
+    with (
+        httpx.Client(transport=httpx.MockTransport(_handler)) as client,
+        pytest.raises(GptSovitsInstallError),
+    ):
+        download_file_resumable(
+            ["https://mirror-bad-sha.example.invalid/model.ckpt"],
+            dest,
+            expected_size=len(good),
+            expected_sha256=good_sha,
+            client=client,
+            max_workers=1,
+        )
     assert dest.read_bytes() == good
 
 
@@ -381,7 +384,7 @@ def test_safe_extract_lean_code_zip_valid_unpinned_hash_and_rollback(tmp_path: P
     # Exact per-file 42-file manifest verification passes when digests match,
     # and fails closed + preserves existing repo when any file is tampered.
     custom_manifest = {
-        rel: (len(f"# lean stub: {rel}\n".encode("utf-8")), _sha256_bytes(f"# lean stub: {rel}\n".encode("utf-8")))
+        rel: (len(f"# lean stub: {rel}\n".encode()), _sha256_bytes(f"# lean stub: {rel}\n".encode()))
         for rel in REQUIRED_LEAN_CODE_FILES
     }
     meta_pinned = safe_extract_lean_code_zip(
@@ -605,10 +608,12 @@ def test_hardware_probe_cpu_cuda_rocm_and_fallback(tmp_path: Path) -> None:
 
 def test_concurrency_lock_blocks_overlapping_install(tmp_path: Path) -> None:
     root = tmp_path / "gsv_lock_test"
-    with acquire_gpt_sovits_install_lock(root):
-        with pytest.raises(GptSovitsLockError):
-            with acquire_gpt_sovits_install_lock(root):
-                pass
+    with (
+        acquire_gpt_sovits_install_lock(root),
+        pytest.raises(GptSovitsLockError),
+        acquire_gpt_sovits_install_lock(root),
+    ):
+        pass
 
 
 def test_install_gpt_sovits_assets_reuses_valid_env_without_network(
@@ -655,15 +660,17 @@ def test_install_gpt_sovits_assets_failure_never_writes_ready_stamp(tmp_path: Pa
     def _fail_http(request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, request=request)
 
-    with httpx.Client(transport=httpx.MockTransport(_fail_http)) as client:
-        with pytest.raises(GptSovitsInstallError):
-            install_gpt_sovits_assets(
-                rt,
-                tier="low",
-                source_config=cfg,
-                allow_host_fallback=False,
-                client=client,
-            )
+    with (
+        httpx.Client(transport=httpx.MockTransport(_fail_http)) as client,
+        pytest.raises(GptSovitsInstallError),
+    ):
+        install_gpt_sovits_assets(
+            rt,
+            tier="low",
+            source_config=cfg,
+            allow_host_fallback=False,
+            client=client,
+        )
 
     assert not (root / GPT_SOVITS_READY_STAMP_NAME).exists()
 
@@ -831,14 +838,13 @@ def test_rocm10_gfx1201_manifest_and_wheel_sha256_verification(tmp_path: Path) -
                 request=req,
             )
         )
-    ) as bad_client:
-        with pytest.raises(GptSovitsInstallError, match="SHA-256"):
-            download_rocm_gfx1201_wheels(
-                tmp_path / "root_bad",
-                source_config=cfg,
-                wheel_specs=(good_spec,),
-                client=bad_client,
-            )
+    ) as bad_client, pytest.raises(GptSovitsInstallError, match="SHA-256"):
+        download_rocm_gfx1201_wheels(
+            tmp_path / "root_bad",
+            source_config=cfg,
+            wheel_specs=(good_spec,),
+            client=bad_client,
+        )
 
 
 def test_rocm_gfx1201_sdpa_math_scoping_does_not_affect_cuda_cpu_or_other_arch() -> None:
@@ -1257,15 +1263,14 @@ def test_upgrade_reinstall_preserves_legacy_engines_unknown_files_and_reuses_wei
     # C1: Offline repair when network unavailable -> fails closed, keeps all 4 valid weights & legacy assets intact.
     with httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(503, request=req))
-    ) as fail_client:
-        with pytest.raises(GptSovitsInstallError):
-            install_gpt_sovits_assets(
-                rt,
-                tier="low",
-                source_config=cfg_b,
-                client=fail_client,
-                subprocess_runner=lambda *a, **k: pytest.fail("must not invoke pip"),
-            )
+    ) as fail_client, pytest.raises(GptSovitsInstallError):
+        install_gpt_sovits_assets(
+            rt,
+            tier="low",
+            source_config=cfg_b,
+            client=fail_client,
+            subprocess_runner=lambda *a, **k: pytest.fail("must not invoke pip"),
+        )
     assert _snapshot_hashes(list(preserved_files.keys())) == before_preserved
     assert _snapshot_hashes(untouched_paths) == before_untouched
 

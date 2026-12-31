@@ -638,7 +638,7 @@ def test_voice_install_worker_low_medium_uses_gpt_sovits_and_stops_on_bad_sha256
     """Install entrypoint routes low/medium to GPT-SoVITS SHA-256 verification (never MOSS)."""
     import threading
 
-    from openvts_live.storage import gpt_sovits_assets, gpt_sovits_installer, moss_nano_assets
+    from openvts_live.storage import gpt_sovits_assets, gpt_sovits_installer
     from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
 
     install_root = tmp_path / "app"
@@ -658,13 +658,6 @@ def test_voice_install_worker_low_medium_uses_gpt_sovits_and_stops_on_bad_sha256
     )
 
     # Ensure MOSS installer is NEVER called by low/medium install worker.
-    # Note: _attach_guard_summary calls check_voice_environment() across all 4 tiers,
-    # where high-tier OpenVoice bridge status internally checks moss_nano_runtime_status.
-    monkeypatch.setattr(
-        moss_nano_assets,
-        "install_moss_nano_assets",
-        lambda *_a, **_k: pytest.fail("low/medium must not call install_moss_nano_assets"),
-    )
     gsv_calls: list[bool] = []
     real_gsv_status = gpt_sovits_assets.gpt_sovits_runtime_status
 

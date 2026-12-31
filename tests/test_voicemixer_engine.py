@@ -14,7 +14,6 @@ from typing import Any
 import numpy as np
 import pytest
 
-from openvts_live.models.assets import VoiceGender, VoicePack, VoiceTrack, VoiceTrackSourceType
 from openvts_live.storage.voicemixer_catalog import (
     DEFAULT_VOICEMIXER_PRESET_ID,
     VOICEMIXER_PRESETS,
@@ -36,8 +35,6 @@ from openvts_live.tts.postprocess import (
 )
 from openvts_live.tts.service import TTSSynthesizer
 from openvts_live.tts.voicemixer_engine import (
-    ENGINE_NAME_OPENVOICE_MELO,
-    MAX_MIX_SOURCES,
     MAX_TEXT_CHARS,
     NOT_READY_MESSAGE,
     READY_STAMP_FILENAME,

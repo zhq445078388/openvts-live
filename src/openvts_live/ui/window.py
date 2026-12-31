@@ -2357,7 +2357,7 @@ class VoiceLibraryPage(QWidget):
         original = self.repo.get_voice_pack(voice_id)
         if original is None:
             return None
-        existing = [p.name for p in self.repo.list_voice_packs()]
+        existing = [p.name for p in self.repo.list_voice_pack_summaries()]
         new_name = _unique_copy_name(original.name, existing)
         try:
             copied = self.repo.copy_voice_pack(voice_id, new_name)
@@ -2772,9 +2772,6 @@ class OpenVTSMainWindow(FluentWindow):
             anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
                 "cosyvoice3_anchor_prompt"
             )
-            moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
-                "moss_nano_prompt_codes"
-            )
             ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
                 "openvoice_v2"
             )
@@ -2792,8 +2789,6 @@ class OpenVTSMainWindow(FluentWindow):
                 anchor_vector_saver=anc_vec_saver,
                 ov2_vector_resolver=ov2_vec_resolver,
                 ov2_vector_saver=ov2_vec_saver,
-                moss_codes_resolver=moss_codes_resolver,
-                moss_codes_saver=moss_codes_saver,
                 gpt_ge_resolver=gpt_ge_resolver,
                 gpt_ge_saver=gpt_ge_saver,
             )
@@ -3291,7 +3286,7 @@ class OpenVTSMainWindow(FluentWindow):
             str(getattr(audio_cfg, "tts_indextts25_offline_dir", "") or ""),
             getattr(audio_cfg, "tts_indextts25_seed", None),
             str(getattr(audio_cfg, "tts_cosyvoice3_backend", "vulkan") or "vulkan"),
-            int(getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 50) or 0),
+            int(getattr(audio_cfg, "tts_cosyvoice3_chunk_tokens", 20) or 0),
             str(getattr(audio_cfg, "tts_gpt_sovits_model_dir", "") or ""),
             str(getattr(audio_cfg, "tts_gpt_sovits_offline_dir", "") or ""),
             str(getattr(audio_cfg, "tts_gpt_sovits_code_dir", "") or ""),
@@ -3303,10 +3298,6 @@ class OpenVTSMainWindow(FluentWindow):
             42
             if getattr(audio_cfg, "tts_gpt_sovits_seed", 42) is None
             else int(getattr(audio_cfg, "tts_gpt_sovits_seed", 42)),
-            str(getattr(audio_cfg, "tts_moss_nano_model_dir", "") or ""),
-            int(getattr(audio_cfg, "tts_moss_nano_threads", 4) or 4),
-            bool(getattr(audio_cfg, "tts_moss_nano_loudness_align", True)),
-            bool(getattr(audio_cfg, "tts_moss_nano_silence_guard", True)),
             pp_tuple,
         )
 
@@ -3853,9 +3844,6 @@ class OpenVTSMainWindow(FluentWindow):
         anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
             "cosyvoice3_anchor_prompt"
         )
-        moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
-            "moss_nano_prompt_codes"
-        )
         ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
             "openvoice_v2"
         )
@@ -3873,8 +3861,6 @@ class OpenVTSMainWindow(FluentWindow):
             anchor_vector_saver=anc_vec_saver,
             ov2_vector_resolver=ov2_vec_resolver,
             ov2_vector_saver=ov2_vec_saver,
-            moss_codes_resolver=moss_codes_resolver,
-            moss_codes_saver=moss_codes_saver,
             gpt_ge_resolver=gpt_ge_resolver,
             gpt_ge_saver=gpt_ge_saver,
         )
@@ -4270,9 +4256,6 @@ def _launch_desktop_app_impl(
     anc_vec_resolver, anc_vec_saver = repo.make_anchor_vector_hooks(
         "cosyvoice3_anchor_prompt"
     )
-    moss_codes_resolver, moss_codes_saver = repo.make_anchor_vector_hooks(
-        "moss_nano_prompt_codes"
-    )
     ov2_vec_resolver, ov2_vec_saver = repo.make_engine_vector_hooks("openvoice_v2")
     gpt_ge_resolver, gpt_ge_saver = repo.make_engine_vector_hooks("gpt_sovits_v2pp_ge")
     tts_engine = create_tts_engine(
@@ -4286,8 +4269,6 @@ def _launch_desktop_app_impl(
         anchor_vector_saver=anc_vec_saver,
         ov2_vector_resolver=ov2_vec_resolver,
         ov2_vector_saver=ov2_vec_saver,
-        moss_codes_resolver=moss_codes_resolver,
-        moss_codes_saver=moss_codes_saver,
         gpt_ge_resolver=gpt_ge_resolver,
         gpt_ge_saver=gpt_ge_saver,
     )

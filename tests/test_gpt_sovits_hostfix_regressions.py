@@ -197,7 +197,7 @@ def test_worker_env_rocm_auto_visibility_vs_cpu_isolation(
     assert env_auto["CUDA_VISIBLE_DEVICES"] == "0"
     assert env_auto["HIP_VISIBLE_DEVICES"] == "0,1"
     assert env_auto["ROCR_VISIBLE_DEVICES"] == "0,1"
-    assert env_auto["MIOPEN_FIND_MODE"] == "FAST"
+    assert "MIOPEN_FIND_MODE" not in env_auto
 
 
 def test_engine_passes_rocm_auto_cuda_cpu_env_backend_to_builder(
@@ -331,6 +331,7 @@ def test_worker_extract_ge_uses_soundfile_not_torchaudio_load(tmp_path: Path) ->
     holder.device_obj = "cpu"
     holder.model_dtype = np.float32
     holder.torch = types.SimpleNamespace(
+        float32=np.float32,
         from_numpy=lambda arr: _ArrTensor(arr),
         no_grad=_NoGrad,
         LongTensor=lambda data: _ArrTensor(np.asarray(data)),

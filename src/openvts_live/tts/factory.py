@@ -11,7 +11,6 @@ from typing import Any
 from openvts_live.storage.hardware import resolve_allowed_tts_tier
 from openvts_live.tts.capabilities import normalize_tts_tier
 from openvts_live.tts.cosyvoice3_engine import CosyVoice3TTSEngine
-from openvts_live.tts.cosyvoice_engine import CosyVoiceTTSEngine
 from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
 from openvts_live.tts.gpu_runtime import normalize_device_preference
 from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
@@ -72,12 +71,7 @@ def create_tts_engine(
     moss_codes_saver: Any | None = None,
     gpt_ge_resolver: Any | None = None,
     gpt_ge_saver: Any | None = None,
-) -> (
-    GptSovitsV2ProPlusEngine
-    | CosyVoice3TTSEngine
-    | CosyVoiceTTSEngine
-    | Indextts25TTSEngine
-):
+) -> GptSovitsV2ProPlusEngine | CosyVoice3TTSEngine | Indextts25TTSEngine:
     """Create the configured TTS synthesizer with hardware gating.
 
     - ``low``: GPT-SoVITS v2ProPlus on CPU FP32 (no silent fallback to MOSS/OV2).

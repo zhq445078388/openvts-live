@@ -643,9 +643,9 @@ def test_r2_item5_cv3_stream_error_paths_explicit_honest_and_no_replay(tmp_path:
         with (
             patch.object(cv3, "is_real_model_ready", return_value=True),
             patch.object(cv3, "_ensure_native_worker", side_effect=RuntimeError("boom-pre")),
+            pytest.raises(RuntimeError, match="boom-pre.*未能生成任何音频"),
         ):
-            with pytest.raises(RuntimeError, match="boom-pre.*未能生成任何音频"):
-                list(cv3.synthesize_stream("测试"))
+            list(cv3.synthesize_stream("测试"))
 
         # 2. Pre-first-chunk error + working fallback -> yields audio + honest warning
         fb_audio = SynthesizedAudio(

@@ -324,21 +324,11 @@ def test_settings_dialog_tier_switching_updates_badge_and_removes_xhigh_powershe
 
         from unittest.mock import patch
 
-        moss_state = {
-            "ready": True,
-            "encode_ready": True,
-            "deps": {"ok": True, "missing": []},
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        }
         c3_state = {"ready": False, "ggml_backend": "vulkan"}
         with (
             patch(
                 "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
                 return_value={"ready": True, "weights_ready": True, "code_ready": True},
-            ),
-            patch(
-                "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-                side_effect=lambda *_a, **_kw: dict(moss_state),
             ),
             patch(
                 "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",

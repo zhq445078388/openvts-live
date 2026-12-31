@@ -850,8 +850,6 @@ class VoiceEngineInstallWorker(QThread):
                 ("tts_cosyvoice3_runtime_sha256", "OPENVTS_COSYVOICE3_RUNTIME_SHA256"),
                 ("tts_cosyvoice3_ggml_url", "OPENVTS_COSYVOICE3_GGML_URL"),
                 ("tts_cosyvoice3_ggml_sha256", "OPENVTS_COSYVOICE3_GGML_SHA256"),
-                ("tts_moss_nano_base_url", "OPENVTS_MOSS_NANO_BASE_URL"),
-                ("tts_moss_nano_offline_dir", "OPENVTS_MOSS_NANO_OFFLINE_DIR"),
                 ("tts_indextts25_backend", "OPENVTS_INDEXTTS25_BACKEND"),
                 ("tts_indextts25_offline_dir", "OPENVTS_INDEXTTS25_OFFLINE_DIR"),
                 ("tts_indextts25_model_url", "OPENVTS_INDEXTTS25_MODEL_URL"),
@@ -870,8 +868,6 @@ class VoiceEngineInstallWorker(QThread):
             env.update(resolve_gpt_sovits_source_env(ac, env=env))
             if bool(getattr(ac, "tts_cosyvoice3_allow_http", False)):
                 env["OPENVTS_COSYVOICE3_ALLOW_HTTP"] = "1"
-            if bool(getattr(ac, "tts_moss_nano_allow_http", False)):
-                env["OPENVTS_MOSS_NANO_ALLOW_HTTP"] = "1"
             if bool(getattr(ac, "tts_indextts25_allow_http", False)):
                 env["OPENVTS_INDEXTTS25_ALLOW_HTTP"] = "1"
         if self._indextts25_offline_dir:
@@ -1077,14 +1073,13 @@ class VoiceEngineInstallWorker(QThread):
                 check_python_deps=True,
             )
             return self._attach_guard_summary(status)
-        from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-
-        m_override = (
-            str(getattr(self._audio_config, "tts_moss_nano_model_dir", "") or "").strip()
-            or None
+        return self._attach_guard_summary(
+            {
+                "ready": False,
+                "removed": True,
+                "reason_zh": "旧版 MOSS-TTS-Nano 引擎已退役，请使用当前支持的四档语音引擎。",
+            }
         )
-        status = moss_nano_runtime_status(self._runtime_dir, model_dir_override=m_override)
-        return self._attach_guard_summary(status)
 
     def _build_command(self, script: Path, python_exe: str) -> list[str]:
         shell = "powershell.exe" if os.name == "nt" else "pwsh"
@@ -1729,78 +1724,6 @@ class VoiceEngineInstallWorker(QThread):
                     "raw_error": detail,
                     "status": self._check_status(),
                     "log_path": str(log_path) if log_path else "",
-                }
-            )
-
-    def _install_moss_nano(self) -> None:
-        from openvts_live.storage.moss_nano_assets import (
-            MossNanoSourceConfig,
-            install_moss_nano_assets,
-        )
-
-        env_overrides = self._source_env_for_child(os.environ)
-        src_cfg = MossNanoSourceConfig.from_env(
-            mirror_mode=self._mirror_mode,
-            base_url=(
-                env_overrides.get("OPENVTS_MOSS_NANO_BASE_URL", "")
-                or env_overrides.get("HF_ENDPOINT", "")
-            ),
-            offline_dir=env_overrides.get("OPENVTS_MOSS_NANO_OFFLINE_DIR", ""),
-            allow_insecure_http=env_overrides.get("OPENVTS_MOSS_NANO_ALLOW_HTTP", "") == "1",
-        )
-
-        def _on_progress(event: dict[str, Any]) -> None:
-            pct = int(min(100, round(float(event.get("percent") or 0.0))))
-            fname = str(event.get("file") or "")
-            self._current_file = fname
-            self._current_file_received = int(event.get("bytes_done") or 0)
-            self._current_file_total = int(event.get("bytes_total") or 0) or None
-            self._stage_percent = pct
-            self._stage_text = f"正在下载并校验 {fname}…" if fname else "正在安装 MOSS-TTS-Nano…"
-            self.progress.emit(pct, self._stage_text)
-            self._emit_detail()
-
-        try:
-            self.progress.emit(0, "正在准备安装 MOSS-TTS-Nano（FP32 ONNX）…")
-            status = install_moss_nano_assets(
-                self._runtime_dir,
-                source_config=src_cfg,
-                cancel_event=self._cancel_event,
-                progress_cb=_on_progress,
-            )
-            ok = bool(status.get("ready"))
-            ep_has_cuda = bool((status.get("ep") or {}).get("has_cuda"))
-            if ok and self._tier == "medium" and not ep_has_cuda:
-                msg = "中档语音（MOSS-TTS-Nano FP32）已就绪（当前无 CUDA，将使用 CPU 兼容模式）。"
-            elif ok:
-                msg = "MOSS-TTS-Nano FP32 语音引擎已就绪！"
-            else:
-                msg = _redact_install_error_text(
-                    status.get("reason_zh") or "MOSS-TTS-Nano 安装未完成。"
-                )
-            if ok:
-                self._sync_voice_env_manifest()
-            self.completed.emit(
-                {
-                    "success": ok,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": msg,
-                    "status": status,
-                }
-            )
-        except InterruptedError:
-            self._emit_cancelled()
-        except Exception as exc:
-            detail = _redact_install_error_text(getattr(exc, "user_message", "") or exc)
-            self.completed.emit(
-                {
-                    "success": False,
-                    "cancelled": False,
-                    "tier": self._tier,
-                    "message_zh": f"MOSS-TTS-Nano 安装失败：{detail}",
-                    "raw_error": detail,
-                    "status": self._check_status(),
                 }
             )
 

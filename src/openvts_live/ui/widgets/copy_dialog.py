@@ -244,7 +244,7 @@ class CopyAssetDialog(QDialog):
         elif self.asset_kind == "persona":
             names = [item.name for item in self.repo.list_personas()]
         else:
-            names = [item.name for item in self.repo.list_voice_packs()]
+            names = [item.name for item in self.repo.list_voice_pack_summaries()]
         if any(name.strip().lower() == lowered for name in names):
             return f"已存在同名{self._kind_label}「{cleaned}」，请换一个名字避免混淆。"
         return None

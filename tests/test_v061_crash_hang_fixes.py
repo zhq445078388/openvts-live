@@ -10,7 +10,6 @@ import logging
 import os
 import subprocess
 import sys
-import types
 from pathlib import Path
 from typing import Any
 
@@ -390,84 +389,11 @@ def test_preview_worker_blocked_past_drain_exits_cleanly_without_qthread_abort(
     )
 
 
-def test_configure_voicelab_env_sets_timeouts_and_syncs_hf_modules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    rt = tmp_path / "tts_runtime"
-    rt.mkdir(parents=True)
-    (rt / vm_mod.READY_STAMP_FILENAME).write_text(
-        '{"ready": true, "hf_endpoint": "https://hf-mirror.com"}',
-        encoding="utf-8",
-    )
-
-    fake_hf_constants = types.ModuleType("huggingface_hub.constants")
-    fake_hf_constants.ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hf_constants.HUGGINGFACE_CO_URL_TEMPLATE = (  # type: ignore[attr-defined]
-        "https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-    )
-    fake_hf_dl = types.ModuleType("huggingface_hub.file_download")
-    fake_hf_dl.ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hf_dl.HUGGINGFACE_CO_URL_TEMPLATE = (  # type: ignore[attr-defined]
-        "https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
-    )
-    fake_hf_api = types.ModuleType("huggingface_hub.hf_api")
-    fake_hf_api.ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hf_api.api = types.SimpleNamespace(endpoint="https://huggingface.co")  # type: ignore[attr-defined]
-    fake_hub = types.ModuleType("transformers.utils.hub")
-    fake_hub.HUGGINGFACE_CO_RESOLVE_ENDPOINT = "https://huggingface.co"  # type: ignore[attr-defined]
-    fake_hub.HUGGINGFACE_CO_PREFIX = (  # type: ignore[attr-defined]
-        "https://huggingface.co/{model_id}/resolve/{revision}/{filename}"
-    )
-
-    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", fake_hf_constants)
-    monkeypatch.setitem(sys.modules, "huggingface_hub.file_download", fake_hf_dl)
-    monkeypatch.setitem(sys.modules, "huggingface_hub.hf_api", fake_hf_api)
-    monkeypatch.setitem(sys.modules, "transformers.utils.hub", fake_hub)
-
-    touched_env_vars = (
-        "HF_ENDPOINT",
-        "HF_HUB_ETAG_TIMEOUT",
-        "HF_HUB_DOWNLOAD_TIMEOUT",
-        "HF_HOME",
-        "NLTK_DATA",
-        "HF_HUB_DISABLE_XET",
-        "VOICELAB_CHECKPOINTS_DIR",
-        "VOICELAB_VOICES_DIR",
-        "VOICELAB_SYNTHETIC_DIR",
-        "VOICELAB_CACHE_DIR",
-    )
-    env_snapshot = {k: os.environ.get(k) for k in touched_env_vars}
-    monkeypatch.setattr(vm_mod, "_AUTO_INJECTED_HF_ENDPOINT", None)
-    try:
-        monkeypatch.delenv("HF_ENDPOINT", raising=False)
-        monkeypatch.delenv("HF_HUB_ETAG_TIMEOUT", raising=False)
-        monkeypatch.delenv("HF_HUB_DOWNLOAD_TIMEOUT", raising=False)
-
-        vm_mod._configure_voicelab_env(rt)
-
-        assert os.environ["HF_HUB_ETAG_TIMEOUT"] == "15"
-        assert os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] == "60"
-        assert os.environ["HF_ENDPOINT"] == "https://hf-mirror.com"
-        assert fake_hf_constants.ENDPOINT == "https://hf-mirror.com"  # type: ignore[attr-defined]
-        assert fake_hf_constants.HUGGINGFACE_CO_URL_TEMPLATE.startswith(  # type: ignore[attr-defined]
-            "https://hf-mirror.com/"
-        )
-        assert fake_hf_dl.ENDPOINT == "https://hf-mirror.com"  # type: ignore[attr-defined]
-        assert fake_hf_api.api.endpoint == "https://hf-mirror.com"  # type: ignore[attr-defined]
-        assert fake_hub.HUGGINGFACE_CO_RESOLVE_ENDPOINT == "https://hf-mirror.com"  # type: ignore[attr-defined]
-    finally:
-        for k, val in env_snapshot.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
-
-
 def test_maybe_fallback_hf_endpoint_bidirectional(monkeypatch: pytest.MonkeyPatch) -> None:
     del monkeypatch
     from openvts_live.storage.cosyvoice3_assets import (
-        DEFAULT_MODEL_URL,
         _HF_MIRROR_DEFAULT,
+        DEFAULT_MODEL_URL,
         _rewrite_source_urls,
     )
 

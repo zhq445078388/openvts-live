@@ -1907,7 +1907,7 @@ def test_nsis_installer_script_contract() -> None:
     assert 'CreateShortCut "$DESKTOP\\NakaLive.lnk"' in text
     assert 'Delete "$DESKTOP\\OpenVTS-Live.lnk"' not in text
     assert 'Delete "$DESKTOP\\NakaLive.lnk"' not in text
-    assert "-UninstallLegacyVerifyShortcutsOnly" in text
+    assert "-InstallPreflight" in text
     assert "-UninstallRemoveOwnedShortcutsForInstall" in text
     assert "-UninstallRemoveOwnedShortcuts" in text
     assert 'WriteUninstaller "$INSTDIR\\uninst.exe"' in text

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -131,14 +132,12 @@ def test_nsi_single_identity_and_uninstall_first_contract() -> None:
         assert "中之姬" not in wl
     # Confirmation MUST occur BEFORE StopRunningOpenVTS in MainSection
     main_sec = text[text.index('Section "MainSection" SEC01'):]
-    assert main_sec.index("-UninstallLegacyRecoverOnly") < main_sec.index("${If} $LegacyFound == 1")
-    # Target uninstaller & shortcut common preflight guards run BEFORE legacy confirmation & non-legacy merge (covering fresh/upgrade/reinstall)
-    assert "-UninstallLegacyVerifyTargetUninstallerOnly" in main_sec
-    assert "-UninstallLegacyVerifyShortcutsOnly" in main_sec
-    assert main_sec.index("-UninstallLegacyRecoverOnly") < main_sec.index("-UninstallLegacyVerifyTargetUninstallerOnly")
-    assert main_sec.index("-UninstallLegacyVerifyTargetUninstallerOnly") < main_sec.index("-UninstallLegacyVerifyShortcutsOnly")
-    assert main_sec.index("-UninstallLegacyVerifyShortcutsOnly") < main_sec.index("IDYES ovts_leg_confirmed")
-    assert main_sec.index("-UninstallLegacyVerifyShortcutsOnly") < main_sec.index("OpenVtsUpgradePayload")
+    # Consolidated -InstallPreflight runs legacy recover, target uninstaller & shortcut guards
+    # BEFORE legacy confirmation & non-legacy merge (covering fresh/upgrade/reinstall).
+    assert "-InstallPreflight" in main_sec
+    assert main_sec.index("-InstallPreflight") < main_sec.index("IDYES ovts_leg_confirmed")
+    assert main_sec.index("-InstallPreflight") < main_sec.index("OpenVtsUpgradePayload")
+    assert main_sec.index("-InstallPreflight") < main_sec.index("StopRunningOpenVTS")
     # ZERO blind Delete/RMDir of .lnk shortcuts anywhere in OpenVTS-Live.nsi!
     assert 'Delete "$DESKTOP\\OpenVTS-Live.lnk"' not in text
     assert 'Delete "$DESKTOP\\NakaLive.lnk"' not in text
@@ -835,7 +834,7 @@ def test_full_to_lite_swap_and_reinstall_preserve_data_weights_and_part_files(
     for rel in protected_rels:
         fp = inst / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_bytes(f"KEEP-{rel}".encode("utf-8"))
+        fp.write_bytes(f"KEEP-{rel}".encode())
     before = _snapshot_hashes(inst, protected_rels)
 
     (src_lite / "runtime" / "app").mkdir(parents=True)
@@ -1186,10 +1185,8 @@ def test_safety_fix_2_partial_uninstall_late_commit_spaced_reg_and_corrupt_guard
             assert winreg.QueryValueEx(k, "TestSentinel")[0] == "KEEP-ME"
     finally:
         for sub in (uk_sub, ak_sub, sk_sub, f"{base_reg}\\Uninstall", f"{base_reg}\\App Paths", f"{base_reg}\\Software", base_reg):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
 
     # S5: Corrupt / forged persistent state guards -> ALL MUST abort with exit 18!
     corrupt_idx = tmp_path / "txn_corrupt.json"
@@ -1390,10 +1387,8 @@ def test_safety_fix_3_idempotent_cleanup_handoff_target_rollback_and_v077_manife
 
     def _delete_test_reg_tree() -> None:
         for sub in (old_uk, old_ak, old_sk, new_uk, new_ak, f"{base_reg}\\Uninstall", f"{base_reg}\\App Paths", f"{base_reg}\\Software", base_reg):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass
 
     base_env_t3 = {
         "OPENVTS_LEGACY_UNINST_KEY": f"HKCU:\\{old_uk}",
@@ -2319,7 +2314,5 @@ def test_nsis_quoted_legacy_uninst_str_reaches_x86_powershell(tmp_path: Path) ->
         )
     finally:
         for sub in (reg_subkey, reg_parent):
-            try:
+            with contextlib.suppress(OSError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, sub)
-            except OSError:
-                pass

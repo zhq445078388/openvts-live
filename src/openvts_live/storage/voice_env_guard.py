@@ -2607,17 +2607,6 @@ def _check_private_python(
     }
 
 
-def _safe_call_moss_status(runtime_dir: Path, audio_config: Any = None) -> dict[str, Any]:
-    from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-
-    override = (
-        str(getattr(audio_config, "tts_moss_nano_model_dir", "") or "").strip() or None
-        if audio_config is not None
-        else None
-    )
-    return dict(moss_nano_runtime_status(runtime_dir, model_dir_override=override))
-
-
 def _safe_call_gpt_sovits_status(
     runtime_dir: Path,
     audio_config: Any = None,
@@ -2638,12 +2627,6 @@ def _safe_call_gpt_sovits_status(
             verify_sha256=False,
         )
     )
-
-
-def _safe_call_voicelab_status(runtime_dir: Path) -> dict[str, Any]:
-    from openvts_live.storage.model_downloader import voicelab_runtime_status
-
-    return dict(voicelab_runtime_status(runtime_dir, verify_deps=True))
 
 
 def _safe_call_cosyvoice3_status(runtime_dir: Path) -> dict[str, Any]:

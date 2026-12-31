@@ -965,8 +965,6 @@ class LiveSessionOrchestrator:
             anc_vec_saver = None
             ov2_vec_resolver = None
             ov2_vec_saver = None
-            moss_codes_resolver = None
-            moss_codes_saver = None
             gpt_ge_resolver = None
             gpt_ge_saver = None
             anchor_resolver = None
@@ -976,9 +974,6 @@ class LiveSessionOrchestrator:
                 )
                 anc_vec_resolver, anc_vec_saver = self.repo.make_anchor_vector_hooks(
                     "cosyvoice3_anchor_prompt"
-                )
-                moss_codes_resolver, moss_codes_saver = self.repo.make_anchor_vector_hooks(
-                    "moss_nano_prompt_codes"
                 )
                 ov2_vec_resolver, ov2_vec_saver = self.repo.make_engine_vector_hooks(
                     "openvoice_v2"
@@ -997,8 +992,6 @@ class LiveSessionOrchestrator:
                 anchor_vector_saver=anc_vec_saver,
                 ov2_vector_resolver=ov2_vec_resolver,
                 ov2_vector_saver=ov2_vec_saver,
-                moss_codes_resolver=moss_codes_resolver,
-                moss_codes_saver=moss_codes_saver,
                 gpt_ge_resolver=gpt_ge_resolver,
                 gpt_ge_saver=gpt_ge_saver,
             )

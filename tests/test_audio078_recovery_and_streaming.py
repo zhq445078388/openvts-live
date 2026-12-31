@@ -8,7 +8,6 @@ import asyncio
 import hashlib
 import io
 import os
-import sys
 import threading
 import time
 import wave
@@ -32,7 +31,7 @@ from openvts_live.storage import audio_decoder as audio_decoder_mod
 from openvts_live.storage.repository import AssetRepository
 from openvts_live.storage.voice_assets import is_valid_effective_wav
 from openvts_live.tts import reference_import as ref_mod
-from openvts_live.tts.engine import ENGINE_NAME_FALLBACK, SynthesizedAudio
+from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.indextts25_engine import ENGINE_NAME_INDEXTTS25, Indextts25TTSEngine
 from openvts_live.tts.playback import AudioPlayer
 from openvts_live.tts.progress import TTSProgressEvent

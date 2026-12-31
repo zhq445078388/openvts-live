@@ -423,10 +423,6 @@ def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
             return_value={"ready": False, "weights_ready": False, "code_ready": False},
         ),
         patch(
-            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-            return_value={"ready": True, "ep": {"has_cuda": False}},
-        ),
-        patch(
             "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
             return_value={"ready": False},
         ),
@@ -468,10 +464,6 @@ def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
     ):
         assert tts_tier_runtime_ready("medium", cfg)[0] is True
     with (
-        patch(
-            "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-            return_value={"ready": False, "ep": {"has_cuda": False}},
-        ),
         patch(
             "openvts_live.storage.cosyvoice3_assets.cosyvoice3_runtime_status",
             return_value={"ready": True},

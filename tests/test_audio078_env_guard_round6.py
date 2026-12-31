@@ -245,15 +245,6 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
     py_path.write_bytes(b"not-valid-python")
 
     # Mock tier runtime statuses as ready so only private Python validity decides readiness.
-    monkeypatch.setattr(
-        veg,
-        "_safe_call_moss_status",
-        lambda _rt, audio_config=None: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
-        },
-    )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": True})
     monkeypatch.setattr(veg, "_safe_call_cosyvoice3_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg, "_safe_call_indextts25_status", lambda _rt, audio_config=None: {"ready": False}
@@ -283,13 +274,6 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
             "weights_ready": True,
             "code_ready": True,
             "python_exe": "python.exe",
-        },
-    )
-    monkeypatch.setattr(
-        "openvts_live.storage.moss_nano_assets.moss_nano_runtime_status",
-        lambda _rt, **_k: {
-            "ready": True,
-            "ep": {"has_cuda": False, "providers": ["CPUExecutionProvider"]},
         },
     )
     monkeypatch.setattr(preflight_panel, "get_llm_probe_info", lambda _r, _c: ("ok", "", ""))
@@ -370,7 +354,7 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _ensure_qapp()
-    from openvts_live.storage import cosyvoice3_assets, indextts25_assets, moss_nano_assets
+    from openvts_live.storage import cosyvoice3_assets, indextts25_assets
     from openvts_live.ui.widgets import running_view as rv_mod
     from openvts_live.ui.widgets import settings_dialog as sd_mod
     from openvts_live.ui.widgets import voice_install_dialog as vid_mod
@@ -414,7 +398,6 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
 
     monkeypatch.setattr(model_downloader, "voicelab_runtime_status", _rec_vl)
     monkeypatch.setattr(gpt_sovits_assets, "gpt_sovits_runtime_status", _rec_gsv)
-    monkeypatch.setattr(moss_nano_assets, "moss_nano_runtime_status", _rec_moss)
     monkeypatch.setattr(indextts25_assets, "indextts25_runtime_status", _rec_indextts25)
     monkeypatch.setattr(vid_mod, "indextts25_runtime_status", _rec_indextts25)
     monkeypatch.setattr(cosyvoice3_assets, "cosyvoice3_runtime_status", _rec_c3)

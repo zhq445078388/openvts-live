@@ -357,13 +357,12 @@ def voicelab_runtime_status(
         pass
 
     from openvts_live.storage.cosyvoice3_assets import cosyvoice3_runtime_status
-    from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
     from openvts_live.tts.cosyvoice_engine import is_cosyvoice_runtime_ready
 
     cosy3_status = cosyvoice3_runtime_status(root)
     cosy3_ready = bool(cosy3_status.get("ready"))
-    moss_status = moss_nano_runtime_status(root)
-    moss_ready = bool(moss_status.get("ready"))
+    moss_status: dict[str, Any] = {"ready": False, "removed": True}
+    moss_ready = False
     legacy_cosy2_ready, cosy_src_ok, cosy_model_ok = is_cosyvoice_runtime_ready(root)
 
     if cosy3_ready:
@@ -422,9 +421,7 @@ def get_voice_model_readiness(
         )
         gsv_ready = bool(gsv_status.get("ready"))
         vl_ready = False
-        from openvts_live.storage.moss_nano_assets import moss_nano_runtime_status
-
-        moss_ready = bool(moss_nano_runtime_status(tts_path).get("ready"))
+        moss_ready = False
         tts_ready = gsv_ready
     else:
         gsv_status = {"ready": False}

@@ -1053,11 +1053,12 @@ class GptSovitsWorkerHolder:
             return cached
         torch = self.torch
         window = torch.hann_window(eff_overlap * 2, device=device, dtype=dtype)
-        ones = (
-            torch.ones((1, 1, eff_overlap), device=device, dtype=dtype)
-            if hasattr(torch, "ones")
-            else None
-        )
+        if hasattr(torch, "ones"):
+            ones = torch.ones((1, 1, eff_overlap), device=device, dtype=dtype)
+        elif hasattr(torch, "from_numpy"):
+            ones = torch.from_numpy(np.ones((1, 1, eff_overlap), dtype=np.float32))
+        else:
+            ones = None
         if ones is not None:
             cache[key] = (window, ones)
             while len(cache) > 16:

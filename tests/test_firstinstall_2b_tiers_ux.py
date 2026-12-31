@@ -101,7 +101,7 @@ def _fake_onnx_bytes(size: int = 4096) -> bytes:
 
 
 def test_resumable_download_cancel_and_restart_resume(tmp_path: Path) -> None:
-    payload = bytes(range(256)) * 2048  # 512 KiB
+    payload = bytes(range(256)) * 6144  # 1.5 MiB (> 512 KiB read buffer)
     expected_sha = _sha256(payload)
     dest = tmp_path / "dl" / "model.bin"
     url = "https://mirror1.example.com/model.bin"
@@ -143,7 +143,7 @@ def test_resumable_download_cancel_and_restart_resume(tmp_path: Path) -> None:
         return httpx.Response(
             200,
             headers={"Content-Length": str(len(payload)), "ETag": '"v1"'},
-            stream=_ChunkStream(payload, cancel_after=131072 if calls["n"] == 1 else None),
+            stream=_ChunkStream(payload, cancel_after=524288 if calls["n"] == 1 else None),
         )
 
     transport = httpx.MockTransport(handler)
@@ -659,7 +659,6 @@ def test_voice_env_guard_high_tier_does_not_block_on_missing_legacy_voicelab(
         "_safe_call_cosyvoice3_status",
         lambda _rt: {"ready": True, "ggml_backend": "vulkan", "has_vulkan_dll": True},
     )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg,
         "_safe_call_gpt_sovits_status",
@@ -819,7 +818,6 @@ def test_worker_high_tier_install_succeeds_without_legacy_voicelab_or_popen(
         "_safe_call_cosyvoice3_status",
         lambda _rt: {"ready": True, "ggml_backend": "vulkan", "has_vulkan_dll": True},
     )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg,
         "_safe_call_gpt_sovits_status",
@@ -982,7 +980,6 @@ def test_high_tier_jp_missing_bridge_guidance_avoids_dead_repair_loop(
             "ggml_backend": "vulkan",
         },
     )
-    monkeypatch.setattr(veg, "_safe_call_voicelab_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         veg,
         "_safe_call_gpt_sovits_status",
@@ -1094,7 +1091,6 @@ def test_model_downloader_summary_distinguishes_high_zh_en_from_legacy_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openvts_live.storage import model_downloader as md
-    from openvts_live.storage import moss_nano_assets as mn_assets
     from openvts_live.tts import cosyvoice_engine as c2_eng
 
     rt_dir = tmp_path / "tts_runtime"
@@ -1105,7 +1101,6 @@ def test_model_downloader_summary_distinguishes_high_zh_en_from_legacy_bridge(
         "cosyvoice3_runtime_status",
         lambda _rt: {"ready": True, "ggml_backend": "vulkan"},
     )
-    monkeypatch.setattr(mn_assets, "moss_nano_runtime_status", lambda _rt: {"ready": False})
     monkeypatch.setattr(
         c2_eng, "is_cosyvoice_runtime_ready", lambda _rt: (False, False, False)
     )
@@ -1133,8 +1128,8 @@ def test_settings_dialog_high_tier_badge_and_hints_distinguish_zh_vs_jp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _ensure_qt_app()
-    from openvts_live.storage.repository import AssetRepository
     from openvts_live.storage import gpt_sovits_assets as gsv_assets
+    from openvts_live.storage.repository import AssetRepository
     from openvts_live.ui.widgets import settings_dialog as sd_mod
     from openvts_live.ui.widgets.settings_dialog import SettingsDialog
 
@@ -1738,11 +1733,9 @@ def test_cosyvoice3_guard_rejection_logs_path_and_redacts_reason(
     assert guard_state in log_text
 
 
-def test_prelaunch_failure_and_moss_nano_error_redact_secrets(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_prelaunch_failure_redacts_secrets(
+    tmp_path: Path
 ) -> None:
-    import openvts_live.storage.moss_nano_assets as mn_mod
-
     secret_pwd = "FakePrePwd77"
     secret_tok = "FakeMossTok88"
 
@@ -1762,22 +1755,6 @@ def test_prelaunch_failure_and_moss_nano_error_redact_secrets(
     assert (data_root / "logs" / "launch.log").is_file()
     log_pre = (data_root / "logs" / "launch.log").read_text(encoding="utf-8")
     assert secret_pwd not in log_pre and secret_tok not in log_pre
-
-    m_worker, _m_data, _m_rt, m_results = _make_worker_for_error_test(tmp_path / "moss", "medium")
-    monkeypatch.setattr(
-        mn_mod,
-        "install_moss_nano_assets",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            RuntimeError(f"下载失败 https://eve:{secret_pwd}@example.com/m?token={secret_tok}")
-        ),
-    )
-    m_worker._install_moss_nano()
-    assert len(m_results) == 1
-    pm = m_results[0]
-    assert pm["success"] is False
-    assert "下载失败" in str(pm["message_zh"])
-    assert secret_pwd not in str(pm["message_zh"]) and secret_tok not in str(pm["message_zh"])
-    assert secret_pwd not in str(pm["raw_error"]) and secret_tok not in str(pm["raw_error"])
 
 
 @pytest.mark.parametrize("tier", ["low", "medium"])

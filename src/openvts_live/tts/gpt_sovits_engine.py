@@ -217,10 +217,7 @@ def resample_32k_to_24k_rawgain(samples_32k: np.ndarray, src_sr: int = 32000) ->
             arr, sr, GPT_SOVITS_ANCHOR_SAMPLE_RATE
         )
         out = np.asarray(out_2d, dtype=np.float32)
-        if out.ndim == 2 and out.shape[1] == 1:
-            out = out[:, 0]
-        else:
-            out = out.reshape(-1)
+        out = out[:, 0] if out.ndim == 2 and out.shape[1] == 1 else out.reshape(-1)
         method = "numpy_bandlimited_sinc_v1"
 
     out = np.asarray(out, dtype=np.float32).reshape(-1)

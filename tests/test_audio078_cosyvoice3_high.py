@@ -67,6 +67,7 @@ from openvts_live.tts.cosyvoice3_engine import (
 from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.factory import create_tts_engine
 
+
 def _resolve_real_cosyvoice3_dir() -> Path | None:
     """Resolve configurable local CosyVoice3 GGUF/ONNX directory for real static audit."""
     raw = os.environ.get("OPENVTS_TEST_COSYVOICE3_DIR", "").strip()
@@ -853,8 +854,8 @@ def test_b12359_pin_and_b13800_vulkan_guard(tmp_path: Path) -> None:
         GGML_PACKAGE_SPECS["vulkan"]["sha256"]
         == "e8d18c6e4210cca87e7307c2ea78363ac8d158e4e1397358ec96ab70b53a0d5e"
     )
-    assert DEFAULT_COSYVOICE3_CHUNK_TOKENS == 50
-    assert AppConfig().audio.tts_cosyvoice3_chunk_tokens == 50
+    assert DEFAULT_COSYVOICE3_CHUNK_TOKENS == 20
+    assert AppConfig().audio.tts_cosyvoice3_chunk_tokens == 20
 
     # Small b13800-like ggml-vulkan.dll (< 20 MiB) is flagged when enforcement is enabled.
     bin_dir = tmp_path / "bad_bin"

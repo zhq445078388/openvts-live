@@ -314,23 +314,6 @@ def test_run_streaming_pip_timeout_degraded_without_job_object_does_not_block_on
                 os.kill(pid, signal.SIGKILL)
 
 
-def test_configure_voicelab_env_sets_nltk_proxy_flag_and_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from openvts_live.tts.voicemixer_engine import _configure_voicelab_env
-
-    fake_nltk = types.ModuleType("nltk")
-    fake_nltk.data = types.SimpleNamespace(path=["C:/existing/nltk"])  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "nltk", fake_nltk)
-    monkeypatch.delenv("NLTK_ALLOW_PROXIED_URLOPEN", raising=False)
-
-    dirs = _configure_voicelab_env(tmp_path / "rt")
-    assert fake_nltk.data.path == [str(dirs["nltk_data"])]
-    import os
-
-    assert os.environ.get("NLTK_ALLOW_PROXIED_URLOPEN") == "1"
-
-
 class _StubStorage:
     def __init__(self, root: Path) -> None:
         self.root = root

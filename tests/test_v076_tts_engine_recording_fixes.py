@@ -26,9 +26,7 @@ from openvts_live.models.assets import (
 from openvts_live.tts import playback as playback_mod
 from openvts_live.tts.engine import ENGINE_NAME_FALLBACK
 from openvts_live.tts.playback import AudioPlayer
-from openvts_live.tts.progress import TTSProgressEvent
 from openvts_live.tts.voicemixer_engine import (
-    ENGINE_NAME_OPENVOICE_MELO,
     OpenVoiceMixerTTSEngine,
 )
 
