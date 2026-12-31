@@ -362,6 +362,7 @@ def test_tts_tier_switch_prompts_reverts_and_persists(
         med_idx = dlg.tts_tier_combo.findData("medium")
         assert med_idx >= 0
         dlg.tts_tier_combo.setCurrentIndex(med_idx)
+        assert dlg.wait_for_voice_environment_refresh(3000)
         assert install_calls == ["medium"]
         assert dlg.tts_tier_combo.currentData() == "low"
         assert repo.load_config().audio.tts_tier == "low"
@@ -373,6 +374,7 @@ def test_tts_tier_switch_prompts_reverts_and_persists(
         high_idx = dlg.tts_tier_combo.findData("high")
         assert high_idx >= 0
         dlg.tts_tier_combo.setCurrentIndex(high_idx)
+        assert dlg.wait_for_voice_environment_refresh(3000)
         assert install_calls == ["medium", "high"]
         assert dlg.tts_tier_combo.currentData() == "high"
         assert repo.load_config().audio.tts_tier == "high"

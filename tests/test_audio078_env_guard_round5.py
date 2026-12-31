@@ -149,11 +149,14 @@ def test_u1_settings_dialog_external_runtime_blocks_probes_and_normal_works(
             dlg._refresh_tts_device_hint()
             assert status["ready"] is False
             assert status["blocked"] is True
-            assert "--migrate-storage" in status["reason_zh"]
-            assert "--migrate-storage" in status["summary_zh"]
-            assert "未就绪" in dlg.voicelab_status_badge.text()
+            assert "迁移" in status["reason_zh"]
+            assert "迁移" in status["summary_zh"]
+            assert "--migrate-storage" in status["detail_zh"]
+            assert "--migrate-storage" in dlg.voicelab_status_badge.toolTip()
+            assert "需要迁移数据" in dlg.voicelab_status_badge.text()
             assert dlg.voicelab_status_badge.styleSheet() == sd_mod.MISSING_BADGE_STYLE
-            assert "未就绪" in dlg.tts_device_status_label.text()
+            assert "需要迁移" in dlg.tts_device_status_label.text()
+            assert "--migrate-storage" in dlg.tts_device_status_label.toolTip()
         assert calls == []
 
         # Normal internal runtime preserves existing ready/fallback behavior.
@@ -239,7 +242,8 @@ def test_u1_voice_install_worker_blocks_check_status_and_run_without_writes(
         assert len(emitted) == 1
         assert emitted[0]["success"] is False
         assert emitted[0]["status"]["blocked"] is True
-        assert "--migrate-storage" in emitted[0]["message_zh"]
+        assert "迁移" in emitted[0]["message_zh"]
+        assert "--migrate-storage" in emitted[0]["status"]["detail_zh"]
 
     assert probe_calls == []
     assert list(ext_rt.iterdir()) == []
@@ -292,7 +296,8 @@ def test_u1_prompt_and_install_blocks_before_confirm_and_probes(
         data_dir=data_dir,
     )
     assert ok is False
-    assert "--migrate-storage" in msg
+    assert "迁移" in msg
+    assert "--migrate-storage" not in msg
     assert probe_calls == []
     assert confirm_calls == []
     assert dialog_calls == []
@@ -340,8 +345,10 @@ def test_u1_voice_pack_panel_blocks_external_tts_probe_and_preserves_stt(
         snap = panel.readiness()
         assert snap["tts_ready"] is False
         assert snap["tts_probe_blocked"] is True
-        assert "--migrate-storage" in snap["summary_zh"]
-        assert "--migrate-storage" in panel.banner_label.text()
+        assert "迁移" in snap["summary_zh"]
+        assert "--migrate-storage" in snap["detail_zh"]
+        assert "需要迁移" in panel.banner_label.text()
+        assert "--migrate-storage" in panel.banner_label.toolTip()
         assert tts_probes == []
 
         panel._on_completed({"success": True, "readiness": {}})
@@ -420,7 +427,8 @@ def test_u1_running_view_and_voice_picker_block_external_probes(
     )
     ok_preview = vp_mod._ensure_preview_model(fake_parent, cfg.audio, fake_pack, label)
     assert ok_preview is False
-    assert "--migrate-storage" in label.text()
+    assert "迁移" in label.text()
+    assert "--migrate-storage" in label.toolTip()
     assert probe_calls == []
 
     # IndexTTS 2.5 clones directly from reference audio without freezing features.
