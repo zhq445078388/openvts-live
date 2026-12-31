@@ -3310,7 +3310,7 @@ def check_tier_readiness(
         else "ZH"
     )
     jp_unsupported = is_unsupported_jp_language(req_lang_raw)
-    jp_reason_zh = "当前版本（0.7.8）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
+    jp_reason_zh = "当前版本（0.7.9）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
     jp_action_zh = "请将语音输出语言切换为中文（ZH）或英语（EN）。"
 
     if norm in ("low", "medium"):

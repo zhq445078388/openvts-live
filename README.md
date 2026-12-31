@@ -2,20 +2,20 @@
 
 **Give your virtual character a mind, a voice, and a life.**
 
-**English** · [简体中文](README_ZH.md) · [Download v0.7.8 for Windows x64](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.8) · [Website](http://shajincheng.com/NakaLive.html)
+**English** · [简体中文](README_ZH.md) · [Download v0.7.9 for Windows x64](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.9) · [Website](http://shajincheng.com/NakaLive.html)
 
 NakaLive is a local-first AI VTuber app for VTube Studio. Define a character personality, design a voice and give your avatar a memory. It can listen to your microphone, respond to Bilibili or Douyin danmaku, and animate your model as it speaks.
 
 ## Get started on Windows
 
-1. Download **`NakaLive-Lite-Setup-0.7.8.exe`** (1.41 MiB) from [GitHub Releases](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.8) or the [website](http://shajincheng.com/NakaLive.html). The installer size excludes the runtime and models.
+1. Download **`NakaLive-Lite-Setup-0.7.9.exe`** (1.40 MiB) from [GitHub Releases](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.9) or the [website](http://shajincheng.com/NakaLive.html). The installer size excludes the runtime and models.
 2. Launch `NakaLive.exe` while online. On a fresh install the launcher sets up a private Python runtime and the required packages. You can move the startup window by dragging it.
 3. Choose a voice tier and download its models when needed. Import a reference recording you have permission to use, adjust the tracks, audition the result and save the voice preset.
 4. Configure an LLM provider and test a reply in local preview. To drive an avatar, install [VTube Studio](https://denchisoft.com/) separately, enable its public API and approve the connection. See the [OBS and audio routing guide](docs/obs-vbcable-guide.md) for streaming.
 
 ## Choose a voice tier
 
-All four tiers support **Chinese and English**. Japanese speech is unavailable in v0.7.8. If a saved profile uses Japanese, select Chinese or English before synthesis.
+All four tiers support **Chinese and English**. Japanese speech is unavailable in v0.7.9. If a saved profile uses Japanese, select Chinese or English before synthesis.
 
 | Tier | Engine | Where it runs |
 | --- | --- | --- |
@@ -236,7 +236,7 @@ python scripts\build_windows_release.py
 The builder writes to `<repo>/dist/` in a standalone clone and `<workspace-root>/release/` when the repository lives inside a workspace-wrapper layout (`openvts-live/` + sibling `workspace/`). Normal releases build **Lite only** (no bundled `runtime/python`, third-party runtime libraries, or models; `--mode full` and `--mode all` are disabled). It produces:
 
 - `NakaLive-Lite/` — strictly 4 root items: `NakaLive.exe`, empty `data/`, `skills/`, `runtime/` (bundled `openvts_live-*.whl`, no `runtime/python/`)
-- `NakaLive-Lite-Setup-<version>.exe` — lightweight online NSIS v3.13 Chinese MUI2 installer (1.41 MiB in v0.7.8; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
+- `NakaLive-Lite-Setup-<version>.exe` — lightweight online NSIS v3.13 Chinese MUI2 installer (1.40 MiB in v0.7.9; prepares runtime and dependencies under the selected install folder on first launch without writing caches back to the system drive)
 - `release_manifest.json` and `SHA256SUMS.txt` (registers only the Lite installer for normal builds; legacy Full/portable release asset recognition remains intact for already-released versions)
 
 Useful flags: `--output-dir`, `--build-dir`, `--python-source` (optional override for building the pure-Python wheel; defaults to current `sys.executable`, no private Python source required), `--makensis <path>`, `--skip-installer`, `--skip-smoke`. The build finishes with headless Lite smoke checks: `lite_layout`, `runtime_python_absent`, `bundled_wheel`, `probe_ready_missing`, `check_missing_runtime`.

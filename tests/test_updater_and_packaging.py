@@ -1616,7 +1616,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.8"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.9"
 
 
 def test_build_release_find_tools(
@@ -2016,8 +2016,8 @@ def test_nsis_installer_script_contract() -> None:
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.8"' in text
-    assert '!define VERSION_4 "0.7.8.0"' in text
+    assert '!define VERSION "0.7.9"' in text
+    assert '!define VERSION_4 "0.7.9.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
@@ -2046,23 +2046,23 @@ def test_nsis_installer_script_contract() -> None:
 
 
 def test_release_version_metadata_aligned_075(builder: ModuleType) -> None:
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.8"
-    assert '__version__ = "0.7.8"' in (
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.9"
+    assert '__version__ = "0.7.9"' in (
         ROOT / "src" / "openvts_live" / "__init__.py"
     ).read_text(encoding="utf-8")
     launcher_text = (
         ROOT / "packaging" / "windows" / "launcher" / "OpenVTSLauncher.cs"
     ).read_text(encoding="utf-8")
-    assert 'return "0.7.8";' in launcher_text
+    assert 'return "0.7.9";' in launcher_text
     installer_text = (
         ROOT / "packaging" / "windows" / "installer" / "OpenVTS-Live.nsi"
     ).read_text(encoding="utf-8-sig")
-    assert '!define VERSION "0.7.8"' in installer_text
-    assert '!define VERSION_4 "0.7.8.0"' in installer_text
+    assert '!define VERSION "0.7.9"' in installer_text
+    assert '!define VERSION_4 "0.7.9.0"' in installer_text
     changelog_text = (ROOT / "packaging" / "windows" / "CHANGELOG.txt").read_text(
         encoding="utf-8-sig"
     )
-    assert "v0.7.8（2026-12-31）" in changelog_text
+    assert "v0.7.9（2026-12-31）" in changelog_text
     assert "v0.7.7（2026-12-29）" in changelog_text
     assert "v0.7.6（2026-12-28）" in changelog_text
     assert "v0.7.5（2026-12-28）" in changelog_text

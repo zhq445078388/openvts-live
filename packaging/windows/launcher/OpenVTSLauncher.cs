@@ -1723,7 +1723,7 @@ namespace OpenVTS.Launcher
                 }
             }
             catch { }
-            return "0.7.8";
+            return "0.7.9";
         }
     }
 

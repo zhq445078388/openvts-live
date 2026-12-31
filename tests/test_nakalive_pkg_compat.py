@@ -234,7 +234,7 @@ def test_single_identity_constants_and_legacy_shim_removed() -> None:
     assert builder.DEFAULT_REPO == "OpenVTS-Live/OpenVTS-Live"
 
     pp = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    assert pp["project"]["version"] == "0.7.8"
+    assert pp["project"]["version"] == "0.7.9"
     assert "mcp>=2.0" in pp["project"]["dependencies"]
     assert pp["project"]["scripts"]["nakalive"] == "openvts_live.cli:main"
 

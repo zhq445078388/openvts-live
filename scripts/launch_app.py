@@ -3442,7 +3442,7 @@ def build_voice_tier_status(
     audio_cfg: Any = None,
     _audio_cfg_loaded: bool = False,
 ) -> dict[str, Any]:
-    """Build read-only status for the active supported 0.7.8 voice tier (ZH/EN only)."""
+    """Build read-only status for the active supported 0.7.9 voice tier (ZH/EN only)."""
     if tts_runtime_dir is None:
         tts_runtime_dir, _ = resolve_model_dirs(data_dir)
     if IS_PACKAGED:
@@ -3518,7 +3518,7 @@ def build_voice_tier_status(
         if assets_ready:
             summary_zh = (
                 f"{meta['label_zh']} 模型资产已具备，但当前配置语言为日语（JP），"
-                "当前版本（0.7.8）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                "当前版本（0.7.9）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
             )
         else:
             base_missing = str(raw_status.get("summary_zh") or "").strip() or (
@@ -3526,7 +3526,7 @@ def build_voice_tier_status(
             )
             summary_zh = (
                 f"{base_missing}；同时当前配置语言为日语（JP），"
-                "当前版本（0.7.8）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
+                "当前版本（0.7.9）暂不支持日语语音合成，请将输出语言切换为中文（ZH）或英语（EN）。"
             )
     else:
         if assets_ready:
@@ -3566,7 +3566,7 @@ def build_voice_tier_status(
 
 
 def build_zipvoice_status(data_dir: str | Path) -> dict[str, Any]:
-    """Compatibility alias returning active 0.7.8 voice-tier status (OpenVoice V2 removed)."""
+    """Compatibility alias returning active 0.7.9 voice-tier status (OpenVoice V2 removed)."""
     return build_voice_tier_status(data_dir)
 
 
@@ -3854,7 +3854,7 @@ def _run_install_voice_tier(
     json_progress: bool = False,
     mirror_mode: str | None = None,
 ) -> int:
-    """Install or check the active supported 0.7.8 voice tier without legacy voicelab."""
+    """Install or check the active supported 0.7.9 voice tier without legacy voicelab."""
     resolved_tier = _normalize_voice_tier_key(tier or load_tts_engine_mode(data_dir))
     resolved_mode = _normalize_mirror_mode(mirror_mode or os.environ.get("OPENVTS_MIRROR_MODE"))
     meta = _VOICE_TIER_META[resolved_tier]
@@ -4766,7 +4766,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--install-voice-tier",
         action="store_true",
-        help="Install or check the active (or specified) supported 0.7.8 voice tier engine",
+        help="Install or check the active (or specified) supported 0.7.9 voice tier engine",
     )
     parser.add_argument(
         "--voice-tier",
