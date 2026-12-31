@@ -24,11 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 def _populate_private_nltk(rt_dir: Path) -> None:
@@ -103,6 +111,12 @@ def test_f1_probe_python_runtime_chinese_space_root_and_origin_enforcement(
 def test_f1_chinese_space_openvoice_fallback_stays_degraded_not_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     install_root = tmp_path / "中文 路径" / "OpenVTS"
     data_dir = install_root / "data"
     rt_dir = data_dir / "tts_runtime"

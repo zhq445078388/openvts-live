@@ -278,7 +278,15 @@ def test_gpu_fingerprint_invalidation_and_hardware_cache(
         enum_calls["n"] += 1
         return [amd]
 
-    monkeypatch.setattr(hardware.os, "name", "nt")
+    # Isolate the simulated Windows probe without mutating the process-global
+    # os.name (which makes pathlib try to instantiate WindowsPath on POSIX).
+    monkeypatch.setattr(
+        hardware,
+        "os",
+        SimpleNamespace(name="nt", environ=os.environ),
+    )
+    monkeypatch.setattr(hardware, "detect_cpu_cores", lambda: 8)
+    monkeypatch.setattr(hardware, "detect_total_ram_mb", lambda: 16384)
     monkeypatch.setattr(hardware, "enumerate_dxgi_adapters", fake_enum)
     r1 = hardware.probe_hardware()
     r2 = hardware.probe_hardware()
@@ -466,6 +474,7 @@ def test_storage_migration_reuses_trusted_roots(
     assert calls["n"] == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell 5.1 parser only")
 def test_storage_common_ps1_parses_cleanly_in_powershell_51() -> None:
     import subprocess
 

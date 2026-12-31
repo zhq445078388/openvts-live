@@ -18,6 +18,7 @@ from openvts_live.tts.capabilities import (
 )
 from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.indextts25_engine import Indextts25TTSEngine
+from openvts_live.tts.playback import AudioPlayer
 from openvts_live.tts.rich_text import (
     parse_rich_text,
     split_rich_text_chunks,
@@ -251,6 +252,7 @@ async def test_tts_service_subtitles_and_capabilities_descriptions() -> None:
     synth = _RecordingSynth(sample_rate=22050)
     svc = TTSService(
         synth,  # type: ignore[arg-type]
+        player=AudioPlayer(headless=True),
         realtime=False,
         tts_tier="medium",
         subtitle_callback=subtitles.append,

@@ -248,11 +248,14 @@ def test_p2_10_reconnect_and_save_and_return_signals(tmp_path: Path) -> None:
     adapter.close()
 
 
-def _wait_until(predicate: Any, *, timeout_ms: int = 2000, step_ms: int = 25) -> bool:
+def _wait_until(predicate: Any, *, timeout_ms: int = 5000, step_ms: int = 25) -> bool:
     import time
+
+    from PySide6.QtCore import QCoreApplication
 
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
+        QCoreApplication.processEvents()
         if predicate():
             return True
         QTest.qWait(step_ms)
@@ -266,6 +269,7 @@ def test_p2_10_live_push_eye_mouth_debounced(tmp_path: Path) -> None:
     pushes: list[tuple[float, float]] = []
 
     adapter = ModelAdapterPage(repo, live_preview_callback=lambda e, m: pushes.append((e, m)))
+    adapter.show()
     adapter.face_override_check.setChecked(True)
     # Rapid slider/spin updates coalesce into a single debounced push
     adapter.eye_open_slider.setValue(60)

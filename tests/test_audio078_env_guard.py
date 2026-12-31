@@ -85,11 +85,19 @@ def _write_pe_with_exports(path: Path, machine: int, exports: list[str]) -> Path
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 def _patch_all_tier_statuses(
@@ -357,6 +365,12 @@ def test_evaluate_cosyvoice3_backend_gpu_vs_cpu() -> None:
 def test_tier_independence_and_fallback_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     data_dir = tmp_path / "app" / "data"
 
     # Low/medium GPT-SoVITS v2ProPlus ready + high missing => low/medium pass, high missing.

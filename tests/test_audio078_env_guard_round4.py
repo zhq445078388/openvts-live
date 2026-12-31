@@ -52,11 +52,19 @@ def _load_launcher_module() -> Any:
 
 def _make_private_python(install_root: Path) -> Path:
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
-    return install_valid_private_python(install_root)
+    result = install_valid_private_python(install_root)
+    install_fake_gpu_torch_for_host(install_root)
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -389,19 +389,25 @@ function Set-OpenVtsStorageEnvironment {
     Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
     Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
     $env:PYTHONNOUSERSITE = '1'
-    $sysRoot = if ($env:SYSTEMROOT) { $env:SYSTEMROOT } elseif ($env:WINDIR) { $env:WINDIR } else { 'C:\Windows' }
-    $progFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
-    $minPathEntries = @(
-        (Join-Path $sysRoot 'System32'),
-        $sysRoot,
-        (Join-Path $sysRoot 'System32\Wbem'),
-        (Join-Path $sysRoot 'System32\WindowsPowerShell\v1.0')
-    )
-    $nvsmiDir = Join-Path $progFiles 'NVIDIA Corporation\NVSMI'
-    if (Test-Path -LiteralPath $nvsmiDir) {
-        $minPathEntries += $nvsmiDir
+    $pathSeparator = [System.IO.Path]::PathSeparator
+    $isWindowsHost = [System.IO.Path]::DirectorySeparatorChar -eq '\'
+    if ($isWindowsHost) {
+        $sysRoot = if ($env:SYSTEMROOT) { $env:SYSTEMROOT } elseif ($env:WINDIR) { $env:WINDIR } else { 'C:\Windows' }
+        $progFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
+        $minPathEntries = @(
+            (Join-Path $sysRoot 'System32'),
+            $sysRoot,
+            (Join-Path $sysRoot 'System32\Wbem'),
+            (Join-Path $sysRoot 'System32\WindowsPowerShell\v1.0')
+        )
+        $nvsmiDir = Join-Path $progFiles 'NVIDIA Corporation\NVSMI'
+        if (Test-Path -LiteralPath $nvsmiDir) {
+            $minPathEntries += $nvsmiDir
+        }
+    } else {
+        $minPathEntries = @('/usr/local/bin', '/usr/bin', '/bin')
     }
-    $env:PATH = ($minPathEntries -join ';')
+    $env:PATH = ($minPathEntries -join $pathSeparator)
     $env:UV_CACHE_DIR = [string]$Paths.UvCacheDir
     $env:UV_PYTHON_INSTALL_DIR = [string]$Paths.UvPythonDir
     $env:UV_TOOL_DIR = [string]$Paths.UvToolDir
@@ -476,7 +482,7 @@ function Initialize-OpenVtsStorage {
         if ($hfSeen.Add($expanded)) { [void]$hfRoots.Add($expanded) }
     }
     if (-not [string]::IsNullOrWhiteSpace($env:OPENVTS_INHERITED_HF_ROOTS)) {
-        foreach ($item in $env:OPENVTS_INHERITED_HF_ROOTS.Split(';')) { & $addHf $item }
+        foreach ($item in $env:OPENVTS_INHERITED_HF_ROOTS.Split([System.IO.Path]::PathSeparator)) { & $addHf $item }
     }
     foreach ($key in @('HF_HUB_CACHE', 'HUGGINGFACE_HUB_CACHE', 'TRANSFORMERS_CACHE', 'PYTORCH_TRANSFORMERS_CACHE', 'PYTORCH_PRETRAINED_BERT_CACHE')) {
         $raw = [Environment]::GetEnvironmentVariable($key)
@@ -495,7 +501,7 @@ function Initialize-OpenVtsStorage {
         & $addHf (Join-Path $profileRaw '.cache\huggingface\hub')
         & $addHf (Join-Path $profileRaw '.cache\huggingface')
     }
-    if ($hfRoots.Count -gt 0) { $env:OPENVTS_INHERITED_HF_ROOTS = ($hfRoots -join ';') }
+    if ($hfRoots.Count -gt 0) { $env:OPENVTS_INHERITED_HF_ROOTS = ($hfRoots -join [System.IO.Path]::PathSeparator) }
     Set-OpenVtsStorageEnvironment -Paths $paths
     return $paths
 }

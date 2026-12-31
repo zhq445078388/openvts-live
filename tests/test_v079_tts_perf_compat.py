@@ -231,9 +231,14 @@ def test_probe_amd_rocm_sets_miopen_sdpa_and_fp16_fallback(
     )
     assert audit_ok["actual_backend"] == "rocm"
     assert audit_ok["precision"] == "fp16"
-    assert audit_ok["sdpa_backend"] == "math"
-    assert ("flash", False) in fake_torch_ok._sdpa_calls
-    assert ("math", True) in fake_torch_ok._sdpa_calls
+    if sys.platform == "win32":
+        # The RDNA4 SDPA MATH workaround is scoped to Windows ROCm.
+        assert audit_ok["sdpa_backend"] == "math"
+        assert ("flash", False) in fake_torch_ok._sdpa_calls
+        assert ("math", True) in fake_torch_ok._sdpa_calls
+    else:
+        assert audit_ok["sdpa_backend"] == "default"
+        assert fake_torch_ok._sdpa_calls == []
     assert os.environ.get("MIOPEN_FIND_MODE") == "FAST"
 
     # When FP16 probe fails (NaN), stay on GPU ROCm with FP32 (do NOT falsely fall back to CPU)
@@ -606,6 +611,17 @@ def test_audio_resample_standalone_and_postprocess_skip_stats() -> None:
 
 
 def test_factory_defaults_high_and_xhigh(tmp_path: Path) -> None:
+    hardware_report = {
+        "best_gpu": {
+            "name": "NVIDIA GeForce RTX 4060",
+            "vendor": "NVIDIA",
+            "dedicated_vram_mb": 8192,
+            "is_discrete": True,
+            "is_virtual_filtered": False,
+        },
+        "cpu_cores": 8,
+        "ram_mb": 16384,
+    }
     cfg_high = types.SimpleNamespace(
         tts_tier="high",
         tts_runtime_dir=str(tmp_path),
@@ -613,7 +629,7 @@ def test_factory_defaults_high_and_xhigh(tmp_path: Path) -> None:
         tts_device="cpu",
         tts_fallback_to_cpu=True,
     )
-    eng_high = create_tts_engine(cfg_high)
+    eng_high = create_tts_engine(cfg_high, hardware_report=hardware_report)
     assert isinstance(eng_high, CosyVoice3TTSEngine)
     assert eng_high.chunk_tokens == 20
 
@@ -624,7 +640,7 @@ def test_factory_defaults_high_and_xhigh(tmp_path: Path) -> None:
         tts_device="cpu",
         tts_fallback_to_cpu=True,
     )
-    eng_xhigh = create_tts_engine(cfg_xhigh)
+    eng_xhigh = create_tts_engine(cfg_xhigh, hardware_report=hardware_report)
     assert isinstance(eng_xhigh, Indextts25TTSEngine)
     assert eng_xhigh.threads >= 4
 

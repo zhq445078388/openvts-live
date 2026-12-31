@@ -672,14 +672,17 @@ def test_settings_dialog_and_preflight_four_tiers_reject_legacy_jp_offscreen(
         from tests._voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
     except ImportError:
         from _voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
 
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     monkeypatch.setattr(gpt_sovits_assets, "gpt_sovits_runtime_status", gsv_ok)
     monkeypatch.setattr(cosyvoice3_assets, "cosyvoice3_runtime_status", c3_ok)
     monkeypatch.setattr(indextts25_assets, "indextts25_runtime_status", idx_ok)
@@ -1215,6 +1218,10 @@ def test_qt_unsaved_jp_to_zh_en_passes_audio_config_copy_to_install_dialog_offsc
                 dlg.deleteLater()
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows .NET Framework csc.exe / WinForms launcher harness only",
+)
 def test_native_launcher_manager_voice_status_and_checkonly_routing(tmp_path: Path) -> None:
     """Verify OpenVTSLauncher.cs generic badge, CheckOnly unsupported_language conclusion, and 4-tier routing."""
     import importlib.util

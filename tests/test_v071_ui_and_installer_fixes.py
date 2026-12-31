@@ -409,18 +409,23 @@ def test_preflight_llm_handoff_opens_settings_without_mutating_config(
 # ---------------------------------------------------------------------------
 
 
-def test_tts_tier_runtime_ready_matches_tier_rules(tmp_path: Path) -> None:
+def test_tts_tier_runtime_ready_matches_tier_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     try:
         from tests._voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
     except ImportError:
         from _voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
 
+    patch_gpu_hardware(monkeypatch, vendor="NVIDIA")
     install_valid_private_python(tmp_path)
     install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"

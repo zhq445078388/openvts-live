@@ -938,14 +938,21 @@ def test_voice_install_worker_gpt_sovits_progress_and_from_env_offline(
     from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
 
     try:
-        from tests._voice_private_python import install_valid_private_python
+        from tests._voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
     except ImportError:
-        from _voice_private_python import install_valid_private_python
+        from _voice_private_python import (
+            install_fake_gpu_torch_for_host,
+            install_valid_private_python,
+        )
 
     _app = QApplication.instance() or QApplication([])
     _ = _app
     monkeypatch.delenv("OPENVTS_APP_ROOT", raising=False)
     private_py = install_valid_private_python(tmp_path)
+    install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"
     rt_dir.mkdir(parents=True)
     pinned_digests = {rel: sha for rel, (_sz, sha) in PINNED_V2PROPLUS_WEIGHTS.items()}

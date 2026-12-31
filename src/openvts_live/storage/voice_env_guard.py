@@ -2653,8 +2653,8 @@ def _discover_private_python_candidates(private_root: Path) -> list[Path]:
         ]
     return [
         private_root / "python",
-        private_root / "bin" / "python3",
         private_root / "bin" / "python",
+        private_root / "bin" / "python3",
         private_root / "Scripts" / "python.exe",
         private_root / "python.exe",
     ]

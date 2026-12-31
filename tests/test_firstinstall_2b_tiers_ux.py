@@ -32,6 +32,15 @@ from openvts_live.storage import voice_env_guard as veg
 from openvts_live.storage.storage_policy import StorageSpaceError
 
 
+def _patch_gpu_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -425,7 +434,10 @@ def test_resumable_download_rejects_html_error_page(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cosyvoice3_multifile_cancel_resumes_and_cleans_cache(tmp_path: Path) -> None:
+def test_cosyvoice3_multifile_cancel_resumes_and_cleans_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_gpu_hardware(monkeypatch)
     model_b = _make_cosyvoice3_gguf_bytes(65536)
     # > _DEFAULT_READ_SIZE (64 KiB) so partial bytes flush before cancel
     tok_b = _fake_onnx_bytes(262144)
@@ -654,6 +666,7 @@ def test_indextts25_cancel_resumes_and_preserves_existing_install(tmp_path: Path
 def test_voice_env_guard_high_tier_does_not_block_on_missing_legacy_voicelab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _patch_gpu_hardware(monkeypatch)
     install_root = tmp_path / "app"
     data_dir = install_root / "data"
     rt_dir = data_dir / "tts_runtime"
@@ -778,6 +791,7 @@ def _ensure_qt_app():
 def test_worker_high_tier_install_succeeds_without_legacy_voicelab_or_popen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _patch_gpu_hardware(monkeypatch)
     _ensure_qt_app()
     import openvts_live.ui.widgets.voice_install_dialog as vid
 
@@ -1231,7 +1245,9 @@ def test_settings_dialog_high_tier_badge_and_hints_distinguish_zh_vs_jp(
 
 def test_cosyvoice3_reuses_verified_installed_weights_and_preserves_legacy_dirs(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _patch_gpu_hardware(monkeypatch)
     model_b = _make_cosyvoice3_gguf_bytes(8192)
     tok_b = _fake_onnx_bytes(8192)
     cam_b = _fake_onnx_bytes(4096)
@@ -1385,7 +1401,9 @@ def test_indextts25_reuses_verified_installed_model_and_preserves_legacy_dirs(
 
 def test_cosyvoice3_full_reuse_offline_and_single_corrupt_frontend_repair(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _patch_gpu_hardware(monkeypatch)
     model_b = _make_cosyvoice3_gguf_bytes(8192)
     tok_b = _fake_onnx_bytes(8192)
     cam_b = _fake_onnx_bytes(4096)

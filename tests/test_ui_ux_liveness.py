@@ -594,6 +594,12 @@ def test_u5_preflight_panel_checks_and_dismiss(tmp_path: Path) -> None:
     assert VTS_AUTH_GUIDE in panel._rows["vts"].detail_label.text()
 
     _write_voicelab_ready(tmp_path / "tts_runtime")
+    try:
+        from tests._voice_private_python import install_fake_gpu_torch_for_host
+    except ImportError:
+        from _voice_private_python import install_fake_gpu_torch_for_host
+
+    install_fake_gpu_torch_for_host(tmp_path)
     with patch(
         "openvts_live.storage.gpt_sovits_assets.gpt_sovits_runtime_status",
         return_value={"ready": True, "weights_ready": True, "code_ready": True},

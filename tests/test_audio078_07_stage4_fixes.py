@@ -228,7 +228,9 @@ def test_fix4_cv3_preview_worker_emits_icl_candidate(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None:
+def test_fix5_and_fix6_readiness_and_packaging_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from openvts_live.storage.model_downloader import get_voice_model_readiness
     from openvts_live.ui.widgets.preflight_panel import tts_tier_runtime_ready
 
@@ -236,13 +238,16 @@ def test_fix5_and_fix6_readiness_and_packaging_contracts(tmp_path: Path) -> None
         from tests._voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
     except ImportError:
         from _voice_private_python import (
             install_fake_gpu_torch_for_host,
             install_valid_private_python,
+            patch_gpu_hardware,
         )
 
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
     install_valid_private_python(tmp_path)
     install_fake_gpu_torch_for_host(tmp_path)
     rt_dir = tmp_path / "data" / "tts_runtime"

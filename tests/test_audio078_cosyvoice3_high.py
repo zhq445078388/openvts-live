@@ -68,6 +68,15 @@ from openvts_live.tts.engine import SynthesizedAudio
 from openvts_live.tts.factory import create_tts_engine
 
 
+def _patch_gpu_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        from tests._voice_private_python import patch_gpu_hardware
+    except ImportError:
+        from _voice_private_python import patch_gpu_hardware
+
+    patch_gpu_hardware(monkeypatch, vendor="AMD")
+
+
 def _resolve_real_cosyvoice3_dir() -> Path | None:
     """Resolve configurable local CosyVoice3 GGUF/ONNX directory for real static audit."""
     raw = os.environ.get("OPENVTS_TEST_COSYVOICE3_DIR", "").strip()
@@ -302,7 +311,10 @@ def test_validation_rejects_wrong_arch_missing_tokens_lfs_and_zip_slip(tmp_path:
         import_cosyvoice3_from_local(tmp_path / "rt_slip", source_config=bad_cfg)
 
 
-def test_offline_import_portability_and_rollback_preserves_old_runtime(tmp_path: Path) -> None:
+def test_offline_import_portability_and_rollback_preserves_old_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_gpu_hardware(monkeypatch)
     offline, cfg = _make_offline_fixture(tmp_path / "offline")
     rt_dir = tmp_path / "rt_a"
     # Pre-create legacy CosyVoice2 marker to prove it is left untouched.
@@ -340,7 +352,10 @@ def test_offline_import_portability_and_rollback_preserves_old_runtime(tmp_path:
     assert (cosyvoice3_root_dir(moved) / DEFAULT_MODEL_FILENAME).is_file()
 
 
-def test_download_with_progress_and_cancel_preserves_existing(tmp_path: Path) -> None:
+def test_download_with_progress_and_cancel_preserves_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_gpu_hardware(monkeypatch)
     offline, cfg = _make_offline_fixture(tmp_path / "dl_src")
     artifacts = {
         DEFAULT_MODEL_FILENAME: (offline / DEFAULT_MODEL_FILENAME).read_bytes(),
@@ -730,7 +745,10 @@ def test_engine_jp_and_missing_fallback_strip_brackets(tmp_path: Path) -> None:
     assert "日语" in " ".join(res_jp.warnings)
 
 
-def test_capabilities_tool_docs_config_and_offscreen_preflight(tmp_path: Path) -> None:
+def test_capabilities_tool_docs_config_and_offscreen_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_gpu_hardware(monkeypatch)
     caps = get_tts_capabilities("high")
     assert "CosyVoice3" in caps.label_zh
     assert "CosyVoice3" in TOOL_SPECS["tts_speak"]["description"]
@@ -777,6 +795,7 @@ def test_voice_install_worker_high_uses_cosyvoice3_and_handles_cancel(
 ) -> None:
     from openvts_live.ui.widgets.voice_install_dialog import VoiceEngineInstallWorker
 
+    _patch_gpu_hardware(monkeypatch)
     try:
         from tests._voice_private_python import install_valid_private_python
     except ImportError:
@@ -912,7 +931,7 @@ def test_non_speakable_pre_intercept_float_wav_and_isolated_env(tmp_path: Path) 
 
     # Isolated env places bin_dir first and strips stale llama/ggml entries.
     env_cpu = _build_isolated_subprocess_env(tmp_path / "my_bin", backend_name="cpu")
-    assert env_cpu["PATH"].split(";")[0] == str((tmp_path / "my_bin").resolve())
+    assert env_cpu["PATH"].split(os.pathsep)[0] == str((tmp_path / "my_bin").resolve())
     assert env_cpu["GGML_VK_VISIBLE_DEVICES"] == ""
     assert env_cpu["GGML_BACKEND_PATH"] == str((tmp_path / "my_bin").resolve())
 

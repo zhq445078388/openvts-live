@@ -523,11 +523,11 @@ def test_resolve_console_python_exe_and_worker_normalizes_pythonw(
     from PySide6.QtWidgets import QApplication
 
     _ = QApplication.instance() or QApplication([])
-    captured: dict[str, Any] = {}
+    captured_cmds: list[list[str]] = []
 
     class _FakeProc:
         def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
-            captured["cmd"] = list(cmd)
+            captured_cmds.append(list(cmd))
             self.stdout = iter([])
 
         def poll(self) -> int:
@@ -549,9 +549,13 @@ def test_resolve_console_python_exe_and_worker_normalizes_pythonw(
     results: list[object] = []
     worker.completed.connect(results.append)
     worker.run()
-    assert "cmd" in captured
-    py_idx = captured["cmd"].index("-PythonExe") + 1
-    assert Path(captured["cmd"][py_idx]) == py
+    # worker.run() also triggers GPT-SoVITS dependency status probing through
+    # subprocess.run (which calls Popen internally); locate the installer command
+    # explicitly instead of assuming it was the last Popen call.
+    worker_cmds = [cmd for cmd in captured_cmds if "-PythonExe" in cmd]
+    assert worker_cmds
+    py_idx = worker_cmds[0].index("-PythonExe") + 1
+    assert Path(worker_cmds[0][py_idx]) == py
     assert results and isinstance(results[0], dict)
 
 

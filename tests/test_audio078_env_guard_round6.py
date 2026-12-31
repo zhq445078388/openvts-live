@@ -31,9 +31,15 @@ from openvts_live.storage.repository import AssetRepository
 from openvts_live.ui.widgets import preflight_panel
 
 try:
-    from tests._voice_private_python import install_valid_private_python
+    from tests._voice_private_python import (
+        install_fake_gpu_torch_for_host,
+        install_valid_private_python,
+    )
 except ImportError:
-    from _voice_private_python import install_valid_private_python
+    from _voice_private_python import (
+        install_fake_gpu_torch_for_host,
+        install_valid_private_python,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -328,6 +334,7 @@ def test_r6_guard_preflight_doctor_and_repair_reflect_private_python(
 
     # 5. Restoring a valid private Python immediately clears the block in-process
     install_valid_private_python(install_root, venv_layout=False)
+    install_fake_gpu_torch_for_host(install_root)
     shallow_ok = veg.check_voice_environment(data_dir, active_tier="low", deep=False)
     assert shallow_ok["private_python"]["status"] == veg.STATUS_PASS
     assert shallow_ok["private_python"]["valid"] is True
@@ -532,6 +539,7 @@ def test_r6_ui_gates_block_invalid_private_python_and_preserve_stt_vad(
     # 5. Restoring valid venv-layout private Python restores normal UI behavior
     shutil.rmtree(install_root / "runtime" / "python")
     install_valid_private_python(install_root, venv_layout=True)
+    install_fake_gpu_torch_for_host(install_root)
 
     dlg_ok = sd_mod.SettingsDialog(repo)
     try:
@@ -619,8 +627,12 @@ def test_r6_source_mode_external_precedence_and_cache_invalidation(
     # Cached after the first real launch probe
     assert probe_count == 1
 
-    # Deleting the file immediately invalidates and reports missing
+    # Deleting the interpreter immediately invalidates and reports missing.
+    # On POSIX the real venv layout also contains bin/python launchers alongside
+    # the root runtime/python/python copy used as the fixture entrypoint.
     py_path.unlink()
+    if os.name != "nt":
+        shutil.rmtree(py_path.parent / "bin", ignore_errors=True)
     gate_deleted = veg.resolve_runtime_probe_gate(pkg_data, runtime_dir=internal_rt)
     assert gate_deleted["blocked"] is True
     assert gate_deleted["blocked_reason"] == "private_python_missing"

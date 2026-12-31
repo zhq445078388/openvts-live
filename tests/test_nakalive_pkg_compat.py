@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -38,6 +39,11 @@ def _load_builder() -> ModuleType:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _encode_powershell_command(command: str) -> str:
+    """Encode a command as UTF-16LE base64 so non-ASCII paths survive CP1252 consoles."""
+    return base64.b64encode(command.encode("utf-16le")).decode("ascii")
 
 
 def _snapshot_hashes(base: Path, rel_paths: list[str]) -> dict[str, str]:
@@ -1273,7 +1279,15 @@ def test_safety_fix_3_idempotent_cleanup_handoff_target_rollback_and_v077_manife
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_command(cmd),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60,
         )
 
@@ -1727,7 +1741,15 @@ def test_safety_fix_4_handoff_isolation_target_uninst_and_value_level_rollback(
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_command(cmd),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60,
         )
 
@@ -2026,7 +2048,15 @@ def test_safety_fix_5_shortcut_ownership_preflight_install_and_uninstall(
             "$s.Save()"
         )
         r = subprocess.run(
-            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", sc_cmd],
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                _encode_powershell_command(sc_cmd),
+            ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         assert r.returncode == 0, r.stdout + "\n" + r.stderr
