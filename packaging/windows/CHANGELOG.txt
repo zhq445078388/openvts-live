@@ -1,6 +1,11 @@
 NakaLive（原 OpenVTS-Live）更新日志
 ====================================
 
+v0.7.13（2027-01-02）
+--------------------
+- 修复 Windows 中文或非 ASCII 安装目录下高档 CosyVoice3（`cosyvoice.dll` / `cosyvoice-cli.exe`）与超高档 IndexTTS 2.5（`audiocpp.dll`）原生加载失败并报 `model path does not exist` 的问题：原生 Worker 统一改用纯 ASCII 相对路径、8.3 短路径或同卷/跨卷临时中转路径，并补充严格往返校验的 ANSI 回退；启动失败提示同步精简，完整回溯仍写入日志。
+- 修复 Windows 启动器进程树 Job Object 在启动阶段的竞态问题，提升连续启动与子进程快速退出场景的稳定性。
+
 v0.7.12（2027-01-02）
 --------------------
 - 修复 GPT-SoVITS 尚未装完 Python 依赖时仍被当成就绪的问题：缺少 PyTorch 等依赖的半装环境会在启动检查、设置页和试听前明确提示未就绪，不再等到试听时才报错。

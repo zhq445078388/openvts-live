@@ -30,6 +30,8 @@ import soundfile as sf
 
 from openvts_live.tts.native_ipc import (
     is_valid_speakable_text,
+    native_c_ascii_path,
+    native_c_read_path,
     read_ipc_frame,
     write_ipc_frame,
 )
@@ -46,6 +48,25 @@ LOG_LEVEL_NAMES = {
     4: "ERROR",
     5: "CONT",
 }
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _decode_native_text(raw: bytes | None) -> str:
+    if not raw:
+        return ""
+    decoded = raw.decode("utf-8", errors="replace")
+    if _is_windows() and "\ufffd" in decoded:
+        try:
+            mbcs_decoded = raw.decode("mbcs", errors="strict")
+        except (LookupError, UnicodeDecodeError):
+            pass
+        else:
+            if "\ufffd" not in mbcs_decoded:
+                return mbcs_decoded
+    return decoded
 
 
 class _ModelConfig(ctypes.Structure):
@@ -170,7 +191,20 @@ def main(argv: list[str] | None = None) -> int:
     capturing_req = False
 
     dll_dir = Path(args.dll_dir).expanduser().resolve()
+    model_path = Path(args.model).expanduser().resolve()
     lib, _dll_handles = _bind_audiocpp(dll_dir)
+
+    base_dir = Path.cwd()
+    restore_cwd: Path | None = None
+    if (
+        _is_windows()
+        and model_path.is_file()
+        and model_path.name.isascii()
+        and native_c_ascii_path(model_path, base_dir=base_dir) is None
+    ):
+        restore_cwd = Path.cwd()
+        os.chdir(model_path.parent)
+        base_dir = Path.cwd()
 
     @_LOG_CB
     def on_log(level: int, text: bytes | None, _ud: int | None) -> None:
@@ -189,11 +223,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def last_err() -> str:
         s = lib.audiocpp_last_error()
-        return s.decode("utf-8", errors="replace") if s else ""
+        return _decode_native_text(s)
 
     def status_str(st: int) -> str:
         s = lib.audiocpp_status_string(st)
-        return s.decode("utf-8", errors="replace") if s else str(st)
+        return _decode_native_text(s) if s else str(st)
 
     def check(st: int, ctx: str) -> None:
         if st != AUDIOCPP_OK:
@@ -215,16 +249,25 @@ def main(argv: list[str] | None = None) -> int:
 
     model = ctypes.c_void_p()
     mcfg = _ModelConfig(b"index_tts2", None, None, None)
-    check(
-        lib.audiocpp_model_load(
-            reg,
-            str(Path(args.model).resolve()).encode("utf-8"),
-            ctypes.byref(mcfg),
-            None,
-            ctypes.byref(model),
-        ),
-        "audiocpp_model_load",
-    )
+    try:
+        with native_c_read_path(
+            model_path,
+            base_dir=base_dir,
+            stage_if_needed=False,
+        ) as model_c_path:
+            check(
+                lib.audiocpp_model_load(
+                    reg,
+                    model_c_path,
+                    ctypes.byref(mcfg),
+                    None,
+                    ctypes.byref(model),
+                ),
+                "audiocpp_model_load",
+            )
+    finally:
+        if restore_cwd is not None:
+            os.chdir(restore_cwd)
     model_load_s = time.monotonic() - t0
 
     bcfg = _BackendConfig(

@@ -168,6 +168,6 @@ def test_b4_ui_tier_descriptions_and_changelog_consistency() -> None:
     assert "1 亿元人民币" in _TIER_DESCRIPTIONS_ZH["xhigh"]
 
     changelog = Path("packaging/windows/CHANGELOG.txt").read_text(encoding="utf-8")
-    assert changelog.splitlines()[3].startswith("v0.7.12")
+    assert changelog.splitlines()[3].startswith("v0.7.13")
     assert "v0.7.7" in changelog
     assert "不再自动生成 16 kHz 派生副本" in changelog

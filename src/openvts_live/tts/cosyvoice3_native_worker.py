@@ -32,6 +32,8 @@ import soundfile as sf
 
 from openvts_live.tts.native_ipc import (
     is_valid_speakable_text,
+    native_c_read_path,
+    native_c_write_path,
     read_ipc_frame,
     write_ipc_frame,
 )
@@ -185,6 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     model_path = Path(args.model).expanduser().resolve()
     tok_path = Path(args.speech_tokenizer).expanduser().resolve()
     camp_path = Path(args.campplus).expanduser().resolve()
+    base_dir = Path.cwd()
     cache_dir = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -192,8 +195,10 @@ def main(argv: list[str] | None = None) -> int:
     lib, _dll_handles = _bind_cosyvoice(dll_dir)
 
     t0 = time.monotonic()
-    lib.cosyvoice_init_backend_from_path(str(dll_dir).encode("utf-8"))
-    ctx = lib.cosyvoice_load_from_file(str(model_path).encode("utf-8"))
+    with native_c_read_path(dll_dir, base_dir=base_dir) as dll_dir_c:
+        lib.cosyvoice_init_backend_from_path(dll_dir_c)
+    with native_c_read_path(model_path, base_dir=base_dir) as model_c:
+        ctx = lib.cosyvoice_load_from_file(model_c)
     if not ctx:
         raise RuntimeError(f"cosyvoice_load_from_file failed for {model_path}")
     if args.chunk_tokens > 0:
@@ -201,10 +206,11 @@ def main(argv: list[str] | None = None) -> int:
     model_load_s = time.monotonic() - t0
 
     t1 = time.monotonic()
-    frontend = lib.cosyvoice_frontend_load_from_files(
-        str(tok_path).encode("utf-8"),
-        str(camp_path).encode("utf-8"),
-    )
+    with (
+        native_c_read_path(tok_path, base_dir=base_dir) as tok_c,
+        native_c_read_path(camp_path, base_dir=base_dir) as camp_c,
+    ):
+        frontend = lib.cosyvoice_frontend_load_from_files(tok_c, camp_c)
     if not frontend:
         lib.cosyvoice_free(ctx)
         raise RuntimeError(f"cosyvoice_frontend_load_from_files failed ({tok_path}, {camp_path})")
@@ -238,7 +244,8 @@ def main(argv: list[str] | None = None) -> int:
                 if cached is not None:
                     prompt_cache.move_to_end(key)
                     return key, cached, True, str(gp)
-                ps = lib.cosyvoice_prompt_speech_load_from_file(str(gp).encode("utf-8"))
+                with native_c_read_path(gp, base_dir=base_dir, stage_if_needed=True) as gp_c:
+                    ps = lib.cosyvoice_prompt_speech_load_from_file(gp_c)
                 if ps:
                     try:
                         pr = lib.cosyvoice_prompt_init_from_prompt_speech(ctx, ps)
@@ -273,7 +280,12 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         if disk_gguf is not None and disk_gguf.is_file() and disk_gguf.stat().st_size > 0:
-            ps = lib.cosyvoice_prompt_speech_load_from_file(str(disk_gguf).encode("utf-8"))
+            with native_c_read_path(
+                disk_gguf,
+                base_dir=base_dir,
+                stage_if_needed=True,
+            ) as disk_gguf_c:
+                ps = lib.cosyvoice_prompt_speech_load_from_file(disk_gguf_c)
         if not ps:
             wav, sr = sf.read(str(wp), dtype="float32", always_2d=True)
             mono = np.ascontiguousarray(wav.mean(axis=1), dtype=np.float32)
@@ -284,19 +296,18 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"cosyvoice_frontend_prompt_speech failed for {wp}")
             if disk_gguf is not None:
                 try:
-                    tmp_g = disk_gguf.with_suffix(".gguf.tmp")
-                    if lib.cosyvoice_prompt_speech_save_to_file(ps, str(tmp_g).encode("utf-8")):
-                        tmp_g.replace(disk_gguf)
+                    with native_c_write_path(disk_gguf, base_dir=base_dir) as write_handle:
+                        if lib.cosyvoice_prompt_speech_save_to_file(ps, write_handle.c_path):
+                            write_handle.commit()
                 except Exception:
                     pass
         if save_prompt_gguf:
             try:
-                sp_path = Path(save_prompt_gguf).expanduser().resolve()
-                sp_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_sp = sp_path.with_suffix(sp_path.suffix + ".tmp")
-                if lib.cosyvoice_prompt_speech_save_to_file(ps, str(tmp_sp).encode("utf-8")):
-                    tmp_sp.replace(sp_path)
-                    saved_path = str(sp_path)
+                sp_path = Path(save_prompt_gguf).expanduser()
+                with native_c_write_path(sp_path, base_dir=base_dir) as write_handle:
+                    if lib.cosyvoice_prompt_speech_save_to_file(ps, write_handle.c_path):
+                        write_handle.commit()
+                        saved_path = str(write_handle.target)
             except Exception:
                 pass
         try:

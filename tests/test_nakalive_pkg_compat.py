@@ -234,7 +234,7 @@ def test_single_identity_constants_and_legacy_shim_removed() -> None:
     assert builder.DEFAULT_REPO == "OpenVTS-Live/OpenVTS-Live"
 
     pp = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    assert pp["project"]["version"] == "0.7.12"
+    assert pp["project"]["version"] == "0.7.13"
     assert "mcp>=2.0" in pp["project"]["dependencies"]
     assert pp["project"]["scripts"]["nakalive"] == "openvts_live.cli:main"
 
@@ -2614,7 +2614,7 @@ def test_registry_rollback_handles_empty_default_value_name(tmp_path: Path) -> N
             "tx_id": "b" * 32,
             "target_dir": str(target),
             "legacy_dir": str(legacy),
-            "stage_version": "0.7.12",
+            "stage_version": "0.7.13",
             "is_same_dir": False,
             "target_dir_existed": True,
             "naka_sm_dir_existed": True,

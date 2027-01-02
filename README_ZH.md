@@ -2,25 +2,25 @@
 
 **你的 AI 中之人** · Give your virtual character a mind, a voice, and a life.
 
-[English](README.md) · **简体中文** · [下载 Windows x64 版 v0.7.12](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.12) · [官网](http://shajincheng.com/NakaLive.html)
+[English](README.md) · **简体中文** · [下载 Windows x64 版 v0.7.13](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.13) · [官网](http://shajincheng.com/NakaLive.html)
 
 NakaLive 是一款配合 VTube Studio 使用的 AI 虚拟主播软件。你可以设定角色性格、调出喜欢的声线，让角色记住之前的对话。直播时，角色能听你说话、回复哔哩哔哩和抖音弹幕，还会跟随语音调整口型和表情。
 
-## v0.7.12 更新
+## v0.7.13 更新
 
-- 标准档 GPT-SoVITS 在报告就绪前会确认 PyTorch 是否真的可用；只装了一半的语音环境会提前提示未就绪，不再拖到试听时才报错。
-- 高档 / 超高档多轨试听需要标准档 GPT-SoVITS 生成参考音时，弹窗会正确引导安装或修复标准档语音，并在安装后自动重试一次。若仍然失败，会显示真实原因，不再重复弹出错误档位的安装窗口。
+- 修复 Windows 中文或非 ASCII 安装目录下，高档 CosyVoice3（`cosyvoice.dll` / `cosyvoice-cli.exe`）与超高档 IndexTTS 2.5（`audiocpp.dll`）原生加载失败并报 `model path does not exist` 的问题。原生 Worker 现在优先使用纯 ASCII 相对路径、8.3 短路径或临时中转路径，并提供无损 ANSI 回退；启动失败提示已精简，完整回溯仍保留在日志中。
+- 修复 Windows 启动器进程树 Job Object 在启动阶段的竞态问题，提高连续启动和子进程快速退出时的稳定性。
 
 ## 在 Windows 上开始使用
 
-1. 从 [GitHub Releases](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.12) 或[官网](http://shajincheng.com/NakaLive.html)下载 **`NakaLive-Lite-Setup-0.7.12.exe`**。在线安装包约 1.41 MiB，运行环境和模型另行下载。
+1. 从 [GitHub Releases](https://github.com/zhq445078388/openvts-live/releases/tag/v0.7.13) 或[官网](http://shajincheng.com/NakaLive.html)下载 **`NakaLive-Lite-Setup-0.7.13.exe`**。在线安装包约 1.42 MiB，运行环境和模型另行下载。
 2. 联网打开 `NakaLive.exe`。全新安装时，启动器会自动准备独立的 Python 环境和所需依赖，无须手动安装 Python。启动窗口可以拖动。
 3. 选择语音档位，按需下载模型。导入有权使用的参考录音，调整各轨配比，试听满意后定稿并保存声线预设。
 4. 配置大模型服务，在本地预览中试聊。需要驱动虚拟形象时，单独安装 [VTube Studio](https://denchisoft.com/)，打开公共 API 并允许连接。开播前可参考 [OBS 推流与音频设置指南](docs/obs-vbcable-guide.md)。
 
 ## 怎么选语音档位
 
-四档均支持**中文和英文**。v0.7.12 暂不开放日语语音。旧配置选用日语时，请先切换到中文或英文再合成。
+四档均支持**中文和英文**。v0.7.13 暂不开放日语语音。旧配置选用日语时，请先切换到中文或英文再合成。
 
 | 档位 | 语音引擎 | 运行方式 |
 | --- | --- | --- |
@@ -240,7 +240,7 @@ python scripts\build_windows_release.py
 独立克隆仓库默认输出到 `<repo>/dist/`；当仓库位于工作区包装布局（`openvts-live/` + 同级 `workspace/`）时，默认输出到 `<workspace-root>/release/`。正常发行**仅构建 Lite 在线小包**（不含 `runtime/python`、第三方运行库和模型；`--mode full` 与 `--mode all` 已停用）。产物包括：
 
 - `NakaLive-Lite/` — 严格 4 个根项目：`NakaLive.exe`、空 `data/`、`skills/`、`runtime/`（含 `openvts_live-*.whl`，无 `runtime/python/`）
-- `NakaLive-Lite-Setup-<version>.exe` — 轻量在线 NSIS v3.13 中文 MUI2 安装包（v0.7.12 约 1.41 MiB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
+- `NakaLive-Lite-Setup-<version>.exe` — 轻量在线 NSIS v3.13 中文 MUI2 安装包（v0.7.13 约 1.42 MiB，首次启动按所选安装目录准备运行时与依赖，缓存不写回系统盘）
 - `release_manifest.json` 与 `SHA256SUMS.txt`（正常构建仅登记 Lite 安装包；历史 Full/便携版资产识别逻辑仍保留以兼容已发布旧版）
 
 常用参数：`--output-dir`、`--build-dir`、`--python-source`（可选，仅用于覆盖构建纯 Python wheel 的解释器；默认使用当前 `sys.executable`，不依赖私有 Python 源）、`--makensis <path>`、`--skip-installer`、`--skip-smoke`。构建末尾会自动执行 Lite 无头冒烟自检：`lite_layout`、`runtime_python_absent`、`bundled_wheel`、`probe_ready_missing`、`check_missing_runtime`。
