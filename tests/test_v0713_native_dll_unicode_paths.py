@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 import types
 import wave
 from pathlib import Path
@@ -1292,7 +1295,6 @@ def test_cosyvoice3_worker_explicit_save_rejects_symlink_without_overwriting_ref
 def test_native_pipe_client_stderr_tail_keeps_root_and_final_exception_summary(
     tmp_path: Path,
 ) -> None:
-    log_path = tmp_path / "worker-chain.log"
     script = (
         "import sys\n"
         "print('Traceback (most recent call last):', file=sys.stderr)\n"
@@ -1311,19 +1313,376 @@ def test_native_pipe_client_stderr_tail_keeps_root_and_final_exception_summary(
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    for attempt in range(20):
+        log_path = tmp_path / f"worker-chain-{attempt:02d}.log"
+        with pytest.raises(RuntimeError) as exc_info:
+            NativePipeClient(
+                [sys.executable, "-u", "-c", script],
+                env=env,
+                startup_timeout_sec=10.0,
+                name=f"test-stderr-chain-{attempt}",
+                log_path=log_path,
+            )
+        message = str(exc_info.value)
+        assert "（code=2）" in message, message
+        assert "FileNotFoundError: root cause missing model" in message
+        assert "RuntimeError: final wrapper summary" in message
+        stderr_part = message.split("；stderr=", 1)[1]
+        assert len(stderr_part.splitlines()) <= 20
+        full_log = log_path.read_text(encoding="utf-8", errors="replace")
+        full_lines = full_log.splitlines()
+        assert "FileNotFoundError: root cause missing model" in full_log
+        frame_lines = [
+            line for line in full_lines if line.startswith('  File "wrapper.py"')
+        ]
+        assert len(frame_lines) == 70
+        assert frame_lines[0] == '  File "wrapper.py", line 1, in frame_0'
+        assert frame_lines[-1] == '  File "wrapper.py", line 70, in frame_69'
+        assert full_lines[-1] == "RuntimeError: final wrapper summary"
+
+
+def _concrete_interpreter() -> str:
+    """Return the interpreter binary without any venv redirector wrapper.
+
+    On Windows a venv's ``Scripts/python.exe`` launcher keeps its inherited
+    stdout/stderr pipe handles open until the real interpreter exits, which
+    would mask early stdout EOF from the parent process.
+    """
+    base = getattr(sys, "_base_executable", None)
+    return str(base) if base else sys.executable
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_pid_tree(pid: int) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _wait_for_pid_file(pid_file: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pid_file.exists():
+            raw = pid_file.read_text(encoding="ascii").strip()
+            if raw.isdigit():
+                return int(raw)
+        time.sleep(0.02)
+    raise AssertionError(f"worker did not write pid file: {pid_file}")
+
+
+def _wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_is_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_is_alive(pid)
+
+
+def _stderr_holder_worker_script(
+    pid_file: Path,
+    *,
+    emit_ready: bool,
+    exit_after_spawn: bool,
+    hold_sec: float = 6.0,
+) -> str:
+    """Build a worker script that spawns a grandchild inheriting only stderr."""
+    lines = ["import subprocess, sys, time"]
+    if emit_ready:
+        lines = [
+            "import json, struct, subprocess, sys, time",
+            "header = json.dumps({'type': 'ready'}).encode('utf-8')",
+            "sys.stdout.buffer.write(",
+            "    struct.pack('>I', len(header)) + header + struct.pack('>I', 0)",
+            ")",
+            "sys.stdout.buffer.flush()",
+        ]
+    lines.extend(
+        [
+            "grandchild = subprocess.Popen(",
+            f"    [sys.executable, '-c', 'import time; time.sleep({hold_sec})'],",
+            "    stdin=subprocess.DEVNULL,",
+            "    stdout=subprocess.DEVNULL,",
+            "    stderr=None,",
+            ")",
+            f"with open({str(pid_file)!r}, 'w', encoding='ascii') as handle:",
+            "    handle.write(str(grandchild.pid))",
+        ]
+    )
+    lines.append("raise SystemExit(3)" if exit_after_spawn else "time.sleep(30)")
+    return "\n".join(lines) + "\n"
+
+
+def test_native_pipe_client_drains_buffered_stderr_after_real_stdout_eof(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "worker-buffered-stderr.log"
+    script = (
+        "import os, sys, time\n"
+        "sys.stdout.flush()\n"
+        "os.close(1)\n"
+        "for i in range(400):\n"
+        "    print(f'buffered stderr {i:03d} ' + 'x' * 220, file=sys.stderr)\n"
+        "time.sleep(0.25)\n"
+        "print('RuntimeError: deferred stderr sentinel', file=sys.stderr)\n"
+        "sys.stderr.flush()\n"
+        "raise SystemExit(7)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    started = time.monotonic()
     with pytest.raises(RuntimeError) as exc_info:
         NativePipeClient(
-            [sys.executable, "-u", "-c", script],
+            [_concrete_interpreter(), "-u", "-c", script],
             env=env,
             startup_timeout_sec=10.0,
-            name="test-stderr-chain",
+            name="test-buffered-stderr",
             log_path=log_path,
         )
+    elapsed = time.monotonic() - started
     message = str(exc_info.value)
-    assert "FileNotFoundError: root cause missing model" in message
-    assert "RuntimeError: final wrapper summary" in message
+    assert "（code=7）" in message, message
+    assert "RuntimeError: deferred stderr sentinel" in message
     stderr_part = message.split("；stderr=", 1)[1]
     assert len(stderr_part.splitlines()) <= 20
-    full_log = log_path.read_text(encoding="utf-8", errors="replace")
-    assert "FileNotFoundError: root cause missing model" in full_log
-    assert "RuntimeError: final wrapper summary" in full_log
+    full_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    buffered_lines = [line for line in full_lines if line.startswith("buffered stderr ")]
+    assert len(buffered_lines) == 400
+    assert buffered_lines[0].startswith("buffered stderr 000 ")
+    assert buffered_lines[-1].startswith("buffered stderr 399 ")
+    assert full_lines[-1] == "RuntimeError: deferred stderr sentinel"
+    assert elapsed < 4.0, f"early stdout EOF path took {elapsed:.2f}s"
+
+
+def test_native_pipe_client_kills_worker_when_real_stdout_eof_exceeds_wait_budget(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "worker-early-eof-timeout.log"
+    pid_file = tmp_path / "worker-early-eof-timeout.pid"
+    script = (
+        "import os, sys, time\n"
+        f"with open({str(pid_file)!r}, 'w', encoding='ascii') as handle:\n"
+        "    handle.write(str(os.getpid()))\n"
+        "sys.stdout.flush()\n"
+        "os.close(1)\n"
+        "time.sleep(5)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    worker_pid: int | None = None
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError) as exc_info:
+            NativePipeClient(
+                [_concrete_interpreter(), "-u", "-c", script],
+                env=env,
+                startup_timeout_sec=10.0,
+                name="test-early-eof-timeout",
+                log_path=log_path,
+            )
+        elapsed = time.monotonic() - started
+        worker_pid = _wait_for_pid_file(pid_file)
+        message = str(exc_info.value)
+        assert "在 ready 前退出" in message, message
+        # Crossing the 1.5s wait budget and killing the sleeping child must stay bounded.
+        assert elapsed >= 1.4, f"worker was not given the 1.5s wait budget: {elapsed:.2f}s"
+        assert elapsed < 4.5, f"early stdout EOF path took {elapsed:.2f}s"
+        assert _wait_pid_gone(worker_pid, timeout=3.0), "worker survived timeout kill"
+    finally:
+        if worker_pid is None and pid_file.exists():
+            raw = pid_file.read_text(encoding="ascii").strip()
+            if raw.isdigit():
+                worker_pid = int(raw)
+        if worker_pid is not None:
+            _terminate_pid_tree(worker_pid)
+
+
+def test_native_pipe_client_startup_exit_does_not_block_on_inherited_stderr_writer(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "worker-inherited-stderr-startup.log"
+    pid_file = tmp_path / "worker-inherited-stderr-startup.pid"
+    script = _stderr_holder_worker_script(
+        pid_file,
+        emit_ready=False,
+        exit_after_spawn=True,
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    grandchild_pid: int | None = None
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError) as exc_info:
+            NativePipeClient(
+                [_concrete_interpreter(), "-u", "-c", script],
+                env=env,
+                startup_timeout_sec=10.0,
+                name="test-inherited-stderr-startup",
+                log_path=log_path,
+            )
+        elapsed = time.monotonic() - started
+        message = str(exc_info.value)
+        assert "在 ready 前退出" in message, message
+        assert "（code=3）" in message, message
+        assert elapsed < 4.0, f"startup exit blocked on inherited stderr pipe: {elapsed:.2f}s"
+        grandchild_pid = _wait_for_pid_file(pid_file)
+        assert _pid_is_alive(grandchild_pid), "grandchild should still hold stderr open"
+    finally:
+        if grandchild_pid is None and pid_file.exists():
+            raw = pid_file.read_text(encoding="ascii").strip()
+            if raw.isdigit():
+                grandchild_pid = int(raw)
+        if grandchild_pid is not None:
+            _terminate_pid_tree(grandchild_pid)
+            _wait_pid_gone(grandchild_pid)
+
+
+@pytest.mark.parametrize("shutdown_method", ["kill", "close"])
+def test_native_pipe_client_shutdown_does_not_block_on_inherited_stderr_writer(
+    tmp_path: Path,
+    shutdown_method: str,
+) -> None:
+    log_path = tmp_path / f"worker-inherited-stderr-{shutdown_method}.log"
+    pid_file = tmp_path / f"worker-inherited-stderr-{shutdown_method}.pid"
+    script = _stderr_holder_worker_script(
+        pid_file,
+        emit_ready=True,
+        exit_after_spawn=False,
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    client: NativePipeClient | None = None
+    grandchild_pid: int | None = None
+    try:
+        client = NativePipeClient(
+            [_concrete_interpreter(), "-u", "-c", script],
+            env=env,
+            startup_timeout_sec=10.0,
+            name=f"test-inherited-stderr-{shutdown_method}",
+            log_path=log_path,
+        )
+        grandchild_pid = _wait_for_pid_file(pid_file)
+        assert _pid_is_alive(grandchild_pid)
+        started = time.monotonic()
+        if shutdown_method == "kill":
+            client.kill()
+        else:
+            client.close(graceful_timeout_sec=0.2)
+        elapsed = time.monotonic() - started
+        assert elapsed < 4.0, (
+            f"{shutdown_method} blocked on inherited stderr pipe: {elapsed:.2f}s"
+        )
+        assert client.proc.poll() is not None
+        assert client._log_fp is None
+        assert client._stderr_thread is not None
+        assert client._stderr_thread.is_alive()
+        assert _pid_is_alive(grandchild_pid), "grandchild should still hold stderr open"
+        repeat_started = time.monotonic()
+        if shutdown_method == "kill":
+            client.kill()
+        else:
+            client.close(graceful_timeout_sec=0.2)
+        assert time.monotonic() - repeat_started < 1.0
+    finally:
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.kill()
+        if grandchild_pid is None and pid_file.exists():
+            raw = pid_file.read_text(encoding="ascii").strip()
+            if raw.isdigit():
+                grandchild_pid = int(raw)
+        if grandchild_pid is not None:
+            _terminate_pid_tree(grandchild_pid)
+            _wait_pid_gone(grandchild_pid)
+    assert client is not None
+    assert client._stderr_thread is not None
+    client._stderr_thread.join(timeout=5.0)
+    assert not client._stderr_thread.is_alive()
+    assert client.proc.stderr is not None and client.proc.stderr.closed
+
+
+@pytest.mark.parametrize("shutdown_method", ["kill", "close"])
+def test_native_pipe_client_bounds_hung_stderr_reader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown_method: str,
+) -> None:
+    drain_started = threading.Event()
+    release_drain = threading.Event()
+
+    def _hung_drain(_client: NativePipeClient) -> None:
+        drain_started.set()
+        release_drain.wait(timeout=10.0)
+
+    monkeypatch.setattr(NativePipeClient, "_drain_stderr", _hung_drain)
+    script = (
+        "import json, struct, sys, time\n"
+        "header = json.dumps({'type': 'ready'}).encode('utf-8')\n"
+        "sys.stdout.buffer.write("
+        "struct.pack('>I', len(header)) + header + struct.pack('>I', 0))\n"
+        "sys.stdout.buffer.flush()\n"
+        "time.sleep(30)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    client = NativePipeClient(
+        [sys.executable, "-u", "-c", script],
+        env=env,
+        startup_timeout_sec=10.0,
+        name=f"test-hung-stderr-{shutdown_method}",
+        log_path=tmp_path / f"worker-hung-{shutdown_method}.log",
+    )
+    assert drain_started.wait(timeout=2.0)
+
+    finished = threading.Event()
+
+    def _shutdown() -> None:
+        try:
+            if shutdown_method == "kill":
+                client.kill()
+            else:
+                client.close(graceful_timeout_sec=0.1)
+        finally:
+            finished.set()
+
+    runner = threading.Thread(target=_shutdown, daemon=True)
+    started = time.monotonic()
+    runner.start()
+    did_finish = finished.wait(timeout=6.0)
+    elapsed = time.monotonic() - started
+    release_drain.set()
+    runner.join(timeout=2.0)
+    assert did_finish, f"{shutdown_method} deadlocked on a hung stderr reader"
+    assert elapsed < 5.0
+    assert client.proc.poll() is not None

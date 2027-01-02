@@ -913,6 +913,8 @@ class NativePipeClient:
         self.cmd = list(cmd)
         self.log_path = log_path
         self._in_lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._stderr_tail: deque[str] = deque(maxlen=DEFAULT_STDERR_TAIL_LINES)
         self._log_fp: Any | None = None
         if log_path is not None:
@@ -962,6 +964,9 @@ class NativePipeClient:
                 f"{self.name} 启动读取失败：{exc}；stderr={self.stderr_tail()}"
             ) from exc
         if ready_frame is None:
+            if self.proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    self.proc.wait(timeout=1.5)
             self.kill()
             raise RuntimeError(
                 f"{self.name} 在 ready 前退出（code={self.proc.poll()}）；stderr={self.stderr_tail()}"
@@ -991,22 +996,37 @@ class NativePipeClient:
                 self._frame_q.put(("eof", None))
             else:
                 self._frame_q.put(("error", exc))
+        finally:
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    stream.close()
 
     def _drain_stderr(self) -> None:
-        assert self.proc.stderr is not None
+        stream = self.proc.stderr
+        if stream is None:
+            return
         try:
-            for raw_line in iter(self.proc.stderr.readline, b""):
-                if self._log_fp is not None:
-                    try:
-                        self._log_fp.write(raw_line)
-                        self._log_fp.flush()
-                    except Exception:
-                        pass
+            for raw_line in iter(stream.readline, b""):
+                with self._log_lock:
+                    if self._log_fp is not None:
+                        with contextlib.suppress(Exception):
+                            self._log_fp.write(raw_line)
+                            self._log_fp.flush()
                 text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if text:
                     self._stderr_tail.append(text)
         except Exception:
             pass
+        finally:
+            if self._closed:
+                with self._log_lock:
+                    log_fp = self._log_fp
+                    self._log_fp = None
+                    if log_fp is not None:
+                        with contextlib.suppress(Exception):
+                            log_fp.close()
+                with contextlib.suppress(Exception):
+                    stream.close()
 
     def stderr_tail(self, max_lines: int = 20) -> str:
         lines = _condense_worker_stderr_lines(list(self._stderr_tail), max_lines)
@@ -1061,48 +1081,69 @@ class NativePipeClient:
 
     def _join_reader_threads(self) -> None:
         cur = threading.current_thread()
-        for th in (getattr(self, "_stdout_thread", None), getattr(self, "_stderr_thread", None)):
+        threads = (
+            (getattr(self, "_stdout_thread", None), 0.5),
+            (getattr(self, "_stderr_thread", None), 2.0),
+        )
+        for th, timeout in threads:
             if th is not None and th is not cur and th.is_alive():
                 with contextlib.suppress(Exception):
-                    th.join(timeout=0.5)
+                    th.join(timeout=timeout)
 
-    def close(self, *, graceful_timeout_sec: float = 5.0) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self.proc.poll() is None and self.proc.stdin is not None:
-                with _silence_pipe_errors():
-                    write_ipc_frame(self.proc.stdin, self._in_lock, {"cmd": "shutdown"})
-                try:
-                    self.proc.wait(timeout=graceful_timeout_sec)
-                except subprocess.TimeoutExpired:
-                    terminate_process_tree(self.proc, timeout_sec=3.0)
-        finally:
-            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-                if stream is not None:
-                    with contextlib.suppress(Exception):
-                        stream.close()
-            self._frame_q.put(("eof", None))
-            self._join_reader_threads()
-            if self._log_fp is not None:
-                with contextlib.suppress(Exception):
-                    self._log_fp.close()
-                self._log_fp = None
-
-    def kill(self) -> None:
-        self._closed = True
-        terminate_process_tree(self.proc, timeout_sec=3.0)
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            if stream is not None:
-                with contextlib.suppress(Exception):
-                    stream.close()
+    def _cleanup_after_process_exit(self) -> None:
+        if self.proc.poll() is None:
+            terminate_process_tree(self.proc, timeout_sec=3.0)
+        stdin = self.proc.stdin
+        if stdin is not None:
+            with contextlib.suppress(Exception):
+                stdin.close()
         self._frame_q.put(("eof", None))
         self._join_reader_threads()
-        if self._log_fp is not None:
+
+        stdout_thread = getattr(self, "_stdout_thread", None)
+        stdout = self.proc.stdout
+        if stdout is not None and (stdout_thread is None or not stdout_thread.is_alive()):
             with contextlib.suppress(Exception):
-                self._log_fp.close()
+                stdout.close()
+
+        stderr_thread = getattr(self, "_stderr_thread", None)
+        stderr = self.proc.stderr
+        if stderr is not None and (stderr_thread is None or not stderr_thread.is_alive()):
+            with contextlib.suppress(Exception):
+                stderr.close()
+
+        with self._log_lock:
+            log_fp = self._log_fp
             self._log_fp = None
+            if log_fp is not None:
+                with contextlib.suppress(Exception):
+                    log_fp.close()
+
+    def close(self, *, graceful_timeout_sec: float = 5.0) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if self.proc.poll() is None and self.proc.stdin is not None:
+                    with _silence_pipe_errors():
+                        write_ipc_frame(self.proc.stdin, self._in_lock, {"cmd": "shutdown"})
+                    try:
+                        self.proc.wait(timeout=graceful_timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        terminate_process_tree(self.proc, timeout_sec=3.0)
+            finally:
+                self._cleanup_after_process_exit()
+
+    def kill(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                terminate_process_tree(self.proc, timeout_sec=3.0)
+            finally:
+                self._cleanup_after_process_exit()
 
 
 class _silence_pipe_errors:
