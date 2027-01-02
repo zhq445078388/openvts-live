@@ -238,6 +238,23 @@ def _subprocess_extra_kwargs() -> dict[str, Any]:
     return {}
 
 
+_WINDOWS_CREATE_SUSPENDED = 0x00000004
+_WIN32_TH32CS_SNAPTHREAD = 0x00000004
+_WIN32_THREAD_SUSPEND_RESUME = 0x0002
+_WIN32_JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+_WIN32_ERROR_MORE_DATA = 234
+
+
+def _is_real_subprocess_popen(popen_cls: Any) -> bool:
+    """Return True only for the genuine stdlib ``subprocess.Popen`` class."""
+    if not isinstance(popen_cls, type):
+        return False
+    if popen_cls.__module__ != "subprocess" or popen_cls.__qualname__ != "Popen":
+        return False
+    execute_child = getattr(popen_cls, "_execute_child", None)
+    return getattr(execute_child, "__module__", None) == "subprocess"
+
+
 # ---------------------------------------------------------------------------
 # Install-root storage confinement (stdlib-only; mirrors storage_policy.py)
 # ---------------------------------------------------------------------------
@@ -2018,6 +2035,14 @@ def _windows_job_api() -> Any | None:
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
     kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     return kernel32
@@ -2026,9 +2051,13 @@ def _windows_job_api() -> Any | None:
 def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
     if os.name != "nt":
         return None
+    if not _is_real_subprocess_popen(type(proc)):
+        return None
     raw_handle = getattr(proc, "_handle", None)
     if not isinstance(raw_handle, int):
         return None
+    job: Any = None
+    kernel32: Any = None
     try:
         from ctypes import wintypes
 
@@ -2078,25 +2107,140 @@ def _attach_windows_job_object(proc: subprocess.Popen[str]) -> int | None:
         if not kernel32.SetInformationJobObject(
             job, 9, ctypes.byref(info), ctypes.sizeof(info)
         ):
-            kernel32.CloseHandle(job)
             return None
         if not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(raw_handle)):
-            kernel32.CloseHandle(job)
             return None
-        return int(job)
+        handle_value = int(job)
+        job = None
+        return handle_value
     except Exception:
         return None
+    finally:
+        if job and kernel32 is not None:
+            with contextlib.suppress(Exception):
+                kernel32.CloseHandle(job)
 
 
-def _terminate_and_close_windows_job(job: int) -> None:
+def _resume_windows_process_threads(pid: int) -> None:
+    """Resume all threads of a Windows child created with CREATE_SUSPENDED."""
+    if os.name != "nt":
+        return
+    from ctypes import wintypes
+
+    class _THREADENTRY32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", ctypes.c_long),
+            ("tpDeltaPri", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    kernel32.Thread32First.restype = wintypes.BOOL
+    kernel32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32)]
+    kernel32.Thread32Next.restype = wintypes.BOOL
+    kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenThread.restype = wintypes.HANDLE
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snapshot = kernel32.CreateToolhelp32Snapshot(_WIN32_TH32CS_SNAPTHREAD, 0)
+    invalid_handle = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid_handle:
+        error = ctypes.get_last_error()
+        raise OSError(error, f"CreateToolhelp32Snapshot failed for suspended pid={pid}")
+    resumed = 0
+    last_error = 0
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+        ok = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while ok:
+            if int(entry.th32OwnerProcessID) == pid:
+                thread = kernel32.OpenThread(
+                    _WIN32_THREAD_SUSPEND_RESUME, False, int(entry.th32ThreadID)
+                )
+                if thread:
+                    try:
+                        previous = int(kernel32.ResumeThread(thread))
+                        resume_error = (
+                            ctypes.get_last_error() if previous == 0xFFFFFFFF else 0
+                        )
+                    finally:
+                        kernel32.CloseHandle(thread)
+                    if previous == 0xFFFFFFFF:
+                        last_error = resume_error
+                    else:
+                        resumed += 1
+                else:
+                    last_error = ctypes.get_last_error()
+            ok = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if resumed == 0:
+        detail = (
+            f"Win32 error {last_error}" if last_error else "no resumable thread found"
+        )
+        raise RuntimeError(
+            f"Failed to resume suspended Windows child process pid={pid}: {detail}"
+        )
+
+
+def _wait_windows_job_processes_exit(
+    kernel32: Any, handle: Any, wait_timeout: float
+) -> None:
+    """Poll JobObjectBasicProcessIdList until no process remains in the job."""
+    from ctypes import wintypes
+
+    class _JOBOBJECT_BASIC_PROCESS_ID_LIST(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfAssignedProcesses", wintypes.DWORD),
+            ("NumberOfProcessIdsInList", wintypes.DWORD),
+            ("ProcessIdList", ctypes.c_size_t * 256),
+        ]
+
+    info = _JOBOBJECT_BASIC_PROCESS_ID_LIST()
+    info_size = ctypes.sizeof(info)
+    returned = wintypes.DWORD(0)
+    deadline = time.monotonic() + max(0.0, float(wait_timeout))
+    while True:
+        ok = kernel32.QueryInformationJobObject(
+            handle,
+            _WIN32_JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+            ctypes.byref(info),
+            info_size,
+            ctypes.byref(returned),
+        )
+        if ok:
+            if int(info.NumberOfProcessIdsInList) == 0:
+                return
+        elif ctypes.get_last_error() not in (_WIN32_ERROR_MORE_DATA, 122):
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.02)
+
+
+def _terminate_and_close_windows_job(job: int, wait_timeout: float = 1.0) -> None:
     try:
         from ctypes import wintypes
 
         kernel32 = _windows_job_api()
         if kernel32 is not None:
             handle = wintypes.HANDLE(job)
-            kernel32.TerminateJobObject(handle, 1)
-            kernel32.CloseHandle(handle)
+            try:
+                kernel32.TerminateJobObject(handle, 1)
+                _wait_windows_job_processes_exit(kernel32, handle, wait_timeout)
+            finally:
+                kernel32.CloseHandle(handle)
     except Exception:
         pass
 
@@ -2148,7 +2292,14 @@ def _run_streaming_pip(
     child_env = os.environ.copy()
     child_env["PYTHONUNBUFFERED"] = "1"
     extra_kwargs = _subprocess_extra_kwargs()
-    if os.name != "nt":
+    suspended_for_job = False
+    if os.name == "nt":
+        if _is_real_subprocess_popen(subprocess.Popen):
+            extra_kwargs["creationflags"] = int(
+                extra_kwargs.get("creationflags", 0)
+            ) | _WINDOWS_CREATE_SUSPENDED
+            suspended_for_job = True
+    else:
         extra_kwargs["start_new_session"] = True
     proc = subprocess.Popen(
         command,
@@ -2162,7 +2313,27 @@ def _run_streaming_pip(
         bufsize=1,
         **extra_kwargs,
     )
-    guard = _ProcessTreeGuard(proc)
+    guard: _ProcessTreeGuard | None = None
+    try:
+        guard = _ProcessTreeGuard(proc)
+        if suspended_for_job and isinstance(getattr(proc, "_handle", None), int):
+            _resume_windows_process_threads(proc.pid)
+    except BaseException:
+        if guard is not None:
+            with contextlib.suppress(Exception):
+                guard.terminate()
+        else:
+            with contextlib.suppress(Exception):
+                _kill_process_tree(proc)
+        with contextlib.suppress(Exception):
+            if proc.poll() is None:
+                proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=2.0)
+        with contextlib.suppress(Exception):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        raise
     lines: list[str] = []
     line_queue: queue.Queue[str | None] = queue.Queue()
     timed_out = False
