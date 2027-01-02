@@ -21,16 +21,49 @@ LAUNCHER_PY = SCRIPTS / "launch_app.py"
 LAUNCHER_CS = ROOT / "packaging" / "windows" / "launcher" / "OpenVTSLauncher.cs"
 
 
-def _load_launch_app() -> types.ModuleType:
-    name = "openvts_launch_app_v062_test"
+def _load_launch_app(name: str = "openvts_launch_app_v062_test") -> types.ModuleType:
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, LAUNCHER_PY)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return mod
+
+
+def _make_fake_popen(
+    captured: dict[str, Any],
+    *,
+    with_int_handle: bool,
+    output_line: str = "Collecting mocked>=1.0\n",
+) -> type:
+    import io
+
+    class _FakePopen:
+        def __init__(self, command: list[str], **kwargs: Any) -> None:
+            captured["command"] = list(command)
+            captured["kwargs"] = kwargs
+            self.pid = 424242
+            self.returncode = 0
+            self.stdout = io.StringIO(output_line)
+            if with_int_handle:
+                self._handle = 424242
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    return _FakePopen
 
 
 def _parse_ps1_ast(shell: str, script_path: Path) -> None:
@@ -261,6 +294,304 @@ def test_run_streaming_pip_timeout_kills_orphan_descendant_holding_stdout(
         else:
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+
+
+def test_run_streaming_pip_delayed_job_attach_blocks_descendant_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    mod = _load_launch_app()
+    original_attach = mod._attach_windows_job_object
+    attach_calls: list[int] = []
+    attach_done_at = tmp_path / "attach_done_ns.txt"
+
+    def _delayed_attach(proc: Any) -> int | None:
+        attach_calls.append(int(proc.pid))
+        time.sleep(0.2)
+        try:
+            return original_attach(proc)
+        finally:
+            attach_done_at.write_text(str(time.time_ns()), encoding="utf-8")
+
+    monkeypatch.setattr(mod, "_attach_windows_job_object", _delayed_attach)
+    parent_started_at = tmp_path / "parent_started_ns.txt"
+    marker = tmp_path / "delayed_descendant_finished.txt"
+    pid_file = tmp_path / "delayed_descendant.pid"
+    child_code = (
+        f"import os, pathlib, time; "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        f"time.sleep(5); "
+        f"pathlib.Path({str(marker)!r}).write_text('still-alive')"
+    )
+    parent_code = (
+        f"import pathlib, subprocess, sys, time; "
+        f"pathlib.Path({str(parent_started_at)!r}).write_text(str(time.time_ns())); "
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"print('Collecting delayed-job-holder>=1.0', flush=True)"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        mod._run_streaming_pip(
+            [sys.executable, "-c", parent_code],
+            cwd=str(ROOT),
+            timeout=1.5,
+            say=lambda _line: None,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5, (
+        f"_run_streaming_pip blocked after delayed Job Object attach: {elapsed:.2f}s"
+    )
+    if sys.platform == "win32":
+        assert attach_calls, "delayed Job Object attach hook was not exercised"
+        assert parent_started_at.exists(), "parent process never reached user code"
+        assert int(parent_started_at.read_text(encoding="utf-8")) >= int(
+            attach_done_at.read_text(encoding="utf-8")
+        ), "parent started before Windows Job Object attach completed"
+        assert pid_file.exists(), "descendant did not start after child resume"
+    time.sleep(0.3)
+    assert not marker.exists(), "descendant escaped Job Object termination"
+    if pid_file.exists():
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            assert str(pid) not in res.stdout
+        else:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("with_int_handle", [False, True])
+def test_run_streaming_pip_skips_windows_suspend_when_popen_is_mocked(
+    monkeypatch: pytest.MonkeyPatch, with_int_handle: bool
+) -> None:
+    import os
+
+    real_popen = subprocess.Popen
+    mod = _load_launch_app()
+    captured: dict[str, Any] = {}
+    fake_popen = _make_fake_popen(captured, with_int_handle=with_int_handle)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    resume_calls: list[int] = []
+    monkeypatch.setattr(mod, "_resume_windows_process_threads", resume_calls.append)
+    win32_api_calls: list[int] = []
+    monkeypatch.setattr(
+        mod, "_windows_job_api", lambda: win32_api_calls.append(1) or None
+    )
+    rc, output = mod._run_streaming_pip(
+        [sys.executable, "-c", "print('mocked')"],
+        cwd=str(ROOT),
+        timeout=5.0,
+        say=lambda _line: None,
+    )
+    assert rc == 0
+    assert "Collecting mocked>=1.0" in output
+    assert mod._is_real_subprocess_popen(real_popen) is True
+    assert mod._is_real_subprocess_popen(fake_popen) is False
+    assert resume_calls == []
+    assert win32_api_calls == []
+    if os.name == "nt":
+        creationflags = int(captured["kwargs"].get("creationflags", 0))
+        assert creationflags & 0x00000004 == 0
+
+
+@pytest.mark.parametrize("with_int_handle", [False, True])
+def test_run_streaming_pip_skips_windows_suspend_when_popen_mocked_before_import(
+    monkeypatch: pytest.MonkeyPatch, with_int_handle: bool
+) -> None:
+    import os
+
+    real_popen = subprocess.Popen
+    captured: dict[str, Any] = {}
+    fake_popen = _make_fake_popen(
+        captured,
+        with_int_handle=with_int_handle,
+        output_line="Collecting pre-import-mocked>=1.0\n",
+    )
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    module_name = (
+        "openvts_launch_app_v062_preimport_test_"
+        f"{'handle' if with_int_handle else 'plain'}"
+    )
+    try:
+        mod = _load_launch_app(module_name)
+        assert mod._is_real_subprocess_popen(real_popen) is True
+        assert mod._is_real_subprocess_popen(fake_popen) is False
+        resume_calls: list[int] = []
+        monkeypatch.setattr(mod, "_resume_windows_process_threads", resume_calls.append)
+        win32_api_calls: list[int] = []
+        monkeypatch.setattr(
+            mod, "_windows_job_api", lambda: win32_api_calls.append(1) or None
+        )
+        rc, output = mod._run_streaming_pip(
+            [sys.executable, "-c", "print('mocked')"],
+            cwd=str(ROOT),
+            timeout=5.0,
+            say=lambda _line: None,
+        )
+    finally:
+        sys.modules.pop(module_name, None)
+    assert rc == 0
+    assert "Collecting pre-import-mocked>=1.0" in output
+    assert resume_calls == []
+    assert win32_api_calls == []
+    if os.name == "nt":
+        creationflags = int(captured["kwargs"].get("creationflags", 0))
+        assert creationflags & 0x00000004 == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object attach path")
+@pytest.mark.parametrize("exc_type", [RuntimeError, KeyboardInterrupt])
+def test_run_streaming_pip_attach_failure_reaps_suspended_child_and_closes_stdout(
+    monkeypatch: pytest.MonkeyPatch, exc_type: type[BaseException]
+) -> None:
+    import contextlib
+
+    mod = _load_launch_app()
+    created: list[subprocess.Popen[str]] = []
+
+    def _failing_attach(proc: subprocess.Popen[str]) -> int | None:
+        created.append(proc)
+        raise exc_type("injected attach failure")
+
+    monkeypatch.setattr(mod, "_attach_windows_job_object", _failing_attach)
+    snippet = (
+        "import time\n"
+        "print('Collecting attach-failure>=1.0', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    try:
+        with pytest.raises(exc_type, match="injected attach failure"):
+            mod._run_streaming_pip(
+                [sys.executable, "-c", snippet],
+                cwd=str(ROOT),
+                timeout=10.0,
+                say=lambda _line: None,
+            )
+        assert created, "injected attach hook was not exercised"
+        proc = created[0]
+        assert proc.poll() is not None
+        assert proc.stdout is not None
+        assert proc.stdout.closed is True
+    finally:
+        for proc in created:
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if proc.stdout is not None and not proc.stdout.closed:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object resume path")
+def test_run_streaming_pip_resume_failure_reaps_child_and_closes_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    mod = _load_launch_app()
+    original_attach = mod._attach_windows_job_object
+    created: list[subprocess.Popen[str]] = []
+
+    def _capturing_attach(proc: subprocess.Popen[str]) -> int | None:
+        created.append(proc)
+        return original_attach(proc)
+
+    def _failing_resume(_pid: int) -> None:
+        raise RuntimeError("injected resume failure")
+
+    monkeypatch.setattr(mod, "_attach_windows_job_object", _capturing_attach)
+    monkeypatch.setattr(mod, "_resume_windows_process_threads", _failing_resume)
+    snippet = (
+        "import time\n"
+        "print('Collecting resume-failure>=1.0', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    try:
+        with pytest.raises(RuntimeError, match="injected resume failure") as exc_info:
+            mod._run_streaming_pip(
+                [sys.executable, "-c", snippet],
+                cwd=str(ROOT),
+                timeout=10.0,
+                say=lambda _line: None,
+            )
+        assert created, "attach hook was not exercised"
+        proc = created[0]
+        assert isinstance(exc_info.value, RuntimeError)
+        assert exc_info.value.__traceback__ is not None
+        assert proc.poll() is not None
+        assert proc.stdout is not None
+        assert proc.stdout.closed is True
+    finally:
+        for proc in created:
+            if proc.poll() is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if proc.stdout is not None and not proc.stdout.closed:
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object attach path")
+def test_attach_windows_job_object_closes_handle_on_exception_and_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    mod = _load_launch_app()
+
+    class _FakeKernel32:
+        def __init__(self, failure: BaseException) -> None:
+            self.failure = failure
+            self.closed: list[int] = []
+
+        def CreateJobObjectW(self, *_args: Any) -> int:
+            return 777
+
+        def SetInformationJobObject(self, *_args: Any) -> int:
+            return 1
+
+        def AssignProcessToJobObject(self, *_args: Any) -> int:
+            raise self.failure
+
+        def CloseHandle(self, handle: Any) -> int:
+            self.closed.append(int(handle))
+            return 1
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        assert mod._is_real_subprocess_popen(type(proc)) is True
+        fake_kernel = _FakeKernel32(RuntimeError("injected attach exception"))
+        monkeypatch.setattr(mod, "_windows_job_api", lambda: fake_kernel)
+        assert mod._attach_windows_job_object(proc) is None
+        assert fake_kernel.closed == [777]
+
+        fake_kernel = _FakeKernel32(KeyboardInterrupt("injected attach interrupt"))
+        monkeypatch.setattr(mod, "_windows_job_api", lambda: fake_kernel)
+        with pytest.raises(KeyboardInterrupt, match="injected attach interrupt"):
+            mod._attach_windows_job_object(proc)
+        assert fake_kernel.closed == [777]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        if proc.stdout is not None and not proc.stdout.closed:
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
 
 
 def test_run_streaming_pip_timeout_degraded_without_job_object_does_not_block_on_close(
