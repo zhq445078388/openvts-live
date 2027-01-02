@@ -1069,7 +1069,7 @@ class CosyVoice3TTSEngine:
             cache_key = None
         try:
             proc = subprocess.run(
-                [str(cli_exe), "--backend-path", str(bin_dir.resolve()), "--list-backends"],
+                [str(cli_exe), "--backend-path", ".", "--list-backends"],
                 cwd=str(bin_dir),
                 env=_build_isolated_subprocess_env(bin_dir, backend_name=self._device_preference),
                 capture_output=True,

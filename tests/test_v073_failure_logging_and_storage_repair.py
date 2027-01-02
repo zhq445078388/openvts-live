@@ -644,7 +644,7 @@ def test_python_launch_log_includes_version_redacts_and_rotates(tmp_path: Path) 
     )
     assert first == data_dir / "logs" / "launch.log"
     content = first.read_text(encoding="utf-8")
-    assert "[version=0.7.12]" in content
+    assert "[version=0.7.13]" in content
     assert "user:pass" not in content and "secret123" not in content
     assert "topsecret123" not in content
     for _ in range(4):

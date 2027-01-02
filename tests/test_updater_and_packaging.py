@@ -857,9 +857,9 @@ def test_packaged_storage_loader_includes_speedtest_and_302_redirect_fallback(
     py_dir = packaged_root / "runtime" / "python"
     (py_dir / "python.exe").write_bytes(b"MZ")
     (app_dir / "release_manifest.json").write_text(
-        json.dumps({"version": "0.7.12", "flavor": "lite"}), encoding="utf-8"
+        json.dumps({"version": "0.7.13", "flavor": "lite"}), encoding="utf-8"
     )
-    wheel = app_dir / "openvts_live-0.7.12-py3-none-any.whl"
+    wheel = app_dir / "openvts_live-0.7.13-py3-none-any.whl"
     src_pkg = ROOT / "src" / "openvts_live"
     with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for py_file in src_pkg.rglob("*.py"):
@@ -1835,7 +1835,7 @@ def test_build_release_portable_zip_and_version_info(
     content = version_file.read_text(encoding="utf-8")
     assert '[assembly: AssemblyVersion("1.2.3.0")]' in content
     assert '[assembly: AssemblyInformationalVersion("1.2.3")]' in content
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.12"
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.13"
 
 
 def test_build_release_find_tools(
@@ -2235,8 +2235,8 @@ def test_nsis_installer_script_contract() -> None:
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreservedDataDir"' in text
     assert 'WriteRegStr HKCU "Software\\OpenVTS-Live" "PreviousInstallDir"' in text
     assert "更新日志" in text
-    assert '!define VERSION "0.7.12"' in text
-    assert '!define VERSION_4 "0.7.12.0"' in text
+    assert '!define VERSION "0.7.13"' in text
+    assert '!define VERSION_4 "0.7.13.0"' in text
     changelog_path = ROOT / "packaging" / "windows" / "CHANGELOG.txt"
     assert changelog_path.is_file()
     changelog_text = changelog_path.read_text(encoding="utf-8")
@@ -2265,22 +2265,23 @@ def test_nsis_installer_script_contract() -> None:
 
 
 def test_release_version_metadata_aligned_075(builder: ModuleType) -> None:
-    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.12"
-    assert '__version__ = "0.7.12"' in (
+    assert builder.read_project_version(ROOT / "pyproject.toml") == "0.7.13"
+    assert '__version__ = "0.7.13"' in (
         ROOT / "src" / "openvts_live" / "__init__.py"
     ).read_text(encoding="utf-8")
     launcher_text = (
         ROOT / "packaging" / "windows" / "launcher" / "OpenVTSLauncher.cs"
     ).read_text(encoding="utf-8")
-    assert 'return "0.7.12";' in launcher_text
+    assert 'return "0.7.13";' in launcher_text
     installer_text = (
         ROOT / "packaging" / "windows" / "installer" / "OpenVTS-Live.nsi"
     ).read_text(encoding="utf-8-sig")
-    assert '!define VERSION "0.7.12"' in installer_text
-    assert '!define VERSION_4 "0.7.12.0"' in installer_text
+    assert '!define VERSION "0.7.13"' in installer_text
+    assert '!define VERSION_4 "0.7.13.0"' in installer_text
     changelog_text = (ROOT / "packaging" / "windows" / "CHANGELOG.txt").read_text(
         encoding="utf-8-sig"
     )
+    assert "v0.7.13（2027-01-02）" in changelog_text
     assert "v0.7.12（2027-01-02）" in changelog_text
     assert "v0.7.11（2027-01-01）" in changelog_text
     assert "v0.7.10（2026-12-31）" in changelog_text
