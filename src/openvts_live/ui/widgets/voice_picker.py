@@ -65,6 +65,10 @@ from openvts_live.storage.voicemixer_catalog import (
     get_voicemixer_preset,
 )
 from openvts_live.tts import reference_import as reference_import_mod
+from openvts_live.tts.bridge_errors import (
+    ensure_bridge_dependency_detail,
+    is_gpt_sovits_bridge_dependency_error,
+)
 from openvts_live.tts.capabilities import normalize_tts_tier
 from openvts_live.tts.gpu_runtime import format_gpu_backend_label
 from openvts_live.tts.progress import TTSProgressEvent, coerce_progress_event
@@ -889,6 +893,67 @@ def _encode_pcm16_wav_bytes(samples: Any, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+_BRIDGE_ACTIVE_TIERS: frozenset[str] = frozenset({"high", "xhigh"})
+_BRIDGE_ROUTING_MARKERS: tuple[str, ...] = (
+    "gpt-sovits-low",
+    "gpt-sovits-medium",
+    "gpt-sovits",
+    "gpt_sovits",
+    "请先安装标准档",
+    "高档声线未定稿参考音",
+    "参考音桥接",
+    "标准档 gpt-sovits",
+    "standard gpt-sovits",
+)
+
+
+def _is_bridge_dependency_failure(
+    active_tier: str,
+    detail: str,
+    *,
+    dependency_exception: bool = False,
+) -> bool:
+    clean = str(detail or "").strip()
+    if is_gpt_sovits_bridge_dependency_error(clean):
+        return True
+    tier = normalize_tts_tier(active_tier)
+    if tier not in _BRIDGE_ACTIVE_TIERS:
+        return False
+    low = clean.lower()
+    return any(marker in low for marker in _BRIDGE_ROUTING_MARKERS)
+
+
+def _resolve_missing_dep_install_tier(
+    active_tier: str,
+    detail: str,
+    *,
+    dependency_exception: bool = False,
+) -> tuple[str, str]:
+    """Route bridge dependency failures to the standard (`low`) tier.
+
+    High/xhigh multi-track previews may depend on GPT-SoVITS v2ProPlus solely to
+    synthesize an unfinalized neutral reference WAV. Installing the active high
+    tier again cannot repair that bridge; the install target must be `low`.
+    """
+    tier = normalize_tts_tier(active_tier)
+    clean = str(detail or "").strip()
+    if _is_bridge_dependency_failure(
+        tier, clean, dependency_exception=dependency_exception
+    ):
+        tier_label = "超高档" if tier == "xhigh" else "高档"
+        low = clean.lower()
+        if "请先安装标准档" in low or "需要标准档 gpt-sovits v2proplus" in low:
+            base_detail = clean
+        else:
+            base_detail = ensure_bridge_dependency_detail(clean)
+        reason = (
+            f"{tier_label}多轨/未定稿试听需要标准档 GPT-SoVITS v2ProPlus（低档/标准档）"
+            f"提供参考音桥接。{base_detail}"
+        )
+        return "low", reason
+    return tier, clean
+
+
 class _VoicePreviewWorker(QObject):
     """Non-blocking, interruptible daemon-thread worker for short voice previews."""
 
@@ -1563,10 +1628,13 @@ class _VoicePreviewWorker(QObject):
                 invalidate_cache_on_exit = True
                 tier_label = VOICE_TIER_NAMES_ZH.get(active_tier, "说话声音")
                 reason = f"「{tier_label}」组件尚未安装或未就绪。"
-                self.install_needed.emit(active_tier, reason)
+                install_tier, install_reason = _resolve_missing_dep_install_tier(
+                    active_tier, reason
+                )
+                self.install_needed.emit(install_tier, install_reason)
                 self._finish_preview(
                     False,
-                    reason,
+                    install_reason,
                     outcome="failed",
                     error_kind="not_ready",
                 )
@@ -1751,8 +1819,15 @@ class _VoicePreviewWorker(QObject):
                             queue_timeout = "等待前一次" in detail and "超时" in detail
                             timed_out = "超时" in detail
                             invalidate_cache_on_exit = not queue_timeout
-                            if self._looks_like_missing_runtime_dep(detail):
-                                self.install_needed.emit(active_tier, detail)
+                            if self._looks_like_missing_runtime_dep(detail) or _is_bridge_dependency_failure(
+                                active_tier, detail
+                            ):
+                                install_tier, install_reason = _resolve_missing_dep_install_tier(
+                                    active_tier, detail
+                                )
+                                self.install_needed.emit(install_tier, install_reason)
+                                if install_tier != active_tier:
+                                    detail = install_reason
                             self._finish_preview(
                                 False,
                                 detail,
@@ -1920,8 +1995,15 @@ class _VoicePreviewWorker(QObject):
                 queue_timeout = "等待前一次" in detail and "超时" in detail
                 timed_out = "超时" in detail
                 invalidate_cache_on_exit = not queue_timeout
-                if self._looks_like_missing_runtime_dep(detail):
-                    self.install_needed.emit(active_tier, detail)
+                if self._looks_like_missing_runtime_dep(detail) or _is_bridge_dependency_failure(
+                    active_tier, detail
+                ):
+                    install_tier, install_reason = _resolve_missing_dep_install_tier(
+                        active_tier, detail
+                    )
+                    self.install_needed.emit(install_tier, install_reason)
+                    if install_tier != active_tier:
+                        detail = install_reason
                 self._finish_preview(
                     False,
                     detail,
@@ -2114,13 +2196,20 @@ class _VoicePreviewWorker(QObject):
                 )
             else:
                 logger.warning("Voice preview missing dependency: %s", exc)
+                raw_detail = f"{type(exc).__name__}: {exc}".strip()
+                install_tier, install_reason = _resolve_missing_dep_install_tier(
+                    active_tier, raw_detail
+                )
                 if not self._headless:
-                    self.install_needed.emit(
-                        active_tier, "缺少运行组件，请先安装或修复语音组件。"
-                    )
+                    self.install_needed.emit(install_tier, install_reason)
+                message = (
+                    f"试听失败：{install_reason}"
+                    if install_tier != active_tier
+                    else f"试听失败：{friendly_error_zh(exc)}"
+                )
                 self._finish_preview(
                     False,
-                    f"试听失败：{friendly_error_zh(exc)}",
+                    message,
                     outcome="failed",
                     error_kind="missing_dependency",
                 )
@@ -2142,9 +2231,19 @@ class _VoicePreviewWorker(QObject):
                 )
             else:
                 logger.warning("Voice preview failed: %s", exc)
+                raw_detail = str(exc).strip() or type(exc).__name__
+                message = f"试听失败：{friendly_error_zh(exc)}"
+                if is_gpt_sovits_bridge_dependency_error(raw_detail):
+                    install_tier, install_reason = _resolve_missing_dep_install_tier(
+                        active_tier, raw_detail
+                    )
+                    if not self._headless:
+                        self.install_needed.emit(install_tier, install_reason)
+                    if install_tier != active_tier:
+                        message = install_reason
                 self._finish_preview(
                     False,
-                    f"试听失败：{friendly_error_zh(exc)}",
+                    message,
                     outcome="failed",
                     error_kind=type(exc).__name__,
                 )
@@ -2373,6 +2472,7 @@ class TrackVoicePickerDialog(QDialog):
         self._preview_progress_dialog: _VoicePreviewProgressDialog | None = None
         self._preview_tier_hint = "low"
         self._install_retry_attempted = False
+        self._install_retry_failed_tier: str | None = None
         self._pending_install_needed: tuple[str, str] | None = None
         self._pending_retry_preview = False
         self._retrying_preview_after_install = False
@@ -2753,10 +2853,13 @@ class TrackVoicePickerDialog(QDialog):
             return
         pending = self._pending_install_needed
         self._pending_install_needed = None
+        if ok:
+            self._install_retry_failed_tier = None
         if (
             pending is not None
             and not self._install_retry_attempted
             and not self._is_headless_mode()
+            and self._install_retry_failed_tier != pending[0]
         ):
             tier, reason = pending
             self._install_retry_attempted = True
@@ -2782,6 +2885,7 @@ class TrackVoicePickerDialog(QDialog):
             dialog = self._preview_progress_dialog
             if install_ok:
                 invalidate_cached_preview_engine()
+                self._install_retry_failed_tier = None
                 self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
                 self.preview_status_label.setToolTip("")
                 self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
@@ -2803,6 +2907,8 @@ class TrackVoicePickerDialog(QDialog):
                 else:
                     dialog.finish_cancel()
             return
+        if pending is not None and self._install_retry_attempted:
+            self._install_retry_failed_tier = pending[0]
         display_text, tooltip_detail = _split_preview_status(message)
         self.preview_status_label.setStyleSheet(
             "color: #b45309; font-size: 12px;"
@@ -3695,6 +3801,7 @@ class VoiceMixerDialog(QDialog):
         self._active_preview_style: SpeechStyle | None = None
         self._speech_style: SpeechStyle = "normal"
         self._install_retry_attempted = False
+        self._install_retry_failed_tier: str | None = None
         self._last_install_needed: tuple[str, str] | None = None
         self._pending_install_needed: tuple[str, str] | None = None
         self.saved_pack: VoicePack | None = None
@@ -5275,6 +5382,7 @@ class VoiceMixerDialog(QDialog):
         self._invalidate_preview_icl_candidate("")
         self._last_install_needed = None
         self._install_retry_attempted = False
+        self._install_retry_failed_tier = None
         self._refresh_install_engine_btn()
         self._refresh_icl_controls()
         self.preview_status_label.setText("仅切换试听档位，直播设置保持不变。")
@@ -5682,23 +5790,44 @@ class VoiceMixerDialog(QDialog):
         self.install_engine_btn.setVisible(True)
 
 
-    def _engine_runtime_ready(self) -> bool:
-        """Best-effort readiness of the configured tier's voice runtime (no model load)."""
+    def _evaluate_inline_install_target(self) -> tuple[str, str, bool]:
+        """Return ``(target_tier, reason, runtime_ready)`` for the inline repair button."""
+        tier = normalize_tts_tier(self.preview_tier_combo.currentData() or "low")
         try:
             cfg = self.repo.load_config()
-            tier = str(self.preview_tier_combo.currentData() or "low")
+            data_dir = getattr(self.repo, "base_dir", None) or getattr(
+                self.repo, "data_dir", None
+            )
             from openvts_live.ui.widgets.preflight_panel import tts_tier_runtime_ready
 
-            ready, _reason = tts_tier_runtime_ready(
+            tier_ready, tier_reason = tts_tier_runtime_ready(
                 tier,
                 cfg.audio,
-                data_dir=getattr(self.repo, "base_dir", None)
-                or getattr(self.repo, "data_dir", None),
+                data_dir=data_dir,
             )
-            return bool(ready)
+            if not tier_ready:
+                return tier, tier_reason, False
+            if tier in ("high", "xhigh"):
+                low_ready, low_reason = tts_tier_runtime_ready(
+                    "low",
+                    cfg.audio,
+                    data_dir=data_dir,
+                )
+                if not low_ready:
+                    reason = low_reason or (
+                        "多轨/未定稿试听需要标准档 GPT-SoVITS v2ProPlus，"
+                        "请先安装或修复标准档语音。"
+                    )
+                    return "low", reason, False
+            return tier, "", True
         except Exception:
             logger.debug("Voice runtime readiness probe failed", exc_info=True)
-            return True
+            return tier, "", True
+
+    def _engine_runtime_ready(self) -> bool:
+        """Best-effort readiness of the configured tier's voice runtime (no model load)."""
+        _tier, _reason, ready = self._evaluate_inline_install_target()
+        return bool(ready)
 
     def _refresh_install_engine_btn(self) -> None:
         needs_install = self._last_install_needed is not None or not self._engine_runtime_ready()
@@ -5709,8 +5838,7 @@ class VoiceMixerDialog(QDialog):
         if self._last_install_needed is not None:
             tier, reason = self._last_install_needed
         else:
-            tier = self.preview_tier_combo.currentData()
-            reason = ""
+            tier, reason, _ready = self._evaluate_inline_install_target()
         install_ok, install_msg = prompt_and_install_voice_engine(
             self,
             tier=tier,
@@ -5724,6 +5852,7 @@ class VoiceMixerDialog(QDialog):
             invalidate_cached_preview_engine()
             self._last_install_needed = None
             self._install_retry_attempted = False
+            self._install_retry_failed_tier = None
             self.preview_status_label.setText("语音组件安装完成，可以点击试听了。")
         elif install_msg:
             self.preview_status_label.setText(install_msg)
@@ -5745,6 +5874,8 @@ class VoiceMixerDialog(QDialog):
         retry_style = self._active_preview_style or self._speech_style
         pending_install = self._pending_install_needed
         self._pending_install_needed = None
+        if ok:
+            self._install_retry_failed_tier = None
         dialog = self._preview_progress_dialog
         if pending_install is not None and dialog is not None and _qvariant_alive(dialog):
             if dialog._failure_mode:
@@ -5755,6 +5886,7 @@ class VoiceMixerDialog(QDialog):
             pending_install is not None
             and not self._install_retry_attempted
             and not self._is_headless_mode()
+            and self._install_retry_failed_tier != pending_install[0]
         ):
             tier, reason = pending_install
             self._install_retry_attempted = True
@@ -5771,6 +5903,7 @@ class VoiceMixerDialog(QDialog):
             if install_ok:
                 invalidate_cached_preview_engine()
                 self._last_install_needed = None
+                self._install_retry_failed_tier = None
                 self._refresh_install_engine_btn()
                 self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
                 self.preview_status_label.setToolTip("")
@@ -5787,6 +5920,10 @@ class VoiceMixerDialog(QDialog):
             )
             self.install_engine_btn.setVisible(True)
             return
+        if pending_install is not None:
+            if self._install_retry_attempted:
+                self._install_retry_failed_tier = pending_install[0]
+            self.install_engine_btn.setVisible(True)
         display_text, tooltip_detail = _split_preview_status(message)
         if ok and worker is not None:
             cand = getattr(worker, "icl_candidate", None)
@@ -6711,6 +6848,7 @@ class VoicePickerWidget(QWidget):
         self._preview_progress_dialog: _VoicePreviewProgressDialog | None = None
         self._preview_tier_hint = "low"
         self._install_retry_attempted = False
+        self._install_retry_failed_tier: str | None = None
         self._pending_install_needed: tuple[str, str] | None = None
         self._pending_retry_preview = False
         self._retrying_preview_after_install = False
@@ -7064,10 +7202,13 @@ class VoicePickerWidget(QWidget):
             return
         pending = self._pending_install_needed
         self._pending_install_needed = None
+        if ok:
+            self._install_retry_failed_tier = None
         if (
             pending is not None
             and not self._install_retry_attempted
             and not self._is_headless_mode()
+            and self._install_retry_failed_tier != pending[0]
         ):
             tier, reason = pending
             self._install_retry_attempted = True
@@ -7085,6 +7226,7 @@ class VoicePickerWidget(QWidget):
             dialog = self._preview_progress_dialog
             if install_ok:
                 invalidate_cached_preview_engine()
+                self._install_retry_failed_tier = None
                 self.preview_status_label.setStyleSheet(MUTED_TEXT_STYLE)
                 self.preview_status_label.setToolTip("")
                 self.preview_status_label.setText("语音组件安装完成，正在开始试听…")
@@ -7106,6 +7248,8 @@ class VoicePickerWidget(QWidget):
                 else:
                     dialog.finish_cancel()
             return
+        if pending is not None and self._install_retry_attempted:
+            self._install_retry_failed_tier = pending[0]
         display_text, tooltip_detail = _split_preview_status(message)
         self.preview_status_label.setStyleSheet(
             "color: #b45309; font-size: 12px;"

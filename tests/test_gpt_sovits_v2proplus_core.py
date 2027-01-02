@@ -374,10 +374,19 @@ def test_weight_verification_detects_tampering_and_supports_custom_overrides(tmp
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("# stub\n", encoding="utf-8")
 
+    py_dir = tmp_path / "runtime" / "python"
+    py_exe = py_dir / "python.exe"
+    py_dir.mkdir(parents=True, exist_ok=True)
+    py_exe.write_bytes(b"MZ")
+    torch_dir = py_dir / "Lib" / "site-packages" / "torch"
+    torch_dir.mkdir(parents=True, exist_ok=True)
+    (torch_dir / "__init__.py").write_text("__version__ = '2.6.0'\n", encoding="utf-8")
+
     src_cfg = GptSovitsSourceConfig(
         base_url="https://internal.mirror.example/models",
         file_size_overrides=size_overrides,
         file_sha256_overrides=sha_overrides,
+        python_exe=str(py_exe),
     )
     urls = src_cfg.resolve_file_urls(DEFAULT_GPT_SOVITS_FILES[0])
     assert urls[0].startswith("https://internal.mirror.example/models/")

@@ -744,6 +744,9 @@ def _populate_portable_gsv_install(install_root: Path) -> tuple[Path, Path, Path
     code_dir = gsv_root / "repo"
     pydeps_dir = gsv_root / "pydeps"
     pydeps_dir.mkdir(parents=True, exist_ok=True)
+    torch_dir = pydeps_dir / "torch"
+    torch_dir.mkdir(parents=True, exist_ok=True)
+    (torch_dir / "__init__.py").write_text("__version__ = '2.6.0+cpu'\n", encoding="utf-8")
 
     digests: dict[str, str] = {}
     for spec in gpt_sovits_assets.DEFAULT_GPT_SOVITS_FILES:

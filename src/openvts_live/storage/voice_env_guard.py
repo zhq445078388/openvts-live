@@ -2866,9 +2866,18 @@ def _collect_private_torch_search_dirs(
             candidates.append(cand)
 
     # 1. Isolated GPT-SoVITS pydeps_dir has top sys.path precedence in the worker.
-    if pydeps_dir is not None and str(pydeps_dir).strip():
-        _add(Path(str(pydeps_dir).strip()))
-    _add(runtime_dir / "gpt_sovits_v2proplus" / "pydeps")
+    from openvts_live.storage.gpt_sovits_assets import (
+        _embed_default_site_packages_dirs,
+        _resolve_embed_python_pth_search_path,
+        resolve_gpt_sovits_pydeps_dir,
+    )
+
+    selected_pydeps = resolve_gpt_sovits_pydeps_dir(
+        runtime_dir,
+        pydeps_dir=pydeps_dir,
+    )
+    if selected_pydeps is not None:
+        _add(selected_pydeps)
 
     # 2. Private Python interpreter site-packages & embeddable ._pth entries.
     py_roots: list[Path] = []
@@ -2885,22 +2894,21 @@ def _collect_private_torch_search_dirs(
     for root in py_roots:
         if not root.is_dir() or _find_reparse_ancestor(root) is not None:
             continue
+        pth_parsed = _resolve_embed_python_pth_search_path(root, python_exe=python_exe)
+        if pth_parsed is not None:
+            pth_entries, enable_site = pth_parsed
+            for entry in pth_entries:
+                _add(entry.resolve())
+            if enable_site:
+                for site_dir in _embed_default_site_packages_dirs(root):
+                    _add(site_dir.resolve())
+            continue
         _add(root / "Lib" / "site-packages")
         posix_lib = root / "lib"
         if posix_lib.is_dir() and _find_reparse_ancestor(posix_lib) is None:
             with contextlib.suppress(OSError):
                 for sub in sorted(posix_lib.glob("python*/site-packages")):
                     _add(sub)
-        # Honor Windows embeddable python3*._pth relative entries confined to install/runtime.
-        with contextlib.suppress(OSError):
-            for pth in sorted(root.glob("python*._pth")):
-                if not pth.is_file() or _is_reparse_or_symlink(pth):
-                    continue
-                for raw_line in pth.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    line = raw_line.strip()
-                    if not line or line.startswith("#") or line.startswith("import "):
-                        continue
-                    _add((root / line).resolve())
 
     return candidates
 
@@ -3310,7 +3318,7 @@ def check_tier_readiness(
         else "ZH"
     )
     jp_unsupported = is_unsupported_jp_language(req_lang_raw)
-    jp_reason_zh = "当前版本（0.7.11）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
+    jp_reason_zh = "当前版本（0.7.12）暂不开放日语（JP）语音合成，仅支持中文（ZH）与英语（EN）。"
     jp_action_zh = "请将语音输出语言切换为中文（ZH）或英语（EN）。"
 
     if norm in ("low", "medium"):

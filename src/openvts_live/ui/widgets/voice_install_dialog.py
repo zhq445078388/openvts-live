@@ -659,7 +659,11 @@ def build_voice_install_confirm_copy(
     """Build user-friendly confirmation dialog title and body for any voice tier."""
     norm = normalize_tts_tier(tier)
     label = VOICE_TIER_NAMES_ZH.get(norm, "语音引擎")
-    title = f"安装 / 修复「{label}」"
+    title = (
+        "安装 / 修复标准档语音（低档/标准档）"
+        if norm == "low"
+        else f"安装 / 修复「{label}」"
+    )
     desc = _TIER_DESCRIPTIONS_ZH[norm]
     clean_reason = str(reason or "").strip()
     parts: list[str] = []
