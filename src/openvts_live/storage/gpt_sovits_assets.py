@@ -26,8 +26,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.machinery
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -1283,6 +1286,235 @@ def remove_stale_gpt_sovits_ready_stamp(root_dir: str | Path) -> bool:
     return False
 
 
+def _is_reparse_or_symlink(path: str | Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def _find_reparse_ancestor(path: str | Path) -> Path | None:
+    candidate = Path(os.path.abspath(str(path)))
+    for node in reversed([candidate, *candidate.parents]):
+        if _is_reparse_or_symlink(node):
+            return node
+    return None
+
+
+def _has_importable_torch_module(search_dir: Path) -> bool:
+    """Return True if ``search_dir`` has a real importable ``torch`` entry.
+
+    Uses ``PathFinder`` metadata lookup only (zero ``import torch``), matching
+    ``voice_env_guard._has_importable_torch_module`` so extension ABI suffixes
+    and Windows embeddable ``python*._pth`` visibility stay consistent.
+    """
+    try:
+        importlib.machinery.PathFinder.invalidate_caches()
+        spec = importlib.machinery.PathFinder.find_spec("torch", [str(search_dir)])
+        if spec is None or not spec.has_location or not spec.origin:
+            return False
+        origin_path = Path(spec.origin)
+        return origin_path.is_file() and _find_reparse_ancestor(origin_path) is None
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
+
+
+_PYTHON_VERSION_DLL_RE = re.compile(r"^python\d{2,}\.dll$", re.IGNORECASE)
+
+
+def _embed_default_site_packages_dirs(py_dir: Path) -> list[Path]:
+    """Return default ``site-packages`` dirs enabled by an ``import site`` line."""
+    version_tag = f"{sys.version_info.major}.{sys.version_info.minor}"
+    return [
+        py_dir / "Lib" / "site-packages",
+        py_dir.parent / "lib" / f"python{version_tag}" / "site-packages",
+    ]
+
+
+def _resolve_embed_python_pth_search_path(
+    py_dir: str | Path,
+    *,
+    python_exe: str | Path | None = None,
+) -> tuple[list[Path], bool] | None:
+    """Resolve CPython's single effective ``._pth`` into entries and a site flag.
+
+    CPython reads at most one ``._pth`` next to the runtime DLL/executable: a
+    versioned DLL name (``python311.dll`` -> ``python311._pth``) wins over the
+    executable name (``python.exe`` -> ``python._pth``). Other ``._pth`` files
+    are ignored, never merged. An exact ``import site`` line enables the
+    interpreter's default ``site-packages`` dirs; returns ``None`` when no
+    applicable ``._pth`` file exists (ordinary Python environment rules apply).
+    """
+    root = Path(py_dir)
+    try:
+        items = list(root.iterdir())
+    except OSError:
+        return None
+    pth_by_name: dict[str, Path] = {}
+    dll_stems: list[str] = []
+    for item in items:
+        try:
+            if not item.is_file():
+                continue
+        except OSError:
+            continue
+        lower_name = item.name.lower()
+        if lower_name.endswith("._pth"):
+            if not _is_reparse_or_symlink(item):
+                pth_by_name[lower_name] = item
+        elif _PYTHON_VERSION_DLL_RE.match(item.name):
+            dll_stems.append(item.stem)
+    if not pth_by_name:
+        return None
+
+    version_tag = f"{sys.version_info.major}{sys.version_info.minor}"
+    current_stem = f"python{version_tag}"
+    dll_stems.sort(key=lambda stem: (stem.lower() != current_stem, stem.lower()))
+    candidates = [f"{stem}._pth" for stem in dll_stems]
+    candidates.append(f"{current_stem}._pth")
+    if not dll_stems:
+        candidates.append("python3._pth")
+    exe_stem = Path(str(python_exe)).stem if python_exe else "python"
+    candidates.append(f"{exe_stem}._pth")
+    pth_path: Path | None = None
+    for candidate in candidates:
+        pth_path = pth_by_name.get(candidate.lower())
+        if pth_path is not None:
+            break
+    if pth_path is None:
+        return None
+
+    try:
+        raw_lines = pth_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    search_entries: list[Path] = []
+    enable_site = False
+    for raw_line in raw_lines:
+        line = raw_line.partition("#")[0].strip()
+        if not line:
+            continue
+        if line == "import site":
+            enable_site = True
+            continue
+        if line.startswith("import "):
+            continue
+        entry = Path(line)
+        if not entry.is_absolute():
+            entry = root / entry
+        search_entries.append(entry)
+    return search_entries, enable_site
+
+
+def _collect_private_python_torch_dirs(
+    runtime_dir: str | Path,
+    *,
+    model_dir: str | Path | None = None,
+    python_exe: str | Path | None = None,
+    pydeps_dir: str | Path | None = None,
+) -> list[Path]:
+    """Collect package directories visible to the GPT-SoVITS worker in import order.
+
+    Only the pydeps directory selected by ``resolve_gpt_sovits_pydeps_dir`` is
+    searched, matching the worker's bootstrap path. For the interpreter itself,
+    CPython's single effective embeddable ``._pth`` file replaces default
+    ``site-packages`` lookup unless it contains ``import site``.
+    """
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: str | Path | None) -> None:
+        if path is None or not str(path).strip():
+            return
+        try:
+            cand = Path(str(path).strip()).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return
+        if not cand.is_dir() or _find_reparse_ancestor(cand) is not None:
+            return
+        key = os.path.normcase(os.path.abspath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+
+    selected_deps_dir = resolve_gpt_sovits_pydeps_dir(
+        runtime_dir,
+        model_dir=model_dir,
+        pydeps_dir=pydeps_dir,
+    )
+    _add(selected_deps_dir)
+
+    if python_exe is None or not str(python_exe).strip():
+        return candidates
+    try:
+        py_path = Path(str(python_exe).strip()).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return candidates
+    if not py_path.is_file() or _find_reparse_ancestor(py_path) is not None:
+        return candidates
+
+    py_root = py_path.parent
+    pth_parsed = _resolve_embed_python_pth_search_path(py_root, python_exe=py_path)
+    if pth_parsed is not None:
+        pth_entries, enable_site = pth_parsed
+        inferred_install_root = _infer_app_install_root(runtime_dir)
+        allowed_bases = [py_root]
+        if inferred_install_root is not None:
+            allowed_bases.append(inferred_install_root)
+
+        def _add_confined(path: Path) -> None:
+            try:
+                resolved_entry = path.resolve()
+            except (OSError, RuntimeError):
+                return
+            if any(_path_is_within(resolved_entry, base) for base in allowed_bases):
+                _add(resolved_entry)
+
+        for entry in pth_entries:
+            _add_confined(entry)
+        if enable_site:
+            for site_dir in _embed_default_site_packages_dirs(py_root):
+                _add_confined(site_dir)
+        return candidates
+
+    py_roots: list[Path] = [py_root]
+    for cand_root in (py_root.parent, py_root.parent.parent):
+        if (cand_root / "pyvenv.cfg").is_file():
+            py_roots.append(cand_root)
+    for root_dir in py_roots:
+        if not root_dir.is_dir() or _find_reparse_ancestor(root_dir) is not None:
+            continue
+        _add(root_dir / "Lib" / "site-packages")
+        posix_lib = root_dir / "lib"
+        if posix_lib.is_dir() and _find_reparse_ancestor(posix_lib) is None:
+            with contextlib.suppress(OSError):
+                for sub in sorted(posix_lib.glob("python*/site-packages")):
+                    _add(sub)
+    return candidates
+
+
+def _static_torch_available(
+    runtime_dir: str | Path,
+    *,
+    model_dir: str | Path | None = None,
+    python_exe: str | Path | None = None,
+    pydeps_dir: str | Path | None = None,
+) -> tuple[bool, list[str]]:
+    search_dirs = _collect_private_python_torch_dirs(
+        runtime_dir,
+        model_dir=model_dir,
+        python_exe=python_exe,
+        pydeps_dir=pydeps_dir,
+    )
+    found = any(_has_importable_torch_module(sdir) for sdir in search_dirs)
+    return found, [str(p) for p in search_dirs]
+
+
 def compute_gpt_sovits_ge_model_version(s2g_sha256: str, sv_sha256: str) -> str:
     """Build the deterministic vector ``model_version`` bound to s2G & ERes2NetV2."""
     s2 = str(s2g_sha256 or "").strip().lower()
@@ -1358,6 +1590,10 @@ def gpt_sovits_runtime_status(
         verify_sha256=verify_sha256,
     )
     code_ok, missing_code = verify_lean_code_dir(cdir)
+    stamp = read_gpt_sovits_ready_stamp(root)
+    static_torch_checked = False
+    static_torch_found: bool | None = None
+    torch_search_dirs: list[str] = []
     if py_exe is None:
         py_report = {
             "python_exists": False,
@@ -1371,17 +1607,42 @@ def gpt_sovits_runtime_status(
         )
     else:
         py_exists = py_exe.is_file()
-        py_report = {
-            "python_exists": py_exists,
-            "python_ready": py_exists,
-            "missing_python_deps": [] if py_exists else list(REQUIRED_GPT_SOVITS_PYTHON_MODULES),
-            "python_error": "" if py_exists else f"解释器不存在：{py_exe}",
-        }
+        if not py_exists:
+            py_report = {
+                "python_exists": False,
+                "python_ready": False,
+                "missing_python_deps": list(REQUIRED_GPT_SOVITS_PYTHON_MODULES),
+                "python_error": f"解释器不存在：{py_exe}",
+            }
+        else:
+            static_torch_checked = True
+            static_torch_found, torch_search_dirs = _static_torch_available(
+                runtime_dir,
+                model_dir=model_dir,
+                python_exe=py_exe,
+                pydeps_dir=deps_dir,
+            )
+            if static_torch_found:
+                py_report = {
+                    "python_exists": True,
+                    "python_ready": True,
+                    "missing_python_deps": [],
+                    "python_error": "",
+                }
+            else:
+                py_report = {
+                    "python_exists": True,
+                    "python_ready": False,
+                    "missing_python_deps": ["torch"],
+                    "python_error": (
+                        "标准档 GPT-SoVITS 私有运行环境缺少可导入的 torch（PyTorch），"
+                        "语音依赖尚未安装完整，请重新安装或修复标准档语音。"
+                    ),
+                }
     python_ok = bool(py_report["python_ready"])
     weights_ok = bool(weights_report["ok"])
     digests = dict(weights_report["digests"])
 
-    stamp = read_gpt_sovits_ready_stamp(root)
     stamp_valid = stamp is not None and weights_ok and code_ok and python_ok
 
     def _norm_p(raw: str | Path | None) -> str:
@@ -1487,6 +1748,9 @@ def gpt_sovits_runtime_status(
         "python_ready": python_ok,
         "python_is_host_fallback": python_is_host_fallback,
         "python_deps_checked": bool(check_python_deps),
+        "python_deps_static_checked": static_torch_checked,
+        "torch_static_found": static_torch_found,
+        "torch_search_dirs": torch_search_dirs,
         "missing_python_deps": list(py_report["missing_python_deps"]),
         "python_error": str(py_report.get("python_error") or ""),
         "digests_verified": bool(verify_sha256 and weights_ok),

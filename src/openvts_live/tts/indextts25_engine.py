@@ -58,6 +58,10 @@ from openvts_live.storage.voicemixer_catalog import (
     DEFAULT_VOICEMIXER_PRESET_ID,
     resolve_legacy_voice_id,
 )
+from openvts_live.tts.bridge_errors import (
+    ensure_bridge_dependency_detail,
+    is_gpt_sovits_bridge_dependency_error,
+)
 from openvts_live.tts.cosyvoice3_engine import (
     DEFAULT_PRESET_BY_LANG,
     DEFAULT_PROMPT_TEXT,
@@ -1308,6 +1312,20 @@ class Indextts25TTSEngine:
         if reason is None and not self._missing_warned:
             self._missing_warned = True
             logger.warning("%s", fallback_reason)
+        if is_gpt_sovits_bridge_dependency_error(fallback_reason):
+            bridge_detail = ensure_bridge_dependency_detail(fallback_reason)
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=(text or "").strip(),
+                engine_name=ENGINE_NAME_FALLBACK,
+                blend_applied=False,
+                blend_fallback_reason=bridge_detail,
+                synthesis_mode_detail=bridge_detail,
+                warnings=tuple(dict.fromkeys([*extra_warnings, bridge_detail])),
+            )
         fb = self._get_fallback_engine(language=self.language)
         if fb is None:
             effective_reason = (
@@ -1659,7 +1677,23 @@ class Indextts25TTSEngine:
                     raw_sample_rate=sr,
                 )
             except Exception as exc:
-                reason = f"IndexTTS 2.5 合成失败，已回退：{describe_exception(exc)}"
+                detail = describe_exception(exc)
+                if is_gpt_sovits_bridge_dependency_error(detail):
+                    bridge_detail = ensure_bridge_dependency_detail(detail)
+                    logger.warning("IndexTTS 2.5 bridge dependency missing: %s", bridge_detail)
+                    return SynthesizedAudio(
+                        samples=np.zeros(0, dtype=np.float32),
+                        sample_rate=self._sample_rate,
+                        duration_sec=0.0,
+                        voice_id=resolved_voice_id,
+                        text=cleaned,
+                        engine_name=ENGINE_NAME_FALLBACK,
+                        blend_applied=False,
+                        blend_fallback_reason=bridge_detail,
+                        synthesis_mode_detail=f"IndexTTS 2.5 合成失败：{bridge_detail}",
+                        warnings=tuple(dict.fromkeys([*warnings, bridge_detail])),
+                    )
+                reason = f"IndexTTS 2.5 合成失败，已回退：{detail}"
                 logger.warning("%s", reason)
                 return self._fallback_synthesize(
                     cleaned,
@@ -1864,9 +1898,12 @@ class Indextts25TTSEngine:
             except Exception as exc:
                 if _cancelled():
                     return
+                detail = describe_exception(exc)
+                if is_gpt_sovits_bridge_dependency_error(detail):
+                    raise RuntimeError(ensure_bridge_dependency_detail(detail)) from exc
                 if not emitted_any:
                     stream_warn = (
-                        f"IndexTTS 2.5 分段流式不可用（{describe_exception(exc)}），"
+                        f"IndexTTS 2.5 分段流式不可用（{detail}），"
                         "已安全回退为离线整段合成。"
                     )
                     logger.warning("%s", stream_warn)

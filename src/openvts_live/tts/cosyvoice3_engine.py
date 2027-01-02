@@ -62,6 +62,10 @@ from openvts_live.storage.voicemixer_catalog import (
     DEFAULT_VOICEMIXER_PRESET_ID,
     resolve_legacy_voice_id,
 )
+from openvts_live.tts.bridge_errors import (
+    ensure_bridge_dependency_detail,
+    is_gpt_sovits_bridge_dependency_error,
+)
 from openvts_live.tts.cosyvoice_prosody import (
     DEFAULT_EMOTION_INTENSITY,
     PROMPT_END_MARKER,
@@ -478,6 +482,8 @@ class OpenVoiceNeutralReferenceGenerator:
                 eng_name = str(getattr(audio, "engine_name", "") or "")
                 if samples.size == 0 or eng_name == ENGINE_NAME_FALLBACK:
                     detail = str(getattr(audio, "synthesis_mode_detail", "") or "参考音桥接引擎不可用")
+                    if is_gpt_sovits_bridge_dependency_error(detail):
+                        raise RuntimeError(ensure_bridge_dependency_detail(detail))
                     raise RuntimeError(f"无法生成高档参考音色音频：{detail}")
             else:
                 from openvts_live.tts.gpt_sovits_engine import GptSovitsV2ProPlusEngine
@@ -495,9 +501,20 @@ class OpenVoiceNeutralReferenceGenerator:
                         "高档声线未定稿参考音且 GPT-SoVITS v2ProPlus 尚未就绪，"
                         f"请先安装标准档 GPT-SoVITS v2ProPlus：{st['reason_zh']}"
                     )
-                samples, sr, _wav_bytes, _meta = bridge.synthesize_neutral_anchor(
-                    text, voice_profile=voice_profile
-                )
+                try:
+                    samples, sr, _wav_bytes, _meta = bridge.synthesize_neutral_anchor(
+                        text, voice_profile=voice_profile
+                    )
+                except Exception as exc:
+                    detail = str(exc).strip() or type(exc).__name__
+                    if (
+                        isinstance(exc, (ModuleNotFoundError, ImportError))
+                        or "no module named" in detail.lower()
+                        or "gpt-sovits-low 首帧异常" in detail.lower()
+                        or is_gpt_sovits_bridge_dependency_error(detail)
+                    ):
+                        raise RuntimeError(ensure_bridge_dependency_detail(detail)) from exc
+                    raise
                 eng_name = bridge.engine_name
 
             _write_wav_pcm16(out_wav, samples, sr)
@@ -1643,6 +1660,20 @@ class CosyVoice3TTSEngine:
             self._missing_warned = True
             logger.warning("%s", fallback_reason)
         safe_text = strip_cosyvoice3_special_tokens(text)
+        if is_gpt_sovits_bridge_dependency_error(fallback_reason):
+            bridge_detail = ensure_bridge_dependency_detail(fallback_reason)
+            return SynthesizedAudio(
+                samples=np.zeros(0, dtype=np.float32),
+                sample_rate=self._sample_rate,
+                duration_sec=0.0,
+                voice_id=resolved_voice_id,
+                text=safe_text,
+                engine_name=ENGINE_NAME_FALLBACK,
+                blend_applied=False,
+                blend_fallback_reason=bridge_detail,
+                synthesis_mode_detail=bridge_detail,
+                warnings=(bridge_detail,),
+            )
         if not safe_text:
             return SynthesizedAudio(
                 samples=np.zeros(0, dtype=np.float32),
@@ -2027,6 +2058,8 @@ class CosyVoice3TTSEngine:
 
         if stream_error is not None and not _cancelled():
             detail = describe_exception(stream_error)
+            if is_gpt_sovits_bridge_dependency_error(detail):
+                raise RuntimeError(ensure_bridge_dependency_detail(detail)) from stream_error
             fb_reason = f"CosyVoice3 流式失败（{detail}）"
             fb = self._fallback_synthesize(
                 cleaned,
@@ -2373,6 +2406,22 @@ class CosyVoice3TTSEngine:
 
         if synth_error is not None:
             detail = describe_exception(synth_error)
+            if is_gpt_sovits_bridge_dependency_error(detail):
+                bridge_detail = ensure_bridge_dependency_detail(detail)
+                ui_detail = f"CosyVoice3 合成失败：{bridge_detail}"
+                logger.warning("CosyVoice3 bridge dependency missing: %s", bridge_detail)
+                return SynthesizedAudio(
+                    samples=np.zeros(0, dtype=np.float32),
+                    sample_rate=self._sample_rate,
+                    duration_sec=0.0,
+                    voice_id=resolved_voice_id,
+                    text=cleaned,
+                    engine_name=ENGINE_NAME_FALLBACK,
+                    blend_applied=False,
+                    blend_fallback_reason=bridge_detail,
+                    synthesis_mode_detail=ui_detail,
+                    warnings=(bridge_detail,),
+                )
             try:
                 return self._fallback_synthesize(
                     cleaned,
